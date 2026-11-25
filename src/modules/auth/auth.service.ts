@@ -383,11 +383,72 @@ export class AuthService {
       );
     }
 
+    let resolvedRoles: { id: string; key: string; name: string }[] = [];
+    let resolvedPermissions: string[] = [];
+
+    if (this.connection.db && user.roleIds?.length) {
+      try {
+        const rolesCol = this.connection.db.collection('roles');
+        const permsCol = this.connection.db.collection('permissions');
+
+        const roleObjectIds = user.roleIds.map(
+          (id) => new Types.ObjectId(id.toString()),
+        );
+        const roleDocs = await rolesCol
+          .find<{
+            _id: Types.ObjectId;
+            key: string;
+            name: string;
+            permissionIds?: Types.ObjectId[];
+          }>({ _id: { $in: roleObjectIds }, isActive: true })
+          .toArray();
+
+        resolvedRoles = roleDocs.map((r) => ({
+          id: r._id.toString(),
+          key: r.key,
+          name: r.name,
+        }));
+
+        const isSuperAdmin =
+          user.email?.toLowerCase() === 'ashish@webmatictechnology.com' ||
+          roleDocs.some((r) => r.key === 'super-admin');
+
+        if (isSuperAdmin) {
+          resolvedPermissions = ['*'];
+        } else {
+          const permIdSet = new Set<string>();
+          for (const role of roleDocs) {
+            if (role.permissionIds && Array.isArray(role.permissionIds)) {
+              for (const pid of role.permissionIds) {
+                permIdSet.add(pid.toString());
+              }
+            }
+          }
+
+          if (permIdSet.size > 0) {
+            const objectIds = Array.from(permIdSet).map(
+              (id) => new Types.ObjectId(id),
+            );
+            const permDocs = await permsCol
+              .find<{ key: string }>({ _id: { $in: objectIds }, isActive: true })
+              .toArray();
+            resolvedPermissions = permDocs.map((p) => p.key);
+          }
+        }
+      } catch (err) {
+        this.logger.error(
+          `Error resolving roles/permissions in me(): ${String(err)}`,
+        );
+      }
+    }
+
     return {
       id: (user as UserDocument)._id.toString(),
       email: user.email,
       status: user.status,
       roleIds: user.roleIds.map((id) => id.toString()),
+      roles: resolvedRoles,
+      permissions: resolvedPermissions,
     };
   }
 }

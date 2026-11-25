@@ -12,6 +12,7 @@ export type DepartmentMapperInput = Department & {
 export interface DepartmentResponse {
   id: string;
   name: string;
+  code?: string;
   description?: string;
   isActive: boolean;
   createdAt?: Date;
@@ -22,6 +23,7 @@ export class DepartmentMapper {
   static toCreateData(dto: CreateDepartmentDto) {
     return {
       name: dto.name,
+      ...(dto.code !== undefined && { code: dto.code }),
       description: dto.description,
     };
   }
@@ -29,6 +31,7 @@ export class DepartmentMapper {
   static toUpdateData(dto: UpdateDepartmentDto) {
     return {
       ...(dto.name !== undefined && { name: dto.name }),
+      ...(dto.code !== undefined && { code: dto.code }),
       ...(dto.description !== undefined && { description: dto.description }),
     };
   }
@@ -42,6 +45,9 @@ export class DepartmentMapper {
         ...(before.name !== after.name && {
           name: { from: before.name, to: after.name },
         }),
+        ...((before as any).code !== (after as any).code && {
+          code: { from: (before as any).code, to: (after as any).code },
+        }),
         ...(before.description !== after.description && {
           description: { from: before.description, to: after.description },
         }),
@@ -53,6 +59,7 @@ export class DepartmentMapper {
     return {
       id: department._id.toString(),
       name: department.name,
+      code: (department as any).code || undefined,
       description: department.description,
       isActive: department.isActive,
       createdAt: department.createdAt,

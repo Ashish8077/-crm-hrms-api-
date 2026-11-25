@@ -21,6 +21,13 @@ export class Department {
     required: false,
     trim: true,
   })
+  code?: string;
+
+  @Prop({
+    type: String,
+    required: false,
+    trim: true,
+  })
   description?: string;
 
   @Prop({

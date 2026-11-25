@@ -1,5 +1,5 @@
-import { IsMongoId, IsNotEmpty } from 'class-validator';
-import { ApiProperty } from '@nestjs/swagger';
+import { IsBoolean, IsMongoId, IsNotEmpty, IsOptional } from 'class-validator';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export class LinkEmployeeDto {
   @ApiProperty({
@@ -9,4 +9,12 @@ export class LinkEmployeeDto {
   @IsNotEmpty()
   @IsMongoId()
   userId!: string;
+
+  @ApiPropertyOptional({
+    description: 'Whether to allow reassigning if the employee or user is already linked',
+    example: true,
+  })
+  @IsOptional()
+  @IsBoolean()
+  reassign?: boolean;
 }

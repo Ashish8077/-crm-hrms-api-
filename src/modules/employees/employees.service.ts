@@ -536,6 +536,7 @@ export class EmployeesService {
     userId: Types.ObjectId,
     actorId: Types.ObjectId,
     metadata: ClientMetadata,
+    allowReassign = false,
   ): Promise<EmployeeResponse> {
     // 1. Validate the target user exists and is active
     const user = await this.userRepository.findById(userId);
@@ -571,23 +572,27 @@ export class EmployeesService {
       );
     }
 
-    // 3. Check the Employee is not already linked to a different User
-    if (employee.userId) {
-      throw new AppError(
-        ErrorCode.RESOURCE_ALREADY_EXISTS,
-        'Employee is already linked to a user',
-        HttpStatus.CONFLICT,
-      );
+    // 3. Check if Employee is already linked to a different User
+    if (employee.userId && !employee.userId.equals(userId)) {
+      if (!allowReassign) {
+        throw new AppError(
+          ErrorCode.RESOURCE_ALREADY_EXISTS,
+          'Employee is already linked to a user',
+          HttpStatus.CONFLICT,
+        );
+      }
     }
 
-    // 4. Check the User is not already linked to a different Employee
+    // 4. Check if the User is already linked to a different Employee
     const existingEmployee = await this.employeeRepository.findByUserId(userId);
-    if (existingEmployee) {
-      throw new AppError(
-        ErrorCode.RESOURCE_ALREADY_EXISTS,
-        'User is already linked to an employee',
-        HttpStatus.CONFLICT,
-      );
+    if (existingEmployee && !existingEmployee._id.equals(employeeId)) {
+      if (!allowReassign) {
+        throw new AppError(
+          ErrorCode.RESOURCE_ALREADY_EXISTS,
+          'User is already linked to an employee',
+          HttpStatus.CONFLICT,
+        );
+      }
     }
 
     const session = await this.connection.startSession();
@@ -595,6 +600,15 @@ export class EmployeesService {
 
     try {
       await session.withTransaction(async (session: ClientSession) => {
+        // If reassigning, clear previous user mapping for this target user if any
+        if (existingEmployee && !existingEmployee._id.equals(employeeId)) {
+          await this.employeeRepository.unlinkUser(
+            existingEmployee._id,
+            actorId,
+            session,
+          );
+        }
+
         const updatedEmployee = await this.employeeRepository.linkUser(
           employeeId,
           userId,
@@ -618,6 +632,71 @@ export class EmployeesService {
             actorId,
             details: {
               userId: userId.toString(),
+              employeeCode: updatedEmployee.employeeCode,
+              reassigned: allowReassign,
+            },
+            ipAddress: metadata.ipAddress,
+            userAgent: metadata.userAgent,
+          },
+          session,
+        );
+
+        result = EmployeeMapper.toResponse(updatedEmployee);
+      });
+    } finally {
+      await session.endSession();
+    }
+
+    return result!;
+  }
+
+  async unlinkUser(
+    employeeId: Types.ObjectId,
+    actorId: Types.ObjectId,
+    metadata: ClientMetadata,
+  ): Promise<EmployeeResponse> {
+    const employee = await this.employeeRepository.findById(employeeId);
+    if (!employee) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Employee not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    if (!employee.userId) {
+      return EmployeeMapper.toResponse(employee);
+    }
+
+    const previousUserId = employee.userId;
+    const session = await this.connection.startSession();
+    let result: EmployeeResponse;
+
+    try {
+      await session.withTransaction(async (session: ClientSession) => {
+        const updatedEmployee = await this.employeeRepository.unlinkUser(
+          employeeId,
+          actorId,
+          session,
+        );
+
+        if (!updatedEmployee) {
+          throw new AppError(
+            ErrorCode.RESOURCE_NOT_FOUND,
+            'Employee not found',
+            HttpStatus.NOT_FOUND,
+          );
+        }
+
+        await this.auditLogsService.createAuditLog(
+          {
+            action: AuditAction.EMPLOYEE_UPDATED,
+            targetModel: AuditTargetModel.EMPLOYEE,
+            targetId: employeeId,
+            actorId,
+            details: {
+              previousUserId: previousUserId.toString(),
+              operation: 'UNLINK_USER',
               employeeCode: updatedEmployee.employeeCode,
             },
             ipAddress: metadata.ipAddress,
