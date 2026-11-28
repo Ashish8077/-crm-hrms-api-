@@ -182,6 +182,8 @@ describe('Step 5 — Payroll Run / Processing Real MongoDB Integration & 1,000-E
   const createdAssignmentIds: Types.ObjectId[] = [];
   const createdPayrollPeriodIdsForCleanup: Types.ObjectId[] = [];
   const createdBenchEmpIds: Types.ObjectId[] = [];
+  let benchAborted = false;
+  const pendingBenchWrites = new Set<Promise<unknown>>();
 
   let createdSettingsId: Types.ObjectId | null = null;
   let createdRuleId: Types.ObjectId | null = null;
@@ -609,11 +611,18 @@ describe('Step 5 — Payroll Run / Processing Real MongoDB Integration & 1,000-E
   }, 300000);
 
   afterAll(async () => {
+    benchAborted = true;
+    if (pendingBenchWrites.size > 0) {
+      await Promise.allSettled([...pendingBenchWrites]);
+    }
     try {
       if (isConnected && connection) {
         if (createdBenchEmpIds.length > 0) {
           await models.attendanceModel.deleteMany({
-            employeeId: { $in: createdBenchEmpIds },
+            $or: [
+              { employeeId: { $in: createdBenchEmpIds } },
+              { 'shiftSnapshot.code': shift.code },
+            ],
           });
         }
         if (createdPayrollPeriodIdsForCleanup.length > 0) {
@@ -2386,6 +2395,23 @@ describe('Step 5 — Payroll Run / Processing Real MongoDB Integration & 1,000-E
   });
 
   it('benchmarks 1,000 employees + 31,000 attendance + 1,000 leaves batch payroll processing on real MongoDB', async () => {
+    const runTrackedBulkWrite = async <T>(
+      work: () => Promise<T>,
+    ): Promise<T> => {
+      if (benchAborted) {
+        throw new Error('Benchmark aborted before bulk write started.');
+      }
+      const writePromise = work();
+      pendingBenchWrites.add(writePromise);
+      try {
+        return await writePromise;
+      } finally {
+        pendingBenchWrites.delete(writePromise);
+      }
+    };
+
+    const tBenchStart = performance.now();
+    const tSeedStart = performance.now();
     const janStart = `${testYear}-01-01`;
     const janEnd = `${testYear}-01-31`;
     const benchPeriod = await factory.createPayrollPeriod({
@@ -2401,60 +2427,67 @@ describe('Step 5 — Payroll Run / Processing Real MongoDB Integration & 1,000-E
     const now = new Date();
     const deptId = new Types.ObjectId();
     const desigId = new Types.ObjectId();
-    const empDocs = Array.from({ length: 1000 }, (_, i) => ({
-      employeeCode: `${runTag}_B${String(i).padStart(4, '0')}`,
-      firstName: 'Bench',
-      lastName: `Emp${i}`,
-      workEmail: `${runTag.toLowerCase()}-b${i}@bench.example.com`,
-      branchId: branch._id,
-      departmentId: deptId,
-      designationId: desigId,
-      shiftId: shift._id,
-      employmentStatus: EmploymentStatus.ACTIVE,
-      employmentType: EmploymentType.FULL_TIME,
-      dateOfJoining: new Date(`${testYear}-01-01T00:00:00.000Z`),
-      lastWorkingDate: null,
-      terminationDate: null,
-      isRemoteAllowed: false,
-      deletedAt: null,
-      createdAt: now,
-      updatedAt: now,
-    }));
-    const insertedEmps =
-      await models.employeeModel.collection.insertMany(empDocs);
-    const benchEmpIds = Object.values(
-      insertedEmps.insertedIds,
-    ) as Types.ObjectId[];
-    for (const id of benchEmpIds) {
-      tracker.track('employeeIds', id);
-      createdBenchEmpIds.push(id);
-    }
+    const empDocs = Array.from({ length: 1000 }, (_, i) => {
+      const empId = new Types.ObjectId();
+      tracker.track('employeeIds', empId);
+      createdBenchEmpIds.push(empId);
+      return {
+        _id: empId,
+        employeeCode: `${runTag}_B${String(i).padStart(4, '0')}`,
+        firstName: 'Bench',
+        lastName: `Emp${i}`,
+        workEmail: `${runTag.toLowerCase()}-b${i}@bench.example.com`,
+        branchId: branch._id,
+        departmentId: deptId,
+        designationId: desigId,
+        shiftId: shift._id,
+        employmentStatus: EmploymentStatus.ACTIVE,
+        employmentType: EmploymentType.FULL_TIME,
+        dateOfJoining: new Date(`${testYear}-01-01T00:00:00.000Z`),
+        lastWorkingDate: null,
+        terminationDate: null,
+        isRemoteAllowed: false,
+        deletedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+    });
+    const benchEmpIds = empDocs.map((d) => d._id);
+    await runTrackedBulkWrite(() =>
+      models.employeeModel.collection.insertMany(empDocs, {
+        ordered: false,
+        writeConcern: { w: 1, j: false },
+      }),
+    );
 
-    const salaryDocs = benchEmpIds.map((empId) => ({
-      employeeId: empId,
-      salaryStructureId: structure._id,
-      effectiveFrom: new Date(`${testYear}-01-01T00:00:00.000Z`),
-      effectiveTo: null,
-      salaryBasis: SalaryStructureBasis.GROSS,
-      salaryFrequency: SalaryStructureFrequency.MONTHLY,
-      salaryAmount: 30000,
-      salaryStructureVersion: 0,
-      salarySnapshot: buildSalarySnapshot(30000),
-      status: EmployeeSalaryStatus.ACTIVE,
-      createdBy: actorUserId,
-      updatedBy: actorUserId,
-      createdAt: now,
-      updatedAt: now,
-    }));
-    for (let s = 0; s < salaryDocs.length; s += 250) {
-      const insertedBatch = await employeeSalaryModel.insertMany(
-        salaryDocs.slice(s, s + 250),
-        { ordered: false },
-      );
-      for (const doc of insertedBatch) {
-        createdAssignmentIds.push(doc._id);
-      }
-    }
+    const salaryDocs = benchEmpIds.map((empId) => {
+      const salaryId = new Types.ObjectId();
+      createdAssignmentIds.push(salaryId);
+      return {
+        _id: salaryId,
+        employeeId: empId,
+        salaryStructureId: structure._id,
+        effectiveFrom: new Date(`${testYear}-01-01T00:00:00.000Z`),
+        effectiveTo: null,
+        salaryBasis: SalaryStructureBasis.GROSS,
+        salaryFrequency: SalaryStructureFrequency.MONTHLY,
+        salaryAmount: 30000,
+        salaryStructureVersion: 0,
+        salarySnapshot: buildSalarySnapshot(30000),
+        status: EmployeeSalaryStatus.ACTIVE,
+        createdBy: actorUserId,
+        updatedBy: actorUserId,
+        createdAt: now,
+        updatedAt: now,
+        __v: 0,
+      };
+    });
+    await runTrackedBulkWrite(() =>
+      employeeSalaryModel.collection.insertMany(salaryDocs, {
+        ordered: false,
+        writeConcern: { w: 1, j: false },
+      }),
+    );
 
     // Seed 31,000 attendance docs + 1,000 leave requests (750 APPROVED, 250 PENDING)
     const janDates = Array.from(
@@ -2480,8 +2513,9 @@ describe('Step 5 — Payroll Run / Processing Real MongoDB Integration & 1,000-E
       timezone: branch.timezone,
     };
 
-    for (let start = 0; start < benchEmpIds.length; start += 100) {
-      const slice = benchEmpIds.slice(start, start + 100);
+    // 250 employees * 31 days = 7,750 docs (~5.5 MB/batch, safely under MongoDB 16 MB BSON / 48 MB OP_MSG limits)
+    for (let start = 0; start < benchEmpIds.length; start += 250) {
+      const slice = benchEmpIds.slice(start, start + 250);
       const batch = slice.flatMap((empId) =>
         janDates.map((ds) => ({
           employeeId: empId,
@@ -2512,44 +2546,56 @@ describe('Step 5 — Payroll Run / Processing Real MongoDB Integration & 1,000-E
           updatedAt: now,
         })),
       );
-      await models.attendanceModel.collection.insertMany(batch, {
-        ordered: false,
-        writeConcern: { w: 1, j: false },
-      });
+      await runTrackedBulkWrite(() =>
+        models.attendanceModel.collection.insertMany(batch, {
+          ordered: false,
+          writeConcern: { w: 1, j: false },
+        }),
+      );
     }
 
-    const leaveDocs = benchEmpIds.map((empId, i) => ({
-      employeeId: empId,
-      leaveTypeId: unpaidLeaveType._id,
-      leaveTypeSnapshot: {
-        name: unpaidLeaveType.name,
-        code: unpaidLeaveType.code,
-        isPaid: false,
-        allowHalfDay: true,
-        deductWeekends: false,
-        deductHolidays: false,
-      },
-      startDate: firstWeekday,
-      endDate: firstWeekday,
-      totalDays: 1,
-      isHalfDay: false,
-      halfDaySession: null,
-      excludedDates: [],
-      yearBreakdown: [],
-      reason: 'Step5 Benchmark Leave',
-      status:
-        i % 4 === 3 ? LeaveRequestStatus.PENDING : LeaveRequestStatus.APPROVED,
-      deletedAt: null,
-      createdAt: now,
-      updatedAt: now,
-    }));
-    const insertedLeaves =
-      await models.leaveRequestModel.collection.insertMany(leaveDocs);
-    for (const id of Object.values(
-      insertedLeaves.insertedIds,
-    ) as Types.ObjectId[]) {
-      tracker.track('leaveRequestIds', id);
-    }
+    const leaveDocs = benchEmpIds.map((empId, i) => {
+      const leaveId = new Types.ObjectId();
+      tracker.track('leaveRequestIds', leaveId);
+      return {
+        _id: leaveId,
+        employeeId: empId,
+        leaveTypeId: unpaidLeaveType._id,
+        leaveTypeSnapshot: {
+          name: unpaidLeaveType.name,
+          code: unpaidLeaveType.code,
+          isPaid: false,
+          allowHalfDay: true,
+          deductWeekends: false,
+          deductHolidays: false,
+        },
+        startDate: firstWeekday,
+        endDate: firstWeekday,
+        totalDays: 1,
+        isHalfDay: false,
+        halfDaySession: null,
+        excludedDates: [],
+        yearBreakdown: [],
+        reason: 'Step5 Benchmark Leave',
+        status:
+          i % 4 === 3
+            ? LeaveRequestStatus.PENDING
+            : LeaveRequestStatus.APPROVED,
+        deletedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+    });
+    await runTrackedBulkWrite(() =>
+      models.leaveRequestModel.collection.insertMany(leaveDocs, {
+        ordered: false,
+        writeConcern: { w: 1, j: false },
+      }),
+    );
+    const seedMs = Math.round(performance.now() - tSeedStart);
+    console.info(
+      `[Step 5 Benchmark] Database seeding (1,000 employees + 1,000 salaries + 31,000 attendance + 1,000 leaves): seed=${seedMs}ms`,
+    );
 
     const processingService = moduleRef!.get(PayrollProcessingService);
     const calculationService = moduleRef!.get(PayrollCalculationService);
@@ -2564,12 +2610,15 @@ describe('Step 5 — Payroll Run / Processing Real MongoDB Integration & 1,000-E
     const t0 = performance.now();
     const res = await processingService.processPeriod(
       benchPeriod._id,
-      { batchSize: 100 },
+      { batchSize: PAYROLL_PROCESSING_CONSTANTS.MAX_BATCH_SIZE },
       actorUserId,
     );
     const elapsedMs = Math.round(performance.now() - t0);
     const memAfterMb = Math.round(
       process.memoryUsage().heapUsed / (1024 * 1024),
+    );
+    console.info(
+      `[Step 5 Benchmark] Initial payroll processing (batchSize=${PAYROLL_PROCESSING_CONSTANTS.MAX_BATCH_SIZE}): initial=${elapsedMs}ms (heap ${memBeforeMb}MB -> ${memAfterMb}MB), status=${res.processingStatus}`,
     );
 
     const persistedCount = await payrollRecordModel.countDocuments({
@@ -2582,7 +2631,10 @@ describe('Step 5 — Payroll Run / Processing Real MongoDB Integration & 1,000-E
 
     // Spot-check financial consistency for benchmark employees (31 days, 1 LOP day -> 30/31 * 30,000)
     const sampleRec = await payrollRecordModel
-      .findOne({ payrollPeriodId: benchPeriod._id, employeeId: benchEmpIds[0] })
+      .findOne({
+        payrollPeriodId: benchPeriod._id,
+        employeeId: benchEmpIds[0],
+      })
       .lean()
       .exec();
     expect(sampleRec?.calculationSnapshot.totalLopDays).toBe(1);
@@ -2593,7 +2645,7 @@ describe('Step 5 — Payroll Run / Processing Real MongoDB Integration & 1,000-E
     const tRetry = performance.now();
     const retryRes = await processingService.processPeriod(
       benchPeriod._id,
-      { batchSize: 100 },
+      { batchSize: PAYROLL_PROCESSING_CONSTANTS.MAX_BATCH_SIZE },
       actorUserId,
     );
     const retryMs = Math.round(performance.now() - tRetry);
@@ -2601,9 +2653,10 @@ describe('Step 5 — Payroll Run / Processing Real MongoDB Integration & 1,000-E
     expect(retryRes.recalculatedEmployees).toBe(0);
     expect(computeSpy).toHaveBeenCalledTimes(0);
 
+    const totalMs = Math.round(performance.now() - tBenchStart);
     console.info(
-      `[Step 5 Benchmark] 1,000 employees + 31,000 attendance + 1,000 leaves: initial=${elapsedMs}ms (heap ${memBeforeMb}MB -> ${memAfterMb}MB), idempotentRetry=${retryMs}ms, status=${res.processingStatus}`,
+      `[Step 5 Benchmark] Summary: seed=${seedMs}ms, initial=${elapsedMs}ms, idempotentRetry=${retryMs}ms, total=${totalMs}ms`,
     );
     computeSpy.mockRestore();
-  });
+  }, 600_000);
 });

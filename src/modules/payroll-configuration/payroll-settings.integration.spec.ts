@@ -605,66 +605,82 @@ describe('Company Payroll Settings Integration Test Suite', () => {
   });
 
   // ───────────────────────────────────────────────────────────────────────────
-  // 4. Optimistic Concurrency Control (OCC) & Stale Updates
+  // 4. Backend-Managed Optimistic Concurrency Control (OCC) & Race Safety
   // ───────────────────────────────────────────────────────────────────────────
   describe('4. Optimistic Concurrency Control (OCC) & Stale Updates', () => {
-    it('succeeds when version matches current document version and increments versionKey', async () => {
+    it('succeeds without client version and increments versionKey', async () => {
       await controller.getSettings(); // Initializes version 0
       const hrRequest = createRequest(hrAdminId, hrAdminRole);
 
-      const res = await controller.updateSettings(
-        { cutoffDay: 22, version: 0 },
-        hrRequest,
-      );
+      const res = await controller.updateSettings({ cutoffDay: 22 }, hrRequest);
 
       expect(res.data.version).toBe(1);
       expect(res.data.cutoffDay).toBe(22);
     });
 
-    it('rejects stale update when client submits outdated version with 409 Conflict', async () => {
-      await controller.getSettings(); // Version 0
-      const hrRequest = createRequest(hrAdminId, hrAdminRole);
-
-      // Admin 1 updates to Version 1
-      await controller.updateSettings({ cutoffDay: 20, version: 0 }, hrRequest);
-
-      // Admin 2 attempts update still referencing Version 0
+    it('rejects client-supplied version in UpdatePayrollSettingsDto', async () => {
       await expect(
-        controller.updateSettings({ cutoffDay: 24, version: 0 }, hrRequest),
+        validationPipe.transform(
+          { cutoffDay: 22, version: 0 },
+          { type: 'body', metatype: UpdatePayrollSettingsDto },
+        ),
       ).rejects.toMatchObject({
-        code: ErrorCode.CONCURRENT_MODIFICATION,
-        statusCode: HttpStatus.CONFLICT,
+        code: ErrorCode.VALIDATION_ERROR,
+        statusCode: HttpStatus.BAD_REQUEST,
       });
     });
 
-    it('rejects version specification before configuration document exists', async () => {
-      expect(repository.getStoreCount()).toBe(0);
+    it('prevents concurrent updates from silently overwriting each other', async () => {
+      await controller.getSettings(); // Version 0
       const hrRequest = createRequest(hrAdminId, hrAdminRole);
 
-      await expect(
-        controller.updateSettings({ cutoffDay: 25, version: 0 }, hrRequest),
-      ).rejects.toMatchObject({
+      const results = await Promise.allSettled([
+        controller.updateSettings({ cutoffDay: 20 }, hrRequest),
+        controller.updateSettings({ cutoffDay: 24 }, hrRequest),
+      ]);
+
+      const fulfilled = results.filter((r) => r.status === 'fulfilled');
+      const rejected = results.filter(
+        (r): r is PromiseRejectedResult => r.status === 'rejected',
+      );
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(rejected[0].reason).toMatchObject({
         code: ErrorCode.CONCURRENT_MODIFICATION,
         statusCode: HttpStatus.CONFLICT,
       });
+      const current = await repository.findActive();
+      expect(current?.__v).toBe(1);
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledTimes(1);
     });
 
     it('catches concurrent atomic race condition at repository level and rejects with 409 Conflict', async () => {
       await controller.getSettings(); // Version 0
 
-      // Simulate a concurrent write having just advanced the version in database
-      await repository.upsertSettings(
-        { cutoffDay: 21, updatedBy: hrAdminId },
-        hrAdminId,
-      ); // Version is now 1 in DB
+      // Simulate a concurrent write having just advanced the version in database between read and upsert
+      const origFindActive = repository.findActive.bind(repository);
+      const staleSpy = jest
+        .spyOn(repository, 'findActive')
+        .mockImplementationOnce(async () => {
+          const staleDoc = await origFindActive();
+          await repository.upsertSettings(
+            { cutoffDay: 21, updatedBy: hrAdminId },
+            hrAdminId,
+          ); // Version is now 1 in DB
+          return staleDoc;
+        });
 
-      // Attempting to upsert expecting version 0 will fail the atomic query filter
-      await expect(
-        service.updateSettings({ cutoffDay: 22, version: 0 }, hrAdminId),
-      ).rejects.toMatchObject({
-        code: ErrorCode.CONCURRENT_MODIFICATION,
-        statusCode: HttpStatus.CONFLICT,
-      });
+      try {
+        await expect(
+          service.updateSettings({ cutoffDay: 22 }, hrAdminId),
+        ).rejects.toMatchObject({
+          code: ErrorCode.CONCURRENT_MODIFICATION,
+          statusCode: HttpStatus.CONFLICT,
+        });
+        expect(auditLogsService.createAuditLog).not.toHaveBeenCalled();
+      } finally {
+        staleSpy.mockRestore();
+      }
     });
   });
 

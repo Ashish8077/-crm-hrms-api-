@@ -43,23 +43,6 @@ export class PayrollCalculationRuleService {
   ): Promise<PayrollCalculationRuleResponse> {
     const existing = await this.ruleRepository.findActive();
 
-    if (dto.version !== undefined) {
-      if (!existing) {
-        throw new AppError(
-          ErrorCode.CONCURRENT_MODIFICATION,
-          'Payroll calculation rules have not been initialized yet.',
-          HttpStatus.CONFLICT,
-        );
-      }
-      if (existing.__v !== dto.version) {
-        throw new AppError(
-          ErrorCode.CONCURRENT_MODIFICATION,
-          'Payroll calculation rules were modified by another administrator. Please reload and retry.',
-          HttpStatus.CONFLICT,
-        );
-      }
-    }
-
     if (dto.componentExecutionOrder && dto.componentExecutionOrder.length > 0) {
       const normalizedCodes = dto.componentExecutionOrder.map((c) =>
         c.trim().toUpperCase(),
@@ -123,7 +106,7 @@ export class PayrollCalculationRuleService {
           updatedBy: actorId,
         },
         actorId,
-        dto.version,
+        existing?.__v,
       );
     } catch (error: unknown) {
       if (this.ruleRepository.isDuplicateKeyError(error)) {

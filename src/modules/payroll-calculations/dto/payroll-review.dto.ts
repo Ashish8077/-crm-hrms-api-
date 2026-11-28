@@ -107,17 +107,6 @@ export class ApprovePayrollPeriodDto {
   @IsOptional()
   @IsBoolean({ message: 'acknowledgeAnomalies must be a boolean' })
   acknowledgeAnomalies?: boolean;
-
-  @ApiPropertyOptional({
-    description:
-      'Optional expected PayrollPeriod document version (__v) for strict optimistic review locking.',
-    example: 2,
-    minimum: 0,
-  })
-  @IsOptional()
-  @IsInt()
-  @Min(0)
-  version?: number;
 }
 
 export class PayrollReviewAttentionEmployeeDto {

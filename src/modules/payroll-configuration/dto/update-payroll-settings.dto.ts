@@ -108,14 +108,4 @@ export class UpdatePayrollSettingsDto {
   @IsOptional()
   @IsBoolean()
   isPayrollProcessingEnabled?: boolean;
-
-  @ApiPropertyOptional({
-    description: 'Expected document version for optimistic concurrency control',
-    example: 0,
-    minimum: 0,
-  })
-  @IsOptional()
-  @IsInt()
-  @Min(0)
-  version?: number;
 }

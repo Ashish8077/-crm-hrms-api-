@@ -285,7 +285,7 @@ describe('SalaryStructuresController', () => {
 
   describe('PATCH /salary-structures/:id', () => {
     it('TC-CTRL-06: Delegates update to service with audit metadata', async () => {
-      const updateDto = { salaryAmount: 55000, version: 0 };
+      const updateDto = { salaryAmount: 55000 };
       const updatedMock = { ...mockDetailResponseData, salaryAmount: 55000 };
       mockService.update.mockResolvedValue(updatedMock);
 

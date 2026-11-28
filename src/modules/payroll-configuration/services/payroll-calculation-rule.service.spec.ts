@@ -132,13 +132,17 @@ describe('PayrollCalculationRuleService', () => {
       {
         roundingMode: PayrollRoundingMode.HALF_UP,
         componentExecutionOrder: ['BASIC', 'HRA'],
-        version: 0,
       },
       actorId,
     );
 
     expect(result.roundingMode).toBe(PayrollRoundingMode.HALF_UP);
     expect(result.componentExecutionOrder).toEqual(['BASIC', 'HRA']);
+    expect(repository.upsertRule).toHaveBeenCalledWith(
+      expect.objectContaining({ updatedBy: actorId }),
+      actorId,
+      0,
+    );
     expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
       expect.objectContaining({
         action: AuditAction.PAYROLL_CALCULATION_RULES_UPDATED,
@@ -168,17 +172,21 @@ describe('PayrollCalculationRuleService', () => {
     expect(repository.upsertRule).not.toHaveBeenCalled();
   });
 
-  it('rejects concurrent calculation rule updates on version mismatch', async () => {
+  it('rejects concurrent calculation rule updates when atomic CAS returns null', async () => {
     repository.findActive.mockResolvedValue(buildRule({ __v: 3 }));
+    repository.upsertRule.mockResolvedValue(null);
 
     await expect(
-      service.updateCalculationRules(
-        { roundingPrecision: 0, version: 2 },
-        actorId,
-      ),
+      service.updateCalculationRules({ roundingPrecision: 0 }, actorId),
     ).rejects.toMatchObject({
       code: ErrorCode.CONCURRENT_MODIFICATION,
       statusCode: HttpStatus.CONFLICT,
     });
+    expect(repository.upsertRule).toHaveBeenCalledWith(
+      expect.objectContaining({ roundingPrecision: 0 }),
+      actorId,
+      3,
+    );
+    expect(auditLogsService.createAuditLog).not.toHaveBeenCalled();
   });
 });

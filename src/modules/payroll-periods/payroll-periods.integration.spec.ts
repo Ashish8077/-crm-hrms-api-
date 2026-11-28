@@ -1092,27 +1092,26 @@ describe('Payroll Periods Module - Complete Integration Test Suite', () => {
       expect(after!.updatedAt.getTime()).toBe(initialUpdatedAt.getTime());
     });
 
-    it('should reject update when supplied version is stale with 409 CONCURRENT_MODIFICATION', async () => {
-      await controller.update(
-        createdPeriodId,
-        await validateBody(UpdatePayrollPeriodDto, {
-          periodName: 'First Valid Update',
+    it('should reject client-supplied version in UpdatePayrollPeriodDto and succeed without version', async () => {
+      await expect(
+        validateBody(UpdatePayrollPeriodDto, {
+          periodName: 'With Client Version',
           version: 0,
         }),
+      ).rejects.toMatchObject({
+        code: ErrorCode.VALIDATION_ERROR,
+        statusCode: HttpStatus.BAD_REQUEST,
+      });
+
+      const validDto = await validateBody(UpdatePayrollPeriodDto, {
+        periodName: 'First Valid Update',
+      });
+      const res = await controller.update(
+        createdPeriodId,
+        validDto,
         createRequest(),
       );
-
-      const staleDto = await validateBody(UpdatePayrollPeriodDto, {
-        periodName: 'Stale Second Update',
-        version: 0,
-      });
-
-      await expect(
-        controller.update(createdPeriodId, staleDto, createRequest()),
-      ).rejects.toMatchObject({
-        code: ErrorCode.CONCURRENT_MODIFICATION,
-        statusCode: HttpStatus.CONFLICT,
-      });
+      expect(res.data.version).toBe(1);
     });
 
     it('should guarantee two concurrent updates starting with same version cannot both succeed silently', async () => {

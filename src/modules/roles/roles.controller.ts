@@ -16,6 +16,7 @@ import { GetRolesQueryDto } from './dto/get-roles-query.dto';
 import { RolesService } from './roles.service';
 import { CreateRoleDto } from './dto/create-role.dto';
 import { UpdateRoleDto } from './dto/update-role.dto';
+import { UpdateRolePermissionsDto } from './dto/update-role-permissions.dto';
 import { UpdateRoleStatusDto } from './dto/update-role-status.dto';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 import { ParseObjectIdPipe } from '@nestjs/mongoose';
@@ -72,19 +73,22 @@ export class RolesController {
     return this.rolesService.findById(id);
   }
 
-  @Patch(':id')
-  @ApiOperation({ summary: 'Update role details' })
+  @Patch(':id/permissions')
+  @ApiOperation({
+    summary:
+      'Safely add or remove permissions on a custom role without altering other permissions',
+  })
   @ApiParam({ name: 'id', description: 'Role ID', type: String })
-  @ApiOkResponse({ description: 'Role updated successfully' })
+  @ApiOkResponse({ description: 'Role permissions updated successfully' })
   @RequirePermissions(PermissionKeys.ROLES_EDIT)
-  async update(
+  async updatePermissions(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
-    @Body() updateRoleDto: UpdateRoleDto,
+    @Body() dto: UpdateRolePermissionsDto,
     @Req() request: AuthenticatedRequest,
   ) {
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    return this.rolesService.update(id, updateRoleDto, request.user.userId, {
+    return this.rolesService.updatePermissions(id, dto, request.user.userId, {
       ipAddress,
       userAgent,
     });
@@ -108,6 +112,26 @@ export class RolesController {
       request.user.userId,
       { ipAddress, userAgent },
     );
+  }
+
+  @Patch(':id')
+  @ApiOperation({
+    summary: 'Update custom role name or description',
+  })
+  @ApiParam({ name: 'id', description: 'Role ID', type: String })
+  @ApiOkResponse({ description: 'Role updated successfully' })
+  @RequirePermissions(PermissionKeys.ROLES_EDIT)
+  async update(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Body() updateRoleDto: UpdateRoleDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    return this.rolesService.update(id, updateRoleDto, request.user.userId, {
+      ipAddress,
+      userAgent,
+    });
   }
 
   @Delete(':id')

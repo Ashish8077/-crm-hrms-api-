@@ -485,23 +485,27 @@ describe('PayrollPeriodsService', () => {
       );
     });
 
-    it('should reject update if supplied version does not match existing document version', async () => {
+    it('should reject update if concurrent modification occurs between read and atomic update', async () => {
       const existing = createMockPeriod({
         status: PayrollPeriodStatus.DRAFT,
         __v: 1,
       });
-      periodRepo.findById.mockResolvedValue(existing);
+      periodRepo.findById
+        .mockResolvedValueOnce(existing)
+        .mockResolvedValueOnce({ ...existing, __v: 2 });
+      periodRepo.updateById.mockResolvedValue(null);
 
       await expect(
-        service.update(
-          periodId,
-          { periodName: 'Stale Update', version: 0 },
-          actorId,
-        ),
+        service.update(periodId, { periodName: 'Concurrent Update' }, actorId),
       ).rejects.toMatchObject({
         code: ErrorCode.CONCURRENT_MODIFICATION,
         statusCode: HttpStatus.CONFLICT,
       });
+      expect(periodRepo.updateById).toHaveBeenCalledWith(
+        periodId,
+        expect.objectContaining({ periodName: 'Concurrent Update' }),
+        1,
+      );
     });
 
     it('should throw CONCURRENT_MODIFICATION when updateById returns null but document still exists', async () => {
@@ -799,17 +803,20 @@ describe('PayrollPeriodsService', () => {
       });
     });
 
-    it('should reject status update if supplied version does not match existing document version', async () => {
+    it('should reject status update if concurrent modification occurs between read and atomic update', async () => {
       const draft = createMockPeriod({
         status: PayrollPeriodStatus.DRAFT,
         __v: 1,
       });
-      periodRepo.findById.mockResolvedValue(draft);
+      periodRepo.findById
+        .mockResolvedValueOnce(draft)
+        .mockResolvedValueOnce({ ...draft, __v: 2 });
+      periodRepo.updateStatus.mockResolvedValue(null);
 
       await expect(
         service.updateStatus(
           periodId,
-          { status: PayrollPeriodStatus.PROCESSING, version: 0 },
+          { status: PayrollPeriodStatus.PROCESSING },
           actorId,
           [roleId],
         ),
@@ -817,6 +824,12 @@ describe('PayrollPeriodsService', () => {
         code: ErrorCode.CONCURRENT_MODIFICATION,
         statusCode: HttpStatus.CONFLICT,
       });
+      expect(periodRepo.updateStatus).toHaveBeenCalledWith(
+        periodId,
+        PayrollPeriodStatus.PROCESSING,
+        actorId,
+        1,
+      );
     });
 
     it('should throw CONCURRENT_MODIFICATION when repository.updateStatus returns null but document still exists', async () => {

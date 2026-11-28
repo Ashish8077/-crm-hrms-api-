@@ -149,6 +149,8 @@ export class PayrollSettingsRepository {
     };
     if (typeof expectedVersion === 'number') {
       filter.__v = expectedVersion;
+    } else {
+      filter.__v = { $exists: false };
     }
 
     const query = this.settingsModel.findOneAndUpdate(

@@ -121,7 +121,7 @@ describe('PayrollSettingsService', () => {
     );
   });
 
-  it('updates payroll settings cleanly with optimistic concurrency version match', async () => {
+  it('updates payroll settings cleanly using backend-managed version', async () => {
     const existing = buildSettings({ __v: 2 });
     const updated = buildSettings({
       workingDaysPolicy: WorkingDaysPolicy.FIXED_WORKING_DAYS,
@@ -137,7 +137,6 @@ describe('PayrollSettingsService', () => {
         workingDaysPolicy: WorkingDaysPolicy.FIXED_WORKING_DAYS,
         fixedWorkingDaysPerMonth: 26,
         isPayrollProcessingEnabled: false,
-        version: 2,
       },
       actorId,
     );
@@ -146,6 +145,11 @@ describe('PayrollSettingsService', () => {
     expect(result.fixedWorkingDaysPerMonth).toBe(26);
     expect(result.isPayrollProcessingEnabled).toBe(false);
     expect(result.version).toBe(3);
+    expect(repository.upsertSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ updatedBy: actorId }),
+      actorId,
+      2,
+    );
     expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
       expect.objectContaining({
         action: AuditAction.PAYROLL_SETTINGS_UPDATED,
@@ -183,16 +187,22 @@ describe('PayrollSettingsService', () => {
     expect(repository.upsertSettings).not.toHaveBeenCalled();
   });
 
-  it('rejects concurrent settings update when version does not match', async () => {
+  it('rejects concurrent settings update when atomic CAS returns null', async () => {
     repository.findActive.mockResolvedValue(buildSettings({ __v: 4 }));
+    repository.upsertSettings.mockResolvedValue(null);
 
     await expect(
-      service.updateSettings({ cutoffDay: 20, version: 3 }, actorId),
+      service.updateSettings({ cutoffDay: 20 }, actorId),
     ).rejects.toMatchObject({
       code: ErrorCode.CONCURRENT_MODIFICATION,
       statusCode: HttpStatus.CONFLICT,
     });
-    expect(repository.upsertSettings).not.toHaveBeenCalled();
+    expect(repository.upsertSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ cutoffDay: 20 }),
+      actorId,
+      4,
+    );
+    expect(auditLogsService.createAuditLog).not.toHaveBeenCalled();
   });
 
   it('prevents breaking currency/frequency/FY changes after payroll has been processed', async () => {

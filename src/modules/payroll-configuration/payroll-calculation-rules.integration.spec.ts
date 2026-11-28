@@ -820,31 +820,26 @@ describe('Payroll Calculation Rules Integration & Validation Suite', () => {
   });
 
   // ══════════════════════════════════════════════════════════════════════════════
-  // GROUP 5: Optimistic Concurrency Control
+  // GROUP 5: Backend-Managed Optimistic Concurrency Control
   // ══════════════════════════════════════════════════════════════════════════════
   describe('Group 5: Optimistic Concurrency Control', () => {
-    it('5.1 Rejects update with 409 Conflict if provided version does not match current __v', async () => {
-      await controller.getCalculationRules(); // seed __v: 0
-
-      const dto = await validateBody(UpdateCalculationRulesDto, {
-        roundingMode: PayrollRoundingMode.HALF_UP,
-        version: 99, // Stale version
-      });
-
+    it('5.1 Rejects client-supplied version in UpdateCalculationRulesDto', async () => {
       await expect(
-        controller.updateCalculationRules(dto, mockRequest),
+        validateBody(UpdateCalculationRulesDto, {
+          roundingMode: PayrollRoundingMode.HALF_UP,
+          version: 99,
+        }),
       ).rejects.toMatchObject({
-        code: ErrorCode.CONCURRENT_MODIFICATION,
-        statusCode: HttpStatus.CONFLICT,
+        code: ErrorCode.VALIDATION_ERROR,
+        statusCode: HttpStatus.BAD_REQUEST,
       });
     });
 
-    it('5.2 Successfully increments __v from 0 to 1 with matching version', async () => {
+    it('5.2 Successfully increments __v from 0 to 1 without client version', async () => {
       await controller.getCalculationRules(); // seed __v: 0
 
       const dto = await validateBody(UpdateCalculationRulesDto, {
         roundingMode: PayrollRoundingMode.HALF_UP,
-        version: 0,
       });
 
       const res = await controller.updateCalculationRules(dto, mockRequest);
@@ -852,27 +847,33 @@ describe('Payroll Calculation Rules Integration & Validation Suite', () => {
       expect(res.data.version).toBe(1);
     });
 
-    it('5.3 Consecutive concurrent update without refreshing version fails with 409', async () => {
+    it('5.3 Concurrent updates cannot overwrite each other; one succeeds and one fails with 409', async () => {
       await controller.getCalculationRules(); // seed __v: 0
 
       const dto1 = await validateBody(UpdateCalculationRulesDto, {
         roundingPrecision: 1,
-        version: 0,
       });
-      await controller.updateCalculationRules(dto1, mockRequest); // increments to __v: 1
-
-      // Second administrator uses stale version 0
       const dto2 = await validateBody(UpdateCalculationRulesDto, {
         roundingPrecision: 3,
-        version: 0,
       });
 
-      await expect(
+      const results = await Promise.allSettled([
+        controller.updateCalculationRules(dto1, mockRequest),
         controller.updateCalculationRules(dto2, mockRequest),
-      ).rejects.toMatchObject({
+      ]);
+
+      const fulfilled = results.filter((r) => r.status === 'fulfilled');
+      const rejected = results.filter(
+        (r): r is PromiseRejectedResult => r.status === 'rejected',
+      );
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(rejected[0].reason).toMatchObject({
         code: ErrorCode.CONCURRENT_MODIFICATION,
         statusCode: HttpStatus.CONFLICT,
       });
+      const current = await repository.findActive();
+      expect(current?.__v).toBe(1);
     });
   });
 

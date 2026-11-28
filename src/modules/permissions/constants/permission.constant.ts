@@ -20,6 +20,9 @@ export enum PermissionAction {
   VIEW_PENDING_APPROVALS = 'view_pending_approvals',
   VIEW_OWN_TRANSACTIONS = 'view_own_transactions',
   VIEW_TEAM_TRANSACTIONS = 'view_team_transactions',
+  MANAGER_APPROVE = 'manager_approve',
+  HR_APPROVE = 'hr_approve',
+  REIMBURSE = 'reimburse',
 }
 
 export enum PermissionModule {
@@ -651,5 +654,39 @@ export const PermissionKeys = {
   PAYROLL_REPORTS_EXPORT: PermissionKey.of(
     PermissionModule.PAYROLL_REPORTS,
     PermissionAction.EXPORT,
+  ),
+
+  // Expenses
+  EXPENSES_VIEW: PermissionKey.of(
+    PermissionModule.EXPENSES,
+    PermissionAction.VIEW,
+  ),
+  EXPENSES_VIEW_OWN: PermissionKey.of(
+    PermissionModule.EXPENSES,
+    PermissionAction.VIEW_OWN,
+  ),
+  EXPENSES_CREATE: PermissionKey.of(
+    PermissionModule.EXPENSES,
+    PermissionAction.CREATE,
+  ),
+  EXPENSES_EDIT: PermissionKey.of(
+    PermissionModule.EXPENSES,
+    PermissionAction.EDIT,
+  ),
+  EXPENSES_DELETE: PermissionKey.of(
+    PermissionModule.EXPENSES,
+    PermissionAction.DELETE,
+  ),
+  EXPENSES_MANAGER_APPROVE: PermissionKey.of(
+    PermissionModule.EXPENSES,
+    PermissionAction.MANAGER_APPROVE,
+  ),
+  EXPENSES_HR_APPROVE: PermissionKey.of(
+    PermissionModule.EXPENSES,
+    PermissionAction.HR_APPROVE,
+  ),
+  EXPENSES_REIMBURSE: PermissionKey.of(
+    PermissionModule.EXPENSES,
+    PermissionAction.REIMBURSE,
   ),
 } as const;

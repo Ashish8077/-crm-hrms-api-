@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-return, @typescript-eslint/unbound-method */
-import { HttpStatus } from '@nestjs/common';
+import { HttpStatus, ValidationError, ValidationPipe } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getConnectionToken } from '@nestjs/mongoose';
 import { Types, Connection, ClientSession } from 'mongoose';
@@ -12,8 +12,11 @@ import { AuditAction } from '../audit-logs/constants/audit-log.constant';
 import { SystemRole } from './constants/role.constant';
 import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
+import { mapValidationErrors } from '../../common/validation/validation-error.mapper';
+import { PermissionModule } from '../permissions/constants/permission.constant';
 import { CreateRoleDto } from './dto/create-role.dto';
 import { UpdateRoleDto } from './dto/update-role.dto';
+import { UpdateRolePermissionsDto } from './dto/update-role-permissions.dto';
 import { UpdateRoleStatusDto } from './dto/update-role-status.dto';
 
 describe('RolesService — Role Management & Superadmin Protection', () => {
@@ -55,6 +58,7 @@ describe('RolesService — Role Management & Superadmin Protection', () => {
     } as unknown as jest.Mocked<RoleRepository>;
 
     permissionRepository = {
+      findByIds: jest.fn(),
       findActiveByIds: jest.fn(),
       findActiveByKeys: jest.fn(),
     } as unknown as jest.Mocked<PermissionRepository>;
@@ -301,10 +305,10 @@ describe('RolesService — Role Management & Superadmin Protection', () => {
       );
     });
 
-    it('allows updating custom roles (name, description, permissions)', async () => {
+    it('allows updating custom role name/description only and prevents general update from modifying permissions', async () => {
       const updateDto: UpdateRoleDto = {
         name: 'Senior Employee',
-        permissionIds: [perm2Id],
+        description: 'Updated role description',
       };
 
       const existingDoc = {
@@ -317,14 +321,11 @@ describe('RolesService — Role Management & Superadmin Protection', () => {
       };
 
       roleRepository.findById.mockResolvedValue(existingDoc as any);
-      permissionRepository.findActiveByIds.mockResolvedValue([
-        { _id: perm2Id, key: 'leave_requests.apply', isActive: true } as any,
-      ]);
 
       const updatedDoc = {
         ...existingDoc,
         name: 'Senior Employee',
-        permissionIds: [perm2Id],
+        description: 'Updated role description',
         createdAt: new Date(),
         updatedAt: new Date(),
       };
@@ -337,7 +338,14 @@ describe('RolesService — Role Management & Superadmin Protection', () => {
         clientMetadata,
       );
 
-      expect(roleRepository.updateCustomRole).toHaveBeenCalled();
+      expect(roleRepository.updateCustomRole).toHaveBeenCalledWith(
+        customRoleId,
+        {
+          name: 'Senior Employee',
+          description: 'Updated role description',
+        },
+        mockSession,
+      );
       expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
         expect.objectContaining({
           action: AuditAction.ROLE_UPDATED,
@@ -346,7 +354,34 @@ describe('RolesService — Role Management & Superadmin Protection', () => {
         mockSession,
       );
       expect(result.name).toBe('Senior Employee');
-      expect(result.permissionIds).toEqual([perm2Id.toString()]);
+      expect(result.permissionIds).toEqual([perm1Id.toString()]);
+
+      // UpdateRoleDto rejects permissionIds & addPermissionIds via global ValidationPipe
+      const pipe = new ValidationPipe({
+        whitelist: true,
+        forbidNonWhitelisted: true,
+        transform: true,
+        exceptionFactory: (errors: ValidationError[]) =>
+          new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            'Validation failed',
+            HttpStatus.BAD_REQUEST,
+            mapValidationErrors(errors),
+          ),
+      });
+      await expect(
+        pipe.transform(
+          { name: 'Senior Employee', permissionIds: [perm2Id.toString()] },
+          { type: 'body', metatype: UpdateRoleDto },
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.BAD_REQUEST });
+
+      await expect(
+        pipe.transform(
+          { addPermissionIds: [perm2Id.toString()] },
+          { type: 'body', metatype: UpdateRoleDto },
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.BAD_REQUEST });
     });
   });
 
@@ -514,6 +549,551 @@ describe('RolesService — Role Management & Superadmin Protection', () => {
           HttpStatus.NOT_FOUND,
         ),
       );
+    });
+  });
+
+  describe('5. Safe Module-Wise & Incremental Role Permission Updates', () => {
+    const attPermId = new Types.ObjectId();
+    const leavePermId = new Types.ObjectId();
+    const empPermId = new Types.ObjectId();
+    const salaryPermId = new Types.ObjectId();
+    const expViewOwnId = new Types.ObjectId();
+    const expCreateId = new Types.ObjectId();
+    const expDeleteId = new Types.ObjectId();
+    const invalidPermId = new Types.ObjectId();
+
+    const employeeRoleExisting = () => ({
+      _id: customRoleId,
+      key: 'employee',
+      name: 'Employee',
+      isSystemRole: false,
+      isActive: true,
+      permissionIds: [attPermId, leavePermId, empPermId, salaryPermId],
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    it('adds Expense permissions via addPermissionIds without removing existing Attendance, Leave, Employee, or Salary permissions', async () => {
+      roleRepository.findById.mockResolvedValue(employeeRoleExisting());
+      permissionRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: expViewOwnId,
+          module: PermissionModule.EXPENSES,
+          key: 'expenses.view_own',
+          isActive: true,
+        } as any,
+        {
+          _id: expCreateId,
+          module: PermissionModule.EXPENSES,
+          key: 'expenses.create',
+          isActive: true,
+        } as any,
+      ]);
+
+      const mergedIds = [
+        attPermId,
+        leavePermId,
+        empPermId,
+        salaryPermId,
+        expViewOwnId,
+        expCreateId,
+      ];
+      roleRepository.updateCustomRole.mockResolvedValue({
+        ...employeeRoleExisting(),
+        permissionIds: mergedIds,
+      } as any);
+
+      const res = await service.updatePermissions(
+        customRoleId,
+        { addPermissionIds: [expViewOwnId, expCreateId] },
+        actorId,
+        clientMetadata,
+      );
+
+      expect(res.permissionIds).toEqual(mergedIds.map((id) => id.toString()));
+      expect(roleRepository.updateCustomRole).toHaveBeenCalledWith(
+        customRoleId,
+        { permissionIds: mergedIds },
+        mockSession,
+        [attPermId, leavePermId, empPermId, salaryPermId],
+      );
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: AuditAction.ROLE_UPDATED,
+          targetId: customRoleId,
+        }),
+        mockSession,
+      );
+    });
+
+    it('prevents duplicate additions and performs an idempotent no-op without audit entry if already assigned', async () => {
+      roleRepository.findById.mockResolvedValue(employeeRoleExisting());
+      permissionRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: leavePermId,
+          module: PermissionModule.LEAVE_REQUESTS,
+          key: 'leave_requests.apply',
+          isActive: true,
+        } as any,
+      ]);
+
+      const noOpResult = await service.updatePermissions(
+        customRoleId,
+        { addPermissionIds: [leavePermId, leavePermId] },
+        actorId,
+        clientMetadata,
+      );
+
+      expect(noOpResult.permissionIds).toEqual(
+        employeeRoleExisting().permissionIds.map((id) => id.toString()),
+      );
+      expect(roleRepository.updateCustomRole).not.toHaveBeenCalled();
+      expect(auditLogsService.createAuditLog).not.toHaveBeenCalled();
+
+      permissionRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: expViewOwnId,
+          module: PermissionModule.EXPENSES,
+          key: 'expenses.view_own',
+          isActive: true,
+        } as any,
+        {
+          _id: leavePermId,
+          module: PermissionModule.LEAVE_REQUESTS,
+          key: 'leave_requests.apply',
+          isActive: true,
+        } as any,
+      ]);
+      const expected = [
+        attPermId,
+        leavePermId,
+        empPermId,
+        salaryPermId,
+        expViewOwnId,
+      ];
+      roleRepository.updateCustomRole.mockResolvedValue({
+        ...employeeRoleExisting(),
+        permissionIds: expected,
+      } as any);
+
+      const addedOnce = await service.updatePermissions(
+        customRoleId,
+        { addPermissionIds: [expViewOwnId, expViewOwnId, leavePermId] },
+        actorId,
+        clientMetadata,
+      );
+      expect(addedOnce.permissionIds).toEqual(
+        expected.map((id) => id.toString()),
+      );
+    });
+
+    it('removing an unassigned existing permission is an idempotent no-op without audit entry', async () => {
+      roleRepository.findById.mockResolvedValue(employeeRoleExisting());
+      permissionRepository.findByIds.mockResolvedValueOnce([
+        {
+          _id: expViewOwnId,
+          module: PermissionModule.EXPENSES,
+          key: 'expenses.view_own',
+          isActive: true,
+        } as any,
+      ]);
+
+      const res = await service.updatePermissions(
+        customRoleId,
+        { removePermissionIds: [expViewOwnId] },
+        actorId,
+        clientMetadata,
+      );
+
+      expect(res.permissionIds).toEqual(
+        employeeRoleExisting().permissionIds.map((id) => id.toString()),
+      );
+      expect(roleRepository.updateCustomRole).not.toHaveBeenCalled();
+      expect(auditLogsService.createAuditLog).not.toHaveBeenCalled();
+    });
+
+    it('selectively removes only explicitly specified permission IDs without altering other permissions', async () => {
+      const roleWithExpenses = {
+        ...employeeRoleExisting(),
+        permissionIds: [
+          attPermId,
+          leavePermId,
+          empPermId,
+          salaryPermId,
+          expViewOwnId,
+          expDeleteId,
+        ],
+      };
+      roleRepository.findById.mockResolvedValue(roleWithExpenses);
+      permissionRepository.findByIds.mockResolvedValue([
+        {
+          _id: expDeleteId,
+          module: PermissionModule.EXPENSES,
+          key: 'expenses.delete',
+          isActive: false,
+        } as any,
+      ]);
+      const remaining = [
+        attPermId,
+        leavePermId,
+        empPermId,
+        salaryPermId,
+        expViewOwnId,
+      ];
+      roleRepository.updateCustomRole.mockResolvedValue({
+        ...roleWithExpenses,
+        permissionIds: remaining,
+      } as any);
+
+      const res = await service.updatePermissions(
+        customRoleId,
+        { removePermissionIds: [expDeleteId] },
+        actorId,
+        clientMetadata,
+      );
+
+      expect(res.permissionIds).toEqual(remaining.map((id) => id.toString()));
+      expect(res.permissionIds).not.toContain(expDeleteId.toString());
+    });
+
+    it('rejects invalid/inactive permission IDs, malformed/empty/missing/both payloads, empty remaining permissions, and protects SUPER_ADMIN', async () => {
+      roleRepository.findById.mockResolvedValue(employeeRoleExisting());
+      permissionRepository.findActiveByIds.mockResolvedValue([]);
+      permissionRepository.findByIds.mockResolvedValue([]);
+
+      // Invalid/nonexistent/inactive permission ID rejected on addPermissionIds
+      await expect(
+        service.updatePermissions(
+          customRoleId,
+          { addPermissionIds: [invalidPermId] },
+          actorId,
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.BAD_REQUEST,
+        code: ErrorCode.VALIDATION_ERROR,
+      });
+
+      // Invalid/nonexistent permission ID rejected on removePermissionIds
+      await expect(
+        service.updatePermissions(
+          customRoleId,
+          { removePermissionIds: [invalidPermId] },
+          actorId,
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.BAD_REQUEST,
+        code: ErrorCode.VALIDATION_ERROR,
+      });
+
+      // Neither field supplied -> 400
+      await expect(
+        service.updatePermissions(customRoleId, {}, actorId, clientMetadata),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.BAD_REQUEST,
+        code: ErrorCode.VALIDATION_ERROR,
+      });
+
+      // Empty arrays rejected -> 400
+      await expect(
+        service.updatePermissions(
+          customRoleId,
+          { addPermissionIds: [] },
+          actorId,
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.BAD_REQUEST,
+        code: ErrorCode.VALIDATION_ERROR,
+      });
+      await expect(
+        service.updatePermissions(
+          customRoleId,
+          { removePermissionIds: [] },
+          actorId,
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.BAD_REQUEST,
+        code: ErrorCode.VALIDATION_ERROR,
+      });
+
+      // Both addPermissionIds and removePermissionIds supplied -> 400
+      await expect(
+        service.updatePermissions(
+          customRoleId,
+          {
+            addPermissionIds: [expViewOwnId],
+            removePermissionIds: [expDeleteId],
+          },
+          actorId,
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.BAD_REQUEST,
+        code: ErrorCode.VALIDATION_ERROR,
+      });
+
+      // Malformed ObjectId rejected by DTO ValidationPipe and service
+      const pipe = new ValidationPipe({
+        whitelist: true,
+        forbidNonWhitelisted: true,
+        transform: true,
+        exceptionFactory: (errors: ValidationError[]) =>
+          new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            'Validation failed',
+            HttpStatus.BAD_REQUEST,
+            mapValidationErrors(errors),
+          ),
+      });
+      await expect(
+        pipe.transform(
+          { addPermissionIds: ['bad-id'] },
+          { type: 'body', metatype: UpdateRolePermissionsDto },
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.BAD_REQUEST });
+
+      // Removing last remaining permission rejected
+      roleRepository.findById.mockResolvedValueOnce({
+        ...employeeRoleExisting(),
+        permissionIds: [attPermId],
+      });
+      permissionRepository.findByIds.mockResolvedValueOnce([
+        {
+          _id: attPermId,
+          module: PermissionModule.ATTENDANCE,
+          key: 'attendance.view',
+          isActive: true,
+        } as any,
+      ]);
+      await expect(
+        service.updatePermissions(
+          customRoleId,
+          { removePermissionIds: [attPermId] },
+          actorId,
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.BAD_REQUEST,
+        code: ErrorCode.VALIDATION_ERROR,
+      });
+
+      // SUPER_ADMIN protected
+      roleRepository.findById.mockResolvedValueOnce({
+        _id: superAdminRoleId,
+        key: SystemRole.SUPER_ADMIN,
+        name: 'Super Admin',
+        isSystemRole: true,
+        permissionIds: [],
+      } as any);
+      await expect(
+        service.updatePermissions(
+          superAdminRoleId,
+          { addPermissionIds: [expViewOwnId] },
+          actorId,
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.FORBIDDEN,
+        code: ErrorCode.FORBIDDEN,
+      });
+    });
+
+    it('handles concurrent updates cleanly: Expense + Attendance additions both succeed without overwriting each other', async () => {
+      // Simulate two concurrent transactions reading the initial state simultaneously before either commits
+      let persistedPermissionIds = [leavePermId, empPermId, salaryPermId];
+
+      roleRepository.findById.mockImplementation(async () => {
+        // Yield so both Promise.all branches read the same initial snapshot
+        await Promise.resolve();
+        return {
+          _id: customRoleId,
+          key: 'employee',
+          name: 'Employee',
+          isSystemRole: false,
+          isActive: true,
+          permissionIds: [...persistedPermissionIds],
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        };
+      });
+
+      permissionRepository.findActiveByIds.mockImplementation(
+        async (ids: Types.ObjectId[]) => {
+          await Promise.resolve();
+          return ids.map(
+            (id) =>
+              ({
+                _id: id,
+                module: id.equals(attPermId)
+                  ? PermissionModule.ATTENDANCE
+                  : PermissionModule.EXPENSES,
+                key: id.toString(),
+                isActive: true,
+              }) as any,
+          );
+        },
+      );
+
+      roleRepository.updateCustomRole.mockImplementation(
+        async (_id, data, _session, expectedPermissionIds) => {
+          await Promise.resolve();
+          const currentStrs = persistedPermissionIds.map((p) => p.toString());
+          const expectedStrs = (expectedPermissionIds ?? []).map((p) =>
+            p.toString(),
+          );
+          if (
+            expectedPermissionIds !== undefined &&
+            (currentStrs.length !== expectedStrs.length ||
+              currentStrs.some((val, idx) => val !== expectedStrs[idx]))
+          ) {
+            return null;
+          }
+          if (data.permissionIds) {
+            persistedPermissionIds = [...data.permissionIds];
+          }
+          return {
+            _id: customRoleId,
+            key: 'employee',
+            name: 'Employee',
+            isSystemRole: false,
+            isActive: true,
+            permissionIds: [...persistedPermissionIds],
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          } as any;
+        },
+      );
+
+      const [resExpenses, resAttendance] = await Promise.all([
+        service.updatePermissions(
+          customRoleId,
+          { addPermissionIds: [expViewOwnId, expCreateId] },
+          actorId,
+          clientMetadata,
+        ),
+        service.updatePermissions(
+          customRoleId,
+          { addPermissionIds: [attPermId] },
+          actorId,
+          clientMetadata,
+        ),
+      ]);
+
+      expect(resExpenses.permissionIds.length).toBeGreaterThanOrEqual(4);
+      expect(resAttendance.permissionIds.length).toBeGreaterThanOrEqual(4);
+
+      const finalSet = new Set(persistedPermissionIds.map((p) => p.toString()));
+      expect(finalSet.has(leavePermId.toString())).toBe(true);
+      expect(finalSet.has(empPermId.toString())).toBe(true);
+      expect(finalSet.has(salaryPermId.toString())).toBe(true);
+      expect(finalSet.has(expViewOwnId.toString())).toBe(true);
+      expect(finalSet.has(expCreateId.toString())).toBe(true);
+      expect(finalSet.has(attPermId.toString())).toBe(true);
+      expect(finalSet.size).toBe(6);
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledTimes(2);
+    });
+
+    it('handles concurrent removals cleanly: removing Expense + Attendance permissions simultaneously loses neither update', async () => {
+      let persistedPermissionIds = [
+        leavePermId,
+        empPermId,
+        salaryPermId,
+        expViewOwnId,
+        expCreateId,
+        attPermId,
+      ];
+
+      roleRepository.findById.mockImplementation(async () => {
+        await Promise.resolve();
+        return {
+          _id: customRoleId,
+          key: 'employee',
+          name: 'Employee',
+          isSystemRole: false,
+          isActive: true,
+          permissionIds: [...persistedPermissionIds],
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        };
+      });
+
+      permissionRepository.findByIds.mockImplementation(
+        async (ids: Types.ObjectId[]) => {
+          await Promise.resolve();
+          return ids.map(
+            (id) =>
+              ({
+                _id: id,
+                module: id.equals(attPermId)
+                  ? PermissionModule.ATTENDANCE
+                  : PermissionModule.EXPENSES,
+                key: id.toString(),
+                isActive: true,
+              }) as any,
+          );
+        },
+      );
+
+      roleRepository.updateCustomRole.mockImplementation(
+        async (_id, data, _session, expectedPermissionIds) => {
+          await Promise.resolve();
+          const currentStrs = persistedPermissionIds.map((p) => p.toString());
+          const expectedStrs = (expectedPermissionIds ?? []).map((p) =>
+            p.toString(),
+          );
+          if (
+            expectedPermissionIds !== undefined &&
+            (currentStrs.length !== expectedStrs.length ||
+              currentStrs.some((val, idx) => val !== expectedStrs[idx]))
+          ) {
+            return null;
+          }
+          if (data.permissionIds) {
+            persistedPermissionIds = [...data.permissionIds];
+          }
+          return {
+            _id: customRoleId,
+            key: 'employee',
+            name: 'Employee',
+            isSystemRole: false,
+            isActive: true,
+            permissionIds: [...persistedPermissionIds],
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          } as any;
+        },
+      );
+
+      const [resRemExp, resRemAtt] = await Promise.all([
+        service.updatePermissions(
+          customRoleId,
+          { removePermissionIds: [expCreateId] },
+          actorId,
+          clientMetadata,
+        ),
+        service.updatePermissions(
+          customRoleId,
+          { removePermissionIds: [attPermId] },
+          actorId,
+          clientMetadata,
+        ),
+      ]);
+
+      expect(resRemExp.permissionIds.length).toBeLessThanOrEqual(5);
+      expect(resRemAtt.permissionIds.length).toBeLessThanOrEqual(5);
+
+      const finalSet = new Set(persistedPermissionIds.map((p) => p.toString()));
+      expect(finalSet.has(expCreateId.toString())).toBe(false);
+      expect(finalSet.has(attPermId.toString())).toBe(false);
+      expect(finalSet.has(leavePermId.toString())).toBe(true);
+      expect(finalSet.has(empPermId.toString())).toBe(true);
+      expect(finalSet.has(salaryPermId.toString())).toBe(true);
+      expect(finalSet.has(expViewOwnId.toString())).toBe(true);
+      expect(finalSet.size).toBe(4);
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledTimes(2);
     });
   });
 });
