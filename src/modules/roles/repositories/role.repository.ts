@@ -23,8 +23,15 @@ export class RoleRepository {
     return role.save({ session });
   }
 
-  async findById(id: Types.ObjectId | string): Promise<RoleLean | null> {
-    return this.roleModel.findById(id).lean().exec();
+  async findById(
+    id: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<RoleLean | null> {
+    const query = this.roleModel.findById(id);
+    if (session) {
+      query.session(session);
+    }
+    return query.lean().exec();
   }
 
   async findByKey(key: string): Promise<RoleLean | null> {
@@ -35,10 +42,16 @@ export class RoleRepository {
     id: Types.ObjectId | string,
     data: UpdateCustomRoleData,
     session?: ClientSession,
+    expectedPermissionIds?: Types.ObjectId[],
   ): Promise<RoleDocument | null> {
+    const filter: Record<string, unknown> = { _id: id };
+    if (expectedPermissionIds !== undefined) {
+      filter.permissionIds = expectedPermissionIds;
+    }
+
     return this.roleModel
-      .findByIdAndUpdate(
-        id,
+      .findOneAndUpdate(
+        filter,
         { $set: data },
         {
           new: true,

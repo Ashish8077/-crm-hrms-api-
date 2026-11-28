@@ -453,14 +453,6 @@ export class PayrollReviewService {
       );
     }
 
-    if (dto.version !== undefined && dto.version !== period.__v) {
-      throw new AppError(
-        ErrorCode.CONCURRENT_MODIFICATION,
-        `Payroll period '${period.periodCode}' was modified concurrently. Expected version ${period.__v}, but received ${dto.version}. Please refresh and try again.`,
-        HttpStatus.CONFLICT,
-      );
-    }
-
     await this.payrollProcessingService.verifyPeriodCompletionReadiness(period);
 
     const anomalyReport =
@@ -483,7 +475,7 @@ export class PayrollReviewService {
       preTxRecords.map((r) => [r.employeeId.toHexString(), r]),
     );
     const approvedAt = new Date();
-    const expectedVersion = dto.version ?? period.__v;
+    const expectedVersion = period.__v ?? 0;
 
     const txOutcome = await this.runInTransaction(async (session) => {
       const failuresCount =

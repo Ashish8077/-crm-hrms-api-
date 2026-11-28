@@ -131,13 +131,4 @@ export class UpdateSalaryStructureDto {
   @Validate(IsUniqueComponentsListConstraint)
   @Validate(HasAtMostOneBalanceComponentConstraint)
   components?: SalaryStructureComponentInputDto[];
-
-  @ApiPropertyOptional({
-    description:
-      'Expected document version (__v) for optimistic concurrency control to prevent conflicting overwrites',
-    example: 0,
-  })
-  @IsOptional()
-  @IsNumber()
-  version?: number;
 }

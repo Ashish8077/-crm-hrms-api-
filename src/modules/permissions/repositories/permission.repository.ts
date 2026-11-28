@@ -11,6 +11,23 @@ export class PermissionRepository {
   ) {}
 
   /**
+   * Find permissions by their IDs (including inactive ones, e.g. for cleanup/removal validation).
+   */
+  async findByIds(
+    permissionIds: Types.ObjectId[],
+  ): Promise<(Permission & { _id: Types.ObjectId })[]> {
+    if (permissionIds.length === 0) {
+      return [];
+    }
+    return this.permissionModel
+      .find({
+        _id: { $in: permissionIds },
+      })
+      .lean()
+      .exec();
+  }
+
+  /**
    * Find active permissions by their IDs.
    * Uses lean() for performance since these are read-only validation queries.
    */

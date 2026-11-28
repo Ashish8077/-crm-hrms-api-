@@ -484,7 +484,7 @@ describe('SalaryStructuresService', () => {
 
       const result = await service.update(
         structureId,
-        { salaryAmount: 60000, version: 0 },
+        { salaryAmount: 60000 },
         actorId,
       );
 
@@ -501,20 +501,19 @@ describe('SalaryStructuresService', () => {
       expect(auditLogsService.createAuditLog).toHaveBeenCalledTimes(1);
     });
 
-    it('TC-SVC-09: Throws 409 Conflict when optimistic concurrency version mismatch occurs', async () => {
-      repository.findById.mockResolvedValue(mockLeanStructure);
-      repository.updateById.mockResolvedValue(null); // Failed due to version mismatch!
+    it('TC-SVC-09: Throws 409 Conflict when backend optimistic concurrency version mismatch occurs', async () => {
+      repository.findById
+        .mockResolvedValueOnce(mockLeanStructure)
+        .mockResolvedValueOnce({ ...mockLeanStructure, __v: 1 });
+      repository.updateById.mockResolvedValue(null); // Failed due to concurrent __v mismatch!
 
       await expect(
-        service.update(
-          structureId,
-          { salaryAmount: 60000, version: 99 }, // Stale version!
-          actorId,
-        ),
+        service.update(structureId, { salaryAmount: 60000 }, actorId),
       ).rejects.toMatchObject({
         code: ErrorCode.CONCURRENT_MODIFICATION,
         statusCode: HttpStatus.CONFLICT,
       });
+      expect(auditLogsService.createAuditLog).not.toHaveBeenCalled();
     });
   });
 
@@ -540,6 +539,7 @@ describe('SalaryStructuresService', () => {
         structureId,
         false,
         actorId,
+        0,
       );
       expect(auditLogsService.createAuditLog).toHaveBeenCalledTimes(1);
     });

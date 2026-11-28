@@ -2,12 +2,10 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsBoolean,
   IsEnum,
-  IsInt,
   IsNotEmpty,
   IsOptional,
   IsString,
   MaxLength,
-  Min,
 } from 'class-validator';
 import {
   PAYROLL_PERIOD_CONSTANTS,
@@ -47,15 +45,4 @@ export class UpdatePayrollPeriodStatusDto {
   @IsOptional()
   @IsBoolean({ message: 'acknowledgeAnomalies must be a boolean' })
   acknowledgeAnomalies?: boolean;
-
-  @ApiPropertyOptional({
-    description:
-      'Current document version (__v) for optimistic concurrency control',
-    example: 0,
-    minimum: 0,
-  })
-  @IsOptional()
-  @IsInt()
-  @Min(0)
-  version?: number;
 }

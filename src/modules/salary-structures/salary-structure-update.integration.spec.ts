@@ -541,7 +541,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
 
       const response = await executeUpdateApi(base._id, {
         name: 'Senior Engineering CTC Revised',
-        version: 0,
       });
 
       expect(response.success).toBe(true);
@@ -557,7 +556,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
 
       const response = await executeUpdateApi(base._id, {
         description: 'Updated comprehensive tech package description',
-        version: 0,
       });
 
       expect(response.success).toBe(true);
@@ -574,7 +572,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
       // Update CTC amount from 50,000 to 60,000
       const response = await executeUpdateApi(base._id, {
         salaryAmount: 60000,
-        version: 0,
       });
 
       expect(response.success).toBe(true);
@@ -636,7 +633,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
             percentageOf: StructureComponentPercentageBasis.BASIC,
           },
         ],
-        version: 0,
       });
 
       expect(response.success).toBe(true);
@@ -654,7 +650,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
       // Change basis to GROSS ₹50,000
       const response = await executeUpdateApi(base._id, {
         salaryBasis: SalaryStructureBasis.GROSS,
-        version: 0,
       });
 
       expect(response.success).toBe(true);
@@ -701,7 +696,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
             percentageOf: StructureComponentPercentageBasis.BASIC,
           },
         ],
-        version: 0,
       });
 
       expect(response.success).toBe(true);
@@ -758,7 +752,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
             percentageOf: StructureComponentPercentageBasis.BASIC,
           },
         ],
-        version: 0,
       });
 
       expect(response.success).toBe(true);
@@ -787,7 +780,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
             calculationType: StructureComponentCalculationType.BALANCE,
           },
         ],
-        version: 0,
       });
 
       expect(response.success).toBe(true);
@@ -823,7 +815,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
             calculationType: StructureComponentCalculationType.BALANCE,
           },
         ],
-        version: 0,
       });
 
       expect(response.success).toBe(true);
@@ -845,7 +836,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
         name: 'Enterprise Executive CTC',
         description: 'Multi-field revised package',
         salaryAmount: 80000,
-        version: 0,
       });
 
       expect(response.success).toBe(true);
@@ -885,7 +875,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
             percentageOf: StructureComponentPercentageBasis.BASIC,
           },
         ],
-        version: 0,
       });
 
       expect(response.success).toBe(true);
@@ -915,7 +904,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
               amount: 50000,
             },
           ],
-          version: 0,
         }),
       ).rejects.toMatchObject({
         code: ErrorCode.RESOURCE_NOT_FOUND,
@@ -935,7 +923,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
               amount: 50000,
             },
           ],
-          version: 0,
         }),
       ).rejects.toMatchObject({
         code: ErrorCode.VALIDATION_ERROR,
@@ -960,7 +947,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
               amount: 20000,
             },
           ],
-          version: 0,
         }),
       ).rejects.toMatchObject({
         code: ErrorCode.VALIDATION_ERROR,
@@ -985,7 +971,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
               amount: 25000,
             },
           ],
-          version: 0,
         }),
       ).rejects.toMatchObject({
         code: ErrorCode.VALIDATION_ERROR,
@@ -1136,7 +1121,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
       await expect(
         executeUpdateApi(nonExistentStructureId, {
           name: 'New Name',
-          version: 0,
         }),
       ).rejects.toMatchObject({
         code: ErrorCode.RESOURCE_NOT_FOUND,
@@ -1218,7 +1202,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
       await expect(
         executeUpdateApi(struct2._id, {
           code: 'TECH_CTC_01',
-          version: 0,
         }),
       ).rejects.toMatchObject({
         code: ErrorCode.RESOURCE_ALREADY_EXISTS,
@@ -1245,7 +1228,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
       await executeUpdateApi(base._id, {
         name: 'Persistent Engineering Structure',
         salaryAmount: 70000,
-        version: 0,
       });
 
       const getResult = await controller.getById(base._id);
@@ -1269,7 +1251,7 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
       } as unknown as AuthenticatedRequest;
 
       const validatedDto = (await validationPipe.transform(
-        { name: 'Updated By Another Actor', version: 0 },
+        { name: 'Updated By Another Actor' },
         { type: 'body', metatype: UpdateSalaryStructureDto },
       )) as UpdateSalaryStructureDto;
 
@@ -1291,7 +1273,7 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
       } as unknown as AuthenticatedRequest;
 
       const validatedDto = (await validationPipe.transform(
-        { name: 'Updated By Another User', version: 0 },
+        { name: 'Updated By Another User' },
         { type: 'body', metatype: UpdateSalaryStructureDto },
       )) as UpdateSalaryStructureDto;
 
@@ -1308,14 +1290,12 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
       // First update
       const res1 = await executeUpdateApi(base._id, {
         name: 'Update 1',
-        version: 0,
       });
       expect(res1.data.version).toBe(1);
 
       // Second update
       const res2 = await executeUpdateApi(base._id, {
         name: 'Update 2',
-        version: 1,
       });
       expect(res2.data.version).toBe(2);
     });
@@ -1327,7 +1307,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
       await expect(
         executeUpdateApi(base._id, {
           salaryAmount: 30000, // Reduced CTC so that fixed Basic (25k) + HRA (12.5k) exceeds Gross
-          version: 0,
         }),
       ).rejects.toMatchObject({
         code: ErrorCode.VALIDATION_ERROR,
@@ -1346,7 +1325,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
       await executeUpdateApi(base._id, {
         name: 'Audited Update',
         salaryAmount: 75000,
-        version: 0,
       });
 
       expect(auditLogsService.createAuditLog).toHaveBeenCalledTimes(1);
@@ -1357,56 +1335,63 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
   });
 
   // =========================================================================
-  // 5. OPTIMISTIC CONCURRENCY TESTS
+  // 5. BACKEND-MANAGED OPTIMISTIC CONCURRENCY TESTS
   // =========================================================================
   describe('Optimistic Concurrency Control', () => {
-    it('TC-UPD-CON-01: Update using current version succeeds and increments version', async () => {
+    it('TC-UPD-CON-01: Update without client version succeeds and increments version', async () => {
       const base = await createBaseStructure();
 
       const response = await executeUpdateApi(base._id, {
         name: 'Version 0 Succeeded',
-        version: 0,
       });
 
       expect(response.success).toBe(true);
       expect(response.data.version).toBe(1);
     });
 
-    it('TC-UPD-CON-02: Update using stale version returns HTTP 409 CONCURRENT_MODIFICATION', async () => {
+    it('TC-UPD-CON-02: Stale read conflict returns HTTP 409 CONCURRENT_MODIFICATION and DTO rejects client version', async () => {
+      await expectValidationError({ name: 'With Version', version: 0 });
+
       const base = await createBaseStructure();
+      const origFindById = inMemoryRepo.findById.bind(inMemoryRepo);
+      const staleSpy = jest
+        .spyOn(inMemoryRepo, 'findById')
+        .mockImplementationOnce(async (id) => {
+          const staleDoc = await origFindById(id);
+          await inMemoryRepo.updateById(base._id, {
+            name: 'Concurrent First Edit',
+            updatedBy: anotherActorId,
+            version: 0,
+          });
+          return staleDoc;
+        });
 
-      // Advance structure version to 1
-      await executeUpdateApi(base._id, {
-        name: 'First User Edit',
-        version: 0,
-      });
-
-      // Second user attempts update using stale version 0
-      await expect(
-        executeUpdateApi(base._id, {
-          name: 'Stale User Edit',
-          version: 0, // Stale!
-        }),
-      ).rejects.toMatchObject({
-        code: ErrorCode.CONCURRENT_MODIFICATION,
-        statusCode: HttpStatus.CONFLICT,
-      });
+      try {
+        await expect(
+          executeUpdateApi(base._id, {
+            name: 'Stale User Edit',
+          }),
+        ).rejects.toMatchObject({
+          code: ErrorCode.CONCURRENT_MODIFICATION,
+          statusCode: HttpStatus.CONFLICT,
+        });
+      } finally {
+        staleSpy.mockRestore();
+      }
+      expect(auditLogsService.createAuditLog).not.toHaveBeenCalled();
     });
 
     it('TC-UPD-CON-03: Two concurrent updates executed simultaneously: exactly one succeeds, one fails with 409', async () => {
       const base = await createBaseStructure();
 
-      // Launch both requests concurrently referencing the initial version 0
       const promise1 = executeUpdateApi(base._id, {
         name: 'Concurrent Request Alpha',
         salaryAmount: 55000,
-        version: 0,
       });
 
       const promise2 = executeUpdateApi(base._id, {
         name: 'Concurrent Request Beta',
         salaryAmount: 65000,
-        version: 0,
       });
 
       const results = await Promise.allSettled([promise1, promise2]);
@@ -1428,6 +1413,7 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
       // Verify database version incremented exactly once (from 0 to 1)
       const persisted = await inMemoryRepo.findById(base._id);
       expect(persisted?.__v).toBe(1);
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledTimes(1);
     });
 
     it('TC-UPD-CON-04: Guarantees no lost updates occur under concurrent execution', async () => {
@@ -1436,11 +1422,9 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
       const [res1] = await Promise.allSettled([
         executeUpdateApi(base._id, {
           name: 'Update A',
-          version: 0,
         }),
         executeUpdateApi(base._id, {
           name: 'Update B',
-          version: 0,
         }),
       ]);
 
@@ -1470,7 +1454,6 @@ describe('PATCH /api/v1/salary-structures/:id (Production Integration Tests)', (
       const response = await executeUpdateApi(base._id, {
         name: 'Template Update',
         salaryAmount: 90000,
-        version: 0,
       });
 
       expect(response.success).toBe(true);

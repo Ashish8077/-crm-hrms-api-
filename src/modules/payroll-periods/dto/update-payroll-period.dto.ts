@@ -1,11 +1,9 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsDateString,
-  IsInt,
   IsOptional,
   IsString,
   MaxLength,
-  Min,
   MinLength,
 } from 'class-validator';
 import { PAYROLL_PERIOD_CONSTANTS } from '../constants/payroll-period.constant';
@@ -70,15 +68,4 @@ export class UpdatePayrollPeriodDto {
   @IsString()
   @MaxLength(PAYROLL_PERIOD_CONSTANTS.NOTES_MAX_LENGTH)
   notes?: string;
-
-  @ApiPropertyOptional({
-    description:
-      'Current document version (__v) for optimistic concurrency control',
-    example: 0,
-    minimum: 0,
-  })
-  @IsOptional()
-  @IsInt()
-  @Min(0)
-  version?: number;
 }

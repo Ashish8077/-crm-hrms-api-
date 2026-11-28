@@ -311,14 +311,6 @@ export class PayrollPeriodsService {
       );
     }
 
-    if (dto.version !== undefined && dto.version !== existing.__v) {
-      throw new AppError(
-        ErrorCode.CONCURRENT_MODIFICATION,
-        `Payroll period was modified concurrently. Expected version ${existing.__v}, but received ${dto.version}. Please refresh and try again.`,
-        HttpStatus.CONFLICT,
-      );
-    }
-
     const newStart = dto.startDate
       ? new Date(dto.startDate)
       : existing.startDate;
@@ -389,7 +381,7 @@ export class PayrollPeriodsService {
       updateData.notes = dto.notes ? dto.notes.trim() : null;
     }
 
-    const expectedVersion = dto.version ?? existing.__v;
+    const expectedVersion = existing.__v;
     const updated = await this.payrollPeriodRepository.updateById(
       id,
       updateData,
@@ -458,14 +450,6 @@ export class PayrollPeriodsService {
       throw new AppError(
         ErrorCode.CONCURRENT_MODIFICATION,
         `Payroll period '${existing.periodCode}' is FINALIZED and locked. Status cannot be modified.`,
-        HttpStatus.CONFLICT,
-      );
-    }
-
-    if (dto.version !== undefined && dto.version !== existing.__v) {
-      throw new AppError(
-        ErrorCode.CONCURRENT_MODIFICATION,
-        `Payroll period status was modified concurrently. Expected version ${existing.__v}, but received ${dto.version}. Please refresh and try again.`,
         HttpStatus.CONFLICT,
       );
     }
@@ -546,7 +530,7 @@ export class PayrollPeriodsService {
       finalizationAuditMeta = anomalyReport.acknowledgmentMeta;
     }
 
-    const expectedVersion = dto.version ?? existing.__v;
+    const expectedVersion = existing.__v;
     const updated =
       toStatus === PayrollPeriodStatus.FINALIZED
         ? await this.payrollPeriodRepository.updateStatus(

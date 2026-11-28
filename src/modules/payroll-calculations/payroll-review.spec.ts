@@ -1505,21 +1505,39 @@ describe('Step 6 — Payroll Review & Approval Integration Suite', () => {
     expect(finalizedSummary.data.approvalEligibility.canApprove).toBe(false);
   });
 
-  it('blocks stale approval version, concurrent recalculation/invalidation race, and concurrent finalization race during approval', async () => {
+  it('blocks concurrent period version drift, concurrent recalculation/invalidation race, and concurrent finalization race during approval', async () => {
     const { emp1Id } = await seedCompletedPeriodWithTwoEmployees();
     const currentPeriod = periodStore.get(periodId.toHexString())!;
 
-    // 1. Stale client version rejected
+    // 1. Concurrent period version drift before atomic approvePeriodAtomically -> rejected 409 and rolls back records
+    const bumpSpy = jest
+      .spyOn(periodsService, 'evaluatePeriodAnomalies')
+      .mockImplementationOnce(async () => {
+        currentPeriod.__v = currentPeriod.__v + 1;
+        return {
+          blockingFindings: [],
+          reviewableFindings: [],
+          distinctBlockingCodes: [],
+          distinctReviewableCodes: [],
+          acknowledgmentMeta: {
+            acknowledgeAnomalies: false,
+            acknowledgedAnomalyEmployees: 0,
+            acknowledgedWarningCodes: [],
+          },
+        };
+      });
+
     await expect(
-      reviewController.approvePeriod(
-        periodId,
-        { version: currentPeriod.__v - 1 },
-        makeReq(),
-      ),
+      reviewController.approvePeriod(periodId, {}, makeReq()),
     ).rejects.toMatchObject({
       code: ErrorCode.CONCURRENT_MODIFICATION,
       statusCode: HttpStatus.CONFLICT,
     });
+    bumpSpy.mockRestore();
+
+    for (const rec of recordStore.values()) {
+      expect(rec.status).toBe(PayrollRecordStatus.CALCULATED);
+    }
 
     // 2. Concurrent recalculation/version drift after pre-tx snapshot -> rejected 409 inside tx
     const failRepoRef = (

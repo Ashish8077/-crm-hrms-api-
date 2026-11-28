@@ -241,7 +241,7 @@ class InMemoryPayrollRecordRepo {
           approvedAt: now,
           approvedBy: actorId,
           __v: rec.__v + 1,
-        } as unknown as PayrollRecordLean);
+        });
       }
     }
   }

@@ -28,6 +28,9 @@ const {
   VIEW_PENDING_APPROVALS,
   VIEW_OWN_TRANSACTIONS,
   VIEW_TEAM_TRANSACTIONS,
+  MANAGER_APPROVE,
+  HR_APPROVE,
+  REIMBURSE,
 } = PermissionAction;
 const M = PermissionModule;
 
@@ -89,7 +92,16 @@ const PERMISSION_CATALOG: Record<PermissionModule, PermissionAction[]> = {
   [M.LEAVE_CALENDAR]: [VIEW_OWN, VIEW_TEAM, VIEW_ORGANIZATION],
   [M.COMP_OFF]: [CLAIM, VIEW_OWN, VIEW_TEAM, VIEW, REVIEW],
   [M.PERFORMANCE]: [VIEW, CREATE, EDIT, APPROVE, EXPORT],
-  [M.EXPENSES]: [VIEW, CREATE, EDIT, DELETE, APPROVE, EXPORT],
+  [M.EXPENSES]: [
+    VIEW,
+    VIEW_OWN,
+    CREATE,
+    EDIT,
+    DELETE,
+    MANAGER_APPROVE,
+    HR_APPROVE,
+    REIMBURSE,
+  ],
   [M.TRAVEL]: [VIEW, CREATE, EDIT, DELETE, APPROVE, EXPORT],
 
   // ── Payroll / Tax ────────────────────────────────────────────────

@@ -424,7 +424,7 @@ export class SalaryStructuresService {
 
     const updateInput: UpdateSalaryStructureInput = {
       updatedBy: actorId,
-      version: dto.version,
+      version: existing.__v,
     };
 
     if (dto.name !== undefined) {
@@ -456,8 +456,8 @@ export class SalaryStructuresService {
       );
 
       if (!updated) {
-        // If version was supplied, this was a concurrent modification
-        if (dto.version !== undefined) {
+        const stillExists = await this.salaryStructureRepository.findById(id);
+        if (stillExists) {
           throw new AppError(
             ErrorCode.CONCURRENT_MODIFICATION,
             'Salary structure was modified concurrently by another user. Please reload and try again.',
@@ -527,18 +527,6 @@ export class SalaryStructuresService {
 
     // 1. Idempotency Check: if status is already in the target state, return without modification
     if (existing.isActive === dto.isActive) {
-      if (
-        dto.version !== undefined &&
-        typeof existing.__v === 'number' &&
-        existing.__v !== dto.version
-      ) {
-        throw new AppError(
-          ErrorCode.CONCURRENT_MODIFICATION,
-          'Salary structure was modified concurrently by another user. Please reload and try again.',
-          HttpStatus.CONFLICT,
-        );
-      }
-
       const componentObjectIds = existing.components.map((c) => c.componentId);
       const masterDocs = await this.salaryComponentModel
         .find({ _id: { $in: componentObjectIds } })
@@ -640,32 +628,29 @@ export class SalaryStructuresService {
       }
     }
 
-    // 3. Atomic status transition with optimistic concurrency
+    // 3. Atomic status transition with backend-managed optimistic concurrency
     const updated =
-      dto.version !== undefined
+      session !== undefined
         ? await this.salaryStructureRepository.updateStatus(
             id,
             dto.isActive,
             actorId,
-            dto.version,
+            existing.__v,
             session,
           )
-        : session !== undefined
-          ? await this.salaryStructureRepository.updateStatus(
-              id,
-              dto.isActive,
-              actorId,
-              undefined,
-              session,
-            )
-          : await this.salaryStructureRepository.updateStatus(
-              id,
-              dto.isActive,
-              actorId,
-            );
+        : await this.salaryStructureRepository.updateStatus(
+            id,
+            dto.isActive,
+            actorId,
+            existing.__v,
+          );
 
     if (!updated) {
-      if (dto.version !== undefined) {
+      const stillExists = await this.salaryStructureRepository.findById(
+        id,
+        session,
+      );
+      if (stillExists) {
         throw new AppError(
           ErrorCode.CONCURRENT_MODIFICATION,
           'Salary structure was modified concurrently by another user. Please reload and try again.',

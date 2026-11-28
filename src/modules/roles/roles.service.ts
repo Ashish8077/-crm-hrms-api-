@@ -10,6 +10,7 @@ import {
 } from '../audit-logs/constants/audit-log.constant';
 import { CreateRoleDto } from './dto/create-role.dto';
 import { UpdateRoleDto } from './dto/update-role.dto';
+import { UpdateRolePermissionsDto } from './dto/update-role-permissions.dto';
 import { UpdateRoleStatusDto } from './dto/update-role-status.dto';
 import { SystemRole } from './constants/role.constant';
 import { AppError } from '../../common/errors/app-error';
@@ -145,11 +146,7 @@ export class RolesService {
   ): Promise<RoleResponse> {
     const { ipAddress, userAgent } = clientMetadata;
 
-    if (
-      data.name === undefined &&
-      data.description === undefined &&
-      data.permissionIds === undefined
-    ) {
+    if (data.name === undefined && data.description === undefined) {
       throw new AppError(
         ErrorCode.VALIDATION_ERROR,
         'At least one field must be provided for update',
@@ -157,90 +154,53 @@ export class RolesService {
       );
     }
 
-    const role = await this.roleRepository.findById(id);
-    if (!role) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Role not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
-
-    if (role.isSystemRole || role.key === (SystemRole.SUPER_ADMIN as string)) {
-      throw new AppError(
-        ErrorCode.FORBIDDEN,
-        'Superadmin role cannot be modified',
-        HttpStatus.FORBIDDEN,
-      );
-    }
-
-    const changes: Record<string, RoleChange> = {};
-
-    if (data.name !== undefined && data.name !== role.name) {
-      changes.name = { from: role.name, to: data.name };
-    }
-
-    if (
-      data.description !== undefined &&
-      data.description !== role.description
-    ) {
-      changes.description = {
-        from: role.description ?? undefined,
-        to: data.description,
-      };
-    }
-
-    let uniquePermissionIds: Types.ObjectId[] | undefined;
-
-    if (data.permissionIds !== undefined) {
-      uniquePermissionIds = Array.from(
-        new Set(
-          data.permissionIds.map((permissionId) => permissionId.toString()),
-        ),
-      ).map((permissionId) => new Types.ObjectId(permissionId));
-
-      const existingPermissions = new Set(
-        role.permissionIds.map((id) => id.toString()),
-      );
-      const newPermissions = new Set(
-        uniquePermissionIds.map((id) => id.toString()),
-      );
-
-      let isPermissionsChanged =
-        existingPermissions.size !== newPermissions.size;
-      if (!isPermissionsChanged) {
-        for (const perm of existingPermissions) {
-          if (!newPermissions.has(perm)) {
-            isPermissionsChanged = true;
-            break;
-          }
-        }
-      }
-
-      if (isPermissionsChanged) {
-        changes.permissionIds = {
-          from: role.permissionIds.map((id) => id.toString()),
-          to: uniquePermissionIds.map((id) => id.toString()),
-        };
-        await this.validatePermissions(uniquePermissionIds);
-      } else {
-        uniquePermissionIds = undefined;
-      }
-    }
-
-    if (Object.keys(changes).length === 0) {
-      return RoleMapper.toResponse(role as unknown as RoleDocument);
-    }
-    const updateData = RoleMapper.toUpdateRole(
-      {
-        name: changes.name ? data.name : undefined,
-        description: changes.description ? data.description : undefined,
-      },
-      uniquePermissionIds,
-    );
-
     const updatedRole = await this.connection.transaction(
       async (session: ClientSession) => {
+        const role = await this.roleRepository.findById(id, session);
+        if (!role) {
+          throw new AppError(
+            ErrorCode.RESOURCE_NOT_FOUND,
+            'Role not found',
+            HttpStatus.NOT_FOUND,
+          );
+        }
+
+        if (
+          role.isSystemRole ||
+          role.key === (SystemRole.SUPER_ADMIN as string)
+        ) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Superadmin role cannot be modified',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+
+        const changes: Record<string, RoleChange> = {};
+
+        if (data.name !== undefined && data.name !== role.name) {
+          changes.name = { from: role.name, to: data.name };
+        }
+
+        if (
+          data.description !== undefined &&
+          data.description !== role.description
+        ) {
+          changes.description = {
+            from: role.description ?? undefined,
+            to: data.description,
+          };
+        }
+
+        if (Object.keys(changes).length === 0) {
+          return role as unknown as RoleDocument;
+        }
+
+        const updateData = RoleMapper.toUpdateRole({
+          name: changes.name ? data.name : undefined,
+          description: changes.description ? data.description : undefined,
+        });
+
         const updated = await this.roleRepository.updateCustomRole(
           id,
           updateData,
@@ -273,6 +233,150 @@ export class RolesService {
     );
 
     return RoleMapper.toResponse(updatedRole);
+  }
+
+  async updatePermissions(
+    id: Types.ObjectId,
+    dto: UpdateRolePermissionsDto,
+    actorId: Types.ObjectId,
+    clientMetadata: ClientMetadata,
+  ): Promise<RoleResponse> {
+    const hasAdd = dto.addPermissionIds !== undefined;
+    const hasRemove = dto.removePermissionIds !== undefined;
+
+    if (hasAdd && hasRemove) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Cannot provide both addPermissionIds and removePermissionIds in a single request',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    if (!hasAdd && !hasRemove) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Either addPermissionIds or removePermissionIds must be provided',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const rawInputIds = hasAdd
+      ? (dto.addPermissionIds ?? [])
+      : (dto.removePermissionIds ?? []);
+    if (!Array.isArray(rawInputIds) || rawInputIds.length === 0) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `${hasAdd ? 'addPermissionIds' : 'removePermissionIds'} must be a non-empty array`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const uniqueTargetIds = this.parseUniqueObjectIds(rawInputIds);
+    const { ipAddress, userAgent } = clientMetadata;
+    const maxAttempts = 5;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const updatedRole = await this.connection.transaction(
+          async (session: ClientSession) => {
+            const role = await this.roleRepository.findById(id, session);
+            if (!role) {
+              throw new AppError(
+                ErrorCode.RESOURCE_NOT_FOUND,
+                'Role not found',
+                HttpStatus.NOT_FOUND,
+              );
+            }
+
+            if (
+              role.isSystemRole ||
+              role.key === (SystemRole.SUPER_ADMIN as string)
+            ) {
+              throw new AppError(
+                ErrorCode.FORBIDDEN,
+                'Superadmin role cannot be modified',
+                HttpStatus.FORBIDDEN,
+              );
+            }
+
+            const existingIds = role.permissionIds ?? [];
+            const nextIds = await this.computeAddOrRemovePermissions(
+              existingIds,
+              uniqueTargetIds,
+              hasAdd ? 'add' : 'remove',
+            );
+
+            if (!nextIds) {
+              return role as unknown as RoleDocument;
+            }
+
+            const updated = await this.roleRepository.updateCustomRole(
+              id,
+              { permissionIds: nextIds },
+              session,
+              existingIds,
+            );
+
+            if (!updated) {
+              const stillExists = await this.roleRepository.findById(
+                id,
+                session,
+              );
+              if (!stillExists) {
+                throw new AppError(
+                  ErrorCode.RESOURCE_NOT_FOUND,
+                  'Role not found',
+                  HttpStatus.NOT_FOUND,
+                );
+              }
+              throw new AppError(
+                ErrorCode.CONCURRENT_MODIFICATION,
+                'Role permissions were modified concurrently',
+                HttpStatus.CONFLICT,
+              );
+            }
+
+            await this.auditLogsService.createAuditLog(
+              {
+                actorId,
+                action: AuditAction.ROLE_UPDATED,
+                targetId: updated._id,
+                targetModel: AuditTargetModel.ROLE,
+                details: {
+                  changes: {
+                    permissionIds: {
+                      from: existingIds.map((pid) => pid.toString()),
+                      to: nextIds.map((pid) => pid.toString()),
+                    },
+                  },
+                },
+                ipAddress,
+                userAgent,
+              },
+              session,
+            );
+
+            return updated;
+          },
+        );
+
+        return RoleMapper.toResponse(updatedRole);
+      } catch (error: unknown) {
+        if (
+          error instanceof AppError &&
+          error.code === ErrorCode.CONCURRENT_MODIFICATION &&
+          attempt < maxAttempts
+        ) {
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    throw new AppError(
+      ErrorCode.CONCURRENT_MODIFICATION,
+      'Role permissions were modified concurrently',
+      HttpStatus.CONFLICT,
+    );
   }
 
   async updateStatus(
@@ -414,7 +518,10 @@ export class RolesService {
 
   private async validatePermissions(
     uniqueIds: Types.ObjectId[],
-  ): Promise<void> {
+  ): Promise<Awaited<ReturnType<PermissionRepository['findActiveByIds']>>> {
+    if (uniqueIds.length === 0) {
+      return [];
+    }
     const activePermissions =
       await this.permissionRepository.findActiveByIds(uniqueIds);
     if (activePermissions.length !== uniqueIds.length) {
@@ -424,5 +531,74 @@ export class RolesService {
         HttpStatus.BAD_REQUEST,
       );
     }
+    return activePermissions;
+  }
+
+  private parseUniqueObjectIds(ids: Types.ObjectId[]): Types.ObjectId[] {
+    const seen = new Set<string>();
+    const unique: Types.ObjectId[] = [];
+    for (const raw of ids) {
+      const str = String(raw).trim();
+      if (!Types.ObjectId.isValid(str)) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          `Invalid permission ID '${str}'`,
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      if (!seen.has(str)) {
+        seen.add(str);
+        unique.push(new Types.ObjectId(str));
+      }
+    }
+    return unique;
+  }
+
+  private async computeAddOrRemovePermissions(
+    currentPermissionIds: Types.ObjectId[],
+    uniqueTargetIds: Types.ObjectId[],
+    mode: 'add' | 'remove',
+  ): Promise<Types.ObjectId[] | null> {
+    if (mode === 'add') {
+      await this.validatePermissions(uniqueTargetIds);
+
+      const seen = new Set(currentPermissionIds.map((pid) => pid.toString()));
+      const additions = uniqueTargetIds.filter(
+        (pid) => !seen.has(pid.toString()),
+      );
+      if (additions.length === 0) {
+        return null;
+      }
+      return [...currentPermissionIds, ...additions];
+    }
+
+    const foundPermissions =
+      await this.permissionRepository.findByIds(uniqueTargetIds);
+    if (foundPermissions.length !== uniqueTargetIds.length) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'One or more permissions to remove do not exist',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const removeSet = new Set(uniqueTargetIds.map((pid) => pid.toString()));
+    const remaining = currentPermissionIds.filter(
+      (pid) => !removeSet.has(pid.toString()),
+    );
+
+    if (remaining.length === 0) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'A role must have at least one permission',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (remaining.length === currentPermissionIds.length) {
+      return null;
+    }
+
+    return remaining;
   }
 }

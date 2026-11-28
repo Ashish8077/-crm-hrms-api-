@@ -30,6 +30,7 @@ import { PayrollPeriodsModule } from './modules/payroll-periods/payroll-periods.
 import { PayrollCalculationsModule } from './modules/payroll-calculations/payroll-calculations.module';
 import { PayslipsModule } from './modules/payslips/payslips.module';
 import { PayrollReportingModule } from './modules/payroll-reporting/payroll-reporting.module';
+import { ExpensesModule } from './modules/expenses/expenses.module';
 import { LeadsModule } from './modules/leads/leads.module';
 import { CompaniesModule } from './modules/companies/companies.module';
 import { ContactsModule } from './modules/contacts/contacts.module';
@@ -101,6 +102,7 @@ import { PermissionsGuard } from './modules/authorization/guards/permissions.gua
     PayrollCalculationsModule,
     PayslipsModule,
     PayrollReportingModule,
+    ExpensesModule,
   ],
   controllers: [AppController],
   providers: [

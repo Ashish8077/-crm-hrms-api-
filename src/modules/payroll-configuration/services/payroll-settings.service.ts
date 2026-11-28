@@ -40,24 +40,6 @@ export class PayrollSettingsService {
   ): Promise<PayrollSettingsResponse> {
     const existing = await this.settingsRepository.findActive();
 
-    // Check optimistic concurrency upfront when version is provided
-    if (dto.version !== undefined) {
-      if (!existing) {
-        throw new AppError(
-          ErrorCode.CONCURRENT_MODIFICATION,
-          'Payroll settings version conflict: configuration has not been initialized yet.',
-          HttpStatus.CONFLICT,
-        );
-      }
-      if (existing.__v !== dto.version) {
-        throw new AppError(
-          ErrorCode.CONCURRENT_MODIFICATION,
-          'Payroll settings were modified by another administrator. Please reload and retry.',
-          HttpStatus.CONFLICT,
-        );
-      }
-    }
-
     // Protect historical processed payroll runs from breaking policy mutations
     if (existing?.hasProcessedPayroll) {
       if (
@@ -135,7 +117,7 @@ export class PayrollSettingsService {
           updatedBy: actorId,
         },
         actorId,
-        dto.version,
+        existing?.__v,
       );
     } catch (error: unknown) {
       if (this.settingsRepository.isDuplicateKeyError(error)) {
