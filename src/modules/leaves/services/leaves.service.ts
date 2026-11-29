@@ -1246,7 +1246,8 @@ export class LeavesService {
     // 1. Employment status guard
     if (
       employee.employmentStatus === EmploymentStatus.TERMINATED ||
-      employee.employmentStatus === EmploymentStatus.RESIGNED
+      employee.employmentStatus === EmploymentStatus.RESIGNED ||
+      employee.employmentStatus === EmploymentStatus.PENDING_APPROVAL
     ) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
@@ -1736,6 +1737,7 @@ export class LeavesService {
     // Guard: Reporting Manager or HR Override
     const isReportingManager = Boolean(
       currentEmployee &&
+      ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus) &&
       targetEmployee.reportingManagerId &&
       targetEmployee.reportingManagerId.toString() ===
         currentEmployee._id.toString(),
@@ -1984,6 +1986,7 @@ export class LeavesService {
 
     const isReportingManager = Boolean(
       currentEmployee &&
+      ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus) &&
       targetEmployee.reportingManagerId &&
       targetEmployee.reportingManagerId.toString() ===
         currentEmployee._id.toString(),

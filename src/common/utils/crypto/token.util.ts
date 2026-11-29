@@ -9,6 +9,13 @@ export class TokenUtil {
   }
 
   /**
+   * Generates a 256-bit (32 bytes) cryptographically secure random token for invitations, returned as a URL-safe hex string.
+   */
+  static generateInvitationToken(): string {
+    return crypto.randomBytes(32).toString('hex');
+  }
+
+  /**
    * Hashes a token using SHA-256 for secure storage in the database.
    * Uses hex encoding for the digest.
    */

@@ -34,6 +34,7 @@ export enum AuditAction {
   EMPLOYEE_STATUS_CHANGED = 'EMPLOYEE_STATUS_CHANGED',
   EMPLOYEE_DELETED = 'EMPLOYEE_DELETED',
   EMPLOYEE_USER_LINKED = 'EMPLOYEE_USER_LINKED',
+  EMPLOYEE_INVITED = 'EMPLOYEE_INVITED',
   // CRM — added for Phase 2 readiness; implementations come with the CRM modules
   COMPANY_CREATED = 'COMPANY_CREATED',
   COMPANY_UPDATED = 'COMPANY_UPDATED',
@@ -223,6 +224,7 @@ export enum AuditTargetModel {
   CONTACT = 'Contact',
   LEAD = 'Lead',
   EMPLOYEE_DOCUMENT = 'EmployeeDocument',
+  INVITATION_TOKEN = 'InvitationToken',
   ATTENDANCE = 'Attendance',
   ATTENDANCE_REGULARIZATION = 'AttendanceRegularization',
   SHIFT = 'Shift',

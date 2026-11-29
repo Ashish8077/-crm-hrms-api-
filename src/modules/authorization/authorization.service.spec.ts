@@ -25,6 +25,7 @@ describe('AuthorizationService', () => {
     permissionRepository = {
       findActiveByKey: jest.fn(),
       findActiveByKeys: jest.fn(),
+      findActiveByIds: jest.fn(),
     } as any;
 
     const module: TestingModule = await Test.createTestingModule({
@@ -305,6 +306,316 @@ describe('AuthorizationService', () => {
       expect(permissionRepository.findActiveByKeys).toHaveBeenCalledWith([
         'roles.view',
       ]);
+    });
+  });
+
+  describe('resolveUserModuleAccess', () => {
+    it('should return no access when roleIds is empty or undefined without querying DB', async () => {
+      const resultEmpty = await service.resolveUserModuleAccess([]);
+      expect(resultEmpty).toEqual({
+        hasCrmAccess: false,
+        hasHrmsAccess: false,
+        defaultRoute: null,
+      });
+
+      const resultUndefined = await service.resolveUserModuleAccess(
+        undefined as any,
+      );
+      expect(resultUndefined).toEqual({
+        hasCrmAccess: false,
+        hasHrmsAccess: false,
+        defaultRoute: null,
+      });
+
+      expect(roleRepository.findActiveByIds).not.toHaveBeenCalled();
+      expect(permissionRepository.findActiveByIds).not.toHaveBeenCalled();
+    });
+
+    it('should grant both CRM and HRMS access with null defaultRoute for Super Admin without querying permissions', async () => {
+      const superAdminRoleId = new Types.ObjectId();
+      roleRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: superAdminRoleId,
+          key: SystemRole.SUPER_ADMIN,
+          permissionIds: [],
+        } as any,
+      ]);
+
+      const result = await service.resolveUserModuleAccess([superAdminRoleId]);
+
+      expect(result).toEqual({
+        hasCrmAccess: true,
+        hasHrmsAccess: true,
+        defaultRoute: null,
+      });
+      expect(roleRepository.findActiveByIds).toHaveBeenCalledWith(
+        [superAdminRoleId],
+        undefined,
+      );
+      expect(permissionRepository.findActiveByIds).not.toHaveBeenCalled();
+    });
+
+    it('should resolve CRM-only access and defaultRoute /crm', async () => {
+      const roleId = new Types.ObjectId();
+      const permId = new Types.ObjectId();
+
+      roleRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: roleId,
+          key: 'sales_rep',
+          permissionIds: [permId],
+        } as any,
+      ]);
+
+      permissionRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: permId,
+          module: 'deals',
+          key: 'deals.read',
+          isActive: true,
+        } as any,
+      ]);
+
+      const result = await service.resolveUserModuleAccess([roleId]);
+
+      expect(result).toEqual({
+        hasCrmAccess: true,
+        hasHrmsAccess: false,
+        defaultRoute: '/crm',
+      });
+      expect(permissionRepository.findActiveByIds).toHaveBeenCalledWith(
+        [permId],
+        undefined,
+      );
+    });
+
+    it('should resolve HRMS-only access and defaultRoute /hrms', async () => {
+      const roleId = new Types.ObjectId();
+      const permId = new Types.ObjectId();
+
+      roleRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: roleId,
+          key: 'hr_specialist',
+          permissionIds: [permId],
+        } as any,
+      ]);
+
+      permissionRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: permId,
+          module: 'employees',
+          key: 'employees.read',
+          isActive: true,
+        } as any,
+      ]);
+
+      const result = await service.resolveUserModuleAccess([roleId]);
+
+      expect(result).toEqual({
+        hasCrmAccess: false,
+        hasHrmsAccess: true,
+        defaultRoute: '/hrms',
+      });
+    });
+
+    it('should resolve both CRM and HRMS access and null defaultRoute for dual-module users', async () => {
+      const role1Id = new Types.ObjectId();
+      const role2Id = new Types.ObjectId();
+      const permCrmId = new Types.ObjectId();
+      const permHrmsId = new Types.ObjectId();
+
+      roleRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: role1Id,
+          key: 'sales_rep',
+          permissionIds: [permCrmId],
+        } as any,
+        {
+          _id: role2Id,
+          key: 'hr_rep',
+          permissionIds: [permHrmsId],
+        } as any,
+      ]);
+
+      permissionRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: permCrmId,
+          module: 'leads',
+          key: 'leads.read',
+          isActive: true,
+        } as any,
+        {
+          _id: permHrmsId,
+          module: 'leave_requests',
+          key: 'leaves.read',
+          isActive: true,
+        } as any,
+      ]);
+
+      const result = await service.resolveUserModuleAccess([role1Id, role2Id]);
+
+      expect(result).toEqual({
+        hasCrmAccess: true,
+        hasHrmsAccess: true,
+        defaultRoute: null,
+      });
+    });
+
+    it('should not grant CRM or HRMS access for users with only shared organization permissions', async () => {
+      const roleId = new Types.ObjectId();
+      const permDeptId = new Types.ObjectId();
+      const permRoleId = new Types.ObjectId();
+
+      roleRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: roleId,
+          key: 'org_viewer',
+          permissionIds: [permDeptId, permRoleId],
+        } as any,
+      ]);
+
+      permissionRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: permDeptId,
+          module: 'departments',
+          key: 'departments.view',
+          isActive: true,
+        } as any,
+        {
+          _id: permRoleId,
+          module: 'roles',
+          key: 'roles.view',
+          isActive: true,
+        } as any,
+      ]);
+
+      const result = await service.resolveUserModuleAccess([roleId]);
+
+      expect(result).toEqual({
+        hasCrmAccess: false,
+        hasHrmsAccess: false,
+        defaultRoute: null,
+      });
+    });
+
+    it('should return no access if user roles are inactive or not found', async () => {
+      roleRepository.findActiveByIds.mockResolvedValue([]);
+
+      const result = await service.resolveUserModuleAccess([
+        new Types.ObjectId(),
+      ]);
+
+      expect(result).toEqual({
+        hasCrmAccess: false,
+        hasHrmsAccess: false,
+        defaultRoute: null,
+      });
+      expect(permissionRepository.findActiveByIds).not.toHaveBeenCalled();
+    });
+
+    it('should return no access if active roles have empty permissionIds', async () => {
+      roleRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: new Types.ObjectId(),
+          key: 'empty_role',
+          permissionIds: [],
+        } as any,
+      ]);
+
+      const result = await service.resolveUserModuleAccess([
+        new Types.ObjectId(),
+      ]);
+
+      expect(result).toEqual({
+        hasCrmAccess: false,
+        hasHrmsAccess: false,
+        defaultRoute: null,
+      });
+      expect(permissionRepository.findActiveByIds).not.toHaveBeenCalled();
+    });
+
+    it('should return no access if permissions assigned to roles are inactive in DB', async () => {
+      const permId = new Types.ObjectId();
+      roleRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: new Types.ObjectId(),
+          key: 'sales_role',
+          permissionIds: [permId],
+        } as any,
+      ]);
+
+      permissionRepository.findActiveByIds.mockResolvedValue([]);
+
+      const result = await service.resolveUserModuleAccess([
+        new Types.ObjectId(),
+      ]);
+
+      expect(result).toEqual({
+        hasCrmAccess: false,
+        hasHrmsAccess: false,
+        defaultRoute: null,
+      });
+    });
+
+    it('should grant CRM access and defaultRoute /crm for users possessing reports.view permission', async () => {
+      const roleId = new Types.ObjectId();
+      const permId = new Types.ObjectId();
+
+      roleRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: roleId,
+          key: 'sales_analyst',
+          permissionIds: [permId],
+        } as any,
+      ]);
+
+      permissionRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: permId,
+          module: 'reports',
+          key: 'reports.view',
+          isActive: true,
+        } as any,
+      ]);
+
+      const result = await service.resolveUserModuleAccess([roleId]);
+
+      expect(result).toEqual({
+        hasCrmAccess: true,
+        hasHrmsAccess: false,
+        defaultRoute: '/crm',
+      });
+    });
+
+    it('should grant CRM access and defaultRoute /crm for users possessing reports.export permission', async () => {
+      const roleId = new Types.ObjectId();
+      const permId = new Types.ObjectId();
+
+      roleRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: roleId,
+          key: 'sales_auditor',
+          permissionIds: [permId],
+        } as any,
+      ]);
+
+      permissionRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: permId,
+          module: 'reports',
+          key: 'reports.export',
+          isActive: true,
+        } as any,
+      ]);
+
+      const result = await service.resolveUserModuleAccess([roleId]);
+
+      expect(result).toEqual({
+        hasCrmAccess: true,
+        hasHrmsAccess: false,
+        defaultRoute: '/crm',
+      });
     });
   });
 });

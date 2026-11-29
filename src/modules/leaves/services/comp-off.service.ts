@@ -90,7 +90,8 @@ export class CompOffService {
     // Guard: Employment status
     if (
       employee.employmentStatus === EmploymentStatus.TERMINATED ||
-      employee.employmentStatus === EmploymentStatus.RESIGNED
+      employee.employmentStatus === EmploymentStatus.RESIGNED ||
+      employee.employmentStatus === EmploymentStatus.PENDING_APPROVAL
     ) {
       throw new AppError(
         ErrorCode.FORBIDDEN,

@@ -2193,10 +2193,13 @@ export class AttendanceService {
       );
     }
 
-    const isReportingManager =
+    const isReportingManager = Boolean(
+      approverEmployee &&
+      ActiveEmploymentStatuses.includes(approverEmployee.employmentStatus) &&
       requestedEmployee.reportingManagerId &&
       requestedEmployee.reportingManagerId.toString() ===
-        approverEmployee._id.toString();
+        approverEmployee._id.toString(),
+    );
 
     const hasApprovePermission = await this.authorizationService.hasPermission(
       actorId,
@@ -2524,10 +2527,13 @@ export class AttendanceService {
       );
     }
 
-    const isReportingManager =
+    const isReportingManager = Boolean(
+      approverEmployee &&
+      ActiveEmploymentStatuses.includes(approverEmployee.employmentStatus) &&
       requestedEmployee.reportingManagerId &&
       requestedEmployee.reportingManagerId.toString() ===
-        approverEmployee._id.toString();
+        approverEmployee._id.toString(),
+    );
 
     const hasApprovePermission = await this.authorizationService.hasPermission(
       actorId,

@@ -6653,4 +6653,130 @@ describe('AttendanceService', () => {
       }
     });
   });
+
+  describe('Phase 2 Final Remediation: Regularization Review Eligibility (Scenarios 14-16, 18b)', () => {
+    it('Scenario 14: Active reporting manager can review regularization', async () => {
+      regularizationRepo.findById.mockResolvedValue(mockRegularization);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManagerEmployee,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManagerEmployee._id,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+      regularizationRepo.updateStatus.mockResolvedValue({
+        ...mockRegularization,
+        status: RegularizationStatus.APPROVED,
+        reviewedBy: managerUserId,
+        reviewedAt: new Date(),
+      });
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+        ...mockAttendance,
+        status: AttendanceStatus.INCOMPLETE,
+      });
+      shiftService.resolveShift.mockResolvedValue(mockShift);
+      attendanceRepo.updateById.mockResolvedValue({
+        ...mockAttendance,
+        status: AttendanceStatus.PRESENT,
+      });
+
+      const result = await service.approveRegularization(
+        regularizationId,
+        managerUserId,
+        { reviewRemarks: 'Approved by active manager' },
+        clientMetadata,
+      );
+
+      expect(result.status).toBe(RegularizationStatus.APPROVED);
+    });
+
+    it('Scenario 15: Resigned reporting manager cannot review regularization', async () => {
+      regularizationRepo.findById.mockResolvedValue(mockRegularization);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManagerEmployee,
+        employmentStatus: EmploymentStatus.RESIGNED,
+      });
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManagerEmployee._id,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.approveRegularization(
+          regularizationId,
+          managerUserId,
+          { reviewRemarks: 'Attempted review by resigned manager' },
+          clientMetadata,
+        ),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'You are not authorized to approve this employee regularization request',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('Scenario 16: Terminated reporting manager cannot review regularization', async () => {
+      regularizationRepo.findById.mockResolvedValue(mockRegularization);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManagerEmployee,
+        employmentStatus: EmploymentStatus.TERMINATED,
+      });
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManagerEmployee._id,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.approveRegularization(
+          regularizationId,
+          managerUserId,
+          { reviewRemarks: 'Attempted review by terminated manager' },
+          clientMetadata,
+        ),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'You are not authorized to approve this employee regularization request',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('Scenario 18b: Unauthorized user cannot review regularization', async () => {
+      const unauthorizedUserId = new Types.ObjectId();
+      const unrelatedEmployee = {
+        ...mockManagerEmployee,
+        _id: new Types.ObjectId(),
+        employmentStatus: EmploymentStatus.ACTIVE,
+      };
+      regularizationRepo.findById.mockResolvedValue(mockRegularization);
+      employeeRepo.findByUserId.mockResolvedValue(unrelatedEmployee);
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManagerEmployee._id,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.approveRegularization(
+          regularizationId,
+          unauthorizedUserId,
+          { reviewRemarks: 'Unauthorized review' },
+          clientMetadata,
+        ),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'You are not authorized to approve this employee regularization request',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+  });
 });

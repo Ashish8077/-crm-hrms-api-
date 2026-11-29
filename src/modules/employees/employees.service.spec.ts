@@ -1,5 +1,7 @@
+import { HttpStatus } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { Types } from 'mongoose';
+import { Employee } from './schemas/employee.schema';
 import { EmployeesService } from './employees.service';
 import { EmployeeRepository } from './repositories/employee.repository';
 import { EmployeeStatusHistoryRepository } from './repositories/employee-status-history.repository';
@@ -8,21 +10,109 @@ import { DesignationRepository } from '../designations/repositories/designation.
 import { BranchRepository } from '../branches/repositories/branch.repository';
 import { TeamRepository } from '../teams/repositories/team.repository';
 import { UserRepository } from '../users/repositories/user.repository';
+import { RoleRepository } from '../roles/repositories/role.repository';
+import { PermissionRepository } from '../permissions/repositories/permission.repository';
+import { PermissionModule } from '../permissions/constants/permission.constant';
+import { SystemRole } from '../roles/constants/role.constant';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
+import {
+  AuditAction,
+  AuditTargetModel,
+} from '../audit-logs/constants/audit-log.constant';
 import { getConnectionToken } from '@nestjs/mongoose';
 import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
-import { EmploymentStatus } from './constants/employee.constant';
+import {
+  EmploymentStatus,
+  EmploymentType,
+} from './constants/employee.constant';
+import { CreateEmployeeDto } from './dto/create-employee.dto';
+import {
+  OnboardingStatus,
+  InvitationTokenStatus,
+  INVITATION_TOKEN_EXPIRY_DAYS,
+} from './constants/onboarding.constant';
+import { InvitationTokenRepository } from './repositories/invitation-token.repository';
+import { InvitationEmailService } from './services/invitation-email.service';
+
+interface MockInvitationTokenRepository {
+  create: jest.Mock;
+  findActivePendingByEmployeeId: jest.Mock;
+  expireOldPendingTokens: jest.Mock;
+  findByTokenHash: jest.Mock;
+  findLatestByEmployeeId: jest.Mock;
+}
+
+interface MockInvitationEmailService {
+  sendInvitationEmail: jest.Mock;
+}
+
+interface MockRoleRepository {
+  findByIds: jest.Mock;
+}
+
+interface MockPermissionRepository {
+  findByIds: jest.Mock;
+}
+
+interface MockEmployeeRepository {
+  create: jest.Mock;
+  findById: jest.Mock;
+  findByWorkEmail: jest.Mock;
+  findByCode: jest.Mock;
+  findList: jest.Mock;
+  updateById: jest.Mock;
+  updateStatus: jest.Mock;
+  softDelete: jest.Mock;
+  updateOnboardingStatusIfEligible: jest.Mock;
+  getNextEmployeeCode?: jest.Mock;
+}
+
+interface MockEmployeeStatusHistoryRepository {
+  create: jest.Mock;
+  findByEmployeeId: jest.Mock;
+}
+
+interface MockDepartmentRepository {
+  findById: jest.Mock;
+}
+
+interface MockDesignationRepository {
+  findById: jest.Mock;
+}
+
+interface MockBranchRepository {
+  findById: jest.Mock;
+}
+
+interface MockTeamRepository {
+  findById: jest.Mock;
+}
+
+interface MockUserRepository {
+  findById: jest.Mock;
+  updateStatus: jest.Mock;
+  updateRoles: jest.Mock;
+}
+
+interface MockAuditLogsService {
+  createAuditLog: jest.Mock;
+}
 
 describe('EmployeesService', () => {
   let service: EmployeesService;
-  let employeeRepo: jest.Mocked<EmployeeRepository>;
-  let employeeStatusHistoryRepo: jest.Mocked<EmployeeStatusHistoryRepository>;
-  let departmentRepo: jest.Mocked<DepartmentRepository>;
-  let designationRepo: jest.Mocked<DesignationRepository>;
-  let branchRepo: jest.Mocked<BranchRepository>;
-  let teamRepo: jest.Mocked<TeamRepository>;
-  let auditLogsService: jest.Mocked<AuditLogsService>;
+  let employeeRepo: MockEmployeeRepository;
+  let employeeStatusHistoryRepo: MockEmployeeStatusHistoryRepository;
+  let departmentRepo: MockDepartmentRepository;
+  let designationRepo: MockDesignationRepository;
+  let branchRepo: MockBranchRepository;
+  let teamRepo: MockTeamRepository;
+  let userRepo: MockUserRepository;
+  let roleRepo: MockRoleRepository;
+  let permissionRepo: MockPermissionRepository;
+  let auditLogsService: MockAuditLogsService;
+  let invitationTokenRepo: MockInvitationTokenRepository;
+  let invitationEmailService: MockInvitationEmailService;
 
   const mockSession = {
     withTransaction: jest
@@ -79,6 +169,8 @@ describe('EmployeesService', () => {
   };
 
   beforeEach(async () => {
+    jest.clearAllMocks();
+
     employeeRepo = {
       create: jest.fn(),
       findById: jest.fn(),
@@ -88,32 +180,59 @@ describe('EmployeesService', () => {
       updateById: jest.fn(),
       updateStatus: jest.fn(),
       softDelete: jest.fn(),
-    } as unknown as jest.Mocked<EmployeeRepository>;
+      updateOnboardingStatusIfEligible: jest.fn(),
+    };
 
     employeeStatusHistoryRepo = {
       create: jest.fn(),
       findByEmployeeId: jest.fn(),
-    } as unknown as jest.Mocked<EmployeeStatusHistoryRepository>;
+    };
 
     departmentRepo = {
       findById: jest.fn(),
-    } as unknown as jest.Mocked<DepartmentRepository>;
+    };
 
     designationRepo = {
       findById: jest.fn(),
-    } as unknown as jest.Mocked<DesignationRepository>;
+    };
 
     branchRepo = {
       findById: jest.fn(),
-    } as unknown as jest.Mocked<BranchRepository>;
+    };
 
     teamRepo = {
       findById: jest.fn(),
-    } as unknown as jest.Mocked<TeamRepository>;
+    };
 
     auditLogsService = {
       createAuditLog: jest.fn(),
-    } as unknown as jest.Mocked<AuditLogsService>;
+    };
+
+    userRepo = {
+      findById: jest.fn().mockResolvedValue(null),
+      updateStatus: jest.fn(),
+      updateRoles: jest.fn().mockResolvedValue({}),
+    };
+
+    roleRepo = {
+      findByIds: jest.fn().mockResolvedValue([]),
+    };
+
+    permissionRepo = {
+      findByIds: jest.fn().mockResolvedValue([]),
+    };
+
+    invitationTokenRepo = {
+      create: jest.fn(),
+      findActivePendingByEmployeeId: jest.fn().mockResolvedValue(null),
+      expireOldPendingTokens: jest.fn().mockResolvedValue(0),
+      findByTokenHash: jest.fn().mockResolvedValue(null),
+      findLatestByEmployeeId: jest.fn().mockResolvedValue(null),
+    };
+
+    invitationEmailService = {
+      sendInvitationEmail: jest.fn().mockResolvedValue(true),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -127,8 +246,12 @@ describe('EmployeesService', () => {
         { provide: DesignationRepository, useValue: designationRepo },
         { provide: BranchRepository, useValue: branchRepo },
         { provide: TeamRepository, useValue: teamRepo },
-        { provide: UserRepository, useValue: { findById: jest.fn() } },
+        { provide: UserRepository, useValue: userRepo },
+        { provide: RoleRepository, useValue: roleRepo },
+        { provide: PermissionRepository, useValue: permissionRepo },
         { provide: AuditLogsService, useValue: auditLogsService },
+        { provide: InvitationTokenRepository, useValue: invitationTokenRepo },
+        { provide: InvitationEmailService, useValue: invitationEmailService },
         { provide: getConnectionToken(), useValue: mockConnection },
       ],
     }).compile();
@@ -136,11 +259,113 @@ describe('EmployeesService', () => {
     service = module.get<EmployeesService>(EmployeesService);
   });
 
+  describe('create', () => {
+    const actorId = new Types.ObjectId();
+    const metadata = { ipAddress: '127.0.0.1', userAgent: 'test-agent' };
+
+    it('should create employee with PENDING_APPROVAL status, PENDING_INVITE onboarding status, and null userId', async () => {
+      employeeRepo.findByWorkEmail.mockResolvedValue(null);
+      departmentRepo.findById.mockResolvedValue(activeDepartment);
+      designationRepo.findById.mockResolvedValue(activeDesignation);
+      branchRepo.findById.mockResolvedValue(activeBranch);
+      employeeRepo.getNextEmployeeCode = jest
+        .fn()
+        .mockResolvedValue('EMP-0010');
+
+      const createdEmployeeDoc = {
+        _id: new Types.ObjectId(),
+        employeeCode: 'EMP-0010',
+        firstName: 'Alice',
+        lastName: 'Smith',
+        workEmail: 'alice.smith@company.com',
+        dateOfJoining: new Date('2026-03-01'),
+        departmentId: activeDepartment._id,
+        designationId: activeDesignation._id,
+        branchId: activeBranch._id,
+        teamId: null,
+        reportingManagerId: null,
+        employmentType: EmploymentType.FULL_TIME,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+        onboardingStatus: OnboardingStatus.PENDING_INVITE,
+        userId: null,
+        skills: [],
+        certifications: [],
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+
+      employeeRepo.create.mockResolvedValue(createdEmployeeDoc);
+
+      const dto: CreateEmployeeDto = {
+        firstName: 'Alice',
+        lastName: 'Smith',
+        workEmail: 'alice.smith@company.com',
+        dateOfJoining: new Date('2026-03-01'),
+        departmentId: activeDepartment._id.toString(),
+        designationId: activeDesignation._id.toString(),
+        branchId: activeBranch._id.toString(),
+        employmentType: EmploymentType.FULL_TIME,
+      };
+
+      const result = await service.create(dto, actorId, metadata);
+
+      expect(employeeRepo.create).toHaveBeenCalled();
+      const createCall = employeeRepo.create.mock.calls[0] as [
+        Partial<Employee>,
+        unknown,
+      ];
+      expect(createCall[0].employmentStatus).toBe(
+        EmploymentStatus.PENDING_APPROVAL,
+      );
+      expect(createCall[0].onboardingStatus).toBe(
+        OnboardingStatus.PENDING_INVITE,
+      );
+      expect(createCall[0].userId).toBeNull();
+      expect(createCall[0].skills).toEqual([]);
+      expect(createCall[0].certifications).toEqual([]);
+      expect(createCall[0].employeeCode).toBe('EMP-0010');
+
+      expect(result.employmentStatus).toBe(EmploymentStatus.PENDING_APPROVAL);
+      expect(result.onboardingStatus).toBe(OnboardingStatus.PENDING_INVITE);
+      expect(result.userId).toBeNull();
+
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: AuditAction.EMPLOYEE_CREATED,
+          targetModel: AuditTargetModel.EMPLOYEE,
+          actorId,
+        }),
+        mockSession,
+      );
+    });
+
+    it('should throw CONFLICT if workEmail already exists', async () => {
+      employeeRepo.findByWorkEmail.mockResolvedValue({
+        _id: new Types.ObjectId(),
+      });
+
+      const dto: CreateEmployeeDto = {
+        firstName: 'Alice',
+        lastName: 'Smith',
+        workEmail: 'alice.smith@company.com',
+        dateOfJoining: new Date('2026-03-01'),
+        departmentId: activeDepartment._id.toString(),
+        designationId: activeDesignation._id.toString(),
+        branchId: activeBranch._id.toString(),
+        employmentType: EmploymentType.FULL_TIME,
+      };
+
+      await expect(service.create(dto, actorId, metadata)).rejects.toThrow(
+        AppError,
+      );
+    });
+  });
+
   describe('validateRelationships', () => {
     it('should throw an error if department is inactive', async () => {
-      departmentRepo.findById.mockResolvedValue(inactiveDepartment as never);
-      designationRepo.findById.mockResolvedValue(activeDesignation as never);
-      branchRepo.findById.mockResolvedValue(activeBranch as never);
+      departmentRepo.findById.mockResolvedValue(inactiveDepartment);
+      designationRepo.findById.mockResolvedValue(activeDesignation);
+      branchRepo.findById.mockResolvedValue(activeBranch);
 
       await expect(
         service['validateRelationships'](
@@ -164,15 +389,15 @@ describe('EmployeesService', () => {
     });
 
     it('should throw an error if team does not belong to the department', async () => {
-      departmentRepo.findById.mockResolvedValue(activeDepartment as never);
-      designationRepo.findById.mockResolvedValue(activeDesignation as never);
-      branchRepo.findById.mockResolvedValue(activeBranch as never);
+      departmentRepo.findById.mockResolvedValue(activeDepartment);
+      designationRepo.findById.mockResolvedValue(activeDesignation);
+      branchRepo.findById.mockResolvedValue(activeBranch);
 
       const differentDeptId = new Types.ObjectId();
       teamRepo.findById.mockResolvedValue({
         ...activeTeam,
         departmentId: differentDeptId,
-      } as never);
+      });
 
       await expect(
         service['validateRelationships'](
@@ -185,11 +410,11 @@ describe('EmployeesService', () => {
     });
 
     it('should pass for valid relationships', async () => {
-      departmentRepo.findById.mockResolvedValue(activeDepartment as never);
-      designationRepo.findById.mockResolvedValue(activeDesignation as never);
-      branchRepo.findById.mockResolvedValue(activeBranch as never);
-      teamRepo.findById.mockResolvedValue(activeTeam as never);
-      employeeRepo.findById.mockResolvedValue(activeManager as never);
+      departmentRepo.findById.mockResolvedValue(activeDepartment);
+      designationRepo.findById.mockResolvedValue(activeDesignation);
+      branchRepo.findById.mockResolvedValue(activeBranch);
+      teamRepo.findById.mockResolvedValue(activeTeam);
+      employeeRepo.findById.mockResolvedValue(activeManager);
 
       await expect(
         service['validateRelationships'](
@@ -216,23 +441,25 @@ describe('EmployeesService', () => {
       const empB_id = new Types.ObjectId();
 
       // manager is B, who reports to A
-      employeeRepo.findById.mockImplementation((id) => {
-        if (id.toString() === empB_id.toString()) {
-          return Promise.resolve({
-            _id: empB_id,
-            employmentStatus: EmploymentStatus.ACTIVE,
-            reportingManagerId: empA_id,
-          } as never);
-        }
-        if (id.toString() === empA_id.toString()) {
-          return Promise.resolve({
-            _id: empA_id,
-            employmentStatus: EmploymentStatus.ACTIVE,
-            reportingManagerId: null,
-          } as never);
-        }
-        return Promise.resolve(null);
-      });
+      employeeRepo.findById.mockImplementation(
+        (id: Types.ObjectId | string) => {
+          if (id.toString() === empB_id.toString()) {
+            return Promise.resolve({
+              _id: empB_id,
+              employmentStatus: EmploymentStatus.ACTIVE,
+              reportingManagerId: empA_id,
+            });
+          }
+          if (id.toString() === empA_id.toString()) {
+            return Promise.resolve({
+              _id: empA_id,
+              employmentStatus: EmploymentStatus.ACTIVE,
+              reportingManagerId: null,
+            });
+          }
+          return Promise.resolve(null);
+        },
+      );
 
       // Employee A is updating manager to B
       await expect(
@@ -245,28 +472,1292 @@ describe('EmployeesService', () => {
       const empB_id = new Types.ObjectId();
       const empC_id = new Types.ObjectId();
 
-      employeeRepo.findById.mockImplementation((id) => {
-        if (id.toString() === empB_id.toString()) {
-          return Promise.resolve({
-            _id: empB_id,
-            employmentStatus: EmploymentStatus.ACTIVE,
-            reportingManagerId: empC_id,
-          } as never);
-        }
-        if (id.toString() === empC_id.toString()) {
-          return Promise.resolve({
-            _id: empC_id,
-            employmentStatus: EmploymentStatus.ACTIVE,
-            reportingManagerId: null,
-          } as never);
-        }
-        return Promise.resolve(null);
-      });
+      employeeRepo.findById.mockImplementation(
+        (id: Types.ObjectId | string) => {
+          if (id.toString() === empB_id.toString()) {
+            return Promise.resolve({
+              _id: empB_id,
+              employmentStatus: EmploymentStatus.ACTIVE,
+              reportingManagerId: empC_id,
+            });
+          }
+          if (id.toString() === empC_id.toString()) {
+            return Promise.resolve({
+              _id: empC_id,
+              employmentStatus: EmploymentStatus.ACTIVE,
+              reportingManagerId: null,
+            });
+          }
+          return Promise.resolve(null);
+        },
+      );
 
       // Employee A is updating manager to B
       await expect(
         service['validateReportingManager'](empB_id, empA_id),
       ).resolves.not.toThrow();
+    });
+  });
+
+  describe('updateStatus', () => {
+    const actorId = new Types.ObjectId();
+    const metadata = { ipAddress: '127.0.0.1', userAgent: 'test-agent' };
+    const empId = new Types.ObjectId();
+    const linkedUserId = new Types.ObjectId();
+
+    const baseEmployee = {
+      _id: empId,
+      userId: linkedUserId,
+      employeeCode: 'EMP-0001',
+      firstName: 'John',
+      lastName: 'Doe',
+      workEmail: 'john@example.com',
+      dateOfJoining: new Date('2025-01-01'),
+      departmentId: activeDepartment._id,
+      designationId: activeDesignation._id,
+      branchId: activeBranch._id,
+      employmentType: 'full_time',
+      employmentStatus: EmploymentStatus.ACTIVE,
+      skills: [],
+      certifications: [],
+    };
+
+    it('should reject transition from PENDING_APPROVAL to ACTIVE when onboardingStatus is not COMPLETED', async () => {
+      const pendingEmp = {
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+        onboardingStatus: OnboardingStatus.IN_PROGRESS,
+        onboardingChecklist: {
+          verifiedAt: new Date(),
+        },
+      };
+      employeeRepo.findById.mockResolvedValue(pendingEmp);
+
+      await expect(
+        service.updateStatus(
+          empId,
+          { employmentStatus: EmploymentStatus.ACTIVE },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Cannot activate employee. Onboarding status must be COMPLETED and HR verification must be completed (verifiedAt) before transitioning from pending_approval to active or probation.',
+          HttpStatus.BAD_REQUEST,
+        ),
+      );
+    });
+
+    it('should reject transition from PENDING_APPROVAL to ACTIVE when verifiedAt is missing even if onboarding is COMPLETED', async () => {
+      const pendingEmp = {
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+        onboardingStatus: OnboardingStatus.COMPLETED,
+        onboardingChecklist: {
+          verifiedAt: null,
+        },
+      };
+      employeeRepo.findById.mockResolvedValue(pendingEmp);
+
+      await expect(
+        service.updateStatus(
+          empId,
+          { employmentStatus: EmploymentStatus.ACTIVE },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Cannot activate employee. Onboarding status must be COMPLETED and HR verification must be completed (verifiedAt) before transitioning from pending_approval to active or probation.',
+          HttpStatus.BAD_REQUEST,
+        ),
+      );
+    });
+
+    it('should reject transition from PENDING_APPROVAL to PROBATION when onboarding is incomplete and unverified', async () => {
+      const pendingEmp = {
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+        onboardingStatus: OnboardingStatus.IN_PROGRESS,
+        onboardingChecklist: {
+          verifiedAt: null,
+        },
+      };
+      employeeRepo.findById.mockResolvedValue(pendingEmp);
+
+      await expect(
+        service.updateStatus(
+          empId,
+          { employmentStatus: EmploymentStatus.PROBATION },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Cannot activate employee. Onboarding status must be COMPLETED and HR verification must be completed (verifiedAt) before transitioning from pending_approval to active or probation.',
+          HttpStatus.BAD_REQUEST,
+        ),
+      );
+    });
+
+    it('should allow transition from PENDING_APPROVAL to ACTIVE when onboarding is COMPLETED and verifiedAt is present', async () => {
+      const verifiedDate = new Date();
+      const pendingEmp = {
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+        onboardingStatus: OnboardingStatus.COMPLETED,
+        onboardingChecklist: {
+          verifiedAt: verifiedDate,
+        },
+      };
+      employeeRepo.findById.mockResolvedValue(pendingEmp);
+
+      const updatedEmp = {
+        ...pendingEmp,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      };
+      employeeRepo.updateById.mockResolvedValue(updatedEmp);
+      employeeStatusHistoryRepo.create.mockResolvedValue({});
+
+      const result = await service.updateStatus(
+        empId,
+        { employmentStatus: EmploymentStatus.ACTIVE, reason: 'HR Verified' },
+        actorId,
+        metadata,
+      );
+
+      expect(employeeRepo.updateById).toHaveBeenCalledWith(
+        empId,
+        expect.objectContaining({
+          employmentStatus: EmploymentStatus.ACTIVE,
+        }),
+        mockSession,
+      );
+      expect(result.employmentStatus).toBe(EmploymentStatus.ACTIVE);
+    });
+
+    it('should allow transition from PENDING_APPROVAL to PROBATION when onboarding is COMPLETED and verifiedAt is present', async () => {
+      const verifiedDate = new Date();
+      const pendingEmp = {
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+        onboardingStatus: OnboardingStatus.COMPLETED,
+        onboardingChecklist: {
+          verifiedAt: verifiedDate,
+        },
+      };
+      employeeRepo.findById.mockResolvedValue(pendingEmp);
+
+      const updatedEmp = {
+        ...pendingEmp,
+        employmentStatus: EmploymentStatus.PROBATION,
+      };
+      employeeRepo.updateById.mockResolvedValue(updatedEmp);
+      employeeStatusHistoryRepo.create.mockResolvedValue({});
+
+      const result = await service.updateStatus(
+        empId,
+        {
+          employmentStatus: EmploymentStatus.PROBATION,
+          reason: 'HR Verified on probation',
+        },
+        actorId,
+        metadata,
+      );
+
+      expect(employeeRepo.updateById).toHaveBeenCalledWith(
+        empId,
+        expect.objectContaining({
+          employmentStatus: EmploymentStatus.PROBATION,
+        }),
+        mockSession,
+      );
+      expect(result.employmentStatus).toBe(EmploymentStatus.PROBATION);
+    });
+
+    it('TC-01: Successful termination updates employee status and exit dates without deactivating user or revoking sessions', async () => {
+      employeeRepo.findById.mockResolvedValue(baseEmployee);
+      const termDate = new Date('2026-12-31');
+      const lwd = new Date('2026-12-20');
+
+      const updatedEmployee = {
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.TERMINATED,
+        terminationDate: termDate,
+        lastWorkingDate: lwd,
+      };
+      employeeRepo.updateById.mockResolvedValue(updatedEmployee);
+      employeeStatusHistoryRepo.create.mockResolvedValue({});
+
+      const result = await service.updateStatus(
+        empId,
+        {
+          employmentStatus: EmploymentStatus.TERMINATED,
+          terminationDate: termDate,
+          lastWorkingDate: lwd,
+          reason: 'Company restructuring',
+        },
+        actorId,
+        metadata,
+      );
+
+      expect(userRepo.updateStatus).not.toHaveBeenCalled();
+      expect(employeeRepo.updateById).toHaveBeenCalledWith(
+        empId,
+        expect.objectContaining({
+          employmentStatus: EmploymentStatus.TERMINATED,
+          terminationDate: termDate,
+          lastWorkingDate: lwd,
+          updatedBy: actorId,
+        }),
+        mockSession,
+      );
+      expect(employeeStatusHistoryRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          employeeId: empId,
+          previousStatus: EmploymentStatus.ACTIVE,
+          newStatus: EmploymentStatus.TERMINATED,
+          reason: 'Company restructuring',
+          changedBy: actorId,
+        }),
+        mockSession,
+      );
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          targetId: empId,
+          actorId,
+        }),
+        mockSession,
+      );
+      expect(result.employmentStatus).toBe(EmploymentStatus.TERMINATED);
+    });
+
+    it('TC-02: Successful resignation updates employee status and lastWorkingDate without deactivating user or revoking sessions', async () => {
+      employeeRepo.findById.mockResolvedValue(baseEmployee);
+      const lwd = new Date('2026-12-15');
+
+      const updatedEmployee = {
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.RESIGNED,
+        lastWorkingDate: lwd,
+      };
+      employeeRepo.updateById.mockResolvedValue(updatedEmployee);
+      employeeStatusHistoryRepo.create.mockResolvedValue({});
+
+      const result = await service.updateStatus(
+        empId,
+        {
+          employmentStatus: EmploymentStatus.RESIGNED,
+          lastWorkingDate: lwd,
+          reason: 'Career transition',
+        },
+        actorId,
+        metadata,
+      );
+
+      expect(userRepo.updateStatus).not.toHaveBeenCalled();
+      expect(employeeRepo.updateById).toHaveBeenCalledWith(
+        empId,
+        expect.objectContaining({
+          employmentStatus: EmploymentStatus.RESIGNED,
+          lastWorkingDate: lwd,
+        }),
+        mockSession,
+      );
+      expect(employeeStatusHistoryRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          employeeId: empId,
+          previousStatus: EmploymentStatus.ACTIVE,
+          newStatus: EmploymentStatus.RESIGNED,
+          reason: 'Career transition',
+          changedBy: actorId,
+        }),
+        mockSession,
+      );
+      expect(result.employmentStatus).toBe(EmploymentStatus.RESIGNED);
+    });
+
+    it('TC-03: Employee without linked User updates status successfully without user operations', async () => {
+      const employeeWithoutUser = {
+        ...baseEmployee,
+        userId: null,
+      };
+      employeeRepo.findById.mockResolvedValue(employeeWithoutUser);
+      const termDate = new Date('2026-12-31');
+      const updatedEmployee = {
+        ...employeeWithoutUser,
+        employmentStatus: EmploymentStatus.TERMINATED,
+        terminationDate: termDate,
+      };
+      employeeRepo.updateById.mockResolvedValue(updatedEmployee);
+      employeeStatusHistoryRepo.create.mockResolvedValue({});
+
+      const result = await service.updateStatus(
+        empId,
+        {
+          employmentStatus: EmploymentStatus.TERMINATED,
+          terminationDate: termDate,
+        },
+        actorId,
+        metadata,
+      );
+
+      expect(userRepo.updateStatus).not.toHaveBeenCalled();
+      expect(employeeRepo.updateById).toHaveBeenCalled();
+      expect(employeeStatusHistoryRepo.create).toHaveBeenCalled();
+      expect(result.employmentStatus).toBe(EmploymentStatus.TERMINATED);
+    });
+
+    it('TC-04: Same employment status returns existing employee without duplicate history or audit', async () => {
+      employeeRepo.findById.mockResolvedValue(baseEmployee);
+
+      const result = await service.updateStatus(
+        empId,
+        {
+          employmentStatus: EmploymentStatus.ACTIVE,
+        },
+        actorId,
+        metadata,
+      );
+
+      expect(mockConnection.startSession).not.toHaveBeenCalled();
+      expect(employeeRepo.updateById).not.toHaveBeenCalled();
+      expect(employeeStatusHistoryRepo.create).not.toHaveBeenCalled();
+      expect(auditLogsService.createAuditLog).not.toHaveBeenCalled();
+      expect(userRepo.updateStatus).not.toHaveBeenCalled();
+      expect(result.id).toBe(empId.toString());
+    });
+
+    it('TC-05: Invalid termination dates are rejected', async () => {
+      employeeRepo.findById.mockResolvedValue(baseEmployee);
+
+      // Missing terminationDate
+      await expect(
+        service.updateStatus(
+          empId,
+          {
+            employmentStatus: EmploymentStatus.TERMINATED,
+          },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toThrow(
+        'Termination date is required when status is TERMINATED',
+      );
+
+      // lastWorkingDate > terminationDate
+      await expect(
+        service.updateStatus(
+          empId,
+          {
+            employmentStatus: EmploymentStatus.TERMINATED,
+            terminationDate: new Date('2026-12-10'),
+            lastWorkingDate: new Date('2026-12-20'),
+          },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toThrow('Last working date cannot be after termination date');
+    });
+
+    it('TC-06: Invalid resignation dates are rejected', async () => {
+      employeeRepo.findById.mockResolvedValue(baseEmployee);
+
+      // Missing lastWorkingDate
+      await expect(
+        service.updateStatus(
+          empId,
+          {
+            employmentStatus: EmploymentStatus.RESIGNED,
+          },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toThrow(
+        'Last working date is required when status is RESIGNED',
+      );
+    });
+
+    it('TC-07: Non-offboarding status transition does not deactivate user', async () => {
+      const probationEmployee = {
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.PROBATION,
+      };
+      employeeRepo.findById.mockResolvedValue(probationEmployee);
+      const activeEmployee = {
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      };
+      employeeRepo.updateById.mockResolvedValue(activeEmployee);
+      employeeStatusHistoryRepo.create.mockResolvedValue({});
+
+      const result = await service.updateStatus(
+        empId,
+        {
+          employmentStatus: EmploymentStatus.ACTIVE,
+        },
+        actorId,
+        metadata,
+      );
+
+      expect(userRepo.updateStatus).not.toHaveBeenCalled();
+      expect(employeeRepo.updateById).toHaveBeenCalled();
+      expect(employeeStatusHistoryRepo.create).toHaveBeenCalled();
+      expect(result.employmentStatus).toBe(EmploymentStatus.ACTIVE);
+    });
+
+    it('TC-08: Transaction failure rolls back and propagates error', async () => {
+      employeeRepo.findById.mockResolvedValue(baseEmployee);
+      const dbError = new Error('Database write failure');
+      employeeRepo.updateById.mockRejectedValue(dbError);
+
+      await expect(
+        service.updateStatus(
+          empId,
+          {
+            employmentStatus: EmploymentStatus.TERMINATED,
+            terminationDate: new Date('2026-12-31'),
+          },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toThrow(dbError);
+
+      expect(mockSession.endSession).toHaveBeenCalled();
+    });
+
+    describe('Phase 2 Final Remediation: Role Cleanup on Offboarding (Scenarios 1-10)', () => {
+      const hrmsRoleId = new Types.ObjectId();
+      const crmRoleId = new Types.ObjectId();
+      const mixedRoleId = new Types.ObjectId();
+      const superAdminRoleId = new Types.ObjectId();
+
+      const hrmsPermId = new Types.ObjectId();
+      const crmPermId = new Types.ObjectId();
+
+      beforeEach(() => {
+        permissionRepo.findByIds.mockResolvedValue([
+          { _id: hrmsPermId, module: PermissionModule.EMPLOYEES },
+          { _id: crmPermId, module: PermissionModule.LEADS },
+        ]);
+      });
+
+      it('Scenario 1: HRMS-only role removed on resignation', async () => {
+        employeeRepo.findById.mockResolvedValue(baseEmployee);
+        const lwd = new Date('2026-12-15');
+        employeeRepo.updateById.mockResolvedValue({
+          ...baseEmployee,
+          employmentStatus: EmploymentStatus.RESIGNED,
+          lastWorkingDate: lwd,
+        });
+        employeeStatusHistoryRepo.create.mockResolvedValue({});
+
+        userRepo.findById.mockResolvedValue({
+          _id: baseEmployee.userId,
+          status: 'active',
+          roleIds: [hrmsRoleId],
+        });
+        roleRepo.findByIds.mockResolvedValue([
+          {
+            _id: hrmsRoleId,
+            key: 'hr-manager',
+            permissionIds: [hrmsPermId],
+          },
+        ]);
+
+        await service.updateStatus(
+          empId,
+          {
+            employmentStatus: EmploymentStatus.RESIGNED,
+            lastWorkingDate: lwd,
+            reason: 'Resigned',
+          },
+          actorId,
+          metadata,
+        );
+
+        expect(userRepo.updateRoles).toHaveBeenCalledWith(
+          baseEmployee.userId,
+          [],
+          mockSession,
+        );
+        const auditLogCall = auditLogsService.createAuditLog.mock.calls[0] as [
+          { details?: Record<string, unknown> },
+        ];
+        expect(auditLogCall[0]?.details?.removedHrmsRoleIds).toEqual([
+          hrmsRoleId.toString(),
+        ]);
+      });
+
+      it('Scenario 2: HRMS-only role removed on termination', async () => {
+        employeeRepo.findById.mockResolvedValue(baseEmployee);
+        const termDate = new Date('2026-12-31');
+        employeeRepo.updateById.mockResolvedValue({
+          ...baseEmployee,
+          employmentStatus: EmploymentStatus.TERMINATED,
+          terminationDate: termDate,
+        });
+        employeeStatusHistoryRepo.create.mockResolvedValue({});
+
+        userRepo.findById.mockResolvedValue({
+          _id: baseEmployee.userId,
+          status: 'active',
+          roleIds: [hrmsRoleId],
+        });
+        roleRepo.findByIds.mockResolvedValue([
+          {
+            _id: hrmsRoleId,
+            key: 'hr-specialist',
+            permissionIds: [hrmsPermId],
+          },
+        ]);
+
+        await service.updateStatus(
+          empId,
+          {
+            employmentStatus: EmploymentStatus.TERMINATED,
+            terminationDate: termDate,
+            reason: 'Terminated',
+          },
+          actorId,
+          metadata,
+        );
+
+        expect(userRepo.updateRoles).toHaveBeenCalledWith(
+          baseEmployee.userId,
+          [],
+          mockSession,
+        );
+        const auditLogCall2 = auditLogsService.createAuditLog.mock.calls[0] as [
+          { details?: Record<string, unknown> },
+        ];
+        expect(auditLogCall2[0]?.details?.removedHrmsRoleIds).toEqual([
+          hrmsRoleId.toString(),
+        ]);
+      });
+
+      it('Scenario 3: CRM-only role preserved on offboarding', async () => {
+        employeeRepo.findById.mockResolvedValue(baseEmployee);
+        const lwd = new Date('2026-12-15');
+        employeeRepo.updateById.mockResolvedValue({
+          ...baseEmployee,
+          employmentStatus: EmploymentStatus.RESIGNED,
+          lastWorkingDate: lwd,
+        });
+        employeeStatusHistoryRepo.create.mockResolvedValue({});
+
+        userRepo.findById.mockResolvedValue({
+          _id: baseEmployee.userId,
+          status: 'active',
+          roleIds: [hrmsRoleId, crmRoleId],
+        });
+        roleRepo.findByIds.mockResolvedValue([
+          {
+            _id: hrmsRoleId,
+            key: 'hr-assistant',
+            permissionIds: [hrmsPermId],
+          },
+          {
+            _id: crmRoleId,
+            key: 'sales-rep',
+            permissionIds: [crmPermId],
+          },
+        ]);
+
+        await service.updateStatus(
+          empId,
+          {
+            employmentStatus: EmploymentStatus.RESIGNED,
+            lastWorkingDate: lwd,
+          },
+          actorId,
+          metadata,
+        );
+
+        expect(userRepo.updateRoles).toHaveBeenCalledWith(
+          baseEmployee.userId,
+          [crmRoleId],
+          mockSession,
+        );
+        const auditLogCall3 = auditLogsService.createAuditLog.mock.calls[0] as [
+          { details?: Record<string, unknown> },
+        ];
+        expect(auditLogCall3[0]?.details?.removedHrmsRoleIds).toEqual([
+          hrmsRoleId.toString(),
+        ]);
+        expect(auditLogCall3[0]?.details?.preservedRoleIds).toEqual([
+          crmRoleId.toString(),
+        ]);
+      });
+
+      it('Scenario 4: User.status remains ACTIVE on employee offboarding', async () => {
+        employeeRepo.findById.mockResolvedValue(baseEmployee);
+        const lwd = new Date('2026-12-15');
+        employeeRepo.updateById.mockResolvedValue({
+          ...baseEmployee,
+          employmentStatus: EmploymentStatus.RESIGNED,
+          lastWorkingDate: lwd,
+        });
+        employeeStatusHistoryRepo.create.mockResolvedValue({});
+
+        userRepo.findById.mockResolvedValue({
+          _id: baseEmployee.userId,
+          status: 'active',
+          roleIds: [hrmsRoleId],
+        });
+        roleRepo.findByIds.mockResolvedValue([
+          {
+            _id: hrmsRoleId,
+            key: 'hr-staff',
+            permissionIds: [hrmsPermId],
+          },
+        ]);
+
+        await service.updateStatus(
+          empId,
+          {
+            employmentStatus: EmploymentStatus.RESIGNED,
+            lastWorkingDate: lwd,
+          },
+          actorId,
+          metadata,
+        );
+
+        expect(userRepo.updateStatus).not.toHaveBeenCalled();
+      });
+
+      it('Scenario 5: Existing CRM role permissions remain usable (CRM role preserved)', async () => {
+        employeeRepo.findById.mockResolvedValue(baseEmployee);
+        const lwd = new Date('2026-12-15');
+        employeeRepo.updateById.mockResolvedValue({
+          ...baseEmployee,
+          employmentStatus: EmploymentStatus.RESIGNED,
+          lastWorkingDate: lwd,
+        });
+        employeeStatusHistoryRepo.create.mockResolvedValue({});
+
+        userRepo.findById.mockResolvedValue({
+          _id: baseEmployee.userId,
+          status: 'active',
+          roleIds: [crmRoleId],
+        });
+        roleRepo.findByIds.mockResolvedValue([
+          {
+            _id: crmRoleId,
+            key: 'crm-agent',
+            permissionIds: [crmPermId],
+          },
+        ]);
+
+        await service.updateStatus(
+          empId,
+          {
+            employmentStatus: EmploymentStatus.RESIGNED,
+            lastWorkingDate: lwd,
+          },
+          actorId,
+          metadata,
+        );
+
+        // No HRMS roles removed, CRM role preserved
+        expect(userRepo.updateRoles).not.toHaveBeenCalled();
+        const auditLogCall5 = auditLogsService.createAuditLog.mock.calls[0] as [
+          { details?: Record<string, unknown> },
+        ];
+        expect(auditLogCall5[0]?.details?.removedHrmsRoleIds).toEqual([]);
+        expect(auditLogCall5[0]?.details?.preservedRoleIds).toEqual([
+          crmRoleId.toString(),
+        ]);
+      });
+
+      it('Scenario 6: Mixed CRM + HRMS role preserved and logged/reported', async () => {
+        employeeRepo.findById.mockResolvedValue(baseEmployee);
+        const lwd = new Date('2026-12-15');
+        employeeRepo.updateById.mockResolvedValue({
+          ...baseEmployee,
+          employmentStatus: EmploymentStatus.RESIGNED,
+          lastWorkingDate: lwd,
+        });
+        employeeStatusHistoryRepo.create.mockResolvedValue({});
+
+        userRepo.findById.mockResolvedValue({
+          _id: baseEmployee.userId,
+          status: 'active',
+          roleIds: [mixedRoleId],
+        });
+        roleRepo.findByIds.mockResolvedValue([
+          {
+            _id: mixedRoleId,
+            key: 'crm-hrms-operator',
+            permissionIds: [crmPermId, hrmsPermId],
+          },
+        ]);
+
+        await service.updateStatus(
+          empId,
+          {
+            employmentStatus: EmploymentStatus.RESIGNED,
+            lastWorkingDate: lwd,
+          },
+          actorId,
+          metadata,
+        );
+
+        // Mixed role must NOT be removed automatically
+        expect(userRepo.updateRoles).not.toHaveBeenCalled();
+        const auditLogCall6 = auditLogsService.createAuditLog.mock.calls[0] as [
+          { details?: Record<string, unknown> },
+        ];
+        expect(auditLogCall6[0]?.details?.mixedRoleIds).toEqual([
+          mixedRoleId.toString(),
+        ]);
+        expect(auditLogCall6[0]?.details?.preservedRoleIds).toEqual([
+          mixedRoleId.toString(),
+        ]);
+        expect(auditLogCall6[0]?.details?.removedHrmsRoleIds).toEqual([]);
+      });
+
+      it('Scenario 7: SUPER_ADMIN role is never removed', async () => {
+        employeeRepo.findById.mockResolvedValue(baseEmployee);
+        const termDate = new Date('2026-12-31');
+        employeeRepo.updateById.mockResolvedValue({
+          ...baseEmployee,
+          employmentStatus: EmploymentStatus.TERMINATED,
+          terminationDate: termDate,
+        });
+        employeeStatusHistoryRepo.create.mockResolvedValue({});
+
+        userRepo.findById.mockResolvedValue({
+          _id: baseEmployee.userId,
+          status: 'active',
+          roleIds: [superAdminRoleId],
+        });
+        roleRepo.findByIds.mockResolvedValue([
+          {
+            _id: superAdminRoleId,
+            key: SystemRole.SUPER_ADMIN,
+            permissionIds: [hrmsPermId],
+          },
+        ]);
+
+        await service.updateStatus(
+          empId,
+          {
+            employmentStatus: EmploymentStatus.TERMINATED,
+            terminationDate: termDate,
+          },
+          actorId,
+          metadata,
+        );
+
+        // Super Admin role must NEVER be removed
+        expect(userRepo.updateRoles).not.toHaveBeenCalled();
+        const auditLogCall7 = auditLogsService.createAuditLog.mock.calls[0] as [
+          { details?: Record<string, unknown> },
+        ];
+        expect(auditLogCall7[0]?.details?.preservedRoleIds).toEqual([
+          superAdminRoleId.toString(),
+        ]);
+        expect(auditLogCall7[0]?.details?.removedHrmsRoleIds).toEqual([]);
+      });
+
+      it('Scenario 8: Offboarding and role cleanup roll back together on transaction failure', async () => {
+        employeeRepo.findById.mockResolvedValue(baseEmployee);
+        const lwd = new Date('2026-12-15');
+        employeeRepo.updateById.mockResolvedValue({
+          ...baseEmployee,
+          employmentStatus: EmploymentStatus.RESIGNED,
+          lastWorkingDate: lwd,
+        });
+        employeeStatusHistoryRepo.create.mockResolvedValue({});
+
+        userRepo.findById.mockResolvedValue({
+          _id: baseEmployee.userId,
+          status: 'active',
+          roleIds: [hrmsRoleId],
+        });
+        roleRepo.findByIds.mockResolvedValue([
+          {
+            _id: hrmsRoleId,
+            key: 'hr-lead',
+            permissionIds: [hrmsPermId],
+          },
+        ]);
+
+        const updateRolesError = new Error(
+          'Database write error during role update',
+        );
+        userRepo.updateRoles.mockRejectedValue(updateRolesError);
+
+        await expect(
+          service.updateStatus(
+            empId,
+            {
+              employmentStatus: EmploymentStatus.RESIGNED,
+              lastWorkingDate: lwd,
+            },
+            actorId,
+            metadata,
+          ),
+        ).rejects.toThrow(updateRolesError);
+
+        expect(mockSession.endSession).toHaveBeenCalled();
+      });
+
+      it('Scenario 9: Repeated same-status update does not perform duplicate role cleanup (idempotency)', async () => {
+        const resignedEmployee = {
+          ...baseEmployee,
+          employmentStatus: EmploymentStatus.RESIGNED,
+          lastWorkingDate: new Date('2026-12-15'),
+        };
+        employeeRepo.findById.mockResolvedValue(resignedEmployee);
+
+        const result = await service.updateStatus(
+          empId,
+          {
+            employmentStatus: EmploymentStatus.RESIGNED,
+            lastWorkingDate: new Date('2026-12-15'),
+          },
+          actorId,
+          metadata,
+        );
+
+        expect(mockConnection.startSession).not.toHaveBeenCalled();
+        expect(userRepo.findById).not.toHaveBeenCalled();
+        expect(userRepo.updateRoles).not.toHaveBeenCalled();
+        expect(result.id).toBe(empId.toString());
+      });
+
+      it('Scenario 10: Reactivation does not restore removed roles', async () => {
+        const resignedEmployee = {
+          ...baseEmployee,
+          employmentStatus: EmploymentStatus.RESIGNED,
+          lastWorkingDate: new Date('2026-12-15'),
+        };
+        employeeRepo.findById.mockResolvedValue(resignedEmployee);
+        employeeRepo.updateById.mockResolvedValue({
+          ...resignedEmployee,
+          employmentStatus: EmploymentStatus.ACTIVE,
+        });
+        employeeStatusHistoryRepo.create.mockResolvedValue({});
+
+        const result = await service.updateStatus(
+          empId,
+          {
+            employmentStatus: EmploymentStatus.ACTIVE,
+          },
+          actorId,
+          metadata,
+        );
+
+        expect(userRepo.updateRoles).not.toHaveBeenCalled();
+        expect(result.employmentStatus).toBe(EmploymentStatus.ACTIVE);
+      });
+    });
+  });
+
+  describe('inviteEmployee (Phase 3.1: Secure Invitation & Token Generation)', () => {
+    const actorId = new Types.ObjectId();
+    const empId = new Types.ObjectId();
+    const clientMetadata = { ipAddress: '127.0.0.1', userAgent: 'Jest/Test' };
+
+    const validEmployee = {
+      _id: empId,
+      employeeCode: 'EMP-007',
+      firstName: 'James',
+      lastName: 'Bond',
+      workEmail: 'jbond@mi6.gov.uk',
+      employmentStatus: EmploymentStatus.ACTIVE,
+      onboardingStatus: OnboardingStatus.PENDING_INVITE,
+      userId: null,
+      deletedAt: null,
+    };
+
+    it('should reject if employee does not exist', async () => {
+      employeeRepo.findById.mockResolvedValue(null);
+
+      const error = await service
+        .inviteEmployee(empId, actorId, clientMetadata)
+        .catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).code).toBe(ErrorCode.RESOURCE_NOT_FOUND);
+    });
+
+    it('should reject if employee is soft-deleted', async () => {
+      employeeRepo.findById.mockResolvedValue({
+        ...validEmployee,
+        deletedAt: new Date(),
+      });
+
+      const error = await service
+        .inviteEmployee(empId, actorId, clientMetadata)
+        .catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).code).toBe(ErrorCode.RESOURCE_NOT_FOUND);
+    });
+
+    it('should reject if employee has no valid workEmail', async () => {
+      employeeRepo.findById.mockResolvedValue({
+        ...validEmployee,
+        workEmail: '',
+      });
+
+      const error = await service
+        .inviteEmployee(empId, actorId, clientMetadata)
+        .catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).code).toBe(ErrorCode.VALIDATION_ERROR);
+    });
+
+    it('should reject if employee is already linked to a user account', async () => {
+      employeeRepo.findById.mockResolvedValue({
+        ...validEmployee,
+        userId: new Types.ObjectId(),
+      });
+
+      const error = await service
+        .inviteEmployee(empId, actorId, clientMetadata)
+        .catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).code).toBe(ErrorCode.RESOURCE_ALREADY_EXISTS);
+    });
+
+    it('should reject if employee employmentStatus is RESIGNED', async () => {
+      employeeRepo.findById.mockResolvedValue({
+        ...validEmployee,
+        employmentStatus: EmploymentStatus.RESIGNED,
+      });
+
+      const error = await service
+        .inviteEmployee(empId, actorId, clientMetadata)
+        .catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).code).toBe(ErrorCode.FORBIDDEN);
+    });
+
+    it('should reject if employee employmentStatus is TERMINATED', async () => {
+      employeeRepo.findById.mockResolvedValue({
+        ...validEmployee,
+        employmentStatus: EmploymentStatus.TERMINATED,
+      });
+
+      const error = await service
+        .inviteEmployee(empId, actorId, clientMetadata)
+        .catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).code).toBe(ErrorCode.FORBIDDEN);
+    });
+
+    it('should reject if employee onboardingStatus is COMPLETED', async () => {
+      employeeRepo.findById.mockResolvedValue({
+        ...validEmployee,
+        onboardingStatus: OnboardingStatus.COMPLETED,
+      });
+
+      const error = await service
+        .inviteEmployee(empId, actorId, clientMetadata)
+        .catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).code).toBe(ErrorCode.VALIDATION_ERROR);
+    });
+
+    it('should reject if employee onboardingStatus is IN_PROGRESS', async () => {
+      employeeRepo.findById.mockResolvedValue({
+        ...validEmployee,
+        onboardingStatus: OnboardingStatus.IN_PROGRESS,
+      });
+
+      const error = await service
+        .inviteEmployee(empId, actorId, clientMetadata)
+        .catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).code).toBe(ErrorCode.VALIDATION_ERROR);
+    });
+
+    it('should reject if employee already has an active pending invitation', async () => {
+      employeeRepo.findById.mockResolvedValue(validEmployee);
+      invitationTokenRepo.findActivePendingByEmployeeId.mockResolvedValue({
+        _id: new Types.ObjectId(),
+        status: InvitationTokenStatus.PENDING,
+        expiresAt: new Date(Date.now() + 86400000),
+      });
+
+      const error = await service
+        .inviteEmployee(empId, actorId, clientMetadata)
+        .catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).code).toBe(ErrorCode.RESOURCE_ALREADY_EXISTS);
+    });
+
+    it('should successfully create token, conditionally update onboardingStatus, record audit log, and send email', async () => {
+      employeeRepo.findById.mockResolvedValue(validEmployee);
+      invitationTokenRepo.findActivePendingByEmployeeId.mockResolvedValue(null);
+
+      const createdTokenDoc = {
+        _id: new Types.ObjectId(),
+        employeeId: empId,
+        email: validEmployee.workEmail,
+        status: InvitationTokenStatus.PENDING,
+        expiresAt: new Date(
+          Date.now() + INVITATION_TOKEN_EXPIRY_DAYS * 86400000,
+        ),
+      };
+      invitationTokenRepo.create.mockResolvedValue(createdTokenDoc);
+      employeeRepo.updateOnboardingStatusIfEligible.mockResolvedValue({
+        ...validEmployee,
+        onboardingStatus: OnboardingStatus.INVITED,
+      });
+      invitationEmailService.sendInvitationEmail.mockResolvedValue(true);
+
+      const response = await service.inviteEmployee(
+        empId,
+        actorId,
+        clientMetadata,
+      );
+
+      // Verify returned safe response
+      expect(response).toMatchObject({
+        employeeId: empId.toString(),
+        email: validEmployee.workEmail,
+        onboardingStatus: OnboardingStatus.INVITED,
+        invitationStatus: InvitationTokenStatus.PENDING,
+        emailSent: true,
+      });
+      expect(Reflect.get(response, 'token')).toBeUndefined();
+      expect(Reflect.get(response, 'tokenHash')).toBeUndefined();
+
+      // Verify token creation in repository
+      expect(invitationTokenRepo.create).toHaveBeenCalled();
+      const createCall = invitationTokenRepo.create.mock.calls[0] as [
+        Record<string, unknown>,
+        unknown,
+      ];
+      expect(createCall[0].employeeId).toEqual(empId);
+      expect(createCall[0].email).toBe(validEmployee.workEmail);
+      expect(createCall[0].status).toBe(InvitationTokenStatus.PENDING);
+      expect(typeof createCall[0].tokenHash).toBe('string');
+      expect((createCall[0].tokenHash as string).length).toBe(64);
+      expect(createCall[0].acceptedAt).toBeNull();
+
+      // Verify conditional employee update
+      expect(
+        employeeRepo.updateOnboardingStatusIfEligible,
+      ).toHaveBeenCalledWith(
+        empId,
+        OnboardingStatus.INVITED,
+        actorId,
+        expect.anything(),
+      );
+
+      // Verify audit log
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: AuditAction.EMPLOYEE_INVITED,
+          targetModel: AuditTargetModel.EMPLOYEE,
+          targetId: empId,
+          actorId,
+        }),
+        expect.anything(),
+      );
+
+      // Verify email dispatched with raw URL-safe token (64 hex chars)
+      expect(invitationEmailService.sendInvitationEmail).toHaveBeenCalled();
+      const emailCall = invitationEmailService.sendInvitationEmail.mock
+        .calls[0] as [{ to: string; recipientName: string; rawToken: string }];
+      expect(emailCall[0].to).toBe(validEmployee.workEmail);
+      expect(emailCall[0].recipientName).toBe('James Bond');
+      expect(typeof emailCall[0].rawToken).toBe('string');
+      expect(emailCall[0].rawToken.length).toBe(64);
+    });
+
+    it('should transition previous expired pending invitations to EXPIRED status before creating new one', async () => {
+      employeeRepo.findById.mockResolvedValue({
+        ...validEmployee,
+        onboardingStatus: OnboardingStatus.INVITED, // Re-inviting an employee whose token expired
+      });
+      invitationTokenRepo.findActivePendingByEmployeeId.mockResolvedValue(null);
+
+      const createdTokenDoc = {
+        _id: new Types.ObjectId(),
+        employeeId: empId,
+        email: validEmployee.workEmail,
+        status: InvitationTokenStatus.PENDING,
+      };
+      invitationTokenRepo.create.mockResolvedValue(createdTokenDoc);
+      employeeRepo.updateOnboardingStatusIfEligible.mockResolvedValue({
+        ...validEmployee,
+        onboardingStatus: OnboardingStatus.INVITED,
+      });
+
+      await service.inviteEmployee(empId, actorId, clientMetadata);
+
+      expect(invitationTokenRepo.expireOldPendingTokens).toHaveBeenCalledWith(
+        empId,
+        expect.anything(),
+      );
+      expect(invitationTokenRepo.create).toHaveBeenCalled();
+    });
+
+    it('should abort and NOT send email if transaction fails', async () => {
+      employeeRepo.findById.mockResolvedValue(validEmployee);
+      invitationTokenRepo.findActivePendingByEmployeeId.mockResolvedValue(null);
+      invitationTokenRepo.create.mockRejectedValue(
+        new Error('Database write failure'),
+      );
+
+      await expect(
+        service.inviteEmployee(empId, actorId, clientMetadata),
+      ).rejects.toThrow('Database write failure');
+
+      expect(invitationEmailService.sendInvitationEmail).not.toHaveBeenCalled();
+    });
+
+    it('should handle email delivery failure after commit gracefully without rolling back token', async () => {
+      employeeRepo.findById.mockResolvedValue(validEmployee);
+      invitationTokenRepo.findActivePendingByEmployeeId.mockResolvedValue(null);
+
+      const createdTokenDoc = {
+        _id: new Types.ObjectId(),
+        employeeId: empId,
+        email: validEmployee.workEmail,
+        status: InvitationTokenStatus.PENDING,
+        expiresAt: new Date(Date.now() + 86400000),
+      };
+      invitationTokenRepo.create.mockResolvedValue(createdTokenDoc);
+      employeeRepo.updateOnboardingStatusIfEligible.mockResolvedValue({
+        ...validEmployee,
+        onboardingStatus: OnboardingStatus.INVITED,
+      });
+      invitationEmailService.sendInvitationEmail.mockRejectedValue(
+        new Error('SMTP connection timed out'),
+      );
+
+      const response = await service.inviteEmployee(
+        empId,
+        actorId,
+        clientMetadata,
+      );
+
+      // Token and status remain created & invited
+      expect(response.emailSent).toBe(false);
+      expect(response.onboardingStatus).toBe(OnboardingStatus.INVITED);
+      expect(response.invitationStatus).toBe(InvitationTokenStatus.PENDING);
+      expect(response.message).toContain('could not be delivered');
+    });
+
+    describe('Concurrency and Race Condition Hardening', () => {
+      it('should reject inside transaction if employee becomes offboarded concurrently', async () => {
+        // Pre-check passes
+        employeeRepo.findById.mockResolvedValueOnce(validEmployee);
+        invitationTokenRepo.findActivePendingByEmployeeId.mockResolvedValue(
+          null,
+        );
+        // Inside transaction, re-fetch finds employee was concurrently terminated
+        employeeRepo.findById.mockResolvedValueOnce({
+          ...validEmployee,
+          employmentStatus: EmploymentStatus.TERMINATED,
+        });
+
+        const error = await service
+          .inviteEmployee(empId, actorId, clientMetadata)
+          .catch((e: unknown) => e);
+
+        expect(error).toBeInstanceOf(AppError);
+        expect((error as AppError).code).toBe(ErrorCode.FORBIDDEN);
+        expect(invitationTokenRepo.create).not.toHaveBeenCalled();
+        expect(
+          invitationEmailService.sendInvitationEmail,
+        ).not.toHaveBeenCalled();
+      });
+
+      it('should reject inside transaction if employee onboardingStatus concurrently changes to COMPLETED', async () => {
+        // Pre-check passes
+        employeeRepo.findById.mockResolvedValueOnce(validEmployee);
+        invitationTokenRepo.findActivePendingByEmployeeId.mockResolvedValue(
+          null,
+        );
+        // Inside transaction, re-fetch finds onboarding completed concurrently
+        employeeRepo.findById.mockResolvedValueOnce({
+          ...validEmployee,
+          onboardingStatus: OnboardingStatus.COMPLETED,
+        });
+
+        const error = await service
+          .inviteEmployee(empId, actorId, clientMetadata)
+          .catch((e: unknown) => e);
+
+        expect(error).toBeInstanceOf(AppError);
+        expect((error as AppError).code).toBe(ErrorCode.VALIDATION_ERROR);
+        expect(invitationTokenRepo.create).not.toHaveBeenCalled();
+        expect(
+          invitationEmailService.sendInvitationEmail,
+        ).not.toHaveBeenCalled();
+      });
+
+      it('should reject with 409 Conflict if conditional update fails due to concurrent modification', async () => {
+        employeeRepo.findById.mockResolvedValue(validEmployee);
+        invitationTokenRepo.findActivePendingByEmployeeId.mockResolvedValue(
+          null,
+        );
+
+        const createdTokenDoc = {
+          _id: new Types.ObjectId(),
+          employeeId: empId,
+          email: validEmployee.workEmail,
+          status: InvitationTokenStatus.PENDING,
+          expiresAt: new Date(Date.now() + 86400000),
+        };
+        invitationTokenRepo.create.mockResolvedValue(createdTokenDoc);
+
+        // updateOnboardingStatusIfEligible returns null due to concurrent conflict
+        employeeRepo.updateOnboardingStatusIfEligible.mockResolvedValue(null);
+
+        const error = await service
+          .inviteEmployee(empId, actorId, clientMetadata)
+          .catch((e: unknown) => e);
+
+        expect(error).toBeInstanceOf(AppError);
+        expect((error as AppError).code).toBe(
+          ErrorCode.RESOURCE_ALREADY_EXISTS,
+        );
+        expect((error as AppError).message).toContain('concurrently modified');
+        expect(
+          invitationEmailService.sendInvitationEmail,
+        ).not.toHaveBeenCalled();
+      });
+
+      it('should catch MongoDB duplicate key error (code 11000) and map to 409 Conflict', async () => {
+        employeeRepo.findById.mockResolvedValue(validEmployee);
+        invitationTokenRepo.findActivePendingByEmployeeId.mockResolvedValue(
+          null,
+        );
+
+        const mongoDupKeyError = new Error(
+          'E11000 duplicate key error collection: crm_hrms.invitation_tokens index: uq_invitation_tokens_pending_employee dup key: { employeeId: ObjectId(...) }',
+        );
+        (mongoDupKeyError as unknown as { code: number }).code = 11000;
+
+        invitationTokenRepo.create.mockRejectedValue(mongoDupKeyError);
+
+        const error = await service
+          .inviteEmployee(empId, actorId, clientMetadata)
+          .catch((e: unknown) => e);
+
+        expect(error).toBeInstanceOf(AppError);
+        expect((error as AppError).code).toBe(
+          ErrorCode.RESOURCE_ALREADY_EXISTS,
+        );
+        expect((error as AppError).statusCode).toBe(HttpStatus.CONFLICT);
+        expect((error as AppError).message).toBe(
+          'An active invitation already exists for this employee',
+        );
+        expect(
+          invitationEmailService.sendInvitationEmail,
+        ).not.toHaveBeenCalled();
+      });
     });
   });
 });

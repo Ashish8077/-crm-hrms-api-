@@ -7,6 +7,7 @@ import { PaginatedResult } from '../../../common/pagination/types/pagination.typ
 import { escapeRegExp } from '../../../common/utils/regex.util';
 import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
 import { EmploymentStatus } from '../constants/employee.constant';
+import { OnboardingStatus } from '../constants/onboarding.constant';
 
 export type EmployeeLean = Employee & { _id: Types.ObjectId };
 
@@ -165,6 +166,10 @@ export class EmployeeRepository {
 
     if (employmentStatus) {
       query.employmentStatus = employmentStatus;
+    }
+
+    if (queryDto.onboardingStatus) {
+      query.onboardingStatus = queryDto.onboardingStatus;
     }
 
     const [data, total] = await Promise.all([
@@ -410,5 +415,86 @@ export class EmployeeRepository {
       .sort({ employeeCode: 1, _id: 1 })
       .lean<PayrollAttendanceEmployeeProjection[]>()
       .exec();
+  }
+
+  /**
+   * Conditionally updates the employee's onboarding status only if the employee
+   * remains unlinked to any user, not offboarded (RESIGNED/TERMINATED), and in an eligible onboarding state.
+   * Returns null if any precondition fails or the record was concurrently modified.
+   */
+  async updateOnboardingStatusIfEligible(
+    id: Types.ObjectId,
+    newStatus: OnboardingStatus,
+    updatedBy: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<EmployeeLean | null> {
+    const query: Record<string, unknown> = {
+      _id: id,
+      deletedAt: null,
+      $or: [{ userId: null }, { userId: { $exists: false } }],
+      employmentStatus: {
+        $nin: [EmploymentStatus.RESIGNED, EmploymentStatus.TERMINATED],
+      },
+      onboardingStatus: {
+        $in: [OnboardingStatus.PENDING_INVITE, OnboardingStatus.INVITED],
+      },
+    };
+
+    const mongooseQuery = this.employeeModel.findOneAndUpdate(
+      query,
+      {
+        $set: {
+          onboardingStatus: newStatus,
+          updatedBy,
+        },
+      },
+      { new: true },
+    );
+
+    if (session) {
+      mongooseQuery.session(session);
+    }
+
+    return mongooseQuery.lean<EmployeeLean>().exec();
+  }
+
+  /**
+   * Links a user to an employee and activates onboarding:
+   * Sets userId, onboardingStatus to IN_PROGRESS, and accountActivated to true.
+   * Atomically asserts that employee exists, is not soft-deleted, is not offboarded, and is not already linked.
+   * Returns null if any precondition fails or the record was concurrently modified.
+   */
+  async linkUserAndActivateAccount(
+    employeeId: Types.ObjectId,
+    userId: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<EmployeeLean | null> {
+    const query: Record<string, unknown> = {
+      _id: employeeId,
+      deletedAt: null,
+      $or: [{ userId: null }, { userId: { $exists: false } }],
+      employmentStatus: {
+        $nin: [EmploymentStatus.RESIGNED, EmploymentStatus.TERMINATED],
+      },
+    };
+
+    const mongooseQuery = this.employeeModel.findOneAndUpdate(
+      query,
+      {
+        $set: {
+          userId,
+          onboardingStatus: OnboardingStatus.IN_PROGRESS,
+          'onboardingChecklist.accountActivated': true,
+          updatedBy: userId,
+        },
+      },
+      { new: true, runValidators: true },
+    );
+
+    if (session) {
+      mongooseQuery.session(session);
+    }
+
+    return mongooseQuery.lean<EmployeeLean>().exec();
   }
 }

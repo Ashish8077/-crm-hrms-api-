@@ -91,6 +91,72 @@ export enum PermissionModule {
   REPORTS = 'reports',
 }
 
+/**
+ * Modules strictly categorized under the CRM suite.
+ * Permissions in these modules grant CRM dashboard access.
+ */
+export const CRM_MODULES: ReadonlySet<string> = new Set<string>([
+  PermissionModule.LEADS,
+  PermissionModule.CONTACTS,
+  PermissionModule.COMPANIES,
+  PermissionModule.DEALS,
+  PermissionModule.TASKS,
+  PermissionModule.ACTIVITIES,
+  PermissionModule.PRODUCTS,
+  PermissionModule.QUOTATIONS,
+]);
+
+/**
+ * Modules strictly categorized under the HRMS suite.
+ * Permissions in these modules grant HRMS dashboard access.
+ * Shared organization modules (departments, teams, branches, etc.) are excluded here
+ * so shared org access alone does not grant HRMS dashboard access.
+ */
+export const HRMS_MODULES: ReadonlySet<string> = new Set<string>([
+  PermissionModule.EMPLOYEES,
+  PermissionModule.ATTENDANCE,
+  PermissionModule.LEAVES,
+  PermissionModule.LEAVE_TYPES,
+  PermissionModule.HOLIDAYS,
+  PermissionModule.LEAVE_BALANCES,
+  PermissionModule.LEAVE_REQUESTS,
+  PermissionModule.LEAVE_CALENDAR,
+  PermissionModule.COMP_OFF,
+  PermissionModule.PERFORMANCE,
+  PermissionModule.EXPENSES,
+  PermissionModule.TRAVEL,
+  PermissionModule.SALARY,
+  PermissionModule.SALARY_COMPONENTS,
+  PermissionModule.SALARY_STRUCTURES,
+  PermissionModule.EMPLOYEE_SALARIES,
+  PermissionModule.PAYROLL,
+  PermissionModule.PAYROLL_SETTINGS,
+  PermissionModule.PAYROLL_CALCULATIONS,
+  PermissionModule.PAYROLL_HISTORY,
+  PermissionModule.PAYROLL_REPORTS,
+  PermissionModule.PAYSLIPS,
+  PermissionModule.TAX,
+  PermissionModule.RECRUITMENT,
+  PermissionModule.ONBOARDING,
+  PermissionModule.OFFBOARDING,
+  PermissionModule.ASSETS,
+  PermissionModule.HELPDESK,
+  PermissionModule.TRAINING,
+]);
+
+/**
+ * Modules evaluated during employee offboarding role cleanup.
+ * Includes both HRMS operational modules and employee-scoped org structures.
+ */
+export const HRMS_OFFBOARDING_MODULES: ReadonlySet<string> = new Set<string>([
+  ...HRMS_MODULES,
+  PermissionModule.DEPARTMENTS,
+  PermissionModule.TEAMS,
+  PermissionModule.DESIGNATIONS,
+  PermissionModule.BRANCHES,
+  PermissionModule.WORK_SCHEDULES,
+]);
+
 export const PermissionKey = {
   of: (module: PermissionModule, action: PermissionAction): string =>
     `${module}.${action}`,
@@ -690,3 +756,14 @@ export const PermissionKeys = {
     PermissionAction.REIMBURSE,
   ),
 } as const;
+
+/**
+ * Individual permissions that grant suite access based on actual endpoint ownership.
+ * Specifically, `reports.view` and `reports.export` protect the CRM Analytics & Reports dashboard (/analytics).
+ * We check granular keys rather than adding the generic 'reports' module to CRM_MODULES to prevent
+ * unintentional grant of CRM access should other generic reports be added in the future.
+ */
+export const CRM_PERMISSION_KEYS: ReadonlySet<string> = new Set<string>([
+  PermissionKeys.REPORTS_VIEW,
+  PermissionKeys.REPORTS_EXPORT,
+]);
