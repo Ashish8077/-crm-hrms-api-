@@ -49,6 +49,13 @@ export class Role {
 
   @Prop({
     type: Boolean,
+    default: false,
+    index: true,
+  })
+  isDefault?: boolean;
+
+  @Prop({
+    type: Boolean,
     default: true,
     index: true,
   })
@@ -64,5 +71,14 @@ RoleSchema.index(
   { isSystemRole: 1, isActive: 1 },
   {
     name: 'idx_roles_system_active',
+  },
+);
+
+RoleSchema.index(
+  { isDefault: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { isDefault: true },
+    name: 'uq_roles_single_default',
   },
 );

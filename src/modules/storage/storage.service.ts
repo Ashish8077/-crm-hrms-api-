@@ -24,6 +24,73 @@ interface S3ErrorShape {
   };
 }
 
+export interface SignedUrlOptions {
+  originalFileName?: string;
+  disposition?: 'attachment' | 'inline';
+}
+
+/**
+ * Builds an RFC 6266 / RFC 5987 compliant Content-Disposition header value with
+ * ASCII fallback and UTF-8 encoded filename.
+ * Protects against HTTP response splitting / header injection by stripping CR, LF, nulls,
+ * and double quotes, and guards against path traversal by extracting the base filename.
+ */
+export function buildContentDisposition(
+  originalFileName?: string,
+  disposition: 'attachment' | 'inline' = 'attachment',
+): string | undefined {
+  if (
+    !originalFileName ||
+    typeof originalFileName !== 'string' ||
+    !originalFileName.trim()
+  ) {
+    return undefined;
+  }
+
+  // 1. Cross-platform basename extraction: handles both Unix ('/') and Windows ('\') separators,
+  // plus Windows drive letters (e.g. 'C:'), irrespective of server OS.
+  const rawBaseName = originalFileName
+    .replace(/^.*[\\/]/, '')
+    .replace(/^[a-zA-Z]:/, '')
+    .trim();
+
+  // If path was purely traversal (e.g. '.', '..', '...') or empty, fallback to 'document'
+  const isTraversalOrEmpty = !rawBaseName || /^\.+$/.test(rawBaseName);
+  const targetBaseName = isTraversalOrEmpty ? 'document' : rawBaseName;
+
+  // 2. Safe extension extraction: e.g. '.pdf', '.png' (1-10 alphanumeric characters)
+  const extMatch = targetBaseName.match(/\.([a-zA-Z0-9]{1,10})$/);
+  const safeExt = extMatch ? extMatch[0].toLowerCase() : '';
+  const baseWithoutExt = extMatch
+    ? targetBaseName.slice(0, -extMatch[0].length)
+    : targetBaseName;
+
+  // 3. Strip control characters, newlines (CRLF header injection), quotes, colons, and semicolons
+  const sanitizedBase = baseWithoutExt
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\x00-\x1f\x7f\r\n"\\/;:]/g, '_')
+    .replace(/^\.+/, '')
+    .trim();
+
+  // 4. ASCII fallback strategy: replace non-ASCII characters with underscore.
+  // If the ASCII base becomes empty or solely underscores/dashes/dots (e.g. non-Latin scripts or emojis),
+  // fall back to 'document' so the ASCII filename is never empty and preserves the safe extension.
+  let asciiBase = sanitizedBase.replace(/[^\x20-\x7E]/g, '_').trim();
+  if (!asciiBase || /^[_.\s-]+$/.test(asciiBase)) {
+    asciiBase = 'document';
+  }
+  const asciiFallback = `${asciiBase}${safeExt}`;
+
+  // 5. RFC 5987 UTF-8 encoded filename with strict attr-char escaping
+  const fullSanitized = `${sanitizedBase || 'document'}${safeExt}`;
+  const encodedUtf8 = encodeURIComponent(fullSanitized).replace(
+    /['()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+
+  return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`;
+}
+
 @Injectable()
 export class StorageService {
   private readonly s3Client: S3Client;
@@ -192,11 +259,22 @@ export class StorageService {
     key: string,
     expiresIn: number = 3600,
     requestId?: string | null,
+    options?: SignedUrlOptions,
   ): Promise<string> {
     try {
+      const responseContentDisposition = options?.originalFileName
+        ? buildContentDisposition(
+            options.originalFileName,
+            options.disposition ?? 'attachment',
+          )
+        : undefined;
+
       const command = new GetObjectCommand({
         Bucket: this.bucketName,
         Key: key,
+        ...(responseContentDisposition
+          ? { ResponseContentDisposition: responseContentDisposition }
+          : {}),
       });
 
       return await getSignedUrl(this.s3Client, command, { expiresIn });

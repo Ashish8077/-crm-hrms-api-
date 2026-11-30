@@ -1,4 +1,5 @@
 import { ApiProperty } from '@nestjs/swagger';
+import { UserAccessDto } from './user-access.dto.js';
 
 export class LoginUserDto {
   @ApiProperty({
@@ -20,6 +21,12 @@ export class LoginResponseDto {
     type: LoginUserDto,
   })
   user!: LoginUserDto;
+
+  @ApiProperty({
+    description: 'User module access summary for frontend routing',
+    type: UserAccessDto,
+  })
+  access!: UserAccessDto;
 
   @ApiProperty({
     description: 'Access token expiration time in seconds',

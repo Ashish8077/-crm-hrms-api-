@@ -103,4 +103,72 @@ export class EmployeeDocumentRepository {
     }
     return query.lean().exec();
   }
+
+  async findActiveByEmployeeId(
+    employeeId: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<EmployeeDocumentLean[]> {
+    const query = this.documentModel.find({
+      employeeId:
+        typeof employeeId === 'string'
+          ? new Types.ObjectId(employeeId)
+          : employeeId,
+      deletedAt: null,
+    });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean().exec();
+  }
+
+  async findActiveByCategory(
+    employeeId: Types.ObjectId | string,
+    category: EmployeeDocumentCategory,
+    session?: ClientSession,
+  ): Promise<EmployeeDocumentLean[]> {
+    const query = this.documentModel.find({
+      employeeId:
+        typeof employeeId === 'string'
+          ? new Types.ObjectId(employeeId)
+          : employeeId,
+      category,
+      deletedAt: null,
+    });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean().exec();
+  }
+
+  async softDeleteByCategory(
+    employeeId: Types.ObjectId | string,
+    category: EmployeeDocumentCategory,
+    deletedBy: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<number> {
+    const query = this.documentModel.updateMany(
+      {
+        employeeId:
+          typeof employeeId === 'string'
+            ? new Types.ObjectId(employeeId)
+            : employeeId,
+        category,
+        deletedAt: null,
+      },
+      {
+        $set: {
+          deletedAt: new Date(),
+          deletedBy:
+            typeof deletedBy === 'string'
+              ? new Types.ObjectId(deletedBy)
+              : deletedBy,
+        },
+      },
+    );
+    if (session) {
+      query.session(session);
+    }
+    const res = await query.exec();
+    return res.modifiedCount;
+  }
 }

@@ -114,6 +114,27 @@ export class RolesController {
     );
   }
 
+  @Patch(':id/default')
+  @ApiOperation({
+    summary: 'Set a role as the default employee role',
+  })
+  @ApiParam({ name: 'id', description: 'Role ID', type: String })
+  @ApiOkResponse({
+    description: 'Role set as default employee role successfully',
+  })
+  @RequirePermissions(PermissionKeys.ROLES_EDIT)
+  async setDefaultRole(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    return this.rolesService.setDefaultRole(id, request.user.userId, {
+      ipAddress,
+      userAgent,
+    });
+  }
+
   @Patch(':id')
   @ApiOperation({
     summary: 'Update custom role name or description',

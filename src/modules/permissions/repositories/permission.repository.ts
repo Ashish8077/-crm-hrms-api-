@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
+import { ClientSession, Model, Types } from 'mongoose';
 import { Permission, PermissionDocument } from '../schemas/permission.schema';
 
 @Injectable()
@@ -15,16 +15,18 @@ export class PermissionRepository {
    */
   async findByIds(
     permissionIds: Types.ObjectId[],
+    session?: ClientSession,
   ): Promise<(Permission & { _id: Types.ObjectId })[]> {
     if (permissionIds.length === 0) {
       return [];
     }
-    return this.permissionModel
-      .find({
-        _id: { $in: permissionIds },
-      })
-      .lean()
-      .exec();
+    const query = this.permissionModel.find({
+      _id: { $in: permissionIds },
+    });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean().exec();
   }
 
   /**
@@ -33,14 +35,16 @@ export class PermissionRepository {
    */
   async findActiveByIds(
     permissionIds: Types.ObjectId[],
+    session?: ClientSession,
   ): Promise<(Permission & { _id: Types.ObjectId })[]> {
-    return this.permissionModel
-      .find({
-        _id: { $in: permissionIds },
-        isActive: true,
-      })
-      .lean()
-      .exec();
+    const query = this.permissionModel.find({
+      _id: { $in: permissionIds },
+      isActive: true,
+    });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean().exec();
   }
 
   /**

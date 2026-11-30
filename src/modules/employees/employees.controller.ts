@@ -35,12 +35,20 @@ import {
 } from './constants/employee-document.constant';
 import { Types } from 'mongoose';
 import { EmployeesService } from './employees.service';
+import { EmployeeOnboardingService } from './services/employee-onboarding.service';
 import { CreateEmployeeDto } from './dto/create-employee.dto';
 import { UpdateEmployeeDto } from './dto/update-employee.dto';
 import { UpdateEmploymentStatusDto } from './dto/update-employment-status.dto';
 import { ListEmployeesQueryDto } from './dto/list-employees-query.dto';
 import { LinkEmployeeDto } from './dto/link-employee.dto';
+import { InviteEmployeeResponseDto } from './dto/invite-employee-response.dto';
 import { GetEmployeeStatusHistoryQueryDto } from './dto/get-employee-status-history-query.dto';
+import { CompleteEmployeeProfileDto } from './dto/complete-employee-profile.dto';
+import { SubmitBankDetailsDto } from './dto/submit-bank-details.dto';
+import { UploadOnboardingDocumentDto } from './dto/upload-onboarding-document.dto';
+import { OnboardingDetailsResponseDto } from './dto/onboarding-details-response.dto';
+import { ApproveOnboardingDto } from './dto/approve-onboarding.dto';
+import { RejectOnboardingDto } from './dto/reject-onboarding.dto';
 import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
 import {
   PermissionModule,
@@ -60,6 +68,7 @@ export class EmployeesController {
   constructor(
     private readonly employeesService: EmployeesService,
     private readonly employeeDocumentsService: EmployeeDocumentsService,
+    private readonly employeeOnboardingService: EmployeeOnboardingService,
   ) {}
 
   @Post()
@@ -95,6 +104,184 @@ export class EmployeesController {
     return { success: true, data: result.data, meta: result.meta };
   }
 
+  @Get('me/onboarding')
+  @ApiOperation({
+    summary:
+      'Get onboarding status and checklist for the authenticated employee',
+  })
+  @ApiOkResponse({
+    description: 'Onboarding details for the authenticated employee.',
+    type: OnboardingDetailsResponseDto,
+  })
+  async getMyOnboarding(@Req() request: AuthenticatedRequest) {
+    const result = await this.employeeOnboardingService.getMyOnboardingDetails(
+      request.user.userId,
+      request.user.roleIds,
+    );
+    return { success: true, data: result };
+  }
+
+  @Patch('me/onboarding/profile')
+  @ApiOperation({
+    summary: 'Complete employee profile details during onboarding',
+  })
+  @ApiOkResponse({
+    description: 'Profile details saved and onboarding checklist updated.',
+    type: OnboardingDetailsResponseDto,
+  })
+  async completeMyProfile(
+    @Body() dto: CompleteEmployeeProfileDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const result = await this.employeeOnboardingService.completeProfile(
+      request.user.userId,
+      request.user.roleIds,
+      dto,
+      { ipAddress, userAgent },
+    );
+    return { success: true, data: result };
+  }
+
+  @Patch('me/onboarding/bank-details')
+  @ApiOperation({ summary: 'Submit bank details during onboarding' })
+  @ApiOkResponse({
+    description: 'Bank details saved and onboarding checklist updated.',
+    type: OnboardingDetailsResponseDto,
+  })
+  async submitMyBankDetails(
+    @Body() dto: SubmitBankDetailsDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const result = await this.employeeOnboardingService.submitBankDetails(
+      request.user.userId,
+      request.user.roleIds,
+      dto,
+      { ipAddress, userAgent },
+    );
+    return { success: true, data: result };
+  }
+
+  @Post('me/onboarding/documents')
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: {
+        fileSize: MAX_DOCUMENT_FILE_SIZE,
+      },
+      fileFilter: (_req, file, callback) => {
+        if (
+          !ALLOWED_EMPLOYEE_DOCUMENT_MIME_TYPES.includes(
+            file.mimetype as (typeof ALLOWED_EMPLOYEE_DOCUMENT_MIME_TYPES)[number],
+          )
+        ) {
+          return callback(
+            new AppError(
+              ErrorCode.VALIDATION_ERROR,
+              `Invalid file type. Allowed: ${ALLOWED_EMPLOYEE_DOCUMENT_MIME_TYPES.join(', ')}`,
+              HttpStatus.BAD_REQUEST,
+            ),
+            false,
+          );
+        }
+        callback(null, true);
+      },
+    }),
+  )
+  @ApiOperation({
+    summary: 'Upload a mandatory onboarding document (ID_PROOF or RESUME)',
+  })
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['file', 'category'],
+      properties: {
+        file: {
+          type: 'string',
+          format: 'binary',
+          description: 'Document file (PDF, JPEG, PNG, max 10MB)',
+        },
+        category: {
+          type: 'string',
+          enum: [
+            EmployeeDocumentCategory.ID_PROOF,
+            EmployeeDocumentCategory.RESUME,
+          ],
+          description: 'Mandatory document category: ID_PROOF or RESUME',
+          example: EmployeeDocumentCategory.ID_PROOF,
+        },
+      },
+    },
+  })
+  @ApiCreatedResponse({
+    description: 'Onboarding document uploaded successfully.',
+    type: OnboardingDetailsResponseDto,
+  })
+  async uploadMyOnboardingDocument(
+    @UploadedFile() file: Express.Multer.File,
+    @Body() dto: UploadOnboardingDocumentDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const result =
+      await this.employeeOnboardingService.uploadOnboardingDocument(
+        request.user.userId,
+        request.user.roleIds,
+        file,
+        dto,
+        { ipAddress, userAgent },
+      );
+    return { success: true, data: result };
+  }
+
+  @Get('me/onboarding/documents/:documentId/download')
+  @ApiOperation({
+    summary:
+      'Get pre-signed download URL for an onboarding document uploaded by the authenticated employee',
+  })
+  @ApiParam({
+    name: 'documentId',
+    description: 'Document ID',
+    type: String,
+  })
+  @ApiOkResponse({
+    description: 'Pre-signed download URL for the document.',
+    schema: {
+      type: 'object',
+      properties: {
+        success: { type: 'boolean', example: true },
+        data: {
+          type: 'object',
+          properties: {
+            url: {
+              type: 'string',
+              example: 'https://s3.amazonaws.com/...',
+            },
+          },
+        },
+      },
+    },
+  })
+  async downloadMyOnboardingDocument(
+    @Param('documentId', ParseObjectIdPipe) documentId: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const result =
+      await this.employeeOnboardingService.getOnboardingDocumentDownloadUrl(
+        request.user.userId,
+        request.user.roleIds,
+        documentId,
+        { ipAddress, userAgent },
+      );
+    return { success: true, data: result };
+  }
+
   @Get(':id')
   @ApiOperation({ summary: 'Get employee by ID' })
   @ApiParam({ name: 'id', description: 'Employee ID', type: String })
@@ -105,6 +292,85 @@ export class EmployeesController {
   async getById(@Param('id', ParseObjectIdPipe) id: Types.ObjectId) {
     const employee = await this.employeesService.getById(id);
     return { success: true, data: employee };
+  }
+
+  @Get(':id/onboarding')
+  @ApiOperation({
+    summary:
+      'Get onboarding status and details for a specified employee (Admin/HR)',
+  })
+  @ApiParam({ name: 'id', description: 'Employee ID', type: String })
+  @ApiOkResponse({
+    description: 'The employee onboarding details.',
+    type: OnboardingDetailsResponseDto,
+  })
+  @RequirePermissions(
+    PermissionKey.of(PermissionModule.EMPLOYEES, PermissionAction.VIEW),
+  )
+  async getEmployeeOnboarding(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+  ) {
+    const result =
+      await this.employeeOnboardingService.getAdminEmployeeOnboarding(id);
+    return { success: true, data: result };
+  }
+
+  @Patch(':id/onboarding/approve')
+  @ApiOperation({
+    summary: 'Approve employee onboarding (HR)',
+    description:
+      'Approves submitted onboarding details, advancing employmentStatus to ACTIVE or PROBATION, setting verifiedAt/verifiedBy, and activating user account if inactive.',
+  })
+  @ApiParam({ name: 'id', description: 'Employee ID', type: String })
+  @ApiOkResponse({
+    description: 'Onboarding approved successfully.',
+  })
+  @RequirePermissions(
+    PermissionKey.of(PermissionModule.ONBOARDING, PermissionAction.APPROVE),
+  )
+  async approveOnboarding(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Body() dto: ApproveOnboardingDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const result = await this.employeeOnboardingService.approveOnboarding(
+      id,
+      dto,
+      request.user.userId,
+      { ipAddress, userAgent },
+    );
+    return { success: true, data: result };
+  }
+
+  @Patch(':id/onboarding/reject')
+  @ApiOperation({
+    summary: 'Reject employee onboarding with feedback (HR)',
+    description:
+      'Rejects submitted onboarding details with mandatory feedback reason, retaining PENDING_APPROVAL status for employee correction.',
+  })
+  @ApiParam({ name: 'id', description: 'Employee ID', type: String })
+  @ApiOkResponse({
+    description: 'Onboarding rejected and returned for employee correction.',
+  })
+  @RequirePermissions(
+    PermissionKey.of(PermissionModule.ONBOARDING, PermissionAction.APPROVE),
+  )
+  async rejectOnboarding(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Body() dto: RejectOnboardingDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const result = await this.employeeOnboardingService.rejectOnboarding(
+      id,
+      dto,
+      request.user.userId,
+      { ipAddress, userAgent },
+    );
+    return { success: true, data: result };
   }
 
   @Patch(':id')
@@ -362,5 +628,33 @@ export class EmployeesController {
       { ipAddress, userAgent },
     );
     return { success: true, data: employee };
+  }
+
+  @Post(':id/invite')
+  @ApiOperation({ summary: 'Send an onboarding invitation to an employee' })
+  @ApiParam({ name: 'id', description: 'Employee ID', type: String })
+  @ApiCreatedResponse({
+    description: 'Invitation generated and dispatched successfully.',
+    type: InviteEmployeeResponseDto,
+  })
+  @RequirePermissions(
+    PermissionKey.of(PermissionModule.EMPLOYEES, PermissionAction.ASSIGN),
+  )
+  async invite(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const result = await this.employeesService.inviteEmployee(
+      id,
+      request.user.userId,
+      { ipAddress, userAgent },
+    );
+    return {
+      success: true,
+      data: result,
+      message: result.message,
+    };
   }
 }

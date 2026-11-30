@@ -75,6 +75,10 @@ export class RolesService {
 
     const newRole = await this.connection.transaction(
       async (session: ClientSession) => {
+        if (dto.isDefault) {
+          await this.roleRepository.clearDefault(undefined, session);
+        }
+
         const role = await this.roleRepository.createCustomRole(
           roleData,
           session,
@@ -146,7 +150,11 @@ export class RolesService {
   ): Promise<RoleResponse> {
     const { ipAddress, userAgent } = clientMetadata;
 
-    if (data.name === undefined && data.description === undefined) {
+    if (
+      data.name === undefined &&
+      data.description === undefined &&
+      data.isDefault === undefined
+    ) {
       throw new AppError(
         ErrorCode.VALIDATION_ERROR,
         'At least one field must be provided for update',
@@ -176,6 +184,14 @@ export class RolesService {
           );
         }
 
+        if (data.isDefault === true && !role.isActive) {
+          throw new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            'Cannot set an inactive role as default employee role',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+
         const changes: Record<string, RoleChange> = {};
 
         if (data.name !== undefined && data.name !== role.name) {
@@ -192,6 +208,16 @@ export class RolesService {
           };
         }
 
+        if (data.isDefault !== undefined && data.isDefault !== role.isDefault) {
+          changes.isDefault = {
+            from: role.isDefault ?? false,
+            to: data.isDefault,
+          };
+          if (data.isDefault) {
+            await this.roleRepository.clearDefault(id, session);
+          }
+        }
+
         if (Object.keys(changes).length === 0) {
           return role as unknown as RoleDocument;
         }
@@ -199,6 +225,7 @@ export class RolesService {
         const updateData = RoleMapper.toUpdateRole({
           name: changes.name ? data.name : undefined,
           description: changes.description ? data.description : undefined,
+          isDefault: changes.isDefault ? data.isDefault : undefined,
         });
 
         const updated = await this.roleRepository.updateCustomRole(
@@ -403,8 +430,16 @@ export class RolesService {
       );
     }
 
+    if (!data.isActive && role.isDefault) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Cannot deactivate the default employee role. Set another role as default first.',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
     if (role.isActive === data.isActive) {
-      return RoleMapper.toResponse(role as RoleDocument);
+      return RoleMapper.toResponse(role);
     }
 
     const updatedRole = await this.connection.transaction(
@@ -444,7 +479,7 @@ export class RolesService {
       },
     );
 
-    return RoleMapper.toResponse(updatedRole as RoleDocument);
+    return RoleMapper.toResponse(updatedRole);
   }
 
   async findById(id: Types.ObjectId): Promise<RoleResponse> {
@@ -456,7 +491,7 @@ export class RolesService {
         HttpStatus.NOT_FOUND,
       );
     }
-    return RoleMapper.toResponse(role as RoleDocument);
+    return RoleMapper.toResponse(role);
   }
 
   async delete(
@@ -480,6 +515,14 @@ export class RolesService {
         ErrorCode.FORBIDDEN,
         'Superadmin role cannot be deleted',
         HttpStatus.FORBIDDEN,
+      );
+    }
+
+    if (role.isDefault) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Cannot delete the default employee role. Set another role as default first.',
+        HttpStatus.CONFLICT,
       );
     }
 
@@ -514,6 +557,85 @@ export class RolesService {
         session,
       );
     });
+  }
+
+  async setDefaultRole(
+    id: Types.ObjectId,
+    actorId: Types.ObjectId,
+    clientMetadata: ClientMetadata,
+  ): Promise<RoleResponse> {
+    const { ipAddress, userAgent } = clientMetadata;
+
+    const updatedRole = await this.connection.transaction(
+      async (session: ClientSession) => {
+        const role = await this.roleRepository.findById(id, session);
+        if (!role) {
+          throw new AppError(
+            ErrorCode.RESOURCE_NOT_FOUND,
+            'Role not found',
+            HttpStatus.NOT_FOUND,
+          );
+        }
+
+        if (
+          role.isSystemRole ||
+          role.key === (SystemRole.SUPER_ADMIN as string)
+        ) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Superadmin role cannot be set as default employee role',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+
+        if (!role.isActive) {
+          throw new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            'Cannot set an inactive role as default employee role',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+
+        if (role.isDefault) {
+          return role;
+        }
+
+        await this.roleRepository.clearDefault(id, session);
+
+        const updated = await this.roleRepository.setDefaultRole(id, session);
+        if (!updated) {
+          throw new AppError(
+            ErrorCode.RESOURCE_NOT_FOUND,
+            'Role not found',
+            HttpStatus.NOT_FOUND,
+          );
+        }
+
+        await this.auditLogsService.createAuditLog(
+          {
+            actorId,
+            action: AuditAction.ROLE_UPDATED,
+            targetId: updated._id,
+            targetModel: AuditTargetModel.ROLE,
+            details: {
+              changes: {
+                isDefault: {
+                  from: false,
+                  to: true,
+                },
+              },
+            },
+            ipAddress,
+            userAgent,
+          },
+          session,
+        );
+
+        return updated;
+      },
+    );
+
+    return RoleMapper.toResponse(updatedRole);
   }
 
   private async validatePermissions(

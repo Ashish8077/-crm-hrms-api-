@@ -34,8 +34,58 @@ export class RoleRepository {
     return query.lean().exec();
   }
 
-  async findByKey(key: string): Promise<RoleLean | null> {
-    return this.roleModel.findOne({ key }).lean().exec();
+  async findByKey(
+    key: string,
+    session?: ClientSession,
+  ): Promise<RoleLean | null> {
+    const query = this.roleModel.findOne({ key }).lean();
+    if (session) {
+      query.session(session);
+    }
+    return query.exec();
+  }
+
+  async findDefaultEmployeeRole(
+    session?: ClientSession,
+  ): Promise<RoleLean | null> {
+    const query = this.roleModel.findOne({
+      isDefault: true,
+      isActive: true,
+    });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean().exec();
+  }
+
+  async clearDefault(
+    excludeId?: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<void> {
+    const filter: Record<string, unknown> = { isDefault: true };
+    if (excludeId) {
+      filter._id = { $ne: new Types.ObjectId(excludeId.toString()) };
+    }
+    await this.roleModel.updateMany(
+      filter,
+      { $set: { isDefault: false } },
+      { session },
+    );
+  }
+
+  async setDefaultRole(
+    id: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<RoleLean | null> {
+    await this.clearDefault(id, session);
+    return this.roleModel
+      .findByIdAndUpdate(
+        id,
+        { $set: { isDefault: true } },
+        { new: true, runValidators: true, session },
+      )
+      .lean()
+      .exec();
   }
 
   async updateCustomRole(
@@ -103,6 +153,21 @@ export class RoleRepository {
     ]);
 
     return { roles, total };
+  }
+
+  async findByIds(
+    roleIds: Types.ObjectId[],
+    session?: ClientSession,
+  ): Promise<RoleLean[]> {
+    const query = this.roleModel.find({
+      _id: { $in: roleIds },
+    });
+
+    if (session) {
+      query.session(session);
+    }
+
+    return query.lean().exec();
   }
 
   async findActiveByIds(

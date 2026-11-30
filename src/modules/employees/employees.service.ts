@@ -1,4 +1,4 @@
-import { Injectable, HttpStatus } from '@nestjs/common';
+import { Injectable, HttpStatus, Logger } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { Types, Connection, ClientSession } from 'mongoose';
 import { EmployeeRepository } from './repositories/employee.repository';
@@ -8,6 +8,13 @@ import { DesignationRepository } from '../designations/repositories/designation.
 import { BranchRepository } from '../branches/repositories/branch.repository';
 import { TeamRepository } from '../teams/repositories/team.repository';
 import { UserRepository } from '../users/repositories/user.repository';
+import { RoleRepository } from '../roles/repositories/role.repository';
+import { PermissionRepository } from '../permissions/repositories/permission.repository';
+import {
+  CRM_MODULES,
+  HRMS_OFFBOARDING_MODULES,
+} from '../permissions/constants/permission.constant';
+import { SystemRole } from '../roles/constants/role.constant';
 import {
   AuditLogsService,
   CreateAuditLogParams,
@@ -16,7 +23,10 @@ import {
   AuditAction,
   AuditTargetModel,
 } from '../audit-logs/constants/audit-log.constant';
-import { ActiveEmploymentStatuses } from './constants/employee.constant';
+import {
+  ActiveEmploymentStatuses,
+  EmploymentStatus,
+} from './constants/employee.constant';
 import { CreateEmployeeDto } from './dto/create-employee.dto';
 import { UpdateEmployeeDto } from './dto/update-employee.dto';
 import { UpdateEmploymentStatusDto } from './dto/update-employment-status.dto';
@@ -29,9 +39,20 @@ import { getChangedFields } from '../../common/utils/change-detection.util';
 import { ClientMetadata } from '../../common/types/client-metadata.type';
 import { PaginatedResult } from '../../common/pagination/types/pagination.types';
 import { UserStatus } from '../users/constants/user-status.constant';
+import { InvitationTokenRepository } from './repositories/invitation-token.repository';
+import { InvitationEmailService } from './services/invitation-email.service';
+import { TokenUtil } from '../../common/utils/crypto/token.util';
+import {
+  InvitationTokenStatus,
+  OnboardingStatus,
+  INVITATION_TOKEN_EXPIRY_DAYS,
+} from './constants/onboarding.constant';
+import { InviteEmployeeResponseDto } from './dto/invite-employee-response.dto';
 
 @Injectable()
 export class EmployeesService {
+  private readonly logger = new Logger(EmployeesService.name);
+
   constructor(
     private readonly employeeRepository: EmployeeRepository,
     private readonly employeeStatusHistoryRepository: EmployeeStatusHistoryRepository,
@@ -40,7 +61,11 @@ export class EmployeesService {
     private readonly branchRepository: BranchRepository,
     private readonly teamRepository: TeamRepository,
     private readonly userRepository: UserRepository,
+    private readonly roleRepository: RoleRepository,
+    private readonly permissionRepository: PermissionRepository,
     private readonly auditLogsService: AuditLogsService,
+    private readonly invitationTokenRepository: InvitationTokenRepository,
+    private readonly invitationEmailService: InvitationEmailService,
     @InjectConnection() private readonly connection: Connection,
   ) {}
 
@@ -399,18 +424,116 @@ export class EmployeesService {
       return EmployeeMapper.toResponse(employeeBefore);
     }
 
+    if (
+      employeeBefore.employmentStatus === EmploymentStatus.PENDING_APPROVAL &&
+      (dto.employmentStatus === EmploymentStatus.ACTIVE ||
+        dto.employmentStatus === EmploymentStatus.PROBATION)
+    ) {
+      if (
+        employeeBefore.onboardingStatus !== OnboardingStatus.COMPLETED ||
+        !employeeBefore.onboardingChecklist?.verifiedAt
+      ) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Cannot activate employee. Onboarding status must be COMPLETED and HR verification must be completed (verifiedAt) before transitioning from pending_approval to active or probation.',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+    }
+
+    if (dto.employmentStatus === EmploymentStatus.TERMINATED) {
+      if (!dto.terminationDate) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Termination date is required when status is TERMINATED',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      const termDate = new Date(dto.terminationDate);
+      if (isNaN(termDate.getTime())) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Invalid termination date',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      const lwd = dto.lastWorkingDate
+        ? new Date(dto.lastWorkingDate)
+        : employeeBefore.lastWorkingDate
+          ? new Date(employeeBefore.lastWorkingDate)
+          : null;
+      if (lwd && !isNaN(lwd.getTime()) && lwd > termDate) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Last working date cannot be after termination date',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+    } else if (dto.employmentStatus === EmploymentStatus.RESIGNED) {
+      if (!dto.lastWorkingDate) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Last working date is required when status is RESIGNED',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      const lwd = new Date(dto.lastWorkingDate);
+      if (isNaN(lwd.getTime())) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Invalid last working date',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      const termDate = dto.terminationDate
+        ? new Date(dto.terminationDate)
+        : employeeBefore.terminationDate
+          ? new Date(employeeBefore.terminationDate)
+          : null;
+      if (termDate && !isNaN(termDate.getTime()) && lwd > termDate) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Last working date cannot be after termination date',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+    } else if (dto.lastWorkingDate && dto.terminationDate) {
+      const lwd = new Date(dto.lastWorkingDate);
+      const termDate = new Date(dto.terminationDate);
+      if (
+        !isNaN(lwd.getTime()) &&
+        !isNaN(termDate.getTime()) &&
+        lwd > termDate
+      ) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Last working date cannot be after termination date',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+    }
+
     const session = await this.connection.startSession();
     let result: EmployeeResponse;
 
     try {
       await session.withTransaction(async (session: ClientSession) => {
+        const updatePayload: Record<string, unknown> = {
+          employmentStatus: dto.employmentStatus,
+          updatedBy: actorId,
+          updatedAt: new Date(),
+        };
+
+        if (dto.lastWorkingDate !== undefined) {
+          updatePayload.lastWorkingDate = dto.lastWorkingDate;
+        }
+        if (dto.terminationDate !== undefined) {
+          updatePayload.terminationDate = dto.terminationDate;
+        }
+
         const employeeAfter = await this.employeeRepository.updateById(
           id,
-          {
-            employmentStatus: dto.employmentStatus,
-            updatedBy: actorId,
-            updatedAt: new Date(),
-          },
+          updatePayload,
           session,
         );
 
@@ -434,16 +557,127 @@ export class EmployeesService {
           session,
         );
 
+        const isOffboarding =
+          dto.employmentStatus === EmploymentStatus.RESIGNED ||
+          dto.employmentStatus === EmploymentStatus.TERMINATED;
+
+        const removedHrmsRoleIds: Types.ObjectId[] = [];
+        const preservedRoleIds: Types.ObjectId[] = [];
+        const mixedRoleIds: Types.ObjectId[] = [];
+
+        if (isOffboarding && employeeBefore.userId) {
+          const user = await this.userRepository.findById(
+            employeeBefore.userId,
+            session,
+          );
+
+          if (user && user.roleIds && user.roleIds.length > 0) {
+            const roles = await this.roleRepository.findByIds(
+              user.roleIds,
+              session,
+            );
+
+            const allPermissionIds: Types.ObjectId[] = [];
+            for (const role of roles) {
+              if (role.permissionIds && role.permissionIds.length > 0) {
+                allPermissionIds.push(...role.permissionIds);
+              }
+            }
+
+            const permissions =
+              allPermissionIds.length > 0
+                ? await this.permissionRepository.findByIds(
+                    allPermissionIds,
+                    session,
+                  )
+                : [];
+
+            const permissionMap = new Map<string, string>();
+            for (const perm of permissions) {
+              permissionMap.set(perm._id.toString(), perm.module.toLowerCase());
+            }
+
+            for (const role of roles) {
+              const roleKey = role.key?.toLowerCase();
+              if (
+                roleKey === 'super-admin' ||
+                roleKey === String(SystemRole.SUPER_ADMIN)
+              ) {
+                preservedRoleIds.push(role._id);
+                continue;
+              }
+
+              let hasHrms = false;
+              let hasCrm = false;
+
+              if (role.permissionIds && role.permissionIds.length > 0) {
+                for (const permId of role.permissionIds) {
+                  const mod = permissionMap.get(permId.toString());
+                  if (mod) {
+                    if (HRMS_OFFBOARDING_MODULES.has(mod)) {
+                      hasHrms = true;
+                    }
+                    if (CRM_MODULES.has(mod)) {
+                      hasCrm = true;
+                    }
+                  }
+                }
+              }
+
+              if (hasHrms && !hasCrm) {
+                removedHrmsRoleIds.push(role._id);
+              } else if (hasHrms && hasCrm) {
+                mixedRoleIds.push(role._id);
+                preservedRoleIds.push(role._id);
+              } else {
+                preservedRoleIds.push(role._id);
+              }
+            }
+
+            if (removedHrmsRoleIds.length > 0) {
+              const removedSet = new Set(
+                removedHrmsRoleIds.map((rid) => rid.toString()),
+              );
+              const remainingRoleIds = user.roleIds.filter(
+                (rid) => !removedSet.has(rid.toString()),
+              );
+              await this.userRepository.updateRoles(
+                user._id,
+                remainingRoleIds,
+                session,
+              );
+            }
+
+            if (mixedRoleIds.length > 0) {
+              this.logger.warn(
+                `User ${user._id.toString()} has mixed CRM/HRMS roles that were preserved during offboarding: ${mixedRoleIds.map((rid) => rid.toString()).join(', ')}. Manual administrative review is required.`,
+              );
+            }
+          }
+        }
+
+        const auditDetails: Record<string, unknown> = {
+          from: employeeBefore.employmentStatus,
+          to: employeeAfter.employmentStatus,
+          reason: dto.reason || null,
+        };
+
+        if (isOffboarding && employeeBefore.userId) {
+          auditDetails.removedHrmsRoleIds = removedHrmsRoleIds.map((rid) =>
+            rid.toString(),
+          );
+          auditDetails.preservedRoleIds = preservedRoleIds.map((rid) =>
+            rid.toString(),
+          );
+          auditDetails.mixedRoleIds = mixedRoleIds.map((rid) => rid.toString());
+        }
+
         const auditLogData: CreateAuditLogParams = {
           action: AuditAction.EMPLOYEE_STATUS_CHANGED,
           targetModel: AuditTargetModel.EMPLOYEE,
           targetId: employeeAfter._id,
           actorId,
-          details: {
-            from: employeeBefore.employmentStatus,
-            to: employeeAfter.employmentStatus,
-            reason: dto.reason || null,
-          },
+          details: auditDetails,
           ipAddress: metadata.ipAddress,
           userAgent: metadata.userAgent,
         };
@@ -633,5 +867,246 @@ export class EmployeesService {
     }
 
     return result!;
+  }
+
+  /**
+   * Phase 3.1: Generates a secure invitation token, updates employee onboarding status,
+   * records an audit log atomically in MongoDB, and dispatches an invitation email.
+   */
+  async inviteEmployee(
+    id: Types.ObjectId,
+    actorId: Types.ObjectId,
+    metadata: ClientMetadata,
+  ): Promise<InviteEmployeeResponseDto> {
+    // 1. Fetch employee and verify existence & non-deletion
+    const employee = await this.employeeRepository.findById(id);
+    if (!employee || employee.deletedAt) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Employee not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    // 2. Validate work email
+    if (!employee.workEmail || !employee.workEmail.trim()) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Employee does not have a valid work email address',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    // 3. Verify employee is not already linked to a user account
+    if (employee.userId) {
+      throw new AppError(
+        ErrorCode.RESOURCE_ALREADY_EXISTS,
+        'Employee is already linked to a user account',
+        HttpStatus.CONFLICT,
+      );
+    }
+
+    // 4. Verify employee is not offboarded (RESIGNED or TERMINATED)
+    if (
+      employee.employmentStatus === EmploymentStatus.RESIGNED ||
+      employee.employmentStatus === EmploymentStatus.TERMINATED
+    ) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Cannot invite an employee whose employment status is RESIGNED or TERMINATED',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    // 5. Verify onboarding status is eligible for initial invitation
+    if (
+      employee.onboardingStatus === OnboardingStatus.IN_PROGRESS ||
+      employee.onboardingStatus === OnboardingStatus.COMPLETED
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Cannot send invitation: employee onboarding is already '${employee.onboardingStatus}'`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    // 6. Check for active pending invitation (expiresAt > now)
+    const existingActiveToken =
+      await this.invitationTokenRepository.findActivePendingByEmployeeId(id);
+    if (existingActiveToken) {
+      throw new AppError(
+        ErrorCode.RESOURCE_ALREADY_EXISTS,
+        'An active invitation already exists for this employee',
+        HttpStatus.CONFLICT,
+      );
+    }
+
+    // 7. Secure token generation (in-memory only; never logged or returned)
+    const rawToken = TokenUtil.generateInvitationToken();
+    const tokenHash = TokenUtil.hashToken(rawToken);
+
+    const now = new Date();
+    const expiresAt = new Date(
+      now.getTime() + INVITATION_TOKEN_EXPIRY_DAYS * 24 * 60 * 60 * 1000,
+    );
+    const email = employee.workEmail.toLowerCase().trim();
+
+    // 8. Atomic transaction: persist InvitationToken, update Employee onboardingStatus, create audit log
+    const session = await this.connection.startSession();
+    try {
+      try {
+        await session.withTransaction(async (s: ClientSession) => {
+          // Guard against race conditions inside the transaction
+          const currentEmployee = await this.employeeRepository.findById(id, s);
+          if (!currentEmployee || currentEmployee.deletedAt) {
+            throw new AppError(
+              ErrorCode.RESOURCE_NOT_FOUND,
+              'Employee not found',
+              HttpStatus.NOT_FOUND,
+            );
+          }
+
+          if (currentEmployee.userId) {
+            throw new AppError(
+              ErrorCode.RESOURCE_ALREADY_EXISTS,
+              'Employee is already linked to a user account',
+              HttpStatus.CONFLICT,
+            );
+          }
+
+          if (
+            currentEmployee.employmentStatus === EmploymentStatus.RESIGNED ||
+            currentEmployee.employmentStatus === EmploymentStatus.TERMINATED
+          ) {
+            throw new AppError(
+              ErrorCode.FORBIDDEN,
+              'Cannot send invitation to an offboarded employee',
+              HttpStatus.FORBIDDEN,
+            );
+          }
+
+          if (
+            currentEmployee.onboardingStatus === OnboardingStatus.IN_PROGRESS ||
+            currentEmployee.onboardingStatus === OnboardingStatus.COMPLETED
+          ) {
+            throw new AppError(
+              ErrorCode.VALIDATION_ERROR,
+              `Cannot send invitation: employee onboarding is already '${currentEmployee.onboardingStatus}'`,
+              HttpStatus.BAD_REQUEST,
+            );
+          }
+
+          const activeTokenInSession =
+            await this.invitationTokenRepository.findActivePendingByEmployeeId(
+              id,
+              s,
+            );
+          if (activeTokenInSession) {
+            throw new AppError(
+              ErrorCode.RESOURCE_ALREADY_EXISTS,
+              'An active invitation already exists for this employee',
+              HttpStatus.CONFLICT,
+            );
+          }
+
+          // Expire any past-due pending invitations for this employee
+          await this.invitationTokenRepository.expireOldPendingTokens(id, s);
+
+          // Persist invitation token (only tokenHash is stored)
+          const savedToken = await this.invitationTokenRepository.create(
+            {
+              employeeId: id,
+              email,
+              tokenHash,
+              status: InvitationTokenStatus.PENDING,
+              expiresAt,
+              acceptedAt: null,
+            },
+            s,
+          );
+
+          // Conditionally update employee onboarding status to INVITED
+          const updatedEmployee =
+            await this.employeeRepository.updateOnboardingStatusIfEligible(
+              id,
+              OnboardingStatus.INVITED,
+              actorId,
+              s,
+            );
+          if (!updatedEmployee) {
+            throw new AppError(
+              ErrorCode.RESOURCE_ALREADY_EXISTS,
+              'Employee onboarding status or employment state was concurrently modified',
+              HttpStatus.CONFLICT,
+            );
+          }
+
+          // Create transaction-aware audit log
+          await this.auditLogsService.createAuditLog(
+            {
+              action: AuditAction.EMPLOYEE_INVITED,
+              targetModel: AuditTargetModel.EMPLOYEE,
+              targetId: id,
+              actorId,
+              details: {
+                email,
+                invitationTokenId: savedToken._id.toString(),
+                expiresAt,
+              },
+              ipAddress: metadata.ipAddress,
+              userAgent: metadata.userAgent,
+            },
+            s,
+          );
+        });
+      } catch (txError: unknown) {
+        if (
+          (txError as { code?: number })?.code === 11000 ||
+          (txError as { message?: string })?.message?.includes('E11000') ||
+          (
+            txError as { hasErrorLabel?: (label: string) => boolean }
+          )?.hasErrorLabel?.('DuplicateKey')
+        ) {
+          throw new AppError(
+            ErrorCode.RESOURCE_ALREADY_EXISTS,
+            'An active invitation already exists for this employee',
+            HttpStatus.CONFLICT,
+          );
+        }
+        throw txError;
+      }
+    } finally {
+      await session.endSession();
+    }
+
+    // 9. Send invitation email AFTER transaction has committed
+    let emailSent = false;
+    try {
+      const recipientName = `${employee.firstName} ${employee.lastName}`.trim();
+      emailSent = await this.invitationEmailService.sendInvitationEmail({
+        to: email,
+        recipientName,
+        rawToken,
+        expiresAt,
+      });
+    } catch (emailError) {
+      this.logger.error(
+        `Failed to send invitation email to ${email} for employee ${id.toString()}: ${(emailError as Error).message}`,
+      );
+      emailSent = false;
+    }
+
+    // 10. Return safe API response (token is NEVER returned or stored in logs)
+    return {
+      employeeId: id.toString(),
+      email,
+      onboardingStatus: OnboardingStatus.INVITED,
+      invitationStatus: InvitationTokenStatus.PENDING,
+      expiresAt,
+      emailSent,
+      message: emailSent
+        ? 'Invitation created and email sent successfully.'
+        : 'Invitation created successfully, but the invitation email could not be delivered.',
+    };
   }
 }

@@ -3,10 +3,11 @@ import { Logger } from '@nestjs/common';
 import { Readable } from 'stream';
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
-import { StorageService } from './storage.service';
+import { StorageService, buildContentDisposition } from './storage.service';
 import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
-import { S3Client } from '@aws-sdk/client-s3';
+import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 jest.mock('@aws-sdk/client-s3');
 jest.mock('@aws-sdk/s3-request-presigner', () => ({
@@ -174,6 +175,85 @@ describe('StorageService', () => {
     });
   });
 
+  describe('buildContentDisposition', () => {
+    it('returns undefined when originalFileName is undefined or empty', () => {
+      expect(buildContentDisposition()).toBeUndefined();
+      expect(buildContentDisposition('')).toBeUndefined();
+      expect(buildContentDisposition('   ')).toBeUndefined();
+    });
+
+    it('builds standard attachment disposition for simple ASCII filename', () => {
+      const result = buildContentDisposition('offer-letter.pdf');
+      expect(result).toBe(
+        'attachment; filename="offer-letter.pdf"; filename*=UTF-8\'\'offer-letter.pdf',
+      );
+    });
+
+    it('supports inline disposition override', () => {
+      const result = buildContentDisposition('preview.png', 'inline');
+      expect(result).toBe(
+        'inline; filename="preview.png"; filename*=UTF-8\'\'preview.png',
+      );
+    });
+
+    it('preserves UTF-8 in filename* and falls back to ASCII for Unicode filenames', () => {
+      const result = buildContentDisposition('résumé 2026.pdf');
+      expect(result).toBe(
+        'attachment; filename="r_sum_ 2026.pdf"; filename*=UTF-8\'\'r%C3%A9sum%C3%A9%202026.pdf',
+      );
+    });
+
+    it('neutralizes header injection attempts (CRLF) and double quotes', () => {
+      const malicious = 'file\r\nSet-Cookie: evil=true\n"doc".pdf';
+      const result = buildContentDisposition(malicious);
+      expect(result).toBeDefined();
+      expect(result).not.toContain('\r');
+      expect(result).not.toContain('\n');
+      expect(result).toContain(
+        'filename="file__Set-Cookie_ evil=true__doc_.pdf"',
+      );
+    });
+
+    it('strips directory paths to prevent path traversal', () => {
+      const traversal = '../../../../etc/passwd';
+      const result = buildContentDisposition(traversal);
+      expect(result).toBe(
+        'attachment; filename="passwd"; filename*=UTF-8\'\'passwd',
+      );
+
+      const windowsTraversal = 'C:\\documents\\personal\\id.png';
+      const resultWindows = buildContentDisposition(windowsTraversal);
+      expect(resultWindows).toBe(
+        'attachment; filename="id.png"; filename*=UTF-8\'\'id.png',
+      );
+
+      const pureTraversal = '..';
+      const resultPure = buildContentDisposition(pureTraversal);
+      expect(resultPure).toBe(
+        'attachment; filename="document"; filename*=UTF-8\'\'document',
+      );
+    });
+
+    it('preserves file extension and ensures non-empty fallback for purely non-Latin or emoji names', () => {
+      const chineseResult = buildContentDisposition('你好世界.pdf');
+      expect(chineseResult).toBe(
+        'attachment; filename="document.pdf"; filename*=UTF-8\'\'%E4%BD%A0%E5%A5%BD%E4%B8%96%E7%95%8C.pdf',
+      );
+
+      const emojiResult = buildContentDisposition('🎉.png');
+      expect(emojiResult).toBe(
+        'attachment; filename="document.png"; filename*=UTF-8\'\'%F0%9F%8E%89.png',
+      );
+    });
+
+    it('sanitizes semicolons and drive letters from filename', () => {
+      const result = buildContentDisposition('C:report;v1.pdf');
+      expect(result).toBe(
+        'attachment; filename="report_v1.pdf"; filename*=UTF-8\'\'report_v1.pdf',
+      );
+    });
+  });
+
   describe('getSignedDownloadUrl', () => {
     it('should return signed URL for both new HRMS and legacy keys', async () => {
       const url1 = await service.getSignedDownloadUrl(
@@ -186,6 +266,37 @@ describe('StorageService', () => {
       );
       expect(url1).toBe('https://s3.aws.com/signed-url');
       expect(url2).toBe('https://s3.aws.com/signed-url');
+    });
+
+    it('passes custom expiration and ResponseContentDisposition when options are provided', async () => {
+      const url = await service.getSignedDownloadUrl(
+        'hrms/employees/e1/documents/sample.pdf',
+        300,
+        null,
+        { originalFileName: 'my-passport.pdf', disposition: 'attachment' },
+      );
+
+      expect(url).toBe('https://s3.aws.com/signed-url');
+      expect(getSignedUrl).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.any(GetObjectCommand),
+        { expiresIn: 300 },
+      );
+    });
+
+    it('throws INTERNAL_SERVER_ERROR if getSignedUrl fails', async () => {
+      const loggerSpy = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation();
+      (getSignedUrl as jest.Mock).mockRejectedValueOnce(new Error('S3 error'));
+
+      await expect(
+        service.getSignedDownloadUrl('some/key.pdf'),
+      ).rejects.toMatchObject({
+        code: ErrorCode.INTERNAL_SERVER_ERROR,
+        statusCode: 500,
+      });
+      loggerSpy.mockRestore();
     });
   });
 

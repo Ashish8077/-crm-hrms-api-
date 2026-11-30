@@ -8,6 +8,7 @@ import {
 } from './repositories/employee-document.repository';
 import { EmployeeRepository } from './repositories/employee.repository';
 import { StorageService } from '../storage/storage.service';
+import { EmployeeOnboardingService } from './services/employee-onboarding.service';
 import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
 import { UploadEmployeeDocumentDto } from './dto/upload-employee-document.dto';
@@ -42,6 +43,7 @@ export class EmployeeDocumentsService {
     private readonly employeeRepository: EmployeeRepository,
     private readonly storageService: StorageService,
     private readonly auditLogsService: AuditLogsService,
+    private readonly employeeOnboardingService: EmployeeOnboardingService,
     @InjectConnection() private readonly connection: Connection,
   ) {}
 
@@ -152,6 +154,12 @@ export class EmployeeDocumentsService {
           session,
         );
 
+        await this.employeeOnboardingService.syncDocumentSubmissionStatus(
+          employeeId,
+          session,
+          actorId,
+        );
+
         await this.auditLogsService.createAuditLog(
           {
             actorId,
@@ -239,7 +247,15 @@ export class EmployeeDocumentsService {
       );
     }
 
-    const url = await this.storageService.getSignedDownloadUrl(doc.storageKey);
+    const url = await this.storageService.getSignedDownloadUrl(
+      doc.storageKey,
+      3600,
+      null,
+      {
+        originalFileName: doc.originalFileName,
+        disposition: 'attachment',
+      },
+    );
 
     await this.auditLogsService.createAuditLog({
       actorId,
@@ -247,6 +263,7 @@ export class EmployeeDocumentsService {
       targetModel: AuditTargetModel.EMPLOYEE_DOCUMENT,
       targetId: doc._id,
       details: {
+        employeeId: employeeId.toString(),
         category: doc.category,
         originalFileName: doc.originalFileName,
       },
@@ -282,6 +299,12 @@ export class EmployeeDocumentsService {
           documentId,
           actorId,
           session,
+        );
+
+        await this.employeeOnboardingService.syncDocumentSubmissionStatus(
+          employeeId,
+          session,
+          actorId,
         );
 
         await this.auditLogsService.createAuditLog(

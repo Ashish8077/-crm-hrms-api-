@@ -7,6 +7,7 @@ import {
   IsMongoId,
   ArrayMinSize,
   Matches,
+  IsBoolean,
 } from 'class-validator';
 import { Types } from 'mongoose';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
@@ -53,4 +54,13 @@ export class CreateRoleDto {
   @IsMongoId({ each: true })
   @ArrayMinSize(1, { message: 'A role must have at least one permission' })
   permissionIds!: Types.ObjectId[];
+
+  @ApiPropertyOptional({
+    example: true,
+    description:
+      'Whether this role is the default role assigned to employees during invitation acceptance',
+  })
+  @IsBoolean()
+  @IsOptional()
+  isDefault?: boolean;
 }

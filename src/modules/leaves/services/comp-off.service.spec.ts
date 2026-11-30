@@ -374,6 +374,26 @@ describe('CompOffService', () => {
       );
     });
 
+    it('should reject claim if employee employmentStatus is PENDING_APPROVAL', async () => {
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockEmployee,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      });
+
+      await expect(
+        service.claimCompOff(actorUserId, {
+          attendanceDate: '2026-10-25',
+          reason: 'Weekend work claim',
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Employees with status pending_approval cannot claim comp-off',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
     it('should reject claim if attendance record is absent or on leave', async () => {
       employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
       compOffRepo.findByEmployeeAndAttendanceDate.mockResolvedValue(null);

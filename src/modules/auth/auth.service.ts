@@ -2,23 +2,35 @@ import { HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { InjectConnection } from '@nestjs/mongoose';
-import { Connection, Types } from 'mongoose';
+import { ClientSession, Connection, Types } from 'mongoose';
 import { AppError } from '../../common/errors/app-error.js';
 import { ErrorCode } from '../../common/errors/error-codes.js';
 import { PasswordUtil } from '../../common/utils/password.util.js';
+import { validatePasswordPolicy } from '../../common/utils/password-policy.util.js';
 import { TokenUtil } from '../../common/utils/crypto/token.util.js';
 import { UserStatus } from '../users/constants/user-status.constant.js';
 import { UserDocument } from '../users/schemas/user.schema.js';
 import { UserRepository } from '../users/repositories/user.repository.js';
 import { LoginDto } from './dto/login.dto.js';
+import { AcceptInviteDto } from './dto/accept-invite.dto.js';
 import { MeResponseDto } from './dto/me-response.dto.js';
 import { AuditLogsService } from '../audit-logs/audit-logs.service.js';
 import { SessionRepository } from './repositories/session.repository.js';
 import { LoginSecurityService } from './services/login-security.service.js';
 import { LoginResult, LogoutData, RefreshResult } from './types/auth.types.js';
 import { ClientMetadata } from '../../common/types/client-metadata.type.js';
-import { AuditLogFailureReason } from '../audit-logs/constants/audit-log.constant.js';
+import {
+  AuditAction,
+  AuditLogFailureReason,
+  AuditTargetModel,
+} from '../audit-logs/constants/audit-log.constant.js';
 import { TimeUtil } from '../../common/utils/time.util.js';
+import { EmployeeRepository } from '../employees/repositories/employee.repository.js';
+import { InvitationTokenRepository } from '../employees/repositories/invitation-token.repository.js';
+import { RoleRepository } from '../roles/repositories/role.repository.js';
+import { AuthorizationService } from '../authorization/authorization.service.js';
+import { InvitationTokenStatus } from '../employees/constants/onboarding.constant.js';
+import { EmploymentStatus } from '../employees/constants/employee.constant.js';
 
 @Injectable()
 export class AuthService {
@@ -31,6 +43,10 @@ export class AuthService {
     private readonly auditLogsService: AuditLogsService,
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
+    private readonly employeeRepository: EmployeeRepository,
+    private readonly invitationTokenRepository: InvitationTokenRepository,
+    private readonly roleRepository: RoleRepository,
+    private readonly authorizationService: AuthorizationService,
     @InjectConnection() private readonly connection: Connection,
   ) {}
 
@@ -59,7 +75,6 @@ export class AuthService {
     clientMetadata: ClientMetadata,
   ): Promise<LoginResult> {
     const email = loginData.email.trim().toLowerCase();
-    const { ipAddress, userAgent } = clientMetadata;
 
     // 1. Check lockout via LoginSecurityService
     const isLocked = await this.loginSecurityService.isLockedOut(email);
@@ -82,17 +97,7 @@ export class AuthService {
       );
     }
 
-    // 3. Check user.status
-    if (user.status !== UserStatus.ACTIVE) {
-      return this.handleLoginFailure(
-        email,
-        AuditLogFailureReason.ACCOUNT_INACTIVE,
-        clientMetadata,
-        user._id,
-      );
-    }
-
-    // 4. Verify password
+    // 3. Verify password
     const isPasswordValid = await PasswordUtil.verify(
       user.passwordHash,
       loginData.password,
@@ -107,14 +112,42 @@ export class AuthService {
       );
     }
 
+    // 4. Check user.status
+    if (user.status !== UserStatus.ACTIVE) {
+      return this.handleLoginFailure(
+        email,
+        AuditLogFailureReason.ACCOUNT_INACTIVE,
+        clientMetadata,
+        user._id,
+      );
+    }
+
     // 5. Reset failed attempts
     await this.loginSecurityService.resetAttempts(email);
 
-    // 6. Generate refresh token
+    return this.createSessionAndIssueTokens(user, clientMetadata);
+  }
+
+  /**
+   * Helper to create a user session and generate access + refresh JWT tokens.
+   * Invoked after successful authentication or transactional account activation.
+   */
+  private async createSessionAndIssueTokens(
+    user: { _id: Types.ObjectId; email: string; roleIds?: Types.ObjectId[] },
+    clientMetadata: ClientMetadata,
+  ): Promise<LoginResult> {
+    const { ipAddress, userAgent } = clientMetadata;
+
+    // Resolve user module access summary for frontend routing
+    const access = await this.authorizationService.resolveUserModuleAccess(
+      user.roleIds ?? [],
+    );
+
+    // Generate refresh token
     const refreshToken = TokenUtil.generateRefreshToken();
     const refreshTokenHash = TokenUtil.hashToken(refreshToken);
 
-    // 7. Calculate refresh token expiry
+    // Calculate refresh token expiry
     const refreshExpiresInStr = this.configService.getOrThrow<string>(
       'jwt.refreshTokenExpiresIn',
     );
@@ -123,7 +156,7 @@ export class AuthService {
       TimeUtil.parseDurationToMilliseconds(refreshExpiresInStr);
     const expiresAt = new Date(Date.now() + expiresInMs);
 
-    // 8. Create session
+    // Create session in database
     const session = await this.sessionRepository.createSession({
       userId: user._id,
       refreshTokenHash,
@@ -132,7 +165,7 @@ export class AuthService {
       userAgent,
     });
 
-    // 9. Generate access token
+    // Generate access token
     const accessTokenExpiresInStr = this.configService.getOrThrow<string>(
       'jwt.accessTokenExpiresIn',
     );
@@ -152,19 +185,19 @@ export class AuthService {
       },
     );
 
-    // 10. Update lastLoginAt (non-critical)
-    await this.userRepository
-      .updateLastLoginAt(user._id)
-      .catch((error: Error) => {
-        this.logger.warn(
-          `Failed to update lastLoginAt for user ${user._id.toString()}: ${error.message}`,
-        );
-      });
+    // Update lastLoginAt (non-critical)
+    try {
+      await this.userRepository.updateLastLoginAt(user._id);
+    } catch (error) {
+      this.logger.warn(
+        `Failed to update lastLoginAt for user ${user._id.toString()}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
 
-    // 11. Audit success (reliable, doesn't fail login)
+    // Audit success (reliable, doesn't fail login)
     await this.auditLogsService.recordLoginSuccess(
       user._id,
-      email,
+      user.email,
       ipAddress,
       userAgent,
     );
@@ -177,6 +210,7 @@ export class AuthService {
         id: user._id.toString(),
         email: user.email,
       },
+      access,
     };
   }
 
@@ -383,11 +417,319 @@ export class AuthService {
       );
     }
 
+    const access = await this.authorizationService.resolveUserModuleAccess(
+      user.roleIds ?? [],
+    );
+
     return {
       id: (user as UserDocument)._id.toString(),
       email: user.email,
       status: user.status,
-      roleIds: user.roleIds.map((id) => id.toString()),
+      roleIds: (user.roleIds ?? []).map((id) => id.toString()),
+      access,
     };
+  }
+
+  /**
+   * Phase 3.2: Accepts an employee invitation and provisions their User account.
+   * Atomically within a MongoDB transaction:
+   * 1. Creates User account with default EMPLOYEE role and Argon2-hashed password.
+   * 2. Marks InvitationToken as ACCEPTED (fails if concurrently modified).
+   * 3. Updates Employee with userId, onboardingStatus: IN_PROGRESS, and checklist.accountActivated: true.
+   * 4. Commits transaction and then establishes authenticated session and JWT tokens.
+   */
+  async acceptInvite(
+    dto: AcceptInviteDto,
+    clientMetadata: ClientMetadata,
+  ): Promise<LoginResult> {
+    const rawToken = dto.token.trim();
+    if (!rawToken) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Invitation token is required',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    // 1. Hash the token with SHA-256 (plaintext is never stored or logged)
+    const tokenHash = TokenUtil.hashToken(rawToken);
+
+    // 2. Find matching InvitationToken record
+    const invitation =
+      await this.invitationTokenRepository.findByTokenHash(tokenHash);
+
+    if (!invitation) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Invalid or expired invitation token',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    // 3. Validate invitation token status
+    if (invitation.status === InvitationTokenStatus.ACCEPTED) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Invitation token has already been accepted',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (invitation.status === InvitationTokenStatus.REVOKED) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Invitation token has been revoked',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const now = new Date();
+    if (
+      invitation.status === InvitationTokenStatus.EXPIRED ||
+      invitation.expiresAt.getTime() <= now.getTime()
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Invitation token has expired',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (invitation.status !== InvitationTokenStatus.PENDING) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Invitation token is not in a valid pending state',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    // 4. Fetch Employee and validate
+    const employee = await this.employeeRepository.findById(
+      invitation.employeeId,
+    );
+
+    if (!employee || employee.deletedAt) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Employee record not found or has been deleted',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    // Reject if employee is already linked to a user account
+    if (employee.userId) {
+      throw new AppError(
+        ErrorCode.RESOURCE_ALREADY_EXISTS,
+        'Employee is already linked to a user account',
+        HttpStatus.CONFLICT,
+      );
+    }
+
+    // Reject if employee is offboarded (RESIGNED or TERMINATED)
+    if (
+      employee.employmentStatus === EmploymentStatus.RESIGNED ||
+      employee.employmentStatus === EmploymentStatus.TERMINATED
+    ) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Cannot accept invitation: employee is offboarded',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    // Reject if invitation email snapshot does not match employee current workEmail
+    const normalizedWorkEmail = employee.workEmail.toLowerCase().trim();
+    const normalizedInvitationEmail = invitation.email.toLowerCase().trim();
+    if (normalizedWorkEmail !== normalizedInvitationEmail) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Invitation email snapshot does not match current employee work email',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    // 5. Pre-validate existing User account (if any)
+    const existingUser =
+      await this.userRepository.findByEmail(normalizedWorkEmail);
+    if (existingUser) {
+      if (existingUser.status !== UserStatus.ACTIVE || existingUser.deletedAt) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Existing user account is inactive or deleted',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+      const linkedEmployee = await this.employeeRepository.findByUserId(
+        existingUser._id,
+      );
+      if (linkedEmployee) {
+        throw new AppError(
+          ErrorCode.RESOURCE_ALREADY_EXISTS,
+          'User account is already linked to an employee record',
+          HttpStatus.CONFLICT,
+        );
+      }
+
+      // Verify ownership of the existing account using existing password verification conventions
+      const isPasswordValid = await PasswordUtil.verify(
+        existingUser.passwordHash,
+        dto.password,
+      );
+      if (!isPasswordValid) {
+        throw new AppError(
+          ErrorCode.INVALID_CREDENTIALS,
+          'Invalid password for existing user account',
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
+    } else {
+      // For a new User account: enforce strong password policy
+      const passwordViolations = validatePasswordPolicy(dto.password);
+      if (passwordViolations.length > 0) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          passwordViolations.join('; '),
+          HttpStatus.BAD_REQUEST,
+          passwordViolations,
+        );
+      }
+    }
+
+    // 6. Resolve configured default Employee role
+    const employeeRole = await this.roleRepository.findDefaultEmployeeRole();
+
+    if (!employeeRole) {
+      this.logger.error(
+        'Default Employee role is not configured in the database',
+      );
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Default Employee role is not configured. An administrator must configure an active default Employee role in Role Management before invitations can be accepted.',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    // 7. Transactional persistence
+    let targetUser!: {
+      _id: Types.ObjectId;
+      email: string;
+      roleIds?: Types.ObjectId[];
+    };
+    const session = await this.connection.startSession();
+
+    try {
+      try {
+        await session.withTransaction(async (s: ClientSession) => {
+          if (existingUser) {
+            // Existing User: Preserve password, preserve existing CRM roles, and append EMPLOYEE role via $addToSet
+            const updatedUser = await this.userRepository.addRole(
+              existingUser._id,
+              employeeRole._id,
+              s,
+            );
+
+            if (!updatedUser) {
+              throw new AppError(
+                ErrorCode.RESOURCE_NOT_FOUND,
+                'Failed to update user roles',
+                HttpStatus.INTERNAL_SERVER_ERROR,
+              );
+            }
+
+            targetUser = {
+              _id: updatedUser._id,
+              email: updatedUser.email,
+              roleIds: updatedUser.roleIds,
+            };
+          } else {
+            // New User: Hash password using Argon2 and create User account with default EMPLOYEE role
+            const passwordHash = await PasswordUtil.hash(dto.password);
+            const createdUser = await this.userRepository.create(
+              {
+                email: normalizedWorkEmail,
+                passwordHash,
+                roleIds: [employeeRole._id],
+                status: UserStatus.ACTIVE,
+                createdBy: null,
+                updatedBy: null,
+              },
+              s,
+            );
+
+            targetUser = {
+              _id: createdUser._id,
+              email: createdUser.email,
+              roleIds: createdUser.roleIds,
+            };
+          }
+
+          // Mark invitation as ACCEPTED atomically
+          const updatedToken =
+            await this.invitationTokenRepository.markAccepted(
+              invitation._id,
+              s,
+            );
+          if (!updatedToken) {
+            throw new AppError(
+              ErrorCode.CONCURRENT_MODIFICATION,
+              'Invitation token was concurrently modified or already accepted',
+              HttpStatus.CONFLICT,
+            );
+          }
+
+          // Update Employee atomically: link userId, onboardingStatus -> IN_PROGRESS, checklist.accountActivated -> true
+          const updatedEmployee =
+            await this.employeeRepository.linkUserAndActivateAccount(
+              employee._id,
+              targetUser._id,
+              s,
+            );
+
+          if (!updatedEmployee) {
+            throw new AppError(
+              ErrorCode.CONCURRENT_MODIFICATION,
+              'Employee was concurrently modified or is no longer eligible',
+              HttpStatus.CONFLICT,
+            );
+          }
+
+          // Record audit log for user creation or role update
+          await this.auditLogsService.createAuditLog(
+            {
+              actorId: targetUser._id,
+              action: existingUser
+                ? AuditAction.USER_UPDATED
+                : AuditAction.USER_CREATED,
+              targetId: targetUser._id,
+              targetModel: AuditTargetModel.USER,
+              details: {
+                email: normalizedWorkEmail,
+                employeeId: employee._id.toString(),
+                reason: existingUser
+                  ? 'INVITATION_ACCEPTED_EXISTING_USER'
+                  : 'INVITATION_ACCEPTED',
+              },
+              ipAddress: clientMetadata.ipAddress,
+              userAgent: clientMetadata.userAgent,
+            },
+            s,
+          );
+        });
+      } catch (txError) {
+        if ((txError as { code?: number }).code === 11000) {
+          throw new AppError(
+            ErrorCode.RESOURCE_ALREADY_EXISTS,
+            'Account or invitation conflict. This invitation may have already been accepted.',
+            HttpStatus.CONFLICT,
+          );
+        }
+        throw txError;
+      }
+    } finally {
+      await session.endSession();
+    }
+
+    // 9. AFTER transaction commits successfully: Create session and issue tokens
+    return this.createSessionAndIssueTokens(targetUser, clientMetadata);
   }
 }

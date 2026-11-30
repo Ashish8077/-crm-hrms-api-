@@ -2,6 +2,8 @@ import { Types } from 'mongoose';
 import { Employee } from '../schemas/employee.schema';
 import { CreateEmployeeDto } from '../dto/create-employee.dto';
 import { UpdateEmployeeDto } from '../dto/update-employee.dto';
+import { EmploymentStatus } from '../constants/employee.constant';
+import { OnboardingStatus } from '../constants/onboarding.constant';
 
 export type EmployeeMapperInput = Employee & { _id: Types.ObjectId };
 
@@ -31,6 +33,20 @@ export interface EmployeeResponse {
   emergencyContact?: EmergencyContactResponse | null;
   skills: string[];
   certifications: string[];
+  onboardingStatus?: string;
+  onboardingChecklist?: {
+    accountActivated?: boolean;
+    profileCompleted?: boolean;
+    bankDetailsSubmitted?: boolean;
+    documentsSubmitted?: boolean;
+    verifiedAt?: Date | null;
+    verifiedBy?: string | null;
+    remarks?: string | null;
+    rejectedAt?: Date | null;
+    rejectedBy?: string | null;
+    rejectionReason?: string | null;
+    resubmittedAt?: Date | null;
+  } | null;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -57,6 +73,33 @@ export class EmployeeMapper {
       emergencyContact: employee.emergencyContact ?? null,
       skills: employee.skills ?? [],
       certifications: employee.certifications ?? [],
+      onboardingStatus: employee.onboardingStatus,
+      onboardingChecklist: employee.onboardingChecklist
+        ? {
+            accountActivated: Boolean(
+              employee.onboardingChecklist.accountActivated,
+            ),
+            profileCompleted: Boolean(
+              employee.onboardingChecklist.profileCompleted,
+            ),
+            bankDetailsSubmitted: Boolean(
+              employee.onboardingChecklist.bankDetailsSubmitted,
+            ),
+            documentsSubmitted: Boolean(
+              employee.onboardingChecklist.documentsSubmitted,
+            ),
+            verifiedAt: employee.onboardingChecklist.verifiedAt ?? null,
+            verifiedBy:
+              employee.onboardingChecklist.verifiedBy?.toString() ?? null,
+            remarks: employee.onboardingChecklist.remarks ?? null,
+            rejectedAt: employee.onboardingChecklist.rejectedAt ?? null,
+            rejectedBy:
+              employee.onboardingChecklist.rejectedBy?.toString() ?? null,
+            rejectionReason:
+              employee.onboardingChecklist.rejectionReason ?? null,
+            resubmittedAt: employee.onboardingChecklist.resubmittedAt ?? null,
+          }
+        : null,
       createdAt: employee.createdAt,
       updatedAt: employee.updatedAt,
     };
@@ -67,8 +110,6 @@ export class EmployeeMapper {
       firstName: dto.firstName,
       lastName: dto.lastName,
       workEmail: dto.workEmail,
-      phoneNumber: dto.phoneNumber,
-      dateOfBirth: dto.dateOfBirth,
       dateOfJoining: dto.dateOfJoining,
       departmentId: new Types.ObjectId(dto.departmentId),
       designationId: new Types.ObjectId(dto.designationId),
@@ -78,11 +119,11 @@ export class EmployeeMapper {
         ? new Types.ObjectId(dto.reportingManagerId)
         : null,
       employmentType: dto.employmentType,
-      employmentStatus: dto.employmentStatus,
-      bankDetails: dto.bankDetails,
-      emergencyContact: dto.emergencyContact,
-      skills: dto.skills ?? [],
-      certifications: dto.certifications ?? [],
+      employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      onboardingStatus: OnboardingStatus.PENDING_INVITE,
+      userId: null,
+      skills: [],
+      certifications: [],
     };
   }
 
@@ -92,8 +133,6 @@ export class EmployeeMapper {
     if (dto.firstName !== undefined) data.firstName = dto.firstName;
     if (dto.lastName !== undefined) data.lastName = dto.lastName;
     if (dto.workEmail !== undefined) data.workEmail = dto.workEmail;
-    if (dto.phoneNumber !== undefined) data.phoneNumber = dto.phoneNumber;
-    if (dto.dateOfBirth !== undefined) data.dateOfBirth = dto.dateOfBirth;
     if (dto.dateOfJoining !== undefined) data.dateOfJoining = dto.dateOfJoining;
     if (dto.departmentId !== undefined)
       data.departmentId = new Types.ObjectId(dto.departmentId);
@@ -109,12 +148,6 @@ export class EmployeeMapper {
         : null;
     if (dto.employmentType !== undefined)
       data.employmentType = dto.employmentType;
-    if (dto.bankDetails !== undefined) data.bankDetails = dto.bankDetails;
-    if (dto.emergencyContact !== undefined)
-      data.emergencyContact = dto.emergencyContact;
-    if (dto.skills !== undefined) data.skills = dto.skills;
-    if (dto.certifications !== undefined)
-      data.certifications = dto.certifications;
 
     return data;
   }

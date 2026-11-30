@@ -55,6 +55,9 @@ describe('RolesService — Role Management & Superadmin Protection', () => {
       findPaginated: jest.fn(),
       findActiveByIds: jest.fn(),
       deleteById: jest.fn().mockResolvedValue(true),
+      findDefaultEmployeeRole: jest.fn(),
+      clearDefault: jest.fn().mockResolvedValue(undefined),
+      setDefaultRole: jest.fn(),
     } as unknown as jest.Mocked<RoleRepository>;
 
     permissionRepository = {
@@ -1094,6 +1097,208 @@ describe('RolesService — Role Management & Superadmin Protection', () => {
       expect(finalSet.has(expViewOwnId.toString())).toBe(true);
       expect(finalSet.size).toBe(4);
       expect(auditLogsService.createAuditLog).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('6. Default Employee Role Configuration & Protections', () => {
+    it('sets active role as default employee role and clears other defaults', async () => {
+      const activeRole = {
+        _id: customRoleId,
+        key: 'staff_employee',
+        name: 'Staff Employee',
+        isSystemRole: false,
+        isActive: true,
+        isDefault: false,
+        permissionIds: [perm1Id],
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+
+      const updatedRole = {
+        ...activeRole,
+        isDefault: true,
+      };
+
+      roleRepository.findById.mockResolvedValue(activeRole);
+      roleRepository.setDefaultRole.mockResolvedValue(updatedRole);
+
+      const result = await service.setDefaultRole(
+        customRoleId,
+        actorId,
+        clientMetadata,
+      );
+
+      expect(roleRepository.clearDefault).toHaveBeenCalledWith(
+        customRoleId,
+        mockSession,
+      );
+      expect(roleRepository.setDefaultRole).toHaveBeenCalledWith(
+        customRoleId,
+        mockSession,
+      );
+      expect(result.isDefault).toBe(true);
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: AuditAction.ROLE_UPDATED,
+          targetId: customRoleId,
+          details: {
+            changes: {
+              isDefault: { from: false, to: true },
+            },
+          },
+        }),
+        mockSession,
+      );
+    });
+
+    it('rejects setting Super Admin role as default employee role', async () => {
+      const superAdmin = {
+        _id: superAdminRoleId,
+        key: SystemRole.SUPER_ADMIN,
+        name: 'Super Admin',
+        isSystemRole: true,
+        isActive: true,
+        isDefault: false,
+        permissionIds: [perm1Id],
+      };
+
+      roleRepository.findById.mockResolvedValue(superAdmin as any);
+
+      await expect(
+        service.setDefaultRole(superAdminRoleId, actorId, clientMetadata),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Superadmin role cannot be set as default employee role',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+
+      expect(roleRepository.setDefaultRole).not.toHaveBeenCalled();
+    });
+
+    it('rejects setting an inactive role as default employee role', async () => {
+      const inactiveRole = {
+        _id: customRoleId,
+        key: 'inactive_role',
+        name: 'Inactive Role',
+        isSystemRole: false,
+        isActive: false,
+        isDefault: false,
+        permissionIds: [perm1Id],
+      };
+
+      roleRepository.findById.mockResolvedValue(inactiveRole as any);
+
+      await expect(
+        service.setDefaultRole(customRoleId, actorId, clientMetadata),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Cannot set an inactive role as default employee role',
+          HttpStatus.BAD_REQUEST,
+        ),
+      );
+
+      expect(roleRepository.setDefaultRole).not.toHaveBeenCalled();
+    });
+
+    it('rejects deactivating a role that is currently the default employee role', async () => {
+      const defaultRole = {
+        _id: customRoleId,
+        key: 'default_emp',
+        name: 'Default Emp',
+        isSystemRole: false,
+        isActive: true,
+        isDefault: true,
+        permissionIds: [perm1Id],
+      };
+
+      roleRepository.findById.mockResolvedValue(defaultRole as any);
+
+      await expect(
+        service.updateStatus(
+          customRoleId,
+          { isActive: false },
+          actorId,
+          clientMetadata,
+        ),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Cannot deactivate the default employee role. Set another role as default first.',
+          HttpStatus.BAD_REQUEST,
+        ),
+      );
+
+      expect(roleRepository.updateStatus).not.toHaveBeenCalled();
+    });
+
+    it('rejects deleting a role that is currently the default employee role', async () => {
+      const defaultRole = {
+        _id: customRoleId,
+        key: 'default_emp',
+        name: 'Default Emp',
+        isSystemRole: false,
+        isActive: true,
+        isDefault: true,
+        permissionIds: [perm1Id],
+      };
+
+      roleRepository.findById.mockResolvedValue(defaultRole as any);
+
+      await expect(
+        service.delete(customRoleId, actorId, clientMetadata),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Cannot delete the default employee role. Set another role as default first.',
+          HttpStatus.CONFLICT,
+        ),
+      );
+
+      expect(roleRepository.deleteById).not.toHaveBeenCalled();
+    });
+
+    it('clears previous default role when creating a new role with isDefault=true', async () => {
+      const activePermission = {
+        _id: perm1Id,
+        key: 'attendance.view',
+        isActive: true,
+      };
+
+      permissionRepository.findActiveByIds.mockResolvedValue([
+        activePermission,
+      ] as any);
+      roleRepository.findByKey.mockResolvedValue(null);
+      roleRepository.createCustomRole.mockResolvedValue({
+        _id: customRoleId,
+        key: 'new_default_emp',
+        name: 'New Default Emp',
+        isSystemRole: false,
+        isActive: true,
+        isDefault: true,
+        permissionIds: [perm1Id],
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      } as any);
+
+      const result = await service.create(
+        {
+          key: 'new_default_emp',
+          name: 'New Default Emp',
+          permissionIds: [perm1Id],
+          isDefault: true,
+        },
+        actorId,
+        clientMetadata,
+      );
+
+      expect(roleRepository.clearDefault).toHaveBeenCalledWith(
+        undefined,
+        mockSession,
+      );
+      expect(result.isDefault).toBe(true);
     });
   });
 });

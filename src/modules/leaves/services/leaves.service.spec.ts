@@ -582,6 +582,29 @@ describe('LeavesService', () => {
       );
     });
 
+    it('should forbid pending_approval employees from applying for leave', async () => {
+      const pendingApprovalEmp: EmployeeLean = {
+        ...mockEmployee,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      };
+      employeeRepo.findByUserId.mockResolvedValue(pendingApprovalEmp);
+
+      await expect(
+        service.applyLeave(actorUserId, {
+          leaveTypeId: leaveTypeId.toString(),
+          startDate: '2026-05-11',
+          endDate: '2026-05-12',
+          reason: 'Pre-approval leave application',
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          "Employees with status 'pending_approval' cannot apply for leave",
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
     it('7.5-7.7 (Apply Leave): should reject leave application when requested duration exceeds maxConsecutiveDays', async () => {
       employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
       leaveTypeRepo.findById.mockResolvedValue({
@@ -7535,6 +7558,144 @@ describe('LeavesService', () => {
         // LeaveRequest must not be created
         expect(leaveRequestRepo.create).not.toHaveBeenCalled();
       });
+    });
+  });
+
+  describe('Phase 2 Final Remediation: Manager Approval Eligibility (Scenarios 11-13, 17, 18a)', () => {
+    it('Scenario 11: Active reporting manager can approve leave', async () => {
+      leaveRequestRepo.findById.mockResolvedValue(pendingRequest);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManager,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManager._id,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+      leaveRequestRepo.updateStatus.mockResolvedValue({
+        ...pendingRequest,
+        status: LeaveRequestStatus.APPROVED,
+      });
+      leaveBalanceRepo.debitApprovedBalance.mockResolvedValue({
+        ...mockBalance,
+        pendingDays: 0,
+        usedDays: 2,
+        availableBalance: 10,
+      });
+
+      const res = await service.approveLeave(managerUserId, requestId, {
+        remarks: 'Approved by active manager',
+      });
+
+      expect(res.status).toBe(LeaveRequestStatus.APPROVED);
+    });
+
+    it('Scenario 12: Resigned reporting manager cannot approve leave', async () => {
+      leaveRequestRepo.findById.mockResolvedValue(pendingRequest);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManager,
+        employmentStatus: EmploymentStatus.RESIGNED,
+      });
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManager._id,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.approveLeave(managerUserId, requestId, {
+          remarks: 'Attempted by resigned manager',
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Only the assigned reporting manager or authorized HR can approve leave requests',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('Scenario 13: Terminated reporting manager cannot approve leave', async () => {
+      leaveRequestRepo.findById.mockResolvedValue(pendingRequest);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManager,
+        employmentStatus: EmploymentStatus.TERMINATED,
+      });
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManager._id,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.approveLeave(managerUserId, requestId, {
+          remarks: 'Attempted by terminated manager',
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Only the assigned reporting manager or authorized HR can approve leave requests',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('Scenario 17: Authorized HR administrator can approve leave regardless of manager employment status', async () => {
+      const hrAdminUserId = new Types.ObjectId();
+      leaveRequestRepo.findById.mockResolvedValue(pendingRequest);
+      // Target employee has a resigned manager
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManager._id,
+      });
+      // Approver is HR Admin (not reporting manager)
+      employeeRepo.findByUserId.mockResolvedValue(null);
+      authorizationService.hasPermission.mockResolvedValue(true);
+      leaveRequestRepo.updateStatus.mockResolvedValue({
+        ...pendingRequest,
+        status: LeaveRequestStatus.APPROVED,
+      });
+      leaveBalanceRepo.debitApprovedBalance.mockResolvedValue({
+        ...mockBalance,
+        pendingDays: 0,
+        usedDays: 2,
+        availableBalance: 10,
+      });
+
+      const res = await service.approveLeave(hrAdminUserId, requestId, {
+        remarks: 'Approved by HR admin override',
+      });
+
+      expect(res.status).toBe(LeaveRequestStatus.APPROVED);
+    });
+
+    it('Scenario 18a: Unauthorized user cannot approve leave', async () => {
+      const unauthorizedUserId = new Types.ObjectId();
+      const unrelatedEmployee = {
+        ...mockManager,
+        _id: new Types.ObjectId(),
+        employmentStatus: EmploymentStatus.ACTIVE,
+      };
+      leaveRequestRepo.findById.mockResolvedValue(pendingRequest);
+      employeeRepo.findByUserId.mockResolvedValue(unrelatedEmployee);
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManager._id,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.approveLeave(unauthorizedUserId, requestId, {
+          remarks: 'Unauthorized approval attempt',
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Only the assigned reporting manager or authorized HR can approve leave requests',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
     });
   });
 });

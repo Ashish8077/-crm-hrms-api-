@@ -10,6 +10,10 @@ import { DesignationRepository } from '../designations/repositories/designation.
 import { BranchRepository } from '../branches/repositories/branch.repository';
 import { TeamRepository } from '../teams/repositories/team.repository';
 import { UserRepository } from '../users/repositories/user.repository';
+import { RoleRepository } from '../roles/repositories/role.repository';
+import { PermissionRepository } from '../permissions/repositories/permission.repository';
+import { InvitationTokenRepository } from './repositories/invitation-token.repository';
+import { InvitationEmailService } from './services/invitation-email.service';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { getConnectionToken } from '@nestjs/mongoose';
 import { ErrorCode } from '../../common/errors/error-codes';
@@ -106,6 +110,25 @@ describe('EmployeesService - linkUser', () => {
         { provide: BranchRepository, useValue: { findById: jest.fn() } },
         { provide: TeamRepository, useValue: { findById: jest.fn() } },
         { provide: UserRepository, useValue: userRepo },
+        {
+          provide: RoleRepository,
+          useValue: { findByIds: jest.fn().mockResolvedValue([]) },
+        },
+        {
+          provide: PermissionRepository,
+          useValue: { findByIds: jest.fn().mockResolvedValue([]) },
+        },
+        {
+          provide: InvitationTokenRepository,
+          useValue: {
+            create: jest.fn(),
+            findActivePendingByEmployeeId: jest.fn(),
+          },
+        },
+        {
+          provide: InvitationEmailService,
+          useValue: { sendInvitationEmail: jest.fn() },
+        },
         { provide: AuditLogsService, useValue: auditLogsService },
         { provide: getConnectionToken(), useValue: mockConnection },
       ],
