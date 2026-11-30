@@ -282,6 +282,7 @@ describe('EmployeeSalariesController & Service (Integration Tests)', () => {
 
   const actorId = new Types.ObjectId();
   const employeeId = new Types.ObjectId();
+  const pendingApprovalEmployeeId = new Types.ObjectId();
   const structure1Id = new Types.ObjectId();
   const structure2Id = new Types.ObjectId();
   const basicCompId = new Types.ObjectId();
@@ -313,6 +314,19 @@ describe('EmployeeSalariesController & Service (Integration Tests)', () => {
         firstName: 'Alex',
         lastName: 'Morgan',
         employmentStatus: EmploymentStatus.ACTIVE,
+        employmentType: EmploymentType.FULL_TIME,
+        dateOfJoining: new Date('2026-01-01T00:00:00.000Z'),
+        deletedAt: null,
+      },
+    ],
+    [
+      pendingApprovalEmployeeId.toString(),
+      {
+        _id: pendingApprovalEmployeeId,
+        employeeCode: 'EMP1002',
+        firstName: 'Jordan',
+        lastName: 'Taylor',
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
         employmentType: EmploymentType.FULL_TIME,
         dateOfJoining: new Date('2026-01-01T00:00:00.000Z'),
         deletedAt: null,
@@ -595,6 +609,23 @@ describe('EmployeeSalariesController & Service (Integration Tests)', () => {
         code: ErrorCode.VALIDATION_ERROR,
         message: expect.stringContaining(
           'cannot precede the employee date of joining',
+        ),
+      });
+    });
+
+    it('TC-SAL-02b: Rejects assignment when employee is PENDING_APPROVAL', async () => {
+      const dto: AssignSalaryDto = {
+        salaryStructureId: structure1Id.toString(),
+        effectiveFrom: '2026-07-01',
+      };
+
+      await expect(
+        controller.assignSalary(pendingApprovalEmployeeId, dto, mockRequest),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.BAD_REQUEST,
+        code: ErrorCode.VALIDATION_ERROR,
+        message: expect.stringContaining(
+          "Employee with employment status 'pending_approval' is not eligible for salary assignment",
         ),
       });
     });
