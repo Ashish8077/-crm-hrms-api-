@@ -1715,6 +1715,33 @@ describe('LeavesService', () => {
       expect(leaveTransactionRepo.create).not.toHaveBeenCalled();
     });
 
+    it('Test 11d: should reject balance adjustment for pending_approval employee with 403 Forbidden', async () => {
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      });
+
+      await expect(
+        service.adjustBalance(actorUserId, {
+          employeeId: employeeId.toString(),
+          leaveTypeId: leaveTypeId.toString(),
+          year: 2026,
+          adjustmentType: 'CREDIT',
+          days: 1,
+          reason: 'Adjust pending approval employee balance',
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          "Cannot adjust leave balance for employee with status 'pending_approval'",
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+
+      expect(leaveBalanceRepo.manualAdjust).not.toHaveBeenCalled();
+      expect(leaveTransactionRepo.create).not.toHaveBeenCalled();
+    });
+
     it('Test 11c: should permit balance adjustment for probation employee if eligible on leave type', async () => {
       employeeRepo.findById.mockResolvedValue({
         ...mockEmployee,
@@ -5693,6 +5720,29 @@ describe('LeavesService', () => {
       );
     });
 
+    it('should reject allocation when employee is pending_approval with 403 Forbidden', async () => {
+      leaveTypeRepo.findById.mockResolvedValue(mockLeaveType);
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      });
+
+      await expect(
+        service.allocateLeave(actorUserId, {
+          employeeId: employeeId.toString(),
+          leaveTypeId: leaveTypeId.toString(),
+          year: 2026,
+          days: 12,
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          "Cannot allocate leave balance to employee with status 'pending_approval'",
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
     it('should reject allocation when leave type is inactive with 400 Bad Request', async () => {
       employeeRepo.findById.mockResolvedValue(mockEmployee);
       leaveTypeRepo.findById.mockResolvedValue({
@@ -7636,6 +7686,56 @@ describe('LeavesService', () => {
         new AppError(
           ErrorCode.FORBIDDEN,
           'Only the assigned reporting manager or authorized HR can approve leave requests',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('Scenario 14: PENDING_APPROVAL reporting manager cannot approve leave', async () => {
+      leaveRequestRepo.findById.mockResolvedValue(pendingRequest);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManager,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      });
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManager._id,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.approveLeave(managerUserId, requestId, {
+          remarks: 'Attempted by pending approval manager',
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Only the assigned reporting manager or authorized HR can approve leave requests',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('Scenario 15: PENDING_APPROVAL reporting manager cannot reject leave', async () => {
+      leaveRequestRepo.findById.mockResolvedValue(pendingRequest);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManager,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      });
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManager._id,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.rejectLeave(managerUserId, requestId, {
+          reason: 'Attempted rejection by pending approval manager',
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Only the assigned reporting manager or authorized HR can reject leave requests',
           HttpStatus.FORBIDDEN,
         ),
       );
