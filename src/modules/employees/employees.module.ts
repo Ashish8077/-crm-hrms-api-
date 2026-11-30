@@ -9,6 +9,7 @@ import { EmployeeDocumentRepository } from './repositories/employee-document.rep
 import { InvitationTokenRepository } from './repositories/invitation-token.repository';
 import { InvitationEmailService } from './services/invitation-email.service';
 import { EmployeeOnboardingService } from './services/employee-onboarding.service';
+import { HrmsAccessGuard } from './guards/hrms-access.guard';
 import { Employee, EmployeeSchema } from './schemas/employee.schema';
 import {
   EmployeeStatusHistory,
@@ -60,6 +61,7 @@ import { AuthorizationModule } from '../authorization/authorization.module';
     EmployeeDocumentRepository,
     InvitationTokenRepository,
     InvitationEmailService,
+    HrmsAccessGuard,
   ],
   exports: [
     EmployeesService,
@@ -70,6 +72,7 @@ import { AuthorizationModule } from '../authorization/authorization.module';
     EmployeeDocumentRepository,
     InvitationTokenRepository,
     InvitationEmailService,
+    HrmsAccessGuard,
   ],
 })
 export class EmployeesModule {}

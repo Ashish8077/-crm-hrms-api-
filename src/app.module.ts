@@ -45,6 +45,7 @@ import { RedisModule } from './common/redis/redis.module';
 import { CsrfGuard } from './common/guards/csrf.guard';
 import { JwtAuthGuard } from './modules/auth/guards/jwt-auth.guard';
 import { PermissionsGuard } from './modules/authorization/guards/permissions.guard';
+import { HrmsAccessGuard } from './modules/employees/guards/hrms-access.guard';
 
 @Module({
   imports: [
@@ -118,6 +119,10 @@ import { PermissionsGuard } from './modules/authorization/guards/permissions.gua
     {
       provide: APP_GUARD,
       useExisting: PermissionsGuard,
+    },
+    {
+      provide: APP_GUARD,
+      useExisting: HrmsAccessGuard,
     },
     {
       provide: APP_GUARD,

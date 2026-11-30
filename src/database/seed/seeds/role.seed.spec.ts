@@ -63,6 +63,29 @@ describe('RoleSeed — Single System Role Architecture', () => {
     );
   });
 
+  it('does not modify, overwrite, or mutate custom role permissions when re-running seeds', async () => {
+    // Custom roles exist in DB (e.g. HR Manager, HR Assistant)
+    mockRoleModel.find.mockReturnValue({
+      lean: jest.fn().mockReturnValue({
+        exec: jest.fn().mockResolvedValue([]), // No conflict with system roles
+      }),
+    } as any);
+
+    await roleSeed.run();
+
+    // Verify bulkWrite strictly targets only the single system role (Superadmin)
+    const bulkOps = mockRoleModel.bulkWrite.mock.calls[0][0] as any[];
+    expect(bulkOps).toHaveLength(1);
+    expect(bulkOps[0].updateOne.filter).toEqual({
+      key: SystemRole.SUPER_ADMIN,
+    });
+
+    // Custom roles are not targeted by bulk operations or updateMany
+    expect(bulkOps[0].updateOne.filter.key).not.toBe(SystemRole.HR_MANAGER);
+    expect(bulkOps[0].updateOne.filter.key).not.toBe(SystemRole.HR);
+    expect(bulkOps[0].updateOne.filter.key).not.toBe(SystemRole.ADMIN);
+  });
+
   it('throws an error if no active permissions exist to seed Superadmin', async () => {
     mockPermissionModel.find.mockReturnValue({
       lean: jest.fn().mockReturnValue({

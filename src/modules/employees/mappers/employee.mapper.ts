@@ -42,6 +42,10 @@ export interface EmployeeResponse {
     verifiedAt?: Date | null;
     verifiedBy?: string | null;
     remarks?: string | null;
+    rejectedAt?: Date | null;
+    rejectedBy?: string | null;
+    rejectionReason?: string | null;
+    resubmittedAt?: Date | null;
   } | null;
   createdAt?: Date;
   updatedAt?: Date;
@@ -88,6 +92,12 @@ export class EmployeeMapper {
             verifiedBy:
               employee.onboardingChecklist.verifiedBy?.toString() ?? null,
             remarks: employee.onboardingChecklist.remarks ?? null,
+            rejectedAt: employee.onboardingChecklist.rejectedAt ?? null,
+            rejectedBy:
+              employee.onboardingChecklist.rejectedBy?.toString() ?? null,
+            rejectionReason:
+              employee.onboardingChecklist.rejectionReason ?? null,
+            resubmittedAt: employee.onboardingChecklist.resubmittedAt ?? null,
           }
         : null,
       createdAt: employee.createdAt,

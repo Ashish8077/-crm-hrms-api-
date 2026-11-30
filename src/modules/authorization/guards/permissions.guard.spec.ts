@@ -163,4 +163,49 @@ describe('PermissionsGuard', () => {
       'Database connection failed',
     );
   });
+
+  describe('Employee Onboarding Review Permission Enforcement', () => {
+    it('allows approval/rejection when user possesses onboarding.approve permission', async () => {
+      const roleId = new Types.ObjectId();
+      reflector.getAllAndOverride.mockReturnValue(['onboarding.approve']);
+      (context.switchToHttp().getRequest as jest.Mock).mockReturnValue({
+        user: {
+          userId: new Types.ObjectId(),
+          sessionId: new Types.ObjectId(),
+          roleIds: [roleId],
+        },
+      });
+
+      authorizationService.hasPermissions.mockResolvedValue(true);
+
+      const result = await guard.canActivate(context);
+
+      expect(result).toBe(true);
+      expect(authorizationService.hasPermissions).toHaveBeenCalledWith(
+        [roleId],
+        ['onboarding.approve'],
+      );
+    });
+
+    it('rejects with 403 Forbidden when user possesses employees.edit but lacks onboarding.approve', async () => {
+      const roleId = new Types.ObjectId();
+      reflector.getAllAndOverride.mockReturnValue(['onboarding.approve']);
+      (context.switchToHttp().getRequest as jest.Mock).mockReturnValue({
+        user: {
+          userId: new Types.ObjectId(),
+          sessionId: new Types.ObjectId(),
+          roleIds: [roleId],
+        },
+      });
+
+      // User has employees.edit, but NOT onboarding.approve -> hasPermissions returns false
+      authorizationService.hasPermissions.mockResolvedValue(false);
+
+      await expect(guard.canActivate(context)).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+        message: 'Insufficient permission. Required: onboarding.approve',
+      });
+    });
+  });
 });

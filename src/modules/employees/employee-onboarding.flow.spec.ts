@@ -27,6 +27,10 @@ import { OnboardingStatus } from './constants/onboarding.constant';
 import { EmployeeDocumentCategory } from './constants/employee-document.constant';
 import { GlobalExceptionFilter } from '../../common/filters/global-exception.filter';
 import * as fileSigUtil from '../../common/utils/file-signature.util';
+import { EmployeeStatusHistoryRepository } from './repositories/employee-status-history.repository';
+import { UserRepository } from '../users/repositories/user.repository';
+import { UserStatus } from '../users/constants/user-status.constant';
+import { AllowedOnboardingApprovalStatus } from './dto/approve-onboarding.dto';
 
 describe('Employee Onboarding End-to-End HTTP Flow (8-Step Journey)', () => {
   let app: INestApplication;
@@ -103,6 +107,52 @@ describe('Employee Onboarding End-to-End HTTP Flow (8-Step Journey)', () => {
           persistedEmployee = updated;
           return persistedEmployee;
         }),
+      approveOnboarding: jest
+        .fn()
+        .mockImplementation(
+          async (
+            id: Types.ObjectId,
+            employmentStatus: string,
+            actorId: Types.ObjectId,
+            remarks: string | null,
+          ) => {
+            if (id.toString() !== employeeId.toString()) return null;
+            if (persistedEmployee.onboardingChecklist?.verifiedAt) return null;
+            persistedEmployee = {
+              ...persistedEmployee,
+              employmentStatus,
+              onboardingChecklist: {
+                ...persistedEmployee.onboardingChecklist,
+                verifiedAt: new Date(),
+                verifiedBy: actorId,
+                remarks: remarks || null,
+              },
+            };
+            return persistedEmployee;
+          },
+        ),
+      rejectOnboarding: jest
+        .fn()
+        .mockImplementation(
+          async (
+            id: Types.ObjectId,
+            actorId: Types.ObjectId,
+            reason: string,
+          ) => {
+            if (id.toString() !== employeeId.toString()) return null;
+            if (persistedEmployee.onboardingChecklist?.verifiedAt) return null;
+            persistedEmployee = {
+              ...persistedEmployee,
+              onboardingChecklist: {
+                ...persistedEmployee.onboardingChecklist,
+                rejectedAt: new Date(),
+                rejectedBy: actorId,
+                rejectionReason: reason,
+              },
+            };
+            return persistedEmployee;
+          },
+        ),
     } as any;
 
     employeeDocumentRepoMock = {
@@ -171,6 +221,18 @@ describe('Employee Onboarding End-to-End HTTP Flow (8-Step Journey)', () => {
       createAuditLog: jest.fn().mockResolvedValue({}),
     };
 
+    const userRepoMock = {
+      findById: jest.fn().mockImplementation(async (id: Types.ObjectId) => ({
+        _id: id,
+        status: UserStatus.ACTIVE,
+        deletedAt: null,
+      })),
+    };
+
+    const employeeStatusHistoryRepoMock = {
+      create: jest.fn().mockResolvedValue({}),
+    };
+
     const moduleFixture: TestingModule = await Test.createTestingModule({
       controllers: [EmployeesController],
       providers: [
@@ -179,6 +241,14 @@ describe('Employee Onboarding End-to-End HTTP Flow (8-Step Journey)', () => {
         {
           provide: EmployeeDocumentRepository,
           useValue: employeeDocumentRepoMock,
+        },
+        {
+          provide: EmployeeStatusHistoryRepository,
+          useValue: employeeStatusHistoryRepoMock,
+        },
+        {
+          provide: UserRepository,
+          useValue: userRepoMock,
         },
         { provide: StorageService, useValue: storageServiceMock },
         { provide: AuditLogsService, useValue: auditLogsServiceMock },
@@ -238,7 +308,7 @@ describe('Employee Onboarding End-to-End HTTP Flow (8-Step Journey)', () => {
       teamId: null,
       reportingManagerId: null,
       employmentType: EmploymentType.FULL_TIME,
-      employmentStatus: EmploymentStatus.PROBATION,
+      employmentStatus: EmploymentStatus.PENDING_APPROVAL,
       onboardingStatus: OnboardingStatus.IN_PROGRESS,
       onboardingChecklist: {
         accountActivated: true,
@@ -376,17 +446,18 @@ describe('Employee Onboarding End-to-End HTTP Flow (8-Step Journey)', () => {
     expect(idUploadRes.body.data.documents[0].category).toBe(
       EmployeeDocumentCategory.ID_PROOF,
     );
-    // Still incomplete because RESUME is missing
+    // ID_PROOF is the sole mandatory document -> documentsSubmitted becomes true!
     expect(idUploadRes.body.data.onboardingChecklist.documentsSubmitted).toBe(
-      false,
+      true,
     );
-    expect(idUploadRes.body.data.incompleteSections).toEqual(['documents']);
+    // All 4 milestones complete -> onboardingStatus becomes COMPLETED!
     expect(idUploadRes.body.data.onboardingStatus).toBe(
-      OnboardingStatus.IN_PROGRESS,
+      OnboardingStatus.COMPLETED,
     );
+    expect(idUploadRes.body.data.incompleteSections).toEqual([]);
 
     // -------------------------------------------------------------
-    // Step 6: Employee uploads resume (second mandatory document)
+    // Step 6: Employee uploads resume (optional document)
     // -------------------------------------------------------------
     const resumeBuffer = Buffer.from('%PDF-1.4 Resume Document Content');
 
@@ -401,11 +472,10 @@ describe('Employee Onboarding End-to-End HTTP Flow (8-Step Journey)', () => {
 
     expect(resumeUploadRes.body.success).toBe(true);
     expect(resumeUploadRes.body.data.documents.length).toBe(2);
-    // Both mandatory documents present -> documentsSubmitted becomes true!
+    // Optional document upload does not disturb documentsSubmitted or COMPLETED status
     expect(
       resumeUploadRes.body.data.onboardingChecklist.documentsSubmitted,
     ).toBe(true);
-    // All 4 milestones complete -> onboardingStatus becomes COMPLETED!
     expect(resumeUploadRes.body.data.onboardingStatus).toBe(
       OnboardingStatus.COMPLETED,
     );
@@ -430,6 +500,10 @@ describe('Employee Onboarding End-to-End HTTP Flow (8-Step Journey)', () => {
       verifiedAt: null,
       verifiedBy: null,
       remarks: null,
+      rejectedAt: null,
+      rejectedBy: null,
+      rejectionReason: null,
+      resubmittedAt: null,
     });
     expect(finalMyRes.body.data.incompleteSections).toEqual([]);
     expect(finalMyRes.body.data.bankDetails.accountNumber).toBe('********1012');
@@ -485,5 +559,85 @@ describe('Employee Onboarding End-to-End HTTP Flow (8-Step Journey)', () => {
     expect(replaceIdRes.body.data.onboardingStatus).toBe(
       OnboardingStatus.COMPLETED,
     );
+
+    // -------------------------------------------------------------
+    // Step 9: HR reviews and rejects onboarding with feedback reason
+    // -------------------------------------------------------------
+    const rejectRes = await request(app.getHttpServer())
+      .patch(`/api/v1/employees/${employeeId.toString()}/onboarding/reject`)
+      .send({
+        reason:
+          'ID Proof scan is slightly blurry. Please re-upload a clear copy.',
+      })
+      .expect(HttpStatus.OK);
+
+    expect(rejectRes.body.success).toBe(true);
+    expect(rejectRes.body.data.employmentStatus).toBe(
+      EmploymentStatus.PENDING_APPROVAL,
+    );
+    expect(rejectRes.body.data.onboardingChecklist.rejectionReason).toBe(
+      'ID Proof scan is slightly blurry. Please re-upload a clear copy.',
+    );
+    expect(rejectRes.body.data.onboardingChecklist.rejectedAt).toBeDefined();
+
+    // -------------------------------------------------------------
+    // Step 9b: Attempting approval before resubmission fails (400 Bad Request)
+    // -------------------------------------------------------------
+    const prematureApproveRes = await request(app.getHttpServer())
+      .patch(`/api/v1/employees/${employeeId.toString()}/onboarding/approve`)
+      .send({
+        employmentStatus: AllowedOnboardingApprovalStatus.ACTIVE,
+      })
+      .expect(HttpStatus.BAD_REQUEST);
+
+    expect(prematureApproveRes.body.success).toBe(false);
+
+    // -------------------------------------------------------------
+    // Step 9c: Employee resubmits corrected profile
+    // -------------------------------------------------------------
+    await request(app.getHttpServer())
+      .patch('/api/v1/employees/me/onboarding/profile')
+      .send({
+        dateOfBirth: '1995-05-15',
+        gender: Gender.MALE,
+        phoneNumber: '+91 9876543210',
+        address: '123 Corrected Main Street',
+      })
+      .expect(HttpStatus.OK);
+
+    // -------------------------------------------------------------
+    // Step 10: HR approves and activates employee onboarding after resubmission
+    // -------------------------------------------------------------
+    const approveRes = await request(app.getHttpServer())
+      .patch(`/api/v1/employees/${employeeId.toString()}/onboarding/approve`)
+      .send({
+        employmentStatus: AllowedOnboardingApprovalStatus.ACTIVE,
+        remarks: 'Verification completed successfully. Welcome to the company!',
+      })
+      .expect(HttpStatus.OK);
+
+    expect(approveRes.body.success).toBe(true);
+    expect(approveRes.body.data.employmentStatus).toBe(EmploymentStatus.ACTIVE);
+    expect(approveRes.body.data.onboardingChecklist.verifiedAt).toBeDefined();
+    expect(approveRes.body.data.onboardingChecklist.remarks).toBe(
+      'Verification completed successfully. Welcome to the company!',
+    );
+    // Rejection metadata is preserved
+    expect(approveRes.body.data.onboardingChecklist.rejectionReason).toBe(
+      'ID Proof scan is slightly blurry. Please re-upload a clear copy.',
+    );
+    expect(approveRes.body.data.onboardingChecklist.rejectedAt).toBeDefined();
+
+    // -------------------------------------------------------------
+    // Step 11: Attempting to approve again fails with 409 Conflict
+    // -------------------------------------------------------------
+    const duplicateApproveRes = await request(app.getHttpServer())
+      .patch(`/api/v1/employees/${employeeId.toString()}/onboarding/approve`)
+      .send({
+        employmentStatus: AllowedOnboardingApprovalStatus.ACTIVE,
+      })
+      .expect(HttpStatus.CONFLICT);
+
+    expect(duplicateApproveRes.body.success).toBe(false);
   });
 });

@@ -24,20 +24,20 @@ export const envValidationSchema = Joi.object({
   SMTP_HOST: Joi.string().when('NODE_ENV', {
     is: 'production',
     then: Joi.required(),
-    otherwise: Joi.optional(),
+    otherwise: Joi.optional().allow(''),
   }),
   SMTP_PORT: Joi.number().port().default(587),
   SMTP_USER: Joi.string().when('NODE_ENV', {
     is: 'production',
     then: Joi.required(),
-    otherwise: Joi.optional(),
+    otherwise: Joi.optional().allow(''),
   }),
   SMTP_PASS: Joi.string().when('NODE_ENV', {
     is: 'production',
     then: Joi.required(),
-    otherwise: Joi.optional(),
+    otherwise: Joi.optional().allow(''),
   }),
-  SMTP_FROM: Joi.string().optional(),
-  FRONTEND_URL: Joi.string().uri().optional(),
-  APP_NAME: Joi.string().optional(),
+  SMTP_FROM: Joi.string().optional().allow(''),
+  FRONTEND_URL: Joi.string().uri().optional().allow(''),
+  APP_NAME: Joi.string().optional().allow(''),
 });

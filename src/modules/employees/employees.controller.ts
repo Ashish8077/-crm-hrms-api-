@@ -47,6 +47,8 @@ import { CompleteEmployeeProfileDto } from './dto/complete-employee-profile.dto'
 import { SubmitBankDetailsDto } from './dto/submit-bank-details.dto';
 import { UploadOnboardingDocumentDto } from './dto/upload-onboarding-document.dto';
 import { OnboardingDetailsResponseDto } from './dto/onboarding-details-response.dto';
+import { ApproveOnboardingDto } from './dto/approve-onboarding.dto';
+import { RejectOnboardingDto } from './dto/reject-onboarding.dto';
 import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
 import {
   PermissionModule,
@@ -236,6 +238,50 @@ export class EmployeesController {
     return { success: true, data: result };
   }
 
+  @Get('me/onboarding/documents/:documentId/download')
+  @ApiOperation({
+    summary:
+      'Get pre-signed download URL for an onboarding document uploaded by the authenticated employee',
+  })
+  @ApiParam({
+    name: 'documentId',
+    description: 'Document ID',
+    type: String,
+  })
+  @ApiOkResponse({
+    description: 'Pre-signed download URL for the document.',
+    schema: {
+      type: 'object',
+      properties: {
+        success: { type: 'boolean', example: true },
+        data: {
+          type: 'object',
+          properties: {
+            url: {
+              type: 'string',
+              example: 'https://s3.amazonaws.com/...',
+            },
+          },
+        },
+      },
+    },
+  })
+  async downloadMyOnboardingDocument(
+    @Param('documentId', ParseObjectIdPipe) documentId: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const result =
+      await this.employeeOnboardingService.getOnboardingDocumentDownloadUrl(
+        request.user.userId,
+        request.user.roleIds,
+        documentId,
+        { ipAddress, userAgent },
+      );
+    return { success: true, data: result };
+  }
+
   @Get(':id')
   @ApiOperation({ summary: 'Get employee by ID' })
   @ApiParam({ name: 'id', description: 'Employee ID', type: String })
@@ -266,6 +312,64 @@ export class EmployeesController {
   ) {
     const result =
       await this.employeeOnboardingService.getAdminEmployeeOnboarding(id);
+    return { success: true, data: result };
+  }
+
+  @Patch(':id/onboarding/approve')
+  @ApiOperation({
+    summary: 'Approve employee onboarding (HR)',
+    description:
+      'Approves submitted onboarding details, advancing employmentStatus to ACTIVE or PROBATION, setting verifiedAt/verifiedBy, and activating user account if inactive.',
+  })
+  @ApiParam({ name: 'id', description: 'Employee ID', type: String })
+  @ApiOkResponse({
+    description: 'Onboarding approved successfully.',
+  })
+  @RequirePermissions(
+    PermissionKey.of(PermissionModule.ONBOARDING, PermissionAction.APPROVE),
+  )
+  async approveOnboarding(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Body() dto: ApproveOnboardingDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const result = await this.employeeOnboardingService.approveOnboarding(
+      id,
+      dto,
+      request.user.userId,
+      { ipAddress, userAgent },
+    );
+    return { success: true, data: result };
+  }
+
+  @Patch(':id/onboarding/reject')
+  @ApiOperation({
+    summary: 'Reject employee onboarding with feedback (HR)',
+    description:
+      'Rejects submitted onboarding details with mandatory feedback reason, retaining PENDING_APPROVAL status for employee correction.',
+  })
+  @ApiParam({ name: 'id', description: 'Employee ID', type: String })
+  @ApiOkResponse({
+    description: 'Onboarding rejected and returned for employee correction.',
+  })
+  @RequirePermissions(
+    PermissionKey.of(PermissionModule.ONBOARDING, PermissionAction.APPROVE),
+  )
+  async rejectOnboarding(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Body() dto: RejectOnboardingDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const result = await this.employeeOnboardingService.rejectOnboarding(
+      id,
+      dto,
+      request.user.userId,
+      { ipAddress, userAgent },
+    );
     return { success: true, data: result };
   }
 

@@ -23,10 +23,11 @@ import { ClientMetadata } from '../../../common/types/client-metadata.type';
 import { EmploymentStatus } from '../constants/employee.constant';
 import {
   OnboardingStatus,
-  MANDATORY_ONBOARDING_DOCUMENT_CATEGORIES,
+  ONBOARDING_DOCUMENT_CATEGORIES,
 } from '../constants/onboarding.constant';
 import {
   ALLOWED_EMPLOYEE_DOCUMENT_MIME_TYPES,
+  EmployeeDocumentCategory,
   MAX_DOCUMENT_FILE_SIZE,
   buildEmployeeDocumentsStorageFolder,
 } from '../constants/employee-document.constant';
@@ -46,6 +47,12 @@ import {
   OnboardingDocumentMetadataResponseDto,
 } from '../dto/onboarding-details-response.dto';
 import { EmployeeOnboardingChecklist } from '../schemas/employee.schema';
+import { EmployeeStatusHistoryRepository } from '../repositories/employee-status-history.repository';
+import { UserRepository } from '../../users/repositories/user.repository';
+import { UserStatus } from '../../users/constants/user-status.constant';
+import { ApproveOnboardingDto } from '../dto/approve-onboarding.dto';
+import { RejectOnboardingDto } from '../dto/reject-onboarding.dto';
+import { EmployeeMapper, EmployeeResponse } from '../mappers/employee.mapper';
 
 @Injectable()
 export class EmployeeOnboardingService {
@@ -54,6 +61,8 @@ export class EmployeeOnboardingService {
   constructor(
     private readonly employeeRepository: EmployeeRepository,
     private readonly employeeDocumentRepository: EmployeeDocumentRepository,
+    private readonly employeeStatusHistoryRepository: EmployeeStatusHistoryRepository,
+    private readonly userRepository: UserRepository,
     private readonly storageService: StorageService,
     private readonly auditLogsService: AuditLogsService,
     private readonly authorizationService: AuthorizationService,
@@ -141,6 +150,10 @@ export class EmployeeOnboardingService {
       verifiedAt: employee.onboardingChecklist?.verifiedAt ?? null,
       verifiedBy: employee.onboardingChecklist?.verifiedBy?.toString() ?? null,
       remarks: employee.onboardingChecklist?.remarks ?? null,
+      rejectedAt: employee.onboardingChecklist?.rejectedAt ?? null,
+      rejectedBy: employee.onboardingChecklist?.rejectedBy?.toString() ?? null,
+      rejectionReason: employee.onboardingChecklist?.rejectionReason ?? null,
+      resubmittedAt: employee.onboardingChecklist?.resubmittedAt ?? null,
     };
 
     const incompleteSections = this.computeIncompleteSections(
@@ -209,7 +222,7 @@ export class EmployeeOnboardingService {
   /**
    * Evaluates if all required onboarding milestones are fulfilled and returns the appropriate OnboardingStatus.
    */
-  private evaluateOnboardingStatus(
+  evaluateOnboardingStatus(
     checklist: {
       accountActivated?: boolean;
       profileCompleted?: boolean;
@@ -226,6 +239,10 @@ export class EmployeeOnboardingService {
 
     if (isComplete) {
       return OnboardingStatus.COMPLETED;
+    }
+
+    if (currentStatus === OnboardingStatus.COMPLETED) {
+      return OnboardingStatus.IN_PROGRESS;
     }
 
     return currentStatus ?? OnboardingStatus.IN_PROGRESS;
@@ -295,6 +312,10 @@ export class EmployeeOnboardingService {
       'onboardingChecklist.profileCompleted': true,
       updatedBy: userId,
     };
+
+    if (employee.onboardingChecklist?.rejectedAt) {
+      updateData['onboardingChecklist.resubmittedAt'] = new Date();
+    }
 
     const fieldsUpdated = ['dateOfBirth', 'gender', 'phoneNumber', 'address'];
 
@@ -393,6 +414,10 @@ export class EmployeeOnboardingService {
       updatedBy: userId,
     };
 
+    if (employee.onboardingChecklist?.rejectedAt) {
+      updateData['onboardingChecklist.resubmittedAt'] = new Date();
+    }
+
     if (newStatus === OnboardingStatus.COMPLETED) {
       updateData.onboardingStatus = OnboardingStatus.COMPLETED;
     }
@@ -446,6 +471,14 @@ export class EmployeeOnboardingService {
     metadata: ClientMetadata,
   ): Promise<OnboardingDetailsResponseDto> {
     const employee = await this.validateSelfServiceAccess(userId, roleIds);
+
+    if (!ONBOARDING_DOCUMENT_CATEGORIES.includes(dto.category)) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Invalid document category for onboarding. Allowed categories: ${ONBOARDING_DOCUMENT_CATEGORIES.join(', ')}`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
 
     if (!file || !file.buffer || file.buffer.length === 0) {
       throw new AppError(
@@ -557,18 +590,14 @@ export class EmployeeOnboardingService {
             s,
           );
 
-        const uploadedCategories = new Set(
-          activeDocuments.map((doc) => doc.category),
-        );
-
-        const hasAllMandatory = MANDATORY_ONBOARDING_DOCUMENT_CATEGORIES.every(
-          (cat) => uploadedCategories.has(cat),
+        const hasActiveIdProof = activeDocuments.some(
+          (doc) => doc.category === EmployeeDocumentCategory.ID_PROOF,
         );
 
         const currentChecklist = employee.onboardingChecklist ?? {};
         const updatedChecklist = {
           ...currentChecklist,
-          documentsSubmitted: hasAllMandatory,
+          documentsSubmitted: hasActiveIdProof,
         };
 
         const newStatus = this.evaluateOnboardingStatus(
@@ -578,14 +607,15 @@ export class EmployeeOnboardingService {
 
         const employeeUpdates: Record<string, unknown> = {
           updatedBy: userId,
+          'onboardingChecklist.documentsSubmitted': hasActiveIdProof,
         };
 
-        if (hasAllMandatory) {
-          employeeUpdates['onboardingChecklist.documentsSubmitted'] = true;
+        if (employee.onboardingChecklist?.rejectedAt) {
+          employeeUpdates['onboardingChecklist.resubmittedAt'] = new Date();
         }
 
-        if (newStatus === OnboardingStatus.COMPLETED) {
-          employeeUpdates.onboardingStatus = OnboardingStatus.COMPLETED;
+        if (newStatus !== employee.onboardingStatus) {
+          employeeUpdates.onboardingStatus = newStatus;
         }
 
         updatedEmployeeDoc = await this.employeeRepository.updateById(
@@ -605,7 +635,7 @@ export class EmployeeOnboardingService {
               originalFileName: file.originalname,
               fileSize,
               mimeType: verifiedMimeType,
-              hasAllMandatoryDocuments: hasAllMandatory,
+              hasActiveIdProof,
               onboardingStatus: updatedEmployeeDoc?.onboardingStatus,
             },
             ipAddress: metadata.ipAddress,
@@ -660,6 +690,128 @@ export class EmployeeOnboardingService {
   }
 
   /**
+   * GET /api/v1/employees/me/onboarding/documents/:documentId/download
+   * Resolves a pre-signed S3 download URL for an onboarding document uploaded by the authenticated employee.
+   * Enforces strict ownership: document must belong to the authenticated employee, exist, and not be soft-deleted.
+   */
+  async getOnboardingDocumentDownloadUrl(
+    userId: Types.ObjectId,
+    roleIds: Types.ObjectId[],
+    documentId: Types.ObjectId,
+    metadata: ClientMetadata,
+  ): Promise<{ url: string }> {
+    const employee = await this.validateSelfServiceAccess(userId, roleIds);
+
+    const doc = await this.employeeDocumentRepository.findById(documentId);
+
+    if (
+      !doc ||
+      doc.deletedAt ||
+      doc.employeeId.toString() !== employee._id.toString() ||
+      !ONBOARDING_DOCUMENT_CATEGORIES.includes(doc.category)
+    ) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Document not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    const url = await this.storageService.getSignedDownloadUrl(
+      doc.storageKey,
+      300,
+      null,
+      {
+        originalFileName: doc.originalFileName,
+        disposition: 'attachment',
+      },
+    );
+
+    await this.auditLogsService.createAuditLog({
+      actorId: userId,
+      action: AuditAction.DOCUMENT_DOWNLOADED,
+      targetModel: AuditTargetModel.EMPLOYEE_DOCUMENT,
+      targetId: doc._id,
+      details: {
+        employeeId: employee._id.toString(),
+        category: doc.category,
+        originalFileName: doc.originalFileName,
+        isSelfService: true,
+      },
+      ipAddress: metadata.ipAddress,
+      userAgent: metadata.userAgent,
+    });
+
+    return { url };
+  }
+
+  /**
+   * Recalculates and synchronizes the onboarding document submission milestone and onboarding status.
+   * Checks if at least one active ID_PROOF document exists for the employee (deletedAt: null).
+   * Safe to call from both employee self-service and HR document management flows (upload and delete).
+   */
+  async syncDocumentSubmissionStatus(
+    employeeId: Types.ObjectId,
+    session?: ClientSession,
+    actorId?: Types.ObjectId,
+  ): Promise<EmployeeLean | null> {
+    const employee = await this.employeeRepository.findById(
+      employeeId,
+      session,
+    );
+    if (!employee || employee.deletedAt) {
+      return null;
+    }
+
+    const activeDocuments =
+      await this.employeeDocumentRepository.findActiveByEmployeeId(
+        employeeId,
+        session,
+      );
+
+    const hasActiveIdProof = activeDocuments.some(
+      (doc) => doc.category === EmployeeDocumentCategory.ID_PROOF,
+    );
+
+    const currentChecklist = employee.onboardingChecklist ?? {};
+    const updatedChecklist = {
+      ...currentChecklist,
+      documentsSubmitted: hasActiveIdProof,
+    };
+
+    const newStatus = this.evaluateOnboardingStatus(
+      updatedChecklist,
+      employee.onboardingStatus,
+    );
+
+    const currentDocumentsSubmitted = Boolean(
+      currentChecklist.documentsSubmitted,
+    );
+    const currentOnboardingStatus = employee.onboardingStatus;
+
+    if (
+      currentDocumentsSubmitted === hasActiveIdProof &&
+      currentOnboardingStatus === newStatus
+    ) {
+      return employee;
+    }
+
+    const updates: Record<string, unknown> = {
+      'onboardingChecklist.documentsSubmitted': hasActiveIdProof,
+    };
+
+    if (newStatus !== currentOnboardingStatus) {
+      updates.onboardingStatus = newStatus;
+    }
+
+    if (actorId) {
+      updates.updatedBy = actorId;
+    }
+
+    return this.employeeRepository.updateById(employeeId, updates, session);
+  }
+
+  /**
    * GET /api/v1/employees/:id/onboarding
    * Admin / HR visibility: returns onboarding details and masked bank details for a specified employee.
    */
@@ -682,5 +834,264 @@ export class EmployeeOnboardingService {
       );
 
     return this.buildOnboardingResponse(employee, documents);
+  }
+
+  /**
+   * PATCH /api/v1/employees/:id/onboarding/approve
+   * Approves and verifies employee onboarding.
+   * Transitions employmentStatus from PENDING_APPROVAL to ACTIVE or PROBATION,
+   * sets verification metadata (verifiedAt, verifiedBy, remarks), and atomically creates status history + audit log.
+   */
+  async approveOnboarding(
+    employeeId: Types.ObjectId,
+    dto: ApproveOnboardingDto,
+    actorId: Types.ObjectId,
+    metadata: ClientMetadata,
+  ): Promise<EmployeeResponse> {
+    const employee = await this.employeeRepository.findById(employeeId);
+    if (!employee || employee.deletedAt) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Employee not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    if (employee.onboardingChecklist?.verifiedAt) {
+      throw new AppError(
+        ErrorCode.RESOURCE_ALREADY_EXISTS,
+        'Employee onboarding has already been approved and verified',
+        HttpStatus.CONFLICT,
+      );
+    }
+
+    if (employee.employmentStatus !== EmploymentStatus.PENDING_APPROVAL) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Cannot approve onboarding: employee is currently in '${employee.employmentStatus}' status. Expected '${EmploymentStatus.PENDING_APPROVAL}'.`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (employee.onboardingStatus !== OnboardingStatus.COMPLETED) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Cannot approve onboarding: onboardingStatus is '${employee.onboardingStatus}'. Expected '${OnboardingStatus.COMPLETED}'.`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const checklist = employee.onboardingChecklist ?? {};
+    if (
+      !checklist.accountActivated ||
+      !checklist.profileCompleted ||
+      !checklist.bankDetailsSubmitted ||
+      !checklist.documentsSubmitted
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Cannot approve onboarding: all mandatory onboarding milestones (accountActivated, profileCompleted, bankDetailsSubmitted, documentsSubmitted) must be completed.',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (
+      checklist.rejectedAt &&
+      (!checklist.resubmittedAt ||
+        new Date(checklist.resubmittedAt).getTime() <=
+          new Date(checklist.rejectedAt).getTime())
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Cannot approve onboarding: submission was rejected and employee has not yet resubmitted corrected information.',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (!employee.userId) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Cannot approve onboarding: employee has no linked user account.',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const linkedUser = await this.userRepository.findById(employee.userId);
+    if (!linkedUser || linkedUser.deletedAt) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Linked user account not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    if (linkedUser.status !== UserStatus.ACTIVE) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Cannot approve onboarding: linked user account is not active.',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const session = await this.connection.startSession();
+    let result: EmployeeResponse;
+
+    try {
+      await session.withTransaction(async (s: ClientSession) => {
+        const updatedEmployee = await this.employeeRepository.approveOnboarding(
+          employeeId,
+          dto.employmentStatus,
+          actorId,
+          dto.remarks?.trim() || null,
+          s,
+        );
+
+        if (!updatedEmployee) {
+          throw new AppError(
+            ErrorCode.RESOURCE_ALREADY_EXISTS,
+            'Employee onboarding was modified or approved concurrently by another user',
+            HttpStatus.CONFLICT,
+          );
+        }
+
+        await this.employeeStatusHistoryRepository.create(
+          {
+            employeeId: updatedEmployee._id,
+            previousStatus: EmploymentStatus.PENDING_APPROVAL,
+            newStatus: dto.employmentStatus,
+            reason: dto.remarks?.trim() || 'Onboarding approved by HR',
+            changedBy: actorId,
+            changedAt: new Date(),
+          },
+          s,
+        );
+
+        await this.auditLogsService.createAuditLog(
+          {
+            action: AuditAction.EMPLOYEE_STATUS_CHANGED,
+            targetModel: AuditTargetModel.EMPLOYEE,
+            targetId: updatedEmployee._id,
+            actorId,
+            details: {
+              reason: 'ONBOARDING_APPROVED',
+              from: EmploymentStatus.PENDING_APPROVAL,
+              to: dto.employmentStatus,
+              remarks: dto.remarks?.trim() || null,
+              verifiedAt: updatedEmployee.onboardingChecklist?.verifiedAt,
+              verifiedBy: actorId.toString(),
+            },
+            ipAddress: metadata.ipAddress,
+            userAgent: metadata.userAgent,
+          },
+          s,
+        );
+
+        result = EmployeeMapper.toResponse(updatedEmployee);
+      });
+    } finally {
+      await session.endSession();
+    }
+
+    return result!;
+  }
+
+  /**
+   * PATCH /api/v1/employees/:id/onboarding/reject
+   * Rejects employee onboarding submission with a mandatory reason.
+   * Keeps employmentStatus as PENDING_APPROVAL and records rejection metadata.
+   */
+  async rejectOnboarding(
+    employeeId: Types.ObjectId,
+    dto: RejectOnboardingDto,
+    actorId: Types.ObjectId,
+    metadata: ClientMetadata,
+  ): Promise<EmployeeResponse> {
+    const employee = await this.employeeRepository.findById(employeeId);
+    if (!employee || employee.deletedAt) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Employee not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    if (employee.onboardingChecklist?.verifiedAt) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Cannot reject onboarding: employee has already been approved and verified.',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (employee.employmentStatus !== EmploymentStatus.PENDING_APPROVAL) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Cannot reject onboarding: employee is currently in '${employee.employmentStatus}' status. Expected '${EmploymentStatus.PENDING_APPROVAL}'.`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (employee.onboardingStatus !== OnboardingStatus.COMPLETED) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Cannot reject onboarding: onboardingStatus is '${employee.onboardingStatus}'. Expected '${OnboardingStatus.COMPLETED}'.`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const reason = dto.reason?.trim();
+    if (!reason) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Rejection reason is required and cannot be empty.',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const session = await this.connection.startSession();
+    let result: EmployeeResponse;
+
+    try {
+      await session.withTransaction(async (s: ClientSession) => {
+        const updatedEmployee = await this.employeeRepository.rejectOnboarding(
+          employeeId,
+          actorId,
+          reason,
+          s,
+        );
+
+        if (!updatedEmployee) {
+          throw new AppError(
+            ErrorCode.RESOURCE_ALREADY_EXISTS,
+            'Employee onboarding was modified or approved concurrently by another user',
+            HttpStatus.CONFLICT,
+          );
+        }
+
+        await this.auditLogsService.createAuditLog(
+          {
+            action: AuditAction.EMPLOYEE_UPDATED,
+            targetModel: AuditTargetModel.EMPLOYEE,
+            targetId: updatedEmployee._id,
+            actorId,
+            details: {
+              reason: 'ONBOARDING_REJECTED',
+              rejectionReason: reason,
+              rejectedAt: updatedEmployee.onboardingChecklist?.rejectedAt,
+              rejectedBy: actorId.toString(),
+            },
+            ipAddress: metadata.ipAddress,
+            userAgent: metadata.userAgent,
+          },
+          s,
+        );
+
+        result = EmployeeMapper.toResponse(updatedEmployee);
+      });
+    } finally {
+      await session.endSession();
+    }
+
+    return result!;
   }
 }

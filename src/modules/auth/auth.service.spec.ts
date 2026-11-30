@@ -112,6 +112,7 @@ describe('AuthService', () => {
     };
     const roleRepositoryMock = {
       findByKey: jest.fn(),
+      findDefaultEmployeeRole: jest.fn(),
     };
     const authorizationServiceMock = {
       resolveUserModuleAccess: jest.fn().mockResolvedValue({
@@ -539,7 +540,9 @@ describe('AuthService', () => {
       );
       employeeRepository.findById.mockResolvedValue(validEmployee as any);
       userRepository.findByEmail.mockResolvedValue(null);
-      roleRepository.findByKey.mockResolvedValue(employeeRole as any);
+      roleRepository.findDefaultEmployeeRole.mockResolvedValue(
+        employeeRole as any,
+      );
       jest.spyOn(PasswordUtil, 'hash').mockResolvedValue('argon2_hashed_pw');
       userRepository.create.mockResolvedValue(createdUserDoc as any);
       invitationTokenRepository.markAccepted.mockResolvedValue({
@@ -1128,6 +1131,73 @@ describe('AuthService', () => {
         'createSession',
         'signAsync',
       ]);
+    });
+
+    it('Scenario 12: Throws clear administrator-facing error when default Employee role is not configured', async () => {
+      roleRepository.findDefaultEmployeeRole.mockResolvedValueOnce(null);
+
+      await expect(
+        service.acceptInvite(
+          { token: rawToken, password: 'StrongPassword123!' },
+          clientMetadata,
+        ),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.RESOURCE_NOT_FOUND,
+          'Default Employee role is not configured. An administrator must configure an active default Employee role in Role Management before invitations can be accepted.',
+          HttpStatus.INTERNAL_SERVER_ERROR,
+        ),
+      );
+
+      expect(userRepository.create).not.toHaveBeenCalled();
+      expect(userRepository.addRole).not.toHaveBeenCalled();
+    });
+
+    it('Scenario 13: Existing CRM user accepting invitation receives configured default Employee role while preserving existing roles', async () => {
+      const existingCrmUserId = new Types.ObjectId();
+      const crmRoleId = new Types.ObjectId();
+      const existingCrmUser = {
+        _id: existingCrmUserId,
+        email: userEmail,
+        passwordHash: 'existing_password_hash',
+        roleIds: [crmRoleId],
+        status: UserStatus.ACTIVE,
+      };
+
+      userRepository.findByEmail.mockResolvedValueOnce(existingCrmUser as any);
+      jest.spyOn(PasswordUtil, 'verify').mockResolvedValueOnce(true);
+
+      const updatedUserDoc = {
+        ...existingCrmUser,
+        roleIds: [crmRoleId, roleId],
+      };
+      userRepository.addRole.mockResolvedValueOnce(updatedUserDoc as any);
+      employeeRepository.linkUserAndActivateAccount.mockResolvedValueOnce({
+        ...validEmployee,
+        userId: existingCrmUserId,
+        onboardingStatus: OnboardingStatus.IN_PROGRESS,
+      } as any);
+
+      authorizationService.resolveUserModuleAccess.mockResolvedValueOnce({
+        hasCrmAccess: true,
+        hasHrmsAccess: true,
+        defaultRoute: null,
+      });
+
+      const result = await service.acceptInvite(
+        { token: rawToken, password: 'ExistingPassword123!' },
+        clientMetadata,
+      );
+
+      expect(userRepository.create).not.toHaveBeenCalled();
+      expect(userRepository.addRole).toHaveBeenCalledWith(
+        existingCrmUserId,
+        roleId,
+        dbSessionMock,
+      );
+      expect(result.user.id).toBe(existingCrmUserId.toString());
+      expect(result.access.hasCrmAccess).toBe(true);
+      expect(result.access.hasHrmsAccess).toBe(true);
     });
   });
 

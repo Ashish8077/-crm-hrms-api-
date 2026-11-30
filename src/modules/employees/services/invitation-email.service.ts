@@ -22,12 +22,6 @@ export class InvitationEmailService implements OnModuleInit {
   }
 
   private initTransporter() {
-    const nodeEnv =
-      this.configService.get<string>('app.nodeEnv') ||
-      this.configService.get<string>('NODE_ENV') ||
-      process.env.NODE_ENV ||
-      'development';
-
     const host =
       this.configService.get<string>('smtp.host') ||
       this.configService.get<string>('SMTP_HOST') ||
@@ -47,29 +41,37 @@ export class InvitationEmailService implements OnModuleInit {
       this.configService.get<string>('SMTP_PASS') ||
       process.env.SMTP_PASS;
 
-    if (host && user) {
-      this.transporter = nodemailer.createTransport({
-        host,
+    if (host && host.trim()) {
+      const trimmedHost = host.trim();
+      const trimmedUser = user?.trim();
+      const trimmedPass = pass?.trim();
+      const hasAuth = Boolean(trimmedUser && trimmedPass);
+
+      const transportOptions: Record<string, unknown> = {
+        host: trimmedHost,
         port,
         secure: port === 465,
-        auth: { user, pass },
-      });
-      this.logger.log(
-        `InvitationEmailService initialized with SMTP host: ${host}:${port}`,
+      };
+
+      if (hasAuth) {
+        transportOptions.auth = {
+          user: trimmedUser,
+          pass,
+        };
+      }
+
+      this.transporter = nodemailer.createTransport(
+        transportOptions as nodemailer.TransportOptions,
       );
-    } else if (nodeEnv !== 'production') {
-      // In dev or test environments without SMTP credentials, use jsonTransport fallback
-      this.transporter = nodemailer.createTransport({
-        jsonTransport: true,
-      });
       this.logger.log(
-        'InvitationEmailService initialized with JSON fallback transporter for non-production environment',
+        `InvitationEmailService initialized with SMTP host: ${trimmedHost}:${port}${
+          hasAuth ? ' (authenticated)' : ' (unauthenticated)'
+        }`,
       );
     } else {
-      // In production environment without required SMTP credentials, DO NOT use jsonTransport fallback
       this.transporter = null;
-      this.logger.error(
-        'InvitationEmailService: Missing SMTP configuration in production environment. Email delivery is disabled.',
+      this.logger.warn(
+        'InvitationEmailService: Missing SMTP_HOST configuration. Email delivery is disabled.',
       );
     }
   }

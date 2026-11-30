@@ -1,10 +1,10 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { IsEnum, IsNotEmpty } from 'class-validator';
+import { IsIn, IsNotEmpty } from 'class-validator';
 import { EmployeeDocumentCategory } from '../constants/employee-document.constant';
+import { ONBOARDING_DOCUMENT_CATEGORIES } from '../constants/onboarding.constant';
 
 export const MANDATORY_ONBOARDING_DOCUMENT_TYPE_VALUES = [
   EmployeeDocumentCategory.ID_PROOF,
-  EmployeeDocumentCategory.RESUME,
 ] as const;
 
 export type MandatoryOnboardingDocumentType =
@@ -12,13 +12,14 @@ export type MandatoryOnboardingDocumentType =
 
 export class UploadOnboardingDocumentDto {
   @ApiProperty({
-    description: 'Mandatory document category: ID_PROOF or RESUME',
-    enum: MANDATORY_ONBOARDING_DOCUMENT_TYPE_VALUES,
+    description:
+      'Allowed onboarding document category (e.g. ID_PROOF, RESUME, ADDRESS_PROOF, EDUCATION_CERTIFICATE, EXPERIENCE_LETTER)',
+    enum: ONBOARDING_DOCUMENT_CATEGORIES,
     example: EmployeeDocumentCategory.ID_PROOF,
   })
   @IsNotEmpty()
-  @IsEnum(MANDATORY_ONBOARDING_DOCUMENT_TYPE_VALUES, {
-    message: 'Category must be either ID_PROOF or RESUME for onboarding',
+  @IsIn([...ONBOARDING_DOCUMENT_CATEGORIES], {
+    message: `Category must be one of: ${ONBOARDING_DOCUMENT_CATEGORIES.join(', ')}`,
   })
-  category!: MandatoryOnboardingDocumentType;
+  category!: EmployeeDocumentCategory;
 }

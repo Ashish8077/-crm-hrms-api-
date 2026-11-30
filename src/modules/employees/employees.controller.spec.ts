@@ -19,6 +19,11 @@ import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 import { Gender } from './constants/employee.constant';
 import { EmployeeDocumentCategory } from './constants/employee-document.constant';
 import { UploadOnboardingDocumentDto } from './dto/upload-onboarding-document.dto';
+import {
+  AllowedOnboardingApprovalStatus,
+  ApproveOnboardingDto,
+} from './dto/approve-onboarding.dto';
+import { RejectOnboardingDto } from './dto/reject-onboarding.dto';
 
 describe('EmployeesController', () => {
   let controller: EmployeesController;
@@ -46,7 +51,10 @@ describe('EmployeesController', () => {
     completeProfile: jest.fn(),
     submitBankDetails: jest.fn(),
     uploadOnboardingDocument: jest.fn(),
+    getOnboardingDocumentDownloadUrl: jest.fn(),
     getAdminEmployeeOnboarding: jest.fn(),
+    approveOnboarding: jest.fn(),
+    rejectOnboarding: jest.fn(),
   };
 
   beforeEach(async () => {
@@ -276,6 +284,30 @@ describe('EmployeesController', () => {
       });
       expect(result.success).toBe(true);
     });
+
+    it('GET /employees/me/onboarding/documents/:documentId/download delegates to getOnboardingDocumentDownloadUrl with metadata', async () => {
+      const mockDocId = new Types.ObjectId();
+      const mockDownloadResult = {
+        url: 'https://s3.bucket/download-signed-url',
+      };
+
+      mockEmployeeOnboardingService.getOnboardingDocumentDownloadUrl.mockResolvedValue(
+        mockDownloadResult,
+      );
+
+      const result = await controller.downloadMyOnboardingDocument(
+        mockDocId,
+        mockRequest,
+      );
+
+      expect(
+        mockEmployeeOnboardingService.getOnboardingDocumentDownloadUrl,
+      ).toHaveBeenCalledWith(userId, roleIds, mockDocId, {
+        ipAddress: '10.0.0.1',
+        userAgent: 'Browser/Test',
+      });
+      expect(result).toEqual({ success: true, data: mockDownloadResult });
+    });
   });
 
   describe('Admin Visibility: GET /employees/:id/onboarding', () => {
@@ -338,6 +370,115 @@ describe('EmployeesController', () => {
         mockEmployeeOnboardingService.getAdminEmployeeOnboarding,
       ).toHaveBeenCalledWith(empId);
       expect(result).toEqual({ success: true, data: mockAdminResult });
+    });
+  });
+
+  describe('HR Approval: PATCH /employees/:id/onboarding/approve', () => {
+    it('has RequirePermissions decorator with onboarding.approve permission', () => {
+      const approveHandler = Object.getOwnPropertyDescriptor(
+        EmployeesController.prototype,
+        'approveOnboarding',
+      )?.value as (...args: unknown[]) => unknown;
+
+      const requiredPermissions = reflector.get<string[]>(
+        REQUIRE_PERMISSIONS_KEY,
+        approveHandler,
+      );
+
+      const expectedPermission = PermissionKey.of(
+        PermissionModule.ONBOARDING,
+        PermissionAction.APPROVE,
+      );
+
+      expect(requiredPermissions).toBeDefined();
+      expect(requiredPermissions).toContain(expectedPermission);
+      expect(expectedPermission).toBe('onboarding.approve');
+    });
+
+    it('delegates to employeeOnboardingService.approveOnboarding with caller context', async () => {
+      const empId = new Types.ObjectId();
+      const actorId = new Types.ObjectId().toString();
+      const dto: ApproveOnboardingDto = {
+        employmentStatus: AllowedOnboardingApprovalStatus.ACTIVE,
+        remarks: 'All documents verified',
+      };
+      const mockResult = {
+        id: empId.toString(),
+        employmentStatus: 'ACTIVE',
+      };
+      mockEmployeeOnboardingService.approveOnboarding.mockResolvedValue(
+        mockResult,
+      );
+
+      const req = {
+        user: { userId: actorId, roleIds: [] },
+        ip: '127.0.0.1',
+        headers: { 'user-agent': 'Jest' },
+      } as unknown as AuthenticatedRequest;
+
+      const result = await controller.approveOnboarding(empId, dto, req);
+
+      expect(
+        mockEmployeeOnboardingService.approveOnboarding,
+      ).toHaveBeenCalledWith(empId, dto, actorId, {
+        ipAddress: '127.0.0.1',
+        userAgent: 'Jest',
+      });
+      expect(result).toEqual({ success: true, data: mockResult });
+    });
+  });
+
+  describe('HR Rejection: PATCH /employees/:id/onboarding/reject', () => {
+    it('has RequirePermissions decorator with onboarding.approve permission', () => {
+      const rejectHandler = Object.getOwnPropertyDescriptor(
+        EmployeesController.prototype,
+        'rejectOnboarding',
+      )?.value as (...args: unknown[]) => unknown;
+
+      const requiredPermissions = reflector.get<string[]>(
+        REQUIRE_PERMISSIONS_KEY,
+        rejectHandler,
+      );
+
+      const expectedPermission = PermissionKey.of(
+        PermissionModule.ONBOARDING,
+        PermissionAction.APPROVE,
+      );
+
+      expect(requiredPermissions).toBeDefined();
+      expect(requiredPermissions).toContain(expectedPermission);
+      expect(expectedPermission).toBe('onboarding.approve');
+    });
+
+    it('delegates to employeeOnboardingService.rejectOnboarding with caller context', async () => {
+      const empId = new Types.ObjectId();
+      const actorId = new Types.ObjectId().toString();
+      const dto: RejectOnboardingDto = {
+        reason: 'ID Proof copy is blurry, please re-upload clear scan',
+      };
+      const mockResult = {
+        id: empId.toString(),
+        employmentStatus: 'PENDING_APPROVAL',
+      };
+      mockEmployeeOnboardingService.rejectOnboarding.mockResolvedValue(
+        mockResult,
+      );
+
+      const req = {
+        user: { userId: actorId, roleIds: [] },
+        ip: '10.0.0.1',
+        headers: { 'user-agent': 'Chrome' },
+      } as unknown as AuthenticatedRequest;
+
+      const result = await controller.rejectOnboarding(empId, dto, req);
+
+      expect(
+        mockEmployeeOnboardingService.rejectOnboarding,
+      ).toHaveBeenCalledWith(empId, dto, actorId, {
+        ipAddress: '10.0.0.1',
+        userAgent: 'Chrome',
+      });
+      expect(result).toEqual({ success: true, data: mockResult });
     });
   });
 });

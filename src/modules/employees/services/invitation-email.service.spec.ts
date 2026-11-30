@@ -201,4 +201,210 @@ describe('InvitationEmailService', () => {
       ).not.toBeNull();
     });
   });
+
+  describe('SMTP Transporter Initialization', () => {
+    let createTransportSpy: jest.SpyInstance;
+
+    beforeEach(() => {
+      createTransportSpy = jest.spyOn(nodemailer, 'createTransport');
+    });
+
+    afterEach(() => {
+      createTransportSpy.mockRestore();
+    });
+
+    it('should initialize real authenticated SMTP transporter when SMTP_HOST, user, and pass are provided', () => {
+      const configService = {
+        get: jest.fn((key: string) => {
+          switch (key) {
+            case 'SMTP_HOST':
+              return 'smtp.sendgrid.net';
+            case 'SMTP_PORT':
+              return 587;
+            case 'SMTP_USER':
+              return 'apikey';
+            case 'SMTP_PASS':
+              return 'SG.secret';
+            default:
+              return undefined;
+          }
+        }),
+      };
+
+      const testService = new InvitationEmailService(
+        configService as unknown as ConfigService,
+      );
+      testService.onModuleInit();
+
+      expect(createTransportSpy).toHaveBeenCalledWith({
+        host: 'smtp.sendgrid.net',
+        port: 587,
+        secure: false,
+        auth: {
+          user: 'apikey',
+          pass: 'SG.secret',
+        },
+      });
+
+      expect(
+        (
+          testService as unknown as {
+            transporter: nodemailer.Transporter | null;
+          }
+        ).transporter,
+      ).not.toBeNull();
+    });
+
+    it('should initialize real unauthenticated SMTP transporter (e.g. Mailpit) when SMTP_HOST is provided without auth', () => {
+      const mailpitConfigService = {
+        get: jest.fn((key: string) => {
+          switch (key) {
+            case 'SMTP_HOST':
+              return 'localhost';
+            case 'SMTP_PORT':
+              return 1025;
+            default:
+              return undefined;
+          }
+        }),
+      };
+
+      const testService = new InvitationEmailService(
+        mailpitConfigService as unknown as ConfigService,
+      );
+      testService.onModuleInit();
+
+      expect(createTransportSpy).toHaveBeenCalledWith({
+        host: 'localhost',
+        port: 1025,
+        secure: false,
+      });
+
+      const transporter = (
+        testService as unknown as {
+          transporter: nodemailer.Transporter | null;
+        }
+      ).transporter;
+      expect(transporter).not.toBeNull();
+    });
+
+    it('should omit auth if SMTP_USER and SMTP_PASS are empty strings (Mailpit convention)', () => {
+      const mailpitConfigService = {
+        get: jest.fn((key: string) => {
+          switch (key) {
+            case 'SMTP_HOST':
+              return '127.0.0.1';
+            case 'SMTP_PORT':
+              return 1025;
+            case 'SMTP_USER':
+              return '';
+            case 'SMTP_PASS':
+              return '';
+            default:
+              return undefined;
+          }
+        }),
+      };
+
+      const testService = new InvitationEmailService(
+        mailpitConfigService as unknown as ConfigService,
+      );
+      testService.onModuleInit();
+
+      expect(createTransportSpy).toHaveBeenCalledWith({
+        host: '127.0.0.1',
+        port: 1025,
+        secure: false,
+      });
+    });
+
+    it('should set secure: true when SMTP_PORT is 465', () => {
+      const sslConfigService = {
+        get: jest.fn((key: string) => {
+          switch (key) {
+            case 'SMTP_HOST':
+              return 'smtp.gmail.com';
+            case 'SMTP_PORT':
+              return 465;
+            case 'SMTP_USER':
+              return 'test@gmail.com';
+            case 'SMTP_PASS':
+              return 'app-password';
+            default:
+              return undefined;
+          }
+        }),
+      };
+
+      const testService = new InvitationEmailService(
+        sslConfigService as unknown as ConfigService,
+      );
+      testService.onModuleInit();
+
+      expect(createTransportSpy).toHaveBeenCalledWith({
+        host: 'smtp.gmail.com',
+        port: 465,
+        secure: true,
+        auth: {
+          user: 'test@gmail.com',
+          pass: 'app-password',
+        },
+      });
+    });
+
+    it('should disable transporter and return emailSent: false when SMTP_HOST is missing (no jsonTransport fallback)', async () => {
+      const missingConfigService = {
+        get: jest.fn((key: string) => {
+          if (key === 'NODE_ENV') return 'development';
+          return undefined;
+        }),
+      };
+
+      const testService = new InvitationEmailService(
+        missingConfigService as unknown as ConfigService,
+      );
+      testService.onModuleInit();
+
+      expect(
+        (
+          testService as unknown as {
+            transporter: nodemailer.Transporter | null;
+          }
+        ).transporter,
+      ).toBeNull();
+      expect(createTransportSpy).not.toHaveBeenCalled();
+
+      const result = await testService.sendInvitationEmail({
+        to: 'new.hire@acme.com',
+        recipientName: 'Alice Cooper',
+        rawToken: 'sometoken',
+        expiresAt: new Date(),
+      });
+
+      expect(result).toBe(false);
+    });
+
+    it('should disable transporter when SMTP_HOST is only whitespace', () => {
+      const blankConfigService = {
+        get: jest.fn((key: string) => {
+          if (key === 'SMTP_HOST') return '   ';
+          return undefined;
+        }),
+      };
+
+      const testService = new InvitationEmailService(
+        blankConfigService as unknown as ConfigService,
+      );
+      testService.onModuleInit();
+
+      expect(
+        (
+          testService as unknown as {
+            transporter: nodemailer.Transporter | null;
+          }
+        ).transporter,
+      ).toBeNull();
+      expect(createTransportSpy).not.toHaveBeenCalled();
+    });
+  });
 });

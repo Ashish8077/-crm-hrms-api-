@@ -61,6 +61,18 @@ export class EmployeeOnboardingChecklist {
 
   @Prop({ type: String, default: null, trim: true })
   remarks?: string | null;
+
+  @Prop({ type: Date, default: null })
+  rejectedAt?: Date | null;
+
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', default: null })
+  rejectedBy?: Types.ObjectId | null;
+
+  @Prop({ type: String, default: null, trim: true })
+  rejectionReason?: string | null;
+
+  @Prop({ type: Date, default: null })
+  resubmittedAt?: Date | null;
 }
 
 @Schema({

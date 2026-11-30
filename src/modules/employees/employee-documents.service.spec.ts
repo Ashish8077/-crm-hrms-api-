@@ -12,6 +12,7 @@ import {
   EmployeeLean,
   EmployeeRepository,
 } from './repositories/employee.repository';
+import { EmployeeOnboardingService } from './services/employee-onboarding.service';
 import { StorageService } from '../storage/storage.service';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { AppError } from '../../common/errors/app-error';
@@ -32,6 +33,7 @@ describe('EmployeeDocumentsService', () => {
   let employeeRepo: jest.Mocked<EmployeeRepository>;
   let storageService: jest.Mocked<StorageService>;
   let auditLogsService: jest.Mocked<AuditLogsService>;
+  let employeeOnboardingService: jest.Mocked<EmployeeOnboardingService>;
 
   const mockSession = {
     withTransaction: jest
@@ -93,6 +95,10 @@ describe('EmployeeDocumentsService', () => {
       createAuditLog: jest.fn().mockResolvedValue(undefined),
     } as unknown as jest.Mocked<AuditLogsService>;
 
+    employeeOnboardingService = {
+      syncDocumentSubmissionStatus: jest.fn().mockResolvedValue(null),
+    } as unknown as jest.Mocked<EmployeeOnboardingService>;
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         EmployeeDocumentsService,
@@ -111,6 +117,10 @@ describe('EmployeeDocumentsService', () => {
         {
           provide: AuditLogsService,
           useValue: auditLogsService,
+        },
+        {
+          provide: EmployeeOnboardingService,
+          useValue: employeeOnboardingService,
         },
         {
           provide: getConnectionToken(),
@@ -330,6 +340,9 @@ describe('EmployeeDocumentsService', () => {
         }),
         mockSession,
       );
+      expect(
+        employeeOnboardingService.syncDocumentSubmissionStatus,
+      ).toHaveBeenCalledWith(employeeId, mockSession, actorId);
       expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
         expect.objectContaining({
           actorId,
@@ -519,17 +532,26 @@ describe('EmployeeDocumentsService', () => {
       expect(result.url).toBe('https://s3.aws.com/signed-url');
       expect(storageService.getSignedDownloadUrl).toHaveBeenCalledWith(
         'employees/docs/resume.pdf',
+        3600,
+        null,
+        {
+          originalFileName: 'resume.pdf',
+          disposition: 'attachment',
+        },
       );
-      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
-        expect.objectContaining({
-          actorId,
-          action: AuditAction.DOCUMENT_DOWNLOADED,
-          targetModel: AuditTargetModel.EMPLOYEE_DOCUMENT,
-          targetId: documentId,
-          ipAddress: clientMetadata.ipAddress,
-          userAgent: clientMetadata.userAgent,
-        }),
-      );
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith({
+        actorId,
+        action: AuditAction.DOCUMENT_DOWNLOADED,
+        targetModel: AuditTargetModel.EMPLOYEE_DOCUMENT,
+        targetId: documentId,
+        details: {
+          employeeId: employeeId.toString(),
+          category: EmployeeDocumentCategory.RESUME,
+          originalFileName: 'resume.pdf',
+        },
+        ipAddress: clientMetadata.ipAddress,
+        userAgent: clientMetadata.userAgent,
+      });
     });
 
     it('should download new hrms/employees documents using stored storageKey verbatim', async () => {
@@ -555,6 +577,12 @@ describe('EmployeeDocumentsService', () => {
       expect(result.url).toBe('https://s3.aws.com/signed-new-url');
       expect(storageService.getSignedDownloadUrl).toHaveBeenCalledWith(
         newStorageKey,
+        3600,
+        null,
+        {
+          originalFileName: 'contract.pdf',
+          disposition: 'attachment',
+        },
       );
     });
   });
@@ -592,6 +620,9 @@ describe('EmployeeDocumentsService', () => {
         actorId,
         mockSession,
       );
+      expect(
+        employeeOnboardingService.syncDocumentSubmissionStatus,
+      ).toHaveBeenCalledWith(employeeId, mockSession, actorId);
       expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
         expect.objectContaining({
           actorId,

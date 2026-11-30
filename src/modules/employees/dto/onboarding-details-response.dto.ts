@@ -24,6 +24,18 @@ export class OnboardingChecklistResponseDto {
 
   @ApiPropertyOptional({ example: null, nullable: true })
   remarks?: string | null;
+
+  @ApiPropertyOptional({ example: null, nullable: true })
+  rejectedAt?: Date | null;
+
+  @ApiPropertyOptional({ example: null, nullable: true })
+  rejectedBy?: string | null;
+
+  @ApiPropertyOptional({ example: null, nullable: true })
+  rejectionReason?: string | null;
+
+  @ApiPropertyOptional({ example: null, nullable: true })
+  resubmittedAt?: Date | null;
 }
 
 export class EmergencyContactResponseDto {

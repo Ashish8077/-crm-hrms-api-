@@ -1573,6 +1573,39 @@ describe('EmployeesService', () => {
       expect(emailCall[0].rawToken.length).toBe(64);
     });
 
+    it('should never log raw invitation token to console', async () => {
+      const consoleLogSpy = jest.spyOn(console, 'log').mockImplementation();
+      try {
+        employeeRepo.findById.mockResolvedValue(validEmployee);
+        invitationTokenRepo.findActivePendingByEmployeeId.mockResolvedValue(
+          null,
+        );
+        invitationTokenRepo.create.mockResolvedValue({
+          _id: new Types.ObjectId(),
+          employeeId: empId,
+          email: validEmployee.workEmail,
+          status: InvitationTokenStatus.PENDING,
+        });
+        employeeRepo.updateOnboardingStatusIfEligible.mockResolvedValue({
+          ...validEmployee,
+          onboardingStatus: OnboardingStatus.INVITED,
+        });
+        invitationEmailService.sendInvitationEmail.mockResolvedValue(true);
+
+        await service.inviteEmployee(empId, actorId, clientMetadata);
+
+        const emailCall = invitationEmailService.sendInvitationEmail.mock
+          .calls[0] as [{ rawToken: string }];
+        const generatedRawToken = emailCall[0].rawToken;
+
+        for (const call of consoleLogSpy.mock.calls) {
+          expect(call).not.toContain(generatedRawToken);
+        }
+      } finally {
+        consoleLogSpy.mockRestore();
+      }
+    });
+
     it('should transition previous expired pending invitations to EXPIRED status before creating new one', async () => {
       employeeRepo.findById.mockResolvedValue({
         ...validEmployee,

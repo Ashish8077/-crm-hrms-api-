@@ -47,6 +47,23 @@ describe('envValidationSchema', () => {
       const result = envValidationSchema.validate(testEnv);
       expect(result.error).toBeUndefined();
     });
+
+    it('validates successfully in development mode when SMTP_USER and SMTP_PASS are empty strings (e.g. Mailpit)', () => {
+      const mailpitEnv = {
+        ...baseValidEnv,
+        NODE_ENV: 'development',
+        SMTP_HOST: 'localhost',
+        SMTP_PORT: 1025,
+        SMTP_USER: '',
+        SMTP_PASS: '',
+        SMTP_FROM: '',
+        FRONTEND_URL: '',
+        APP_NAME: '',
+      };
+
+      const result = envValidationSchema.validate(mailpitEnv);
+      expect(result.error).toBeUndefined();
+    });
   });
 
   describe('Production Environment', () => {

@@ -1,5 +1,11 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
+import {
+  IsBoolean,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  MaxLength,
+} from 'class-validator';
 import { TrimString } from '../../../common/decorators/trim-string.decorator.js';
 
 export class UpdateRoleDto {
@@ -23,4 +29,13 @@ export class UpdateRoleDto {
   @IsOptional()
   @MaxLength(255)
   description?: string;
+
+  @ApiPropertyOptional({
+    example: true,
+    description:
+      'Whether this role is the default role assigned to employees during invitation acceptance',
+  })
+  @IsBoolean()
+  @IsOptional()
+  isDefault?: boolean;
 }

@@ -28,7 +28,6 @@ import { TimeUtil } from '../../common/utils/time.util.js';
 import { EmployeeRepository } from '../employees/repositories/employee.repository.js';
 import { InvitationTokenRepository } from '../employees/repositories/invitation-token.repository.js';
 import { RoleRepository } from '../roles/repositories/role.repository.js';
-import { SystemRole } from '../roles/constants/role.constant.js';
 import { AuthorizationService } from '../authorization/authorization.service.js';
 import { InvitationTokenStatus } from '../employees/constants/onboarding.constant.js';
 import { EmploymentStatus } from '../employees/constants/employee.constant.js';
@@ -596,15 +595,16 @@ export class AuthService {
       }
     }
 
-    // 6. Resolve default Employee role
-    const employeeRole = await this.roleRepository.findByKey(
-      SystemRole.EMPLOYEE,
-    );
+    // 6. Resolve configured default Employee role
+    const employeeRole = await this.roleRepository.findDefaultEmployeeRole();
+
     if (!employeeRole) {
-      this.logger.error('Default Employee role was not found in the database');
+      this.logger.error(
+        'Default Employee role is not configured in the database',
+      );
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
-        'Default Employee role is not configured',
+        'Default Employee role is not configured. An administrator must configure an active default Employee role in Role Management before invitations can be accepted.',
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }

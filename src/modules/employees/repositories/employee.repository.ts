@@ -497,4 +497,94 @@ export class EmployeeRepository {
 
     return mongooseQuery.lean<EmployeeLean>().exec();
   }
+
+  /**
+   * Atomically approves an employee's onboarding:
+   * Sets employmentStatus to ACTIVE or PROBATION, records verifiedAt, verifiedBy, remarks,
+   * clears any previous rejection metadata, and asserts that employmentStatus is PENDING_APPROVAL,
+   * onboardingStatus is COMPLETED, and the employee is not already verified or soft-deleted.
+   * Returns null if preconditions fail (e.g. concurrent modification/approval).
+   */
+  async approveOnboarding(
+    employeeId: Types.ObjectId,
+    employmentStatus: EmploymentStatus.ACTIVE | EmploymentStatus.PROBATION,
+    verifiedBy: Types.ObjectId,
+    remarks: string | null,
+    session?: ClientSession,
+  ): Promise<EmployeeLean | null> {
+    const now = new Date();
+    const query: Record<string, unknown> = {
+      _id: employeeId,
+      deletedAt: null,
+      employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      onboardingStatus: OnboardingStatus.COMPLETED,
+      'onboardingChecklist.verifiedAt': null,
+    };
+
+    const update: Record<string, unknown> = {
+      $set: {
+        employmentStatus,
+        'onboardingChecklist.verifiedAt': now,
+        'onboardingChecklist.verifiedBy': verifiedBy,
+        'onboardingChecklist.remarks': remarks,
+        updatedBy: verifiedBy,
+        updatedAt: now,
+      },
+    };
+
+    const mongooseQuery = this.employeeModel.findOneAndUpdate(query, update, {
+      new: true,
+      runValidators: true,
+    });
+
+    if (session) {
+      mongooseQuery.session(session);
+    }
+
+    return mongooseQuery.lean<EmployeeLean>().exec();
+  }
+
+  /**
+   * Atomically rejects an employee's onboarding submission:
+   * Records rejectedAt, rejectedBy, rejectionReason, and asserts that
+   * employee is in PENDING_APPROVAL status, onboardingStatus is COMPLETED,
+   * and the employee has not already been verified/approved.
+   * Returns null if preconditions fail.
+   */
+  async rejectOnboarding(
+    employeeId: Types.ObjectId,
+    rejectedBy: Types.ObjectId,
+    rejectionReason: string,
+    session?: ClientSession,
+  ): Promise<EmployeeLean | null> {
+    const now = new Date();
+    const query: Record<string, unknown> = {
+      _id: employeeId,
+      deletedAt: null,
+      employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      onboardingStatus: OnboardingStatus.COMPLETED,
+      'onboardingChecklist.verifiedAt': null,
+    };
+
+    const update: Record<string, unknown> = {
+      $set: {
+        'onboardingChecklist.rejectedAt': now,
+        'onboardingChecklist.rejectedBy': rejectedBy,
+        'onboardingChecklist.rejectionReason': rejectionReason,
+        updatedBy: rejectedBy,
+        updatedAt: now,
+      },
+    };
+
+    const mongooseQuery = this.employeeModel.findOneAndUpdate(query, update, {
+      new: true,
+      runValidators: true,
+    });
+
+    if (session) {
+      mongooseQuery.session(session);
+    }
+
+    return mongooseQuery.lean<EmployeeLean>().exec();
+  }
 }
