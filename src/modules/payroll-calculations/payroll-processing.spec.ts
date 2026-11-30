@@ -694,6 +694,7 @@ describe('Step 5 — Payroll Run / Processing Integration Suite', () => {
   let controller: PayrollPeriodProcessingController;
   let processingService: PayrollProcessingService;
   let periodsService: PayrollPeriodsService;
+  let inputResolver: PayrollInputResolver;
   let guard: PermissionsGuard;
   let validationPipe: ValidationPipe;
 
@@ -1016,6 +1017,7 @@ describe('Step 5 — Payroll Run / Processing Integration Suite', () => {
     controller = module.get(PayrollPeriodProcessingController);
     processingService = module.get(PayrollProcessingService);
     periodsService = module.get(PayrollPeriodsService);
+    inputResolver = module.get(PayrollInputResolver);
     guard = module.get(PermissionsGuard);
 
     validationPipe = new ValidationPipe({
@@ -1601,6 +1603,138 @@ describe('Step 5 — Payroll Run / Processing Integration Suite', () => {
     expect(
       (await recordRepo.findByPeriodAndEmployee(periodId, emp1))?.status,
     ).toBe(PayrollRecordStatus.CALCULATED);
+  });
+
+  it('excludes PENDING_APPROVAL employees from batch payroll processing and creates zero records for them', async () => {
+    const activeEmpId = addEmployee('EMP-BATCH-ACTIVE', {
+      employmentStatus: EmploymentStatus.ACTIVE,
+      salary: 30000,
+    });
+    const pendingEmpId = addEmployee('EMP-BATCH-PENDING', {
+      employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      salary: 30000,
+    });
+
+    const batchContext =
+      await inputResolver.preparePeriodBatchContext(periodId);
+    expect(
+      batchContext.eligibleTargets.some((t) =>
+        t.employee._id.equals(activeEmpId),
+      ),
+    ).toBe(true);
+    expect(
+      batchContext.eligibleTargets.some((t) =>
+        t.employee._id.equals(pendingEmpId),
+      ),
+    ).toBe(false);
+    expect(
+      batchContext.ineligibleEmployees.some(
+        (i) => i.employeeId === pendingEmpId.toHexString(),
+      ),
+    ).toBe(true);
+    expect(
+      batchContext.ineligibleEmployees.find(
+        (i) => i.employeeId === pendingEmpId.toHexString(),
+      )?.reason,
+    ).toBe('UNSUPPORTED_EMPLOYMENT_STATUS');
+
+    const result = await controller.processPeriod(periodId, {}, makeReq());
+
+    expect(result.data.processingStatus).toBe(
+      PayrollProcessingStatus.COMPLETED,
+    );
+    expect(result.data.totalEligibleEmployees).toBe(1);
+    expect(result.data.successfulEmployees).toBe(1);
+    expect(result.data.failedEmployees).toBe(0);
+
+    const activeRecord = await recordRepo.findByPeriodAndEmployee(
+      periodId,
+      activeEmpId,
+    );
+    expect(activeRecord).not.toBeNull();
+    expect(activeRecord?.status).toBe(PayrollRecordStatus.CALCULATED);
+
+    const pendingRecord = await recordRepo.findByPeriodAndEmployee(
+      periodId,
+      pendingEmpId,
+    );
+    expect(pendingRecord).toBeNull();
+  });
+
+  it('calculates exit-period payroll for RESIGNED employee and excludes them from subsequent periods', async () => {
+    const resignedEmpId = addEmployee('EMP-RESIGNED-APR', {
+      employmentStatus: EmploymentStatus.RESIGNED,
+      dateOfJoining: new Date('2025-01-01T00:00:00.000Z'),
+      lastWorkingDate: new Date('2026-04-15T00:00:00.000Z'),
+      salary: 30000,
+    });
+
+    // 1. Process exit period (April 2026) -> Employee is eligible and prorated
+    const aprResult = await controller.processPeriod(periodId, {}, makeReq());
+    expect(aprResult.data.processingStatus).toBe(
+      PayrollProcessingStatus.COMPLETED,
+    );
+    expect(aprResult.data.totalEligibleEmployees).toBe(1);
+    expect(aprResult.data.successfulEmployees).toBe(1);
+
+    const aprRecord = await recordRepo.findByPeriodAndEmployee(
+      periodId,
+      resignedEmpId,
+    );
+    expect(aprRecord).not.toBeNull();
+    expect(aprRecord?.status).toBe(PayrollRecordStatus.CALCULATED);
+    expect(aprRecord?.calculationSnapshot.payableDays).toBe(15);
+    expect(aprRecord?.grossEarnings.toString()).toBe('15000.00');
+
+    // 2. Process subsequent period (May 2026) -> Employee is EXITED_BEFORE_PERIOD and excluded
+    const mayPeriodId = new Types.ObjectId();
+    periodRepo.store.set(mayPeriodId.toHexString(), {
+      _id: mayPeriodId,
+      periodName: 'May 2026 Payroll',
+      periodCode: 'PR-2026-05',
+      payrollFrequency: PayrollFrequency.MONTHLY,
+      startDate: new Date('2026-05-01T00:00:00.000Z'),
+      endDate: new Date('2026-05-31T23:59:59.999Z'),
+      paymentDate: new Date('2026-06-01T00:00:00.000Z'),
+      month: 5,
+      year: 2026,
+      status: PayrollPeriodStatus.DRAFT,
+      notes: null,
+      deletedAt: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      __v: 0,
+    } as unknown as PayrollPeriodLean);
+
+    const mayContext =
+      await inputResolver.preparePeriodBatchContext(mayPeriodId);
+    expect(
+      mayContext.eligibleTargets.some((t) =>
+        t.employee._id.equals(resignedEmpId),
+      ),
+    ).toBe(false);
+    expect(
+      mayContext.ineligibleEmployees.find(
+        (i) => i.employeeId === resignedEmpId.toHexString(),
+      )?.reason,
+    ).toBe('EXITED_BEFORE_PERIOD');
+
+    const mayResult = await controller.processPeriod(
+      mayPeriodId,
+      {},
+      makeReq(),
+    );
+    expect(mayResult.data.processingStatus).toBe(
+      PayrollProcessingStatus.COMPLETED,
+    );
+    expect(mayResult.data.totalEligibleEmployees).toBe(0);
+    expect(mayResult.data.successfulEmployees).toBe(0);
+
+    const mayRecord = await recordRepo.findByPeriodAndEmployee(
+      mayPeriodId,
+      resignedEmpId,
+    );
+    expect(mayRecord).toBeNull();
   });
 
   it('sanitizes MongoDB connection URIs and overly long strings in error messages', () => {
