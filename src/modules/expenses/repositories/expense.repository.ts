@@ -210,4 +210,56 @@ export class ExpenseRepository {
       .lean<ExpenseLean>()
       .exec();
   }
+
+  async getEmployeeSummary(employeeId: Types.ObjectId): Promise<{
+    pendingCount: number;
+    approvedCount: number;
+    reimbursedCount: number;
+    totalCount: number;
+    totalPendingAmount: number;
+  }> {
+    const rows = await this.expenseModel.aggregate<{
+      _id: ExpenseStatus;
+      count: number;
+      totalAmount: number;
+    }>([
+      { $match: { employeeId, deletedAt: null } },
+      {
+        $group: {
+          _id: '$status',
+          count: { $sum: 1 },
+          totalAmount: { $sum: '$amount' },
+        },
+      },
+    ]);
+
+    let pendingCount = 0;
+    let approvedCount = 0;
+    let reimbursedCount = 0;
+    let totalCount = 0;
+    let totalPendingAmount = 0;
+
+    for (const row of rows) {
+      totalCount += row.count;
+      if (
+        row._id === ExpenseStatus.PENDING_MANAGER_APPROVAL ||
+        row._id === ExpenseStatus.PENDING_HR_APPROVAL
+      ) {
+        pendingCount += row.count;
+        totalPendingAmount += Number(row.totalAmount);
+      } else if (row._id === ExpenseStatus.APPROVED) {
+        approvedCount += row.count;
+      } else if (row._id === ExpenseStatus.PAID) {
+        reimbursedCount += row.count;
+      }
+    }
+
+    return {
+      pendingCount,
+      approvedCount,
+      reimbursedCount,
+      totalCount,
+      totalPendingAmount,
+    };
+  }
 }

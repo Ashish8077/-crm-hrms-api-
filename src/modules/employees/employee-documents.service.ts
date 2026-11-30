@@ -12,6 +12,7 @@ import { EmployeeOnboardingService } from './services/employee-onboarding.servic
 import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
 import { UploadEmployeeDocumentDto } from './dto/upload-employee-document.dto';
+import { ListEmployeeDocumentsQueryDto } from './dto/list-employee-documents-query.dto';
 import { PaginationQueryDto } from '../../common/pagination/dto/pagination-query.dto';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import {
@@ -24,6 +25,7 @@ import {
   ALLOWED_EMPLOYEE_DOCUMENT_MIME_TYPES,
   MAX_DOCUMENT_FILE_SIZE,
   buildEmployeeDocumentsStorageFolder,
+  ESS_VISIBLE_DOCUMENT_CATEGORIES,
 } from './constants/employee-document.constant';
 import {
   validateFileContent,
@@ -229,6 +231,103 @@ export class EmployeeDocumentsService {
       ),
       meta: result.meta,
     };
+  }
+
+  /**
+   * Retrieves paginated documents belonging to the authenticated employee.
+   * Resolves employee identity exclusively via userId from the JWT session.
+   * Never accepts arbitrary employee IDs.
+   */
+  async listOwnDocuments(
+    userId: Types.ObjectId,
+    query: ListEmployeeDocumentsQueryDto,
+  ): Promise<PaginatedResult<EmployeeDocumentResponse>> {
+    const employee = await this.employeeRepository.findByUserId(userId);
+    if (!employee) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'No linked employee profile found for user',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    const result = await this.employeeDocumentRepository.findList(
+      employee._id,
+      {
+        ...query,
+        allowedCategories: ESS_VISIBLE_DOCUMENT_CATEGORIES,
+      },
+    );
+
+    return {
+      data: result.data.map((doc) =>
+        EmployeeDocumentMapper.toDocumentResponse(doc),
+      ),
+      meta: result.meta,
+    };
+  }
+
+  /**
+   * Generates a pre-signed download URL for a document belonging to the authenticated employee.
+   * Enforces strict ownership, non-deleted state, and ESS visibility allowlist.
+   * Direct download by documentId independently enforces the same category policy.
+   * Sets signed URL expiration to exactly 300 seconds (5 minutes).
+   */
+  async getOwnDocumentDownloadUrl(
+    userId: Types.ObjectId,
+    documentId: Types.ObjectId,
+    metadata: ClientMetadata,
+  ): Promise<{ url: string }> {
+    const employee = await this.employeeRepository.findByUserId(userId);
+    if (!employee) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'No linked employee profile found for user',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    const doc = await this.employeeDocumentRepository.findById(documentId);
+
+    if (
+      !doc ||
+      doc.deletedAt ||
+      doc.employeeId.toString() !== employee._id.toString() ||
+      !ESS_VISIBLE_DOCUMENT_CATEGORIES.includes(doc.category)
+    ) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Document not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    const url = await this.storageService.getSignedDownloadUrl(
+      doc.storageKey,
+      300,
+      null,
+      {
+        originalFileName: doc.originalFileName,
+        disposition: 'attachment',
+      },
+    );
+
+    await this.auditLogsService.createAuditLog({
+      actorId: userId,
+      action: AuditAction.DOCUMENT_DOWNLOADED,
+      targetModel: AuditTargetModel.EMPLOYEE_DOCUMENT,
+      targetId: doc._id,
+      details: {
+        employeeId: employee._id.toString(),
+        category: doc.category,
+        originalFileName: doc.originalFileName,
+        isSelfService: true,
+      },
+      ipAddress: metadata.ipAddress,
+      userAgent: metadata.userAgent,
+    });
+
+    return { url };
   }
 
   async getDocumentDownloadUrl(

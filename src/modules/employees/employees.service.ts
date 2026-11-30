@@ -48,6 +48,7 @@ import {
   INVITATION_TOKEN_EXPIRY_DAYS,
 } from './constants/onboarding.constant';
 import { InviteEmployeeResponseDto } from './dto/invite-employee-response.dto';
+import { OwnEmployeeProfileResponseDto } from './dto/own-employee-profile-response.dto';
 
 @Injectable()
 export class EmployeesService {
@@ -241,6 +242,91 @@ export class EmployeesService {
     }
 
     return result!;
+  }
+
+  async getOwnProfile(
+    userId: Types.ObjectId,
+  ): Promise<OwnEmployeeProfileResponseDto> {
+    const employee = await this.employeeRepository.findByUserId(userId);
+    if (!employee) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'No linked employee profile found for user',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    const [dept, designation, branch, manager] = await Promise.all([
+      employee.departmentId
+        ? this.departmentRepository.findById(employee.departmentId)
+        : Promise.resolve(null),
+      employee.designationId
+        ? this.designationRepository.findById(employee.designationId)
+        : Promise.resolve(null),
+      employee.branchId
+        ? this.branchRepository.findById(employee.branchId)
+        : Promise.resolve(null),
+      employee.reportingManagerId
+        ? this.employeeRepository.findById(employee.reportingManagerId)
+        : Promise.resolve(null),
+    ]);
+
+    const activeDept = dept && !dept.deletedAt ? dept : null;
+    const activeDesignation =
+      designation && !designation.deletedAt ? designation : null;
+    const activeBranch = branch && !branch.deletedAt ? branch : null;
+    const activeManager = manager && !manager.deletedAt ? manager : null;
+
+    return {
+      id: employee._id.toString(),
+      employeeCode: employee.employeeCode,
+      firstName: employee.firstName,
+      lastName: employee.lastName,
+      workEmail: employee.workEmail,
+      phoneNumber: employee.phoneNumber ?? null,
+      dateOfBirth: employee.dateOfBirth ?? null,
+      gender: employee.gender ?? null,
+      address: employee.address ?? null,
+      dateOfJoining: employee.dateOfJoining,
+      department:
+        activeDept && employee.departmentId
+          ? { id: employee.departmentId.toString(), name: activeDept.name }
+          : null,
+      departmentName: activeDept?.name ?? null,
+      designation:
+        activeDesignation && employee.designationId
+          ? {
+              id: employee.designationId.toString(),
+              name: activeDesignation.name,
+            }
+          : null,
+      designationName: activeDesignation?.name ?? null,
+      branch:
+        activeBranch && employee.branchId
+          ? { id: employee.branchId.toString(), name: activeBranch.name }
+          : null,
+      branchName: activeBranch?.name ?? null,
+      reportingManager:
+        activeManager && employee.reportingManagerId
+          ? {
+              id: employee.reportingManagerId.toString(),
+              name: `${activeManager.firstName} ${activeManager.lastName}`.trim(),
+            }
+          : null,
+      reportingManagerName: activeManager
+        ? `${activeManager.firstName} ${activeManager.lastName}`.trim()
+        : null,
+      employmentType: employee.employmentType,
+      employmentStatus: employee.employmentStatus,
+      onboardingStatus: employee.onboardingStatus ?? null,
+      emergencyContact: employee.emergencyContact
+        ? {
+            name: employee.emergencyContact.name,
+            relationship: employee.emergencyContact.relationship,
+            phoneNumber: employee.emergencyContact.phoneNumber,
+          }
+        : null,
+    };
   }
 
   async getById(id: Types.ObjectId): Promise<EmployeeResponse> {

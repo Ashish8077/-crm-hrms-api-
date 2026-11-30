@@ -49,6 +49,9 @@ import { UploadOnboardingDocumentDto } from './dto/upload-onboarding-document.dt
 import { OnboardingDetailsResponseDto } from './dto/onboarding-details-response.dto';
 import { ApproveOnboardingDto } from './dto/approve-onboarding.dto';
 import { RejectOnboardingDto } from './dto/reject-onboarding.dto';
+import { OwnEmployeeProfileResponseDto } from './dto/own-employee-profile-response.dto';
+import { ListEmployeeDocumentsQueryDto } from './dto/list-employee-documents-query.dto';
+import { EmployeeDocumentResponseDto } from './dto/employee-document-response.dto';
 import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
 import {
   PermissionModule,
@@ -102,6 +105,83 @@ export class EmployeesController {
   async list(@Query() query: ListEmployeesQueryDto) {
     const result = await this.employeesService.list(query);
     return { success: true, data: result.data, meta: result.meta };
+  }
+
+  @Get('me')
+  @ApiOperation({
+    summary: 'Get own employee profile for the authenticated employee',
+  })
+  @ApiOkResponse({
+    description: 'Safe profile details for the authenticated employee.',
+    type: OwnEmployeeProfileResponseDto,
+  })
+  async getMyProfile(@Req() request: AuthenticatedRequest) {
+    const employee = await this.employeesService.getOwnProfile(
+      request.user.userId,
+    );
+    return { success: true, data: employee };
+  }
+
+  @Get('me/documents')
+  @ApiOperation({
+    summary: 'List own employee documents for the authenticated employee',
+  })
+  @ApiOkResponse({
+    description: 'Paginated list of own employee documents.',
+    type: EmployeeDocumentResponseDto,
+  })
+  async listMyDocuments(
+    @Req() request: AuthenticatedRequest,
+    @Query() query: ListEmployeeDocumentsQueryDto,
+  ) {
+    const result = await this.employeeDocumentsService.listOwnDocuments(
+      request.user.userId,
+      query,
+    );
+    return { success: true, data: result.data, meta: result.meta };
+  }
+
+  @Get('me/documents/:documentId/download')
+  @ApiOperation({
+    summary:
+      'Get pre-signed download URL for an employee document belonging to the authenticated employee',
+  })
+  @ApiParam({
+    name: 'documentId',
+    description: 'Document ID',
+    type: String,
+  })
+  @ApiOkResponse({
+    description: 'Pre-signed download URL for the document.',
+    schema: {
+      type: 'object',
+      properties: {
+        success: { type: 'boolean', example: true },
+        data: {
+          type: 'object',
+          properties: {
+            url: {
+              type: 'string',
+              example: 'https://s3.amazonaws.com/...',
+            },
+          },
+        },
+      },
+    },
+  })
+  async downloadMyDocument(
+    @Param('documentId', ParseObjectIdPipe) documentId: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const result =
+      await this.employeeDocumentsService.getOwnDocumentDownloadUrl(
+        request.user.userId,
+        documentId,
+        { ipAddress, userAgent },
+      );
+    return { success: true, data: result };
   }
 
   @Get('me/onboarding')

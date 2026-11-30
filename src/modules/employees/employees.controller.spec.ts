@@ -37,6 +37,7 @@ describe('EmployeesController', () => {
     delete: jest.fn(),
     linkUser: jest.fn(),
     inviteEmployee: jest.fn(),
+    getOwnProfile: jest.fn(),
   };
 
   const mockEmployeeDocumentsService = {
@@ -44,6 +45,8 @@ describe('EmployeesController', () => {
     listDocuments: jest.fn(),
     getDocumentDownloadUrl: jest.fn(),
     deleteDocument: jest.fn(),
+    listOwnDocuments: jest.fn(),
+    getOwnDocumentDownloadUrl: jest.fn(),
   };
 
   const mockEmployeeOnboardingService = {
@@ -479,6 +482,146 @@ describe('EmployeesController', () => {
         userAgent: 'Chrome',
       });
       expect(result).toEqual({ success: true, data: mockResult });
+    });
+  });
+
+  describe('getMyProfile', () => {
+    it('delegates to employeesService.getOwnProfile using request.user.userId', async () => {
+      const actorUserId = new Types.ObjectId();
+      const mockProfile = {
+        id: new Types.ObjectId().toString(),
+        employeeCode: 'EMP-001',
+        firstName: 'John',
+        lastName: 'Doe',
+        workEmail: 'john.doe@company.com',
+        departmentName: 'Engineering',
+        designationName: 'Software Engineer',
+        branchName: 'HQ',
+        reportingManagerName: null,
+        employmentType: 'FULL_TIME',
+        employmentStatus: 'ACTIVE',
+      };
+      mockEmployeesService.getOwnProfile.mockResolvedValue(mockProfile);
+
+      const req = {
+        user: { userId: actorUserId, roleIds: [] },
+      } as unknown as AuthenticatedRequest;
+
+      const result = await controller.getMyProfile(req);
+
+      expect(mockEmployeesService.getOwnProfile).toHaveBeenCalledWith(
+        actorUserId,
+      );
+      expect(result).toEqual({ success: true, data: mockProfile });
+    });
+
+    it('does not require administrative permissions (accessible to all authenticated employees)', () => {
+      const handler = Object.getOwnPropertyDescriptor(
+        EmployeesController.prototype,
+        'getMyProfile',
+      )?.value as (...args: unknown[]) => unknown;
+      const permissions = reflector.get<string[]>(
+        REQUIRE_PERMISSIONS_KEY,
+        handler,
+      );
+      expect(permissions).toBeUndefined();
+    });
+  });
+
+  describe('listMyDocuments', () => {
+    it('delegates to employeeDocumentsService.listOwnDocuments using request.user.userId', async () => {
+      const actorUserId = new Types.ObjectId();
+      const mockResult = {
+        data: [
+          {
+            id: new Types.ObjectId().toString(),
+            category: EmployeeDocumentCategory.CONTRACT,
+            originalFileName: 'contract.pdf',
+            fileSize: 2048,
+            mimeType: 'application/pdf',
+            uploadedBy: actorUserId.toString(),
+            createdAt: new Date(),
+          },
+        ],
+        meta: {
+          total: 1,
+          page: 1,
+          limit: 10,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      };
+      mockEmployeeDocumentsService.listOwnDocuments.mockResolvedValue(
+        mockResult,
+      );
+
+      const req = {
+        user: { userId: actorUserId, roleIds: [] },
+      } as unknown as AuthenticatedRequest;
+
+      const query = {
+        page: 1,
+        limit: 10,
+        category: EmployeeDocumentCategory.CONTRACT,
+      };
+      const result = await controller.listMyDocuments(req, query);
+
+      expect(
+        mockEmployeeDocumentsService.listOwnDocuments,
+      ).toHaveBeenCalledWith(actorUserId, query);
+      expect(result).toEqual({ success: true, ...mockResult });
+    });
+
+    it('does not require administrative permissions (accessible to all authenticated employees)', () => {
+      const handler = Object.getOwnPropertyDescriptor(
+        EmployeesController.prototype,
+        'listMyDocuments',
+      )?.value as (...args: unknown[]) => unknown;
+      const permissions = reflector.get<string[]>(
+        REQUIRE_PERMISSIONS_KEY,
+        handler,
+      );
+      expect(permissions).toBeUndefined();
+    });
+  });
+
+  describe('downloadMyDocument', () => {
+    it('delegates to employeeDocumentsService.getOwnDocumentDownloadUrl with user id, documentId, and metadata', async () => {
+      const actorUserId = new Types.ObjectId();
+      const docId = new Types.ObjectId();
+      const mockDownloadUrl = { url: 'https://s3.aws.com/signed-url' };
+      mockEmployeeDocumentsService.getOwnDocumentDownloadUrl.mockResolvedValue(
+        mockDownloadUrl,
+      );
+
+      const req = {
+        user: { userId: actorUserId, roleIds: [] },
+        ip: '127.0.0.1',
+        headers: { 'user-agent': 'Chrome-ESS' },
+      } as unknown as AuthenticatedRequest;
+
+      const result = await controller.downloadMyDocument(docId, req);
+
+      expect(
+        mockEmployeeDocumentsService.getOwnDocumentDownloadUrl,
+      ).toHaveBeenCalledWith(actorUserId, docId, {
+        ipAddress: '127.0.0.1',
+        userAgent: 'Chrome-ESS',
+      });
+      expect(result).toEqual({ success: true, data: mockDownloadUrl });
+    });
+
+    it('does not require administrative permissions (accessible to all authenticated employees)', () => {
+      const handler = Object.getOwnPropertyDescriptor(
+        EmployeesController.prototype,
+        'downloadMyDocument',
+      )?.value as (...args: unknown[]) => unknown;
+      const permissions = reflector.get<string[]>(
+        REQUIRE_PERMISSIONS_KEY,
+        handler,
+      );
+      expect(permissions).toBeUndefined();
     });
   });
 });

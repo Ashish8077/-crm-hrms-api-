@@ -24,6 +24,7 @@ import {
 import {
   ALLOWED_EMPLOYEE_DOCUMENT_MIME_TYPES,
   EmployeeDocumentCategory,
+  ESS_VISIBLE_DOCUMENT_CATEGORIES,
   MAX_DOCUMENT_FILE_SIZE,
 } from './constants/employee-document.constant';
 
@@ -83,6 +84,7 @@ describe('EmployeeDocumentsService', () => {
 
     employeeRepo = {
       findById: jest.fn(),
+      findByUserId: jest.fn(),
     } as unknown as jest.Mocked<EmployeeRepository>;
 
     storageService = {
@@ -656,6 +658,209 @@ describe('EmployeeDocumentsService', () => {
       );
 
       expect(storageService.deleteFile).toHaveBeenCalledWith(newStorageKey);
+    });
+  });
+
+  describe('listOwnDocuments', () => {
+    const userId = new Types.ObjectId();
+    const mockEmployee = {
+      _id: employeeId,
+      userId,
+      employeeCode: 'EMP-001',
+      firstName: 'John',
+      lastName: 'Doe',
+    };
+
+    it('should throw RESOURCE_NOT_FOUND if user has no linked employee profile', async () => {
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValue(null);
+
+      await expect(
+        service.listOwnDocuments(userId, { page: 1, limit: 10 }),
+      ).rejects.toThrow(AppError);
+    });
+
+    it('should return paginated own documents list', async () => {
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValue(mockEmployee);
+      const mockDocs = [
+        {
+          _id: documentId,
+          employeeId,
+          category: EmployeeDocumentCategory.CONTRACT,
+          originalFileName: 'contract.pdf',
+          mimeType: 'application/pdf',
+          fileSize: 1024,
+          uploadedBy: actorId,
+          createdAt: new Date(),
+        },
+      ];
+      (employeeDocumentRepo.findList as jest.Mock).mockResolvedValue({
+        data: mockDocs,
+        meta: {
+          total: 1,
+          page: 1,
+          limit: 10,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const result = await service.listOwnDocuments(userId, {
+        page: 1,
+        limit: 10,
+        category: EmployeeDocumentCategory.CONTRACT,
+      });
+
+      expect(employeeRepo.findByUserId).toHaveBeenCalledWith(userId);
+      expect(employeeDocumentRepo.findList).toHaveBeenCalledWith(employeeId, {
+        page: 1,
+        limit: 10,
+        category: EmployeeDocumentCategory.CONTRACT,
+        allowedCategories: ESS_VISIBLE_DOCUMENT_CATEGORIES,
+      });
+      expect(result.data).toHaveLength(1);
+      expect(result.data[0].id).toBe(documentId.toString());
+      expect(result.data[0].category).toBe(EmployeeDocumentCategory.CONTRACT);
+    });
+  });
+
+  describe('getOwnDocumentDownloadUrl', () => {
+    const userId = new Types.ObjectId();
+    const mockEmployee = {
+      _id: employeeId,
+      userId,
+      employeeCode: 'EMP-001',
+    };
+
+    it('should throw RESOURCE_NOT_FOUND if user has no linked employee profile', async () => {
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValue(null);
+
+      await expect(
+        service.getOwnDocumentDownloadUrl(userId, documentId, clientMetadata),
+      ).rejects.toThrow(AppError);
+    });
+
+    it('should throw RESOURCE_NOT_FOUND if document does not exist', async () => {
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValue(mockEmployee);
+      employeeDocumentRepo.findById.mockResolvedValue(null);
+
+      await expect(
+        service.getOwnDocumentDownloadUrl(userId, documentId, clientMetadata),
+      ).rejects.toThrow(AppError);
+    });
+
+    it('should throw RESOURCE_NOT_FOUND if document belongs to a different employee', async () => {
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValue(mockEmployee);
+      const differentEmployeeId = new Types.ObjectId();
+      employeeDocumentRepo.findById.mockResolvedValue({
+        _id: documentId,
+        employeeId: differentEmployeeId,
+        category: EmployeeDocumentCategory.CONTRACT,
+        originalFileName: 'other.pdf',
+        storageKey: 'hrms/employees/other.pdf',
+        deletedAt: null,
+      } as unknown as EmployeeDocumentLean);
+
+      await expect(
+        service.getOwnDocumentDownloadUrl(userId, documentId, clientMetadata),
+      ).rejects.toThrow(AppError);
+    });
+
+    it('should throw RESOURCE_NOT_FOUND if document is soft-deleted', async () => {
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValue(mockEmployee);
+      employeeDocumentRepo.findById.mockResolvedValue({
+        _id: documentId,
+        employeeId,
+        category: EmployeeDocumentCategory.CONTRACT,
+        originalFileName: 'deleted.pdf',
+        storageKey: 'hrms/employees/deleted.pdf',
+        deletedAt: new Date(),
+      } as unknown as EmployeeDocumentLean);
+
+      await expect(
+        service.getOwnDocumentDownloadUrl(userId, documentId, clientMetadata),
+      ).rejects.toThrow(AppError);
+    });
+
+    it('should throw RESOURCE_NOT_FOUND if document category is OTHER (excluded from ESS)', async () => {
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValue(mockEmployee);
+      employeeDocumentRepo.findById.mockResolvedValue({
+        _id: documentId,
+        employeeId,
+        category: EmployeeDocumentCategory.OTHER,
+        originalFileName: 'internal-notes.pdf',
+        storageKey: 'hrms/employees/internal-notes.pdf',
+        deletedAt: null,
+      } as unknown as EmployeeDocumentLean);
+
+      await expect(
+        service.getOwnDocumentDownloadUrl(userId, documentId, clientMetadata),
+      ).rejects.toThrow(AppError);
+      expect(storageService.getSignedDownloadUrl).not.toHaveBeenCalled();
+    });
+
+    it('should throw RESOURCE_NOT_FOUND if document category is SALARY_SLIP (excluded from ESS)', async () => {
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValue(mockEmployee);
+      employeeDocumentRepo.findById.mockResolvedValue({
+        _id: documentId,
+        employeeId,
+        category: EmployeeDocumentCategory.SALARY_SLIP,
+        originalFileName: 'slip.pdf',
+        storageKey: 'hrms/employees/slip.pdf',
+        deletedAt: null,
+      } as unknown as EmployeeDocumentLean);
+
+      await expect(
+        service.getOwnDocumentDownloadUrl(userId, documentId, clientMetadata),
+      ).rejects.toThrow(AppError);
+      expect(storageService.getSignedDownloadUrl).not.toHaveBeenCalled();
+    });
+
+    it('should return signed URL with 300s expiry and create audit log for allowed category', async () => {
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValue(mockEmployee);
+      const storageKey = `hrms/employees/${employeeId.toString()}/documents/contract.pdf`;
+      employeeDocumentRepo.findById.mockResolvedValue({
+        _id: documentId,
+        employeeId,
+        category: EmployeeDocumentCategory.CONTRACT,
+        originalFileName: 'contract.pdf',
+        storageKey,
+        deletedAt: null,
+      } as unknown as EmployeeDocumentLean);
+      storageService.getSignedDownloadUrl.mockResolvedValue(
+        'https://s3.aws.com/signed-contract-url',
+      );
+
+      const result = await service.getOwnDocumentDownloadUrl(
+        userId,
+        documentId,
+        clientMetadata,
+      );
+
+      expect(result.url).toBe('https://s3.aws.com/signed-contract-url');
+      expect(storageService.getSignedDownloadUrl).toHaveBeenCalledWith(
+        storageKey,
+        300,
+        null,
+        {
+          originalFileName: 'contract.pdf',
+          disposition: 'attachment',
+        },
+      );
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith({
+        actorId: userId,
+        action: AuditAction.DOCUMENT_DOWNLOADED,
+        targetModel: AuditTargetModel.EMPLOYEE_DOCUMENT,
+        targetId: documentId,
+        details: {
+          employeeId: employeeId.toString(),
+          category: EmployeeDocumentCategory.CONTRACT,
+          originalFileName: 'contract.pdf',
+          isSelfService: true,
+        },
+        ipAddress: clientMetadata.ipAddress,
+        userAgent: clientMetadata.userAgent,
+      });
     });
   });
 });
