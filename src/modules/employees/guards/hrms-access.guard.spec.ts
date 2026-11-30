@@ -266,5 +266,77 @@ describe('HrmsAccessGuard', () => {
 
       expect(result).toBe(true);
     });
+
+    it('allows separated (resigned) employee read-only access to own expenses (expenses.view_own)', async () => {
+      reflector.getAllAndOverride.mockReturnValue(['expenses.view_own']);
+      employeeRepo.findByUserId.mockResolvedValueOnce({
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.RESIGNED,
+      } as any);
+
+      const result = await guard.canActivate(context);
+
+      expect(result).toBe(true);
+    });
+
+    it('allows separated (terminated) employee read-only access to own expenses (expenses.view_own)', async () => {
+      reflector.getAllAndOverride.mockReturnValue(['expenses.view_own']);
+      employeeRepo.findByUserId.mockResolvedValueOnce({
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.TERMINATED,
+      } as any);
+
+      const result = await guard.canActivate(context);
+
+      expect(result).toBe(true);
+    });
+
+    it('blocks separated (resigned) employee from operational expenses access (expenses.create)', async () => {
+      reflector.getAllAndOverride.mockReturnValue(['expenses.create']);
+      employeeRepo.findByUserId.mockResolvedValueOnce({
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.RESIGNED,
+      } as any);
+
+      await expect(guard.canActivate(context)).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          "Operational HRMS access is not permitted for employees with employment status 'resigned'. Only active employees can access HRMS operations.",
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('blocks separated (terminated) employee from operational expenses access (expenses.create)', async () => {
+      reflector.getAllAndOverride.mockReturnValue(['expenses.create']);
+      employeeRepo.findByUserId.mockResolvedValueOnce({
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.TERMINATED,
+      } as any);
+
+      await expect(guard.canActivate(context)).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          "Operational HRMS access is not permitted for employees with employment status 'terminated'. Only active employees can access HRMS operations.",
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('blocks pending-approval employee from expenses.view_own', async () => {
+      reflector.getAllAndOverride.mockReturnValue(['expenses.view_own']);
+      employeeRepo.findByUserId.mockResolvedValueOnce({
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      } as any);
+
+      await expect(guard.canActivate(context)).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          "Operational HRMS access is not permitted for employees with employment status 'pending_approval'. Only active employees can access HRMS operations.",
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
   });
 });

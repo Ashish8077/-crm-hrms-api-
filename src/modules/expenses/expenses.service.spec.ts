@@ -1157,4 +1157,378 @@ describe('ExpensesService (Unit)', () => {
       );
     });
   });
+
+  describe('Employee Lifecycle Compatibility', () => {
+    describe('1. Service-level employee eligibility (requireEligibleEmployeeByUser)', () => {
+      it('blocks PENDING_APPROVAL, RESIGNED, and TERMINATED employees from submitting expenses', async () => {
+        const statuses = [
+          EmploymentStatus.PENDING_APPROVAL,
+          EmploymentStatus.RESIGNED,
+          EmploymentStatus.TERMINATED,
+        ];
+
+        for (const status of statuses) {
+          mockEmployeeRepo.findByUserId.mockResolvedValue({
+            ...activeEmployee,
+            employmentStatus: status,
+          });
+
+          await expect(
+            service.submitExpense(employeeUserId, {
+              title: `Expense by ${status}`,
+              category: ExpenseCategory.TRAVEL,
+              amount: 100,
+              expenseDate: '2026-11-18',
+            }),
+          ).rejects.toMatchObject({
+            statusCode: HttpStatus.FORBIDDEN,
+            code: ErrorCode.FORBIDDEN,
+          });
+        }
+      });
+
+      it('allows PROBATION, ACTIVE, and NOTICE_PERIOD employees to submit expenses', async () => {
+        const eligibleStatuses = [
+          EmploymentStatus.PROBATION,
+          EmploymentStatus.ACTIVE,
+          EmploymentStatus.NOTICE_PERIOD,
+        ];
+
+        for (const status of eligibleStatuses) {
+          mockEmployeeRepo.findByUserId.mockResolvedValue({
+            ...activeEmployee,
+            employmentStatus: status,
+          });
+          const createdDoc = baseExpenseDoc();
+          mockExpenseRepo.create.mockResolvedValue(createdDoc);
+
+          const result = await service.submitExpense(employeeUserId, {
+            title: `Expense by ${status}`,
+            category: ExpenseCategory.TRAVEL,
+            amount: 100,
+            expenseDate: '2026-11-18',
+          });
+
+          expect(result).toBeDefined();
+          expect(result.id).toBe(createdDoc._id.toHexString());
+        }
+      });
+
+      it('blocks PENDING_APPROVAL, RESIGNED, and TERMINATED managers from reviewing pending expenses', async () => {
+        const blockedStatuses = [
+          EmploymentStatus.PENDING_APPROVAL,
+          EmploymentStatus.RESIGNED,
+          EmploymentStatus.TERMINATED,
+        ];
+
+        const expenseDoc = baseExpenseDoc();
+        mockExpenseRepo.findById.mockResolvedValue(expenseDoc);
+
+        for (const status of blockedStatuses) {
+          mockEmployeeRepo.findByUserId.mockResolvedValue({
+            ...activeManager,
+            employmentStatus: status,
+          });
+
+          await expect(
+            service.processManagerApproval(managerUserId, expenseDoc._id, {
+              decision: ExpenseApprovalDecision.APPROVE,
+            }),
+          ).rejects.toMatchObject({
+            statusCode: HttpStatus.FORBIDDEN,
+            code: ErrorCode.FORBIDDEN,
+          });
+
+          await expect(
+            service.listManagerPendingExpenses(managerUserId, {}),
+          ).rejects.toMatchObject({
+            statusCode: HttpStatus.FORBIDDEN,
+            code: ErrorCode.FORBIDDEN,
+          });
+        }
+      });
+    });
+
+    describe('2. Historical expense access for separated employees', () => {
+      it('allows RESIGNED and TERMINATED employees to list their historical expenses', async () => {
+        for (const status of [
+          EmploymentStatus.RESIGNED,
+          EmploymentStatus.TERMINATED,
+        ]) {
+          mockEmployeeRepo.findByUserId.mockResolvedValue({
+            ...activeEmployee,
+            employmentStatus: status,
+          });
+          const ownDoc = baseExpenseDoc({ employeeId });
+          mockExpenseRepo.findPaginated.mockResolvedValue({
+            data: [ownDoc],
+            meta: {
+              total: 1,
+              page: 1,
+              limit: 10,
+              totalPages: 1,
+              hasNextPage: false,
+              hasPreviousPage: false,
+            },
+          });
+
+          const result = await service.listMyExpenses(employeeUserId, {
+            page: 1,
+            limit: 10,
+          });
+          expect(result.data).toHaveLength(1);
+          expect(result.data[0].id).toBe(ownDoc._id.toHexString());
+          expect(mockExpenseRepo.findPaginated).toHaveBeenCalledWith(
+            expect.objectContaining({
+              employeeId,
+            }),
+            1,
+            10,
+          );
+        }
+      });
+
+      it('allows RESIGNED and TERMINATED employees to fetch their own expense details and receipt download URL', async () => {
+        for (const status of [
+          EmploymentStatus.RESIGNED,
+          EmploymentStatus.TERMINATED,
+        ]) {
+          mockEmployeeRepo.findByUserId.mockResolvedValue({
+            ...activeEmployee,
+            employmentStatus: status,
+          });
+          const ownDoc = baseExpenseDoc({
+            employeeId,
+            receipt: {
+              fileKey: 'hrms/receipts/rec-1.pdf',
+              fileName: 'rec-1.pdf',
+              mimeType: 'application/pdf',
+              fileSize: 1024,
+              uploadedAt: new Date(),
+            },
+          });
+          mockExpenseRepo.findById.mockResolvedValue(ownDoc);
+          mockAuthorizationService.hasPermissions.mockImplementation(
+            (_roles: Types.ObjectId[], perms: string[]) =>
+              Promise.resolve(perms.includes(PermissionKeys.EXPENSES_VIEW_OWN)),
+          );
+
+          const detail = await service.getMyExpenseById(
+            employeeUserId,
+            ownDoc._id,
+          );
+          expect(detail.id).toBe(ownDoc._id.toHexString());
+
+          const receiptRes = await service.getExpenseReceiptDownloadUrl(
+            employeeUserId,
+            roleIds,
+            ownDoc._id,
+          );
+          expect(receiptRes.url).toBe(
+            'https://signed.example.test/receipt-1.pdf',
+          );
+        }
+      });
+
+      it('rejects separated employees from accessing another employee expense (IDOR protection)', async () => {
+        mockEmployeeRepo.findByUserId.mockResolvedValue({
+          ...activeEmployee,
+          employmentStatus: EmploymentStatus.TERMINATED,
+        });
+        const otherExpenseId = new Types.ObjectId();
+        const otherEmployeeExpense = baseExpenseDoc({
+          _id: otherExpenseId,
+          employeeId: new Types.ObjectId(),
+          receipt: {
+            fileKey: 'hrms/receipts/rec-other.pdf',
+            fileName: 'rec-other.pdf',
+            mimeType: 'application/pdf',
+            fileSize: 1024,
+            uploadedAt: new Date(),
+          },
+        });
+        mockExpenseRepo.findById.mockResolvedValue(otherEmployeeExpense);
+        mockAuthorizationService.hasPermissions.mockImplementation(
+          (_roles: Types.ObjectId[], perms: string[]) =>
+            Promise.resolve(perms.includes(PermissionKeys.EXPENSES_VIEW_OWN)),
+        );
+
+        await expect(
+          service.getMyExpenseById(employeeUserId, otherExpenseId),
+        ).rejects.toMatchObject({
+          statusCode: HttpStatus.FORBIDDEN,
+          code: ErrorCode.FORBIDDEN,
+        });
+
+        await expect(
+          service.getExpenseReceiptDownloadUrl(
+            employeeUserId,
+            roleIds,
+            otherExpenseId,
+          ),
+        ).rejects.toMatchObject({
+          statusCode: HttpStatus.FORBIDDEN,
+          code: ErrorCode.FORBIDDEN,
+        });
+      });
+    });
+
+    describe('3. Expense Date validation for NOTICE_PERIOD & lastWorkingDate', () => {
+      it('rejects expense dated after lastWorkingDate when lastWorkingDate is set', async () => {
+        const lastWorkingDate = new Date('2026-11-20T00:00:00.000Z');
+        mockEmployeeRepo.findByUserId.mockResolvedValue({
+          ...activeEmployee,
+          employmentStatus: EmploymentStatus.NOTICE_PERIOD,
+          lastWorkingDate,
+        });
+
+        await expect(
+          service.submitExpense(employeeUserId, {
+            title: 'Expense after last working date',
+            category: ExpenseCategory.TRAVEL,
+            amount: 150,
+            expenseDate: '2026-11-21',
+          }),
+        ).rejects.toMatchObject({
+          statusCode: HttpStatus.BAD_REQUEST,
+          code: ErrorCode.VALIDATION_ERROR,
+          message:
+            'Expense date cannot be later than employee last working date (2026-11-20).',
+        });
+      });
+
+      it('accepts expense dated on or before lastWorkingDate', async () => {
+        const lastWorkingDate = new Date('2026-11-20T00:00:00.000Z');
+        mockEmployeeRepo.findByUserId.mockResolvedValue({
+          ...activeEmployee,
+          employmentStatus: EmploymentStatus.NOTICE_PERIOD,
+          lastWorkingDate,
+        });
+        const createdDoc = baseExpenseDoc({
+          expenseDate: new Date('2026-11-20T00:00:00.000Z'),
+        });
+        mockExpenseRepo.create.mockResolvedValue(createdDoc);
+
+        const result = await service.submitExpense(employeeUserId, {
+          title: 'Expense on last working date',
+          category: ExpenseCategory.TRAVEL,
+          amount: 150,
+          expenseDate: '2026-11-20',
+        });
+
+        expect(result).toBeDefined();
+        expect(result.id).toBe(createdDoc._id.toHexString());
+      });
+    });
+
+    describe('4. Reimbursement for separated employees & Manager Reassignment', () => {
+      it('allows Finance/HR to reimburse an approved claim even if the claimant is now RESIGNED or TERMINATED', async () => {
+        for (const status of [
+          EmploymentStatus.RESIGNED,
+          EmploymentStatus.TERMINATED,
+        ]) {
+          const claimantId = new Types.ObjectId();
+          mockEmployeeRepo.findById.mockResolvedValue({
+            ...activeEmployee,
+            _id: claimantId,
+            employmentStatus: status,
+          });
+          const approvedDoc = baseExpenseDoc({
+            employeeId: claimantId,
+            status: ExpenseStatus.APPROVED,
+            amount: Types.Decimal128.fromString('250.00'),
+            expenseDate: new Date('2026-11-15T00:00:00.000Z'),
+          });
+          mockExpenseRepo.findById.mockResolvedValue(approvedDoc);
+
+          const financeUserId = new Types.ObjectId();
+          const financeEmployeeId = new Types.ObjectId();
+          mockEmployeeRepo.findByUserId.mockResolvedValue({
+            _id: financeEmployeeId,
+            userId: financeUserId,
+            employmentStatus: EmploymentStatus.ACTIVE,
+          });
+          mockExpenseRepo.transitionStatusAtomically.mockResolvedValue({
+            ...approvedDoc,
+            status: ExpenseStatus.PAID,
+            reimbursement: {
+              reimbursedBy: financeEmployeeId,
+              reimbursementDate: new Date('2026-11-25T00:00:00.000Z'),
+              paidAmount: Types.Decimal128.fromString('250.00'),
+              paymentReference: 'NEFT-EXIT-001',
+            },
+            __v: 1,
+          });
+
+          const reimbursed = await service.markReimbursed(
+            financeUserId,
+            approvedDoc._id,
+            {
+              paidAmount: 250,
+              reimbursementDate: '2026-11-25',
+              paymentReference: 'NEFT-EXIT-001',
+            },
+          );
+
+          expect(reimbursed.status).toBe(ExpenseStatus.PAID);
+        }
+      });
+
+      it('allows newly assigned active manager to approve a pending claim submitted under an offboarded manager', async () => {
+        const formerManagerId = managerEmployeeId;
+        const newManagerUserId = new Types.ObjectId();
+        const newManagerEmployeeId = otherManagerEmployeeId;
+        const newManager: EmployeeLean = {
+          _id: newManagerEmployeeId,
+          userId: newManagerUserId,
+          reportingManagerId: null,
+          employmentStatus: EmploymentStatus.ACTIVE,
+          dateOfJoining: new Date('2023-01-01T00:00:00.000Z'),
+          deletedAt: null,
+        } as unknown as EmployeeLean;
+
+        const pendingDoc = baseExpenseDoc({
+          reportingManagerId: formerManagerId,
+          status: ExpenseStatus.PENDING_MANAGER_APPROVAL,
+        });
+        mockExpenseRepo.findById.mockResolvedValue(pendingDoc);
+        mockEmployeeRepo.findByUserId.mockResolvedValue(newManager);
+        mockEmployeeRepo.findById.mockResolvedValue({
+          ...activeEmployee,
+          reportingManagerId: newManagerEmployeeId,
+        });
+
+        mockExpenseRepo.transitionStatusAtomically.mockResolvedValue({
+          ...pendingDoc,
+          status: ExpenseStatus.PENDING_HR_APPROVAL,
+          managerApproval: {
+            actionBy: newManagerEmployeeId,
+            actionAt: new Date(),
+            decision: ExpenseApprovalDecision.APPROVE,
+            remarks: 'Approved by new reporting manager',
+          },
+          __v: 1,
+        });
+
+        const result = await service.processManagerApproval(
+          newManagerUserId,
+          pendingDoc._id,
+          {
+            decision: ExpenseApprovalDecision.APPROVE,
+            remarks: 'Approved by new reporting manager',
+          },
+        );
+
+        expect(result.status).toBe(ExpenseStatus.PENDING_HR_APPROVAL);
+        expect(mockExpenseRepo.transitionStatusAtomically).toHaveBeenCalledWith(
+          expect.objectContaining({
+            id: pendingDoc._id,
+            fromStatus: ExpenseStatus.PENDING_MANAGER_APPROVAL,
+            toStatus: ExpenseStatus.PENDING_HR_APPROVAL,
+          }),
+          mockSession,
+        );
+      });
+    });
+  });
 });

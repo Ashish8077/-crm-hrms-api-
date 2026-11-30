@@ -19,7 +19,7 @@ import { ATTENDANCE_CONSTANTS } from '../../attendance/constants/attendance.cons
 import { AttendanceCalculationUtil } from '../../attendance/utils/attendance-calculation.util';
 import { AuthorizationService } from '../../authorization/authorization.service';
 import { BranchRepository } from '../../branches/repositories/branch.repository';
-import { EmploymentStatus } from '../../employees/constants/employee.constant';
+import { ActiveEmploymentStatuses } from '../../employees/constants/employee.constant';
 import {
   EmployeeLean,
   EmployeeRepository,
@@ -1027,10 +1027,7 @@ export class ExpensesService {
     actorUserId: Types.ObjectId,
   ): Promise<EmployeeLean> {
     const employee = await this.requireEmployeeProfileByUser(actorUserId);
-    if (
-      employee.employmentStatus === EmploymentStatus.TERMINATED ||
-      employee.employmentStatus === EmploymentStatus.RESIGNED
-    ) {
+    if (!ActiveEmploymentStatuses.includes(employee.employmentStatus)) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
         `Employees with status '${employee.employmentStatus}' cannot submit or process expense claims.`,
@@ -1167,11 +1164,28 @@ export class ExpensesService {
     }
 
     if (employee.dateOfJoining) {
-      const joiningYmd = employee.dateOfJoining.toISOString().slice(0, 10);
+      const joiningYmd =
+        employee.dateOfJoining instanceof Date
+          ? employee.dateOfJoining.toISOString().slice(0, 10)
+          : String(employee.dateOfJoining).slice(0, 10);
       if (ymd < joiningYmd) {
         throw new AppError(
           ErrorCode.VALIDATION_ERROR,
           `Expense date cannot be earlier than employee date of joining (${joiningYmd}).`,
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+    }
+
+    if (employee.lastWorkingDate) {
+      const lastWorkingYmd =
+        employee.lastWorkingDate instanceof Date
+          ? employee.lastWorkingDate.toISOString().slice(0, 10)
+          : String(employee.lastWorkingDate).slice(0, 10);
+      if (ymd > lastWorkingYmd) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          `Expense date cannot be later than employee last working date (${lastWorkingYmd}).`,
           HttpStatus.BAD_REQUEST,
         );
       }
