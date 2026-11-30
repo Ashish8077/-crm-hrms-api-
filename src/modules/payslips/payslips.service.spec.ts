@@ -27,6 +27,7 @@ import {
 import { PayrollPeriodStatus } from '../payroll-periods/constants/payroll-period.constant';
 import { PayrollPeriodRepository } from '../payroll-periods/repositories/payroll-period.repository';
 import { PayrollPeriodLean } from '../payroll-periods/schemas/payroll-period.schema';
+import { PermissionKeys } from '../permissions/constants/permission.constant';
 import { SalaryComponentType } from '../salary-components/constants/salary-component.constant';
 import {
   SalaryStructureBasis,
@@ -356,8 +357,15 @@ describe('Payslips — Unit Tests (Mapper, Renderer, Safety & Storage Compensati
     let failedStorageModel: { create: jest.Mock };
     let pdfRenderer: { renderPdfBuffer: jest.Mock };
     let auditLogsService: { createAuditLog: jest.Mock };
+    let authService: { hasPermissions: jest.Mock };
+    let employeeRepo: { findById: jest.Mock; findByUserId: jest.Mock };
 
     beforeEach(async () => {
+      authService = { hasPermissions: jest.fn().mockResolvedValue(true) };
+      employeeRepo = {
+        findById: jest.fn().mockResolvedValue(null),
+        findByUserId: jest.fn().mockResolvedValue(null),
+      };
       payslipRepo = {
         findByPeriodAndEmployee: jest.fn().mockResolvedValue(null),
         create: jest.fn(
@@ -421,7 +429,7 @@ describe('Payslips — Unit Tests (Mapper, Renderer, Safety & Storage Compensati
           { provide: PayrollRecordRepository, useValue: recordRepo },
           {
             provide: EmployeeRepository,
-            useValue: { findById: jest.fn().mockResolvedValue(null) },
+            useValue: employeeRepo,
           },
           {
             provide: DepartmentRepository,
@@ -437,7 +445,7 @@ describe('Payslips — Unit Tests (Mapper, Renderer, Safety & Storage Compensati
           },
           {
             provide: AuthorizationService,
-            useValue: { hasPermissions: jest.fn().mockResolvedValue(true) },
+            useValue: authService,
           },
           { provide: AuditLogsService, useValue: auditLogsService },
           { provide: StorageService, useValue: storageService },
@@ -678,6 +686,78 @@ describe('Payslips — Unit Tests (Mapper, Renderer, Safety & Storage Compensati
         legacyKey,
         'req-regen-1',
       );
+    });
+
+    it('allows RESIGNED and TERMINATED employees to download finalized payslips via view_own permission and blocks IDOR', async () => {
+      const payslipBuf = Buffer.from('%PDF-1.4 sample payslip');
+      const payslipSha = createHash('sha256').update(payslipBuf).digest('hex');
+      payslipRepo.findByPeriodAndEmployee.mockResolvedValue({
+        _id: new Types.ObjectId(),
+        payrollPeriodId: periodId,
+        payrollRecordId: recordId,
+        employeeId,
+        payrollCalculationVersion: 1,
+        templateVersion: PAYSLIP_TEMPLATE_VERSION,
+        fileKey: 'hrms/payroll/payslips/test.pdf',
+        fileName: 'payslip-PR-2026-04-EMP-001.pdf',
+        mimeType: PAYSLIP_CONSTANTS.MIME_TYPE,
+        fileSize: payslipBuf.length,
+        checksumSha256: payslipSha,
+        generatedAt: new Date(),
+        generatedBy: actorId,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        __v: 0,
+      });
+      storageService.downloadFile.mockResolvedValue(payslipBuf);
+
+      // Only view_own permission, no org export permission
+      authService.hasPermissions.mockImplementation(
+        async (_roles: unknown, permissions: string[]) =>
+          permissions.includes(PermissionKeys.PAYSLIPS_VIEW_OWN),
+      );
+
+      // 1. Resigned employee downloading own payslip
+      employeeRepo.findByUserId.mockResolvedValue({
+        _id: employeeId,
+        employmentStatus: EmploymentStatus.RESIGNED,
+        deletedAt: null,
+      });
+
+      const resResigned = await service.downloadPayslip(
+        periodId,
+        employeeId,
+        actorId,
+        [new Types.ObjectId()],
+      );
+      expect(resResigned.buffer).toEqual(payslipBuf);
+      expect(resResigned.fileName).toBe('payslip-PR-2026-04-EMP-001.pdf');
+
+      // 2. Terminated employee downloading own payslip
+      employeeRepo.findByUserId.mockResolvedValue({
+        _id: employeeId,
+        employmentStatus: EmploymentStatus.TERMINATED,
+        deletedAt: null,
+      });
+
+      const resTerm = await service.downloadPayslip(
+        periodId,
+        employeeId,
+        actorId,
+        [new Types.ObjectId()],
+      );
+      expect(resTerm.buffer).toEqual(payslipBuf);
+
+      // 3. IDOR protection: separated employee cannot download another employee's payslip
+      const otherEmpId = new Types.ObjectId();
+      await expect(
+        service.downloadPayslip(periodId, otherEmpId, actorId, [
+          new Types.ObjectId(),
+        ]),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
     });
   });
 });

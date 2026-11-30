@@ -294,6 +294,13 @@ describe('Payroll Eligibility Consistency (PayrollAttendanceSummaryService vs Pa
     const postPeriodJoiner = makeEmployee('EMP-FUTURE-JOIN', {
       dateOfJoining: new Date('2026-05-01T00:00:00.000Z'),
     });
+    const pendingApproval = makeEmployee('EMP-PENDING-APPROVAL', {
+      employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+    });
+    const probationMidJoiner = makeEmployee('EMP-PROBATION-MID-JOIN', {
+      employmentStatus: EmploymentStatus.PROBATION,
+      dateOfJoining: new Date('2026-04-10T00:00:00.000Z'),
+    });
     const softDeleted = makeEmployee('EMP-DELETED', {
       deletedAt: new Date('2026-04-05T00:00:00.000Z'),
     });
@@ -301,12 +308,14 @@ describe('Payroll Eligibility Consistency (PayrollAttendanceSummaryService vs Pa
     const allEmployees = [
       activeFull,
       midJoiner,
+      probationMidJoiner,
       resignedOverlapping,
       terminatedOverlapping,
       noticeResignationOnly,
       separatedNoExitDate,
       terminatedBeforePeriod,
       postPeriodJoiner,
+      pendingApproval,
       softDeleted,
     ];
 
@@ -321,6 +330,7 @@ describe('Payroll Eligibility Consistency (PayrollAttendanceSummaryService vs Pa
     const expectedEligibleDays = new Map<string, number>([
       ['EMP-ACTIVE', 30],
       ['EMP-MID-JOIN', 21],
+      ['EMP-PROBATION-MID-JOIN', 21],
       ['EMP-RESIGNED-OK', 15],
       ['EMP-TERMINATED-OK', 12],
       ['EMP-NOTICE-SUBMIT-ONLY', 30],

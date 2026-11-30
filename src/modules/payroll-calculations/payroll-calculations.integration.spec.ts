@@ -759,6 +759,167 @@ describe('Payroll Calculations Module - Full Integration Test Suite', () => {
     expect(recordRepository.store.size).toBe(0);
   });
 
+  it('rejects preview when employee is in PENDING_APPROVAL status', async () => {
+    const pendingEmployeeId = new Types.ObjectId();
+    employeesStore.set(pendingEmployeeId.toHexString(), {
+      _id: pendingEmployeeId,
+      userId: null,
+      employeeCode: 'EMP-PENDING-PREV',
+      firstName: 'Pending',
+      lastName: 'User',
+      workEmail: 'pending-prev@example.com',
+      dateOfJoining: new Date('2026-01-01T00:00:00.000Z'),
+      departmentId: new Types.ObjectId(),
+      designationId: new Types.ObjectId(),
+      branchId: new Types.ObjectId(),
+      teamId: null,
+      reportingManagerId: null,
+      employmentType: EmploymentType.FULL_TIME,
+      employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      bankDetails: null,
+      emergencyContact: null,
+      skills: [],
+      certifications: [],
+      deletedAt: null,
+      createdBy: actorId,
+      updatedBy: actorId,
+      deletedBy: null,
+    });
+
+    const dto = await validateBody(CalculatePayrollPreviewInputDto, {
+      payrollPeriodId: periodId.toString(),
+      employeeId: pendingEmployeeId.toString(),
+    });
+
+    await expect(controller.preview(dto)).rejects.toMatchObject({
+      code: ErrorCode.VALIDATION_ERROR,
+      statusCode: HttpStatus.BAD_REQUEST,
+    });
+    await expect(controller.preview(dto)).rejects.toThrow(
+      "has unsupported employment status 'pending_approval' for payroll",
+    );
+    expect(recordRepository.store.size).toBe(0);
+  });
+
+  it('rejects single-employee calculation when employee is in PENDING_APPROVAL status and persists zero records', async () => {
+    const pendingEmployeeId = new Types.ObjectId();
+    employeesStore.set(pendingEmployeeId.toHexString(), {
+      _id: pendingEmployeeId,
+      userId: null,
+      employeeCode: 'EMP-PENDING-CALC',
+      firstName: 'Pending',
+      lastName: 'User',
+      workEmail: 'pending-calc@example.com',
+      dateOfJoining: new Date('2026-01-01T00:00:00.000Z'),
+      departmentId: new Types.ObjectId(),
+      designationId: new Types.ObjectId(),
+      branchId: new Types.ObjectId(),
+      teamId: null,
+      reportingManagerId: null,
+      employmentType: EmploymentType.FULL_TIME,
+      employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      bankDetails: null,
+      emergencyContact: null,
+      skills: [],
+      certifications: [],
+      deletedAt: null,
+      createdBy: actorId,
+      updatedBy: actorId,
+      deletedBy: null,
+    });
+
+    const dto = await validateBody(CalculateEmployeePayrollDto, {
+      payrollPeriodId: periodId.toString(),
+      employeeId: pendingEmployeeId.toString(),
+    });
+
+    await expect(
+      controller.calculateEmployee(dto, createRequest()),
+    ).rejects.toMatchObject({
+      code: ErrorCode.VALIDATION_ERROR,
+      statusCode: HttpStatus.BAD_REQUEST,
+    });
+    await expect(
+      controller.calculateEmployee(dto, createRequest()),
+    ).rejects.toThrow(
+      "has unsupported employment status 'pending_approval' for payroll",
+    );
+    expect(recordRepository.store.size).toBe(0);
+  });
+
+  it('prorates salary correctly from dateOfJoining for mid-period PROBATION joiner', async () => {
+    const probationEmployeeId = new Types.ObjectId();
+    employeesStore.set(probationEmployeeId.toHexString(), {
+      _id: probationEmployeeId,
+      userId: null,
+      employeeCode: 'EMP-PROBATION-JOIN',
+      firstName: 'Probation',
+      lastName: 'User',
+      workEmail: 'probation-join@example.com',
+      dateOfJoining: new Date('2026-04-16T00:00:00.000Z'),
+      departmentId: new Types.ObjectId(),
+      designationId: new Types.ObjectId(),
+      branchId: new Types.ObjectId(),
+      teamId: null,
+      reportingManagerId: null,
+      employmentType: EmploymentType.FULL_TIME,
+      employmentStatus: EmploymentStatus.PROBATION,
+      bankDetails: null,
+      emergencyContact: null,
+      skills: [],
+      certifications: [],
+      deletedAt: null,
+      createdBy: actorId,
+      updatedBy: actorId,
+      deletedBy: null,
+    });
+
+    assignmentsStore.set(probationEmployeeId.toHexString(), [
+      {
+        _id: new Types.ObjectId(),
+        employeeId: probationEmployeeId,
+        salaryStructureId: structureId,
+        effectiveFrom: new Date('2026-04-16T00:00:00.000Z'),
+        effectiveTo: null,
+        salaryBasis: SalaryStructureBasis.CTC,
+        salaryFrequency: SalaryStructureFrequency.MONTHLY,
+        salaryAmount: 48600,
+        salaryStructureVersion: 1,
+        salarySnapshot: {} as EmployeeSalaryLean['salarySnapshot'],
+        status: EmployeeSalaryStatus.ACTIVE,
+        createdBy: actorId,
+        updatedBy: actorId,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        __v: 0,
+      },
+    ]);
+
+    const dto = await validateBody(CalculateEmployeePayrollDto, {
+      payrollPeriodId: periodId.toString(),
+      employeeId: probationEmployeeId.toString(),
+    });
+
+    const res = await controller.calculateEmployee(dto, createRequest());
+
+    expect(res.success).toBe(true);
+    expect(res.data.persisted).toBe(true);
+    expect(res.data.calculationSnapshot.payableDays).toBe(15);
+    expect(res.data.grossEarnings).toBe('22500.00'); // 45000 / 2 (prorateFixedComponents: true)
+    expect(res.data.totalDeductions).toBe('3600.00'); // prorateDeductions: false
+    expect(res.data.employerContributions).toBe('3600.00'); // prorateEmployerContributions: false
+    expect(res.data.netSalary).toBe('18900.00'); // 22500 - 3600
+    expect(res.data.status).toBe(PayrollRecordStatus.CALCULATED);
+
+    const stored = await recordRepository.findByPeriodAndEmployee(
+      periodId,
+      probationEmployeeId,
+    );
+    expect(stored).toBeDefined();
+    expect(stored!.calculationSnapshot.payableDays).toBe(15);
+    expect(stored!.netSalary.toString()).toBe('18900.00');
+  });
+
   it('persists PayrollRecord and keeps snapshot immutable even if structure or rules change later', async () => {
     seedUnpaidLeaveRange('2026-04-16', '2026-04-30');
     const dto = await validateBody(CalculateEmployeePayrollDto, {

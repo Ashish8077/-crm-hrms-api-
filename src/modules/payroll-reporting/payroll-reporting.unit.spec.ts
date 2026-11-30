@@ -491,6 +491,119 @@ describe('Payroll Reporting — Unit Tests (Financial Math, CSV Security, Mapper
       });
     });
 
+    it('allows RESIGNED and TERMINATED employees to retrieve finalized historical payroll records and details under view_own permissions, while blocking IDOR access', async () => {
+      activePermissions = [PermissionKeys.PAYROLL_HISTORY_VIEW_OWN];
+
+      const resignedUserId = new Types.ObjectId();
+      const resignedEmpId = new Types.ObjectId();
+      const termUserId = new Types.ObjectId();
+      const termEmpId = new Types.ObjectId();
+
+      employeeRepo.findByUserId.mockImplementation(
+        async (uid: Types.ObjectId) => {
+          if (uid.equals(resignedUserId)) {
+            return {
+              _id: resignedEmpId,
+              employmentStatus: EmploymentStatus.RESIGNED,
+              deletedAt: null,
+            } as never;
+          }
+          if (uid.equals(termUserId)) {
+            return {
+              _id: termEmpId,
+              employmentStatus: EmploymentStatus.TERMINATED,
+              deletedAt: null,
+            } as never;
+          }
+          return null;
+        },
+      );
+
+      repo.findActiveEmployeeById.mockImplementation(
+        async (id: Types.ObjectId) => {
+          if (id.equals(resignedEmpId)) return { _id: resignedEmpId };
+          if (id.equals(termEmpId)) return { _id: termEmpId };
+          return null;
+        },
+      );
+
+      repo.findEmployeeFinalizedHistory.mockResolvedValue({
+        data: [
+          {
+            payrollRecordId: new Types.ObjectId(),
+            periodId,
+            periodCode: 'PR-2026-04',
+            periodName: 'April 2026 Payroll',
+            startDate: new Date('2026-04-01T00:00:00.000Z'),
+            endDate: new Date('2026-04-30T00:00:00.000Z'),
+            paymentDate: new Date('2026-05-01T00:00:00.000Z'),
+            month: 4,
+            year: 2026,
+            grossEarnings: Types.Decimal128.fromString('50000.00'),
+            totalDeductions: Types.Decimal128.fromString('2500.50'),
+            employerContributions: Types.Decimal128.fromString('1800.00'),
+            netSalary: Types.Decimal128.fromString('47499.50'),
+            currency: 'INR',
+            roundingPrecision: 2,
+            payrollCalculationVersion: 1,
+            payslipAvailable: true,
+          },
+        ],
+        total: 1,
+      });
+
+      repo.findEmployeeFinalizedRecordDetails.mockResolvedValue({
+        period: makePeriod(),
+        record: makeRecord({ employeeId: resignedEmpId }),
+        payslipAvailable: true,
+      });
+
+      // 1. Resigned employee can retrieve own history list
+      const resignedHistory = await historyController.listEmployeeHistory(
+        resignedEmpId,
+        {},
+        {
+          user: { userId: resignedUserId, roleIds: [roleId] },
+        } as unknown as AuthenticatedRequest,
+      );
+      expect(resignedHistory.success).toBe(true);
+      expect(resignedHistory.data).toHaveLength(1);
+      expect(resignedHistory.data[0].periodCode).toBe('PR-2026-04');
+
+      // 2. Resigned employee can retrieve own period history details
+      const resignedDetails =
+        await historyController.getEmployeePeriodHistoryDetails(
+          resignedEmpId,
+          periodId,
+          {
+            user: { userId: resignedUserId, roleIds: [roleId] },
+          } as unknown as AuthenticatedRequest,
+        );
+      expect(resignedDetails.success).toBe(true);
+      expect(resignedDetails.data.employeeId).toBe(resignedEmpId.toHexString());
+
+      // 3. Terminated employee can retrieve own history list
+      const termHistory = await historyController.listEmployeeHistory(
+        termEmpId,
+        {},
+        {
+          user: { userId: termUserId, roleIds: [roleId] },
+        } as unknown as AuthenticatedRequest,
+      );
+      expect(termHistory.success).toBe(true);
+      expect(termHistory.data).toHaveLength(1);
+
+      // 4. Separated employee CANNOT access another employee's history (403 IDOR block)
+      await expect(
+        historyController.listEmployeeHistory(termEmpId, {}, {
+          user: { userId: resignedUserId, roleIds: [roleId] },
+        } as unknown as AuthenticatedRequest),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+    });
+
     it('streams sanitized CSV responses cleanly with safe headers', async () => {
       repo.findFinalizedPeriodsForReport.mockResolvedValue([makePeriod()]);
       repo.aggregateMonthlySummary.mockResolvedValue([
