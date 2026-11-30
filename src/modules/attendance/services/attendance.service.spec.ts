@@ -1166,6 +1166,20 @@ describe('AttendanceService', () => {
         });
       });
 
+      it('should throw FORBIDDEN for PENDING_APPROVAL employee on check-in', async () => {
+        employeeRepo.findByUserId.mockResolvedValue({
+          ...mockEmployee,
+          employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+        });
+
+        await expect(
+          service.checkIn(actorUserId, {}, clientMetadata),
+        ).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          message: 'Employee is not eligible to record attendance',
+        });
+      });
+
       it('should throw FORBIDDEN for RESIGNED employee', async () => {
         employeeRepo.findByUserId.mockResolvedValue({
           ...mockEmployee,
@@ -1207,6 +1221,19 @@ describe('AttendanceService', () => {
         employeeRepo.findByUserId.mockResolvedValue({
           ...mockEmployee,
           employmentStatus: EmploymentStatus.TERMINATED,
+        });
+
+        await expect(
+          service.checkOut(actorUserId, {}, clientMetadata),
+        ).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+        });
+      });
+
+      it('should throw FORBIDDEN for PENDING_APPROVAL employee on checkOut', async () => {
+        employeeRepo.findByUserId.mockResolvedValue({
+          ...mockEmployee,
+          employmentStatus: EmploymentStatus.PENDING_APPROVAL,
         });
 
         await expect(
@@ -5886,6 +5913,38 @@ describe('AttendanceService', () => {
       expect(attendanceRepo.create).not.toHaveBeenCalled();
     });
 
+    it('TC-EE-06b: Cross-Operation Audit: Manual attendance creation rejects PENDING_APPROVAL employees with 403 FORBIDDEN even if exit date fields are present', async () => {
+      const adminUserId = new Types.ObjectId();
+      authorizationService.hasPermission.mockResolvedValue(true);
+
+      const pendingTarget: EmployeeLean = {
+        ...mockEmployee,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+        lastWorkingDate: new Date('2026-12-31T23:59:59.999Z'),
+      };
+      employeeRepo.findById.mockResolvedValue(pendingTarget);
+
+      await expect(
+        service.recordManualAttendance(
+          adminUserId,
+          {
+            employeeId: pendingTarget._id.toString(),
+            attendanceDate: testDate,
+            checkInTime: `${testDate}T03:30:00.000Z`,
+            checkOutTime: `${testDate}T12:30:00.000Z`,
+          },
+          clientMetadata,
+        ),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Employee is not eligible to record attendance',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+      expect(attendanceRepo.create).not.toHaveBeenCalled();
+    });
+
     it('TC-EE-07: Cross-Operation Audit: Attendance regularization rejects TERMINATED and RESIGNED employees with 403 FORBIDDEN', async () => {
       // 1. Terminated employee
       const terminatedEmp: EmployeeLean = {
@@ -6260,6 +6319,39 @@ describe('AttendanceService', () => {
         new AppError(
           ErrorCode.FORBIDDEN,
           'Employee is not eligible to record attendance before joining date',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+      expect(attendanceRepo.create).not.toHaveBeenCalled();
+    });
+
+    it('TC-M1-06b: Historical manual attendance for PENDING_APPROVAL employee is strictly rejected with 403 FORBIDDEN even if exit date is set', async () => {
+      const historicalDate = '2026-10-15';
+      const targetEmployeeId = new Types.ObjectId();
+      const pendingEmployee: EmployeeLean = {
+        ...mockEmployee,
+        _id: targetEmployeeId,
+        dateOfJoining: new Date('2026-01-01T00:00:00.000Z'),
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+        terminationDate: new Date('2026-10-31T23:59:59.999Z'),
+      };
+      employeeRepo.findById.mockResolvedValue(pendingEmployee);
+
+      await expect(
+        service.recordManualAttendance(
+          adminUserId,
+          {
+            employeeId: targetEmployeeId.toString(),
+            attendanceDate: historicalDate,
+            checkInTime: '09:00',
+            checkOutTime: '18:00',
+          },
+          clientMetadata,
+        ),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Employee is not eligible to record attendance',
           HttpStatus.FORBIDDEN,
         ),
       );
