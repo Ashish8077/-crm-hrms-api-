@@ -28,7 +28,7 @@ describe('EmployeeSalariesService', () => {
   let service: EmployeeSalariesService;
   let mockEmployeeSalaryRepo: Partial<jest.Mocked<EmployeeSalaryRepository>>;
   let mockAuditLogsService: Partial<jest.Mocked<AuditLogsService>>;
-  let mockEmployeeModel: { findById: jest.Mock };
+  let mockEmployeeModel: { findById: jest.Mock; findOne: jest.Mock };
   let mockSalaryStructureModel: { findById: jest.Mock };
   let mockSalaryComponentModel: { find: jest.Mock };
   let mockSession: { withTransaction: jest.Mock; endSession: jest.Mock };
@@ -153,6 +153,11 @@ describe('EmployeeSalariesService', () => {
 
     mockEmployeeModel = {
       findById: jest.fn().mockReturnValue({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue(activeEmployee),
+        }),
+      }),
+      findOne: jest.fn().mockReturnValue({
         lean: jest.fn().mockReturnValue({
           exec: jest.fn().mockResolvedValue(activeEmployee),
         }),
@@ -1061,6 +1066,141 @@ describe('EmployeeSalariesService', () => {
       const result = await service.getCurrentSalary(employeeId, '2026-07-15');
 
       expect(result).toBeNull();
+    });
+  });
+
+  describe('getMyCurrentSalary', () => {
+    const actorUserId = new Types.ObjectId();
+    const mockSalary = {
+      _id: new Types.ObjectId(),
+      employeeId,
+      salaryAmount: 60000,
+      status: EmployeeSalaryStatus.ACTIVE,
+      effectiveFrom: new Date('2026-01-01'),
+      effectiveTo: null,
+    } as EmployeeSalaryLean;
+
+    it('resolves employee by userId and returns currently active salary assignment', async () => {
+      mockEmployeeModel.findOne.mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue({
+            ...activeEmployee,
+            userId: actorUserId,
+          }),
+        }),
+      });
+
+      (
+        mockEmployeeSalaryRepo.findCurrentByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce(mockSalary);
+
+      const result = await service.getMyCurrentSalary(actorUserId);
+
+      expect(mockEmployeeModel.findOne).toHaveBeenCalledWith({
+        userId: actorUserId,
+        deletedAt: null,
+      });
+      expect(result).toBe(mockSalary);
+    });
+
+    it('evaluates current salary with optional asOfDate', async () => {
+      mockEmployeeModel.findOne.mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue({
+            ...activeEmployee,
+            userId: actorUserId,
+          }),
+        }),
+      });
+
+      (
+        mockEmployeeSalaryRepo.findCurrentByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce(mockSalary);
+
+      const result = await service.getMyCurrentSalary(
+        actorUserId,
+        '2026-07-15',
+      );
+
+      expect(result).toBe(mockSalary);
+    });
+
+    it('returns null when employee has no active salary assignment', async () => {
+      mockEmployeeModel.findOne.mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue({
+            ...activeEmployee,
+            userId: actorUserId,
+          }),
+        }),
+      });
+
+      (
+        mockEmployeeSalaryRepo.findCurrentByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce(null);
+
+      const result = await service.getMyCurrentSalary(actorUserId);
+
+      expect(result).toBeNull();
+    });
+
+    it('returns null for PENDING_APPROVAL employee without salary assignment', async () => {
+      mockEmployeeModel.findOne.mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue({
+            ...activeEmployee,
+            userId: actorUserId,
+            employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+          }),
+        }),
+      });
+
+      (
+        mockEmployeeSalaryRepo.findCurrentByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce(null);
+
+      const result = await service.getMyCurrentSalary(actorUserId);
+
+      expect(result).toBeNull();
+    });
+
+    it.each([EmploymentStatus.RESIGNED, EmploymentStatus.TERMINATED])(
+      'returns salary assignment for separated employee in status %s',
+      async (status) => {
+        mockEmployeeModel.findOne.mockReturnValueOnce({
+          lean: jest.fn().mockReturnValue({
+            exec: jest.fn().mockResolvedValue({
+              ...activeEmployee,
+              userId: actorUserId,
+              employmentStatus: status,
+            }),
+          }),
+        });
+
+        (
+          mockEmployeeSalaryRepo.findCurrentByEmployeeId as jest.Mock
+        ).mockResolvedValueOnce(mockSalary);
+
+        const result = await service.getMyCurrentSalary(actorUserId);
+
+        expect(result).toBe(mockSalary);
+      },
+    );
+
+    it('throws 404 RESOURCE_NOT_FOUND when user has no linked employee profile', async () => {
+      mockEmployeeModel.findOne.mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue(null),
+        }),
+      });
+
+      await expect(
+        service.getMyCurrentSalary(actorUserId),
+      ).rejects.toMatchObject({
+        code: ErrorCode.RESOURCE_NOT_FOUND,
+        statusCode: HttpStatus.NOT_FOUND,
+        message: 'No linked employee profile found for user',
+      });
     });
   });
 

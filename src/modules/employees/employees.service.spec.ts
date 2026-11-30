@@ -64,6 +64,7 @@ interface MockEmployeeRepository {
   updateById: jest.Mock;
   updateStatus: jest.Mock;
   softDelete: jest.Mock;
+  findByUserId: jest.Mock;
   updateOnboardingStatusIfEligible: jest.Mock;
   getNextEmployeeCode?: jest.Mock;
 }
@@ -178,6 +179,7 @@ describe('EmployeesService', () => {
       findByCode: jest.fn(),
       findList: jest.fn(),
       updateById: jest.fn(),
+      findByUserId: jest.fn(),
       updateStatus: jest.fn(),
       softDelete: jest.fn(),
       updateOnboardingStatusIfEligible: jest.fn(),
@@ -1791,6 +1793,204 @@ describe('EmployeesService', () => {
           invitationEmailService.sendInvitationEmail,
         ).not.toHaveBeenCalled();
       });
+    });
+
+    describe('getOwnProfile', () => {
+      const actorUserId = new Types.ObjectId();
+      const empId = new Types.ObjectId();
+      const deptId = new Types.ObjectId();
+      const desigId = new Types.ObjectId();
+      const branchId = new Types.ObjectId();
+      const managerId = new Types.ObjectId();
+
+      const baseEmployee = {
+        _id: empId,
+        userId: actorUserId,
+        employeeCode: 'EMP-001',
+        firstName: 'John',
+        lastName: 'Doe',
+        workEmail: 'john.doe@company.com',
+        phoneNumber: '+91 9876543210',
+        dateOfBirth: new Date('1990-01-01'),
+        gender: 'MALE',
+        address: '123 Tech Park',
+        dateOfJoining: new Date('2024-01-15'),
+        departmentId: deptId,
+        designationId: desigId,
+        branchId: branchId,
+        reportingManagerId: managerId,
+        employmentType: EmploymentType.FULL_TIME,
+        employmentStatus: EmploymentStatus.ACTIVE,
+        onboardingStatus: OnboardingStatus.COMPLETED,
+        emergencyContact: {
+          name: 'Jane Doe',
+          relationship: 'Spouse',
+          phoneNumber: '+91 9876543211',
+        },
+        bankDetails: {
+          accountNumber: '1234567890',
+          ifscCode: 'HDFC0001234',
+        },
+        deletedAt: null,
+      };
+
+      it('returns safe employee profile with populated department, designation, branch, and manager names', async () => {
+        employeeRepo.findByUserId.mockResolvedValue(baseEmployee);
+        departmentRepo.findById.mockResolvedValue({
+          _id: deptId,
+          name: 'Engineering',
+          deletedAt: null,
+        });
+        designationRepo.findById.mockResolvedValue({
+          _id: desigId,
+          name: 'Senior Engineer',
+          deletedAt: null,
+        });
+        branchRepo.findById.mockResolvedValue({
+          _id: branchId,
+          name: 'HQ Campus',
+          deletedAt: null,
+        });
+        employeeRepo.findById.mockResolvedValue({
+          _id: managerId,
+          firstName: 'Alice',
+          lastName: 'Smith',
+          deletedAt: null,
+        });
+
+        const profile = await service.getOwnProfile(actorUserId);
+
+        expect(profile).toEqual({
+          id: empId.toString(),
+          employeeCode: 'EMP-001',
+          firstName: 'John',
+          lastName: 'Doe',
+          workEmail: 'john.doe@company.com',
+          phoneNumber: '+91 9876543210',
+          dateOfBirth: baseEmployee.dateOfBirth,
+          gender: 'MALE',
+          address: '123 Tech Park',
+          dateOfJoining: baseEmployee.dateOfJoining,
+          department: { id: deptId.toString(), name: 'Engineering' },
+          departmentName: 'Engineering',
+          designation: { id: desigId.toString(), name: 'Senior Engineer' },
+          designationName: 'Senior Engineer',
+          branch: { id: branchId.toString(), name: 'HQ Campus' },
+          branchName: 'HQ Campus',
+          reportingManager: { id: managerId.toString(), name: 'Alice Smith' },
+          reportingManagerName: 'Alice Smith',
+          employmentType: EmploymentType.FULL_TIME,
+          employmentStatus: EmploymentStatus.ACTIVE,
+          onboardingStatus: OnboardingStatus.COMPLETED,
+          emergencyContact: {
+            name: 'Jane Doe',
+            relationship: 'Spouse',
+            phoneNumber: '+91 9876543211',
+          },
+        });
+
+        // Whitelist assertion: Ensure sensitive fields are strictly excluded
+        const record = profile as unknown as Record<string, unknown>;
+        expect(record.bankDetails).toBeUndefined();
+        expect(record.salary).toBeUndefined();
+        expect(record.deletedAt).toBeUndefined();
+      });
+
+      it('throws 404 RESOURCE_NOT_FOUND when user has no linked employee profile', async () => {
+        employeeRepo.findByUserId.mockResolvedValue(null);
+
+        await expect(service.getOwnProfile(actorUserId)).rejects.toMatchObject({
+          code: ErrorCode.RESOURCE_NOT_FOUND,
+          statusCode: HttpStatus.NOT_FOUND,
+          message: 'No linked employee profile found for user',
+        });
+      });
+
+      it('gracefully handles deleted or unassigned department, designation, branch, and manager with null', async () => {
+        const empWithUnassigned = {
+          ...baseEmployee,
+          departmentId: null,
+          designationId: null,
+          branchId: null,
+          reportingManagerId: null,
+          emergencyContact: null,
+        };
+        employeeRepo.findByUserId.mockResolvedValue(empWithUnassigned);
+
+        const profile = await service.getOwnProfile(actorUserId);
+
+        expect(profile.department).toBeNull();
+        expect(profile.departmentName).toBeNull();
+        expect(profile.designation).toBeNull();
+        expect(profile.designationName).toBeNull();
+        expect(profile.branch).toBeNull();
+        expect(profile.branchName).toBeNull();
+        expect(profile.reportingManager).toBeNull();
+        expect(profile.reportingManagerName).toBeNull();
+        expect(profile.emergencyContact).toBeNull();
+      });
+
+      it('gracefully handles soft-deleted relations without exposing their deleted IDs', async () => {
+        employeeRepo.findByUserId.mockResolvedValue(baseEmployee);
+        departmentRepo.findById.mockResolvedValue({
+          _id: deptId,
+          name: 'Deleted Dept',
+          deletedAt: new Date(),
+        });
+        designationRepo.findById.mockResolvedValue({
+          _id: desigId,
+          name: 'Deleted Desig',
+          deletedAt: new Date(),
+        });
+        branchRepo.findById.mockResolvedValue({
+          _id: branchId,
+          name: 'Deleted Branch',
+          deletedAt: new Date(),
+        });
+        employeeRepo.findById.mockResolvedValue({
+          _id: managerId,
+          firstName: 'Deleted',
+          lastName: 'Manager',
+          deletedAt: new Date(),
+        });
+
+        const profile = await service.getOwnProfile(actorUserId);
+
+        expect(profile.department).toBeNull();
+        expect(profile.departmentName).toBeNull();
+        expect(profile.designation).toBeNull();
+        expect(profile.designationName).toBeNull();
+        expect(profile.branch).toBeNull();
+        expect(profile.branchName).toBeNull();
+        expect(profile.reportingManager).toBeNull();
+        expect(profile.reportingManagerName).toBeNull();
+      });
+
+      it.each([
+        EmploymentStatus.PENDING_APPROVAL,
+        EmploymentStatus.PROBATION,
+        EmploymentStatus.ACTIVE,
+        EmploymentStatus.NOTICE_PERIOD,
+        EmploymentStatus.RESIGNED,
+        EmploymentStatus.TERMINATED,
+      ])(
+        'allows employee in status %s to retrieve their own profile',
+        async (status) => {
+          employeeRepo.findByUserId.mockResolvedValue({
+            ...baseEmployee,
+            employmentStatus: status,
+          });
+          departmentRepo.findById.mockResolvedValue(null);
+          designationRepo.findById.mockResolvedValue(null);
+          branchRepo.findById.mockResolvedValue(null);
+          employeeRepo.findById.mockResolvedValue(null);
+
+          const profile = await service.getOwnProfile(actorUserId);
+
+          expect(profile.employmentStatus).toBe(status);
+          expect(profile.id).toBe(empId.toString());
+        },
+      );
     });
   });
 });

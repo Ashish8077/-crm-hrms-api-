@@ -55,14 +55,32 @@ export class EmployeeDocumentRepository {
 
   async findList(
     employeeId: Types.ObjectId | string,
-    queryDto: PaginationQueryDto,
+    queryDto: PaginationQueryDto & {
+      category?: EmployeeDocumentCategory;
+      allowedCategories?: ReadonlyArray<EmployeeDocumentCategory>;
+    },
   ): Promise<PaginatedResult<EmployeeDocumentLean>> {
-    const { page = 1, limit = 20 } = queryDto;
+    const { page = 1, limit = 20, category, allowedCategories } = queryDto;
 
-    const filter = {
-      employeeId: new Types.ObjectId(employeeId),
+    const filter: Record<string, unknown> = {
+      employeeId:
+        typeof employeeId === 'string'
+          ? new Types.ObjectId(employeeId)
+          : employeeId,
       deletedAt: null,
     };
+
+    if (category) {
+      if (allowedCategories && !allowedCategories.includes(category)) {
+        return {
+          data: [],
+          meta: buildPaginationMeta(0, page, limit),
+        };
+      }
+      filter.category = category;
+    } else if (allowedCategories) {
+      filter.category = { $in: allowedCategories };
+    }
 
     const skip = (page - 1) * limit;
 

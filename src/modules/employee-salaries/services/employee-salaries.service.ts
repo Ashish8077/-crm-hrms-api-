@@ -92,7 +92,7 @@ export class EmployeeSalariesService {
     // 2. Validate Employee existence, soft-delete, status eligibility, and joining date
     const employee = await this.employeeModel
       .findById(employeeId)
-      .lean<Employee | null>()
+      .lean<(Employee & { _id: Types.ObjectId }) | null>()
       .exec();
 
     if (!employee || employee.deletedAt !== null) {
@@ -442,7 +442,7 @@ export class EmployeeSalariesService {
   ): Promise<EmployeeSalaryLean | null> {
     const employee = await this.employeeModel
       .findById(employeeId)
-      .lean<Employee | null>()
+      .lean<(Employee & { _id: Types.ObjectId }) | null>()
       .exec();
 
     if (!employee || employee.deletedAt !== null) {
@@ -475,6 +475,35 @@ export class EmployeeSalariesService {
   }
 
   /**
+   * Retrieves the currently effective salary assignment for the authenticated employee by user ID.
+   * If the user has no linked employee profile or the profile is soft-deleted, throws 404.
+   * If the employee has no active salary assignment as of the target date, returns null.
+   */
+  async getMyCurrentSalary(
+    userId: Types.ObjectId | string,
+    asOfDate?: string | Date,
+  ): Promise<EmployeeSalaryLean | null> {
+    const employee = await this.employeeModel
+      .findOne({
+        userId:
+          typeof userId === 'string' ? new Types.ObjectId(userId) : userId,
+        deletedAt: null,
+      })
+      .lean<(Employee & { _id: Types.ObjectId }) | null>()
+      .exec();
+
+    if (!employee) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'No linked employee profile found for user',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    return this.getCurrentSalary(employee._id, asOfDate);
+  }
+
+  /**
    * Retrieves paginated salary assignment history for an employee, supporting dynamic sorting.
    */
   async getSalaryHistory(
@@ -483,7 +512,7 @@ export class EmployeeSalariesService {
   ): Promise<PaginatedResult<EmployeeSalaryLean>> {
     const employee = await this.employeeModel
       .findById(employeeId)
-      .lean<Employee | null>()
+      .lean<(Employee & { _id: Types.ObjectId }) | null>()
       .exec();
 
     if (!employee || employee.deletedAt !== null) {

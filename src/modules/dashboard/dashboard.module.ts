@@ -26,6 +26,15 @@ import { QuotaService } from './services/quota.service';
 import { ExportService } from './services/export.service';
 import { DashboardService } from './dashboard.service';
 import { DashboardController } from './dashboard.controller';
+import { EmployeeDashboardController } from './controllers/employee-dashboard.controller';
+import { EmployeeDashboardService } from './services/employee-dashboard.service';
+import { EmployeesModule } from '../employees/employees.module';
+import { EmployeeSalariesModule } from '../employee-salaries/employee-salaries.module';
+import { AttendanceModule } from '../attendance/attendance.module';
+import { LeavesModule } from '../leaves/leaves.module';
+import { ExpensesModule } from '../expenses/expenses.module';
+import { PayslipsModule } from '../payslips/payslips.module';
+import { AuthorizationModule } from '../authorization/authorization.module';
 
 @Module({
   imports: [
@@ -41,8 +50,15 @@ import { DashboardController } from './dashboard.controller';
       { name: Quotation.name, schema: QuotationSchema },
     ]),
     RedisModule,
+    EmployeesModule,
+    EmployeeSalariesModule,
+    AttendanceModule,
+    LeavesModule,
+    ExpensesModule,
+    PayslipsModule,
+    AuthorizationModule,
   ],
-  controllers: [DashboardController],
+  controllers: [DashboardController, EmployeeDashboardController],
   providers: [
     SalesQuotaRepository,
     DataScopeService,
@@ -53,7 +69,8 @@ import { DashboardController } from './dashboard.controller';
     QuotaService,
     ExportService,
     DashboardService,
+    EmployeeDashboardService,
   ],
-  exports: [DashboardService, DataScopeService],
+  exports: [DashboardService, DataScopeService, EmployeeDashboardService],
 })
 export class DashboardModule {}

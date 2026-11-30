@@ -629,6 +629,53 @@ export class PayslipsService {
     }
   }
 
+  async getLatestPayslipSummary(employeeId: Types.ObjectId): Promise<{
+    payslipId: string;
+    payrollPeriodId: string;
+    periodName: string;
+    month: number;
+    year: number;
+    netSalary: number;
+    currency: string;
+    generatedAt: Date;
+  } | null> {
+    const payslip =
+      await this.payslipRepository.findLatestByEmployeeId(employeeId);
+    if (!payslip) {
+      return null;
+    }
+
+    const [period, record] = await Promise.all([
+      this.payrollPeriodRepository.findById(payslip.payrollPeriodId),
+      this.payrollRecordRepository.findByIdAndPeriod(
+        payslip.payrollRecordId,
+        payslip.payrollPeriodId,
+      ),
+    ]);
+
+    if (
+      !period ||
+      period.deletedAt != null ||
+      !record ||
+      record.deletedAt != null ||
+      period.status !== PayrollPeriodStatus.FINALIZED ||
+      record.status !== PayrollRecordStatus.APPROVED
+    ) {
+      return null;
+    }
+
+    return {
+      payslipId: payslip._id.toString(),
+      payrollPeriodId: payslip.payrollPeriodId.toString(),
+      periodName: period.periodName,
+      month: period.month,
+      year: period.year,
+      netSalary: Number(record.netSalary),
+      currency: record.calculationSnapshot?.currency ?? 'INR',
+      generatedAt: payslip.generatedAt,
+    };
+  }
+
   private async runInTransaction<T>(
     work: (session: ClientSession) => Promise<T>,
   ): Promise<T> {

@@ -1357,6 +1357,10 @@ export class ExpensesService {
     }
   }
 
+  async getEmployeeExpenseSummary(employeeId: Types.ObjectId) {
+    return this.expenseRepository.getEmployeeSummary(employeeId);
+  }
+
   private async runInTransaction<T>(
     work: (session: ClientSession) => Promise<T>,
   ): Promise<T> {

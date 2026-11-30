@@ -262,4 +262,18 @@ export class PayslipRepository {
       total: result?.totalCount?.[0]?.count ?? 0,
     };
   }
+
+  async findLatestByEmployeeId(
+    employeeId: Types.ObjectId | string,
+  ): Promise<PayslipLean | null> {
+    const empId =
+      typeof employeeId === 'string'
+        ? new Types.ObjectId(employeeId)
+        : employeeId;
+    return this.payslipModel
+      .findOne({ employeeId: empId })
+      .sort({ generatedAt: -1 })
+      .lean<PayslipLean>()
+      .exec();
+  }
 }
