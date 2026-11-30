@@ -639,4 +639,105 @@ describe('Attendance Absence Finalization Workflow (Simplified)', () => {
       expect.anything(),
     );
   });
+
+  it('TC-AF-14: PENDING_APPROVAL employees are strictly excluded from absence generation and never marked ABSENT', async () => {
+    jest.useFakeTimers();
+    try {
+      jest.setSystemTime(new Date('2026-10-15T14:00:00.000Z'));
+
+      const pendingEmployee: EmployeeLean = {
+        ...mockEmployee,
+        _id: new Types.ObjectId(),
+        employeeCode: 'EMP-PENDING',
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+        dateOfJoining: new Date('2026-10-01T00:00:00.000Z'),
+      };
+
+      employeeRepo.findEligibleForFinalization.mockResolvedValue([
+        pendingEmployee,
+      ]);
+
+      const metrics = await service.finalizeAbsences({
+        targetDate: '2026-10-15',
+      });
+
+      expect(metrics.totalEmployeesEvaluated).toBe(1);
+      expect(metrics.absentCreatedCount).toBe(0);
+      expect(metrics.excludedTenureCount).toBe(1);
+      expect(attendanceRepo.createAbsentRecord).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('TC-AF-15: PROBATION and ACTIVE employees are finalized normally for unrecorded shift days', async () => {
+    jest.useFakeTimers();
+    try {
+      jest.setSystemTime(new Date('2026-10-15T14:00:00.000Z'));
+
+      const probationEmp: EmployeeLean = {
+        ...mockEmployee,
+        _id: new Types.ObjectId(),
+        employeeCode: 'EMP-PROB',
+        employmentStatus: EmploymentStatus.PROBATION,
+      };
+      const activeEmp: EmployeeLean = {
+        ...mockEmployee,
+        _id: new Types.ObjectId(),
+        employeeCode: 'EMP-ACT',
+        employmentStatus: EmploymentStatus.ACTIVE,
+      };
+
+      employeeRepo.findEligibleForFinalization.mockResolvedValue([
+        probationEmp,
+        activeEmp,
+      ]);
+
+      const metrics = await service.finalizeAbsences({
+        targetDate: '2026-10-15',
+      });
+
+      expect(metrics.totalEmployeesEvaluated).toBe(2);
+      expect(metrics.absentCreatedCount).toBe(2);
+      expect(attendanceRepo.createAbsentRecord).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('TC-AF-16: Historical absence finalization preserves legitimate records for TERMINATED and RESIGNED employees within tenure and excludes post-tenure dates', async () => {
+    jest.useFakeTimers();
+    try {
+      jest.setSystemTime(new Date('2026-11-15T14:00:00.000Z'));
+
+      const terminatedEmp: EmployeeLean = {
+        ...mockEmployee,
+        _id: new Types.ObjectId(),
+        employeeCode: 'EMP-TERM',
+        employmentStatus: EmploymentStatus.TERMINATED,
+        dateOfJoining: new Date('2026-01-01T00:00:00.000Z'),
+        terminationDate: new Date('2026-10-31T23:59:59.999Z'),
+      };
+
+      // 1. Within employment tenure (2026-10-15) -> creates ABSENT record
+      employeeRepo.findEligibleForFinalization.mockResolvedValue([
+        terminatedEmp,
+      ]);
+      const metricsWithinTenure = await service.finalizeAbsences({
+        targetDate: '2026-10-15',
+      });
+      expect(metricsWithinTenure.absentCreatedCount).toBe(1);
+
+      // 2. After termination date (2026-11-05) -> excluded via tenure bounds
+      attendanceRepo.createAbsentRecord.mockClear();
+      const metricsAfterTenure = await service.finalizeAbsences({
+        targetDate: '2026-11-05',
+      });
+      expect(metricsAfterTenure.absentCreatedCount).toBe(0);
+      expect(metricsAfterTenure.excludedTenureCount).toBe(1);
+      expect(attendanceRepo.createAbsentRecord).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });

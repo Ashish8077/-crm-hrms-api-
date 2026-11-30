@@ -27,7 +27,10 @@ import {
   WorkMode,
 } from '../constants/attendance.constant';
 import { LeaveRequestStatus } from '../../leaves/constants/leaves.constant';
-import { EmploymentStatus } from '../../employees/constants/employee.constant';
+import {
+  ActiveEmploymentStatuses,
+  EmploymentStatus,
+} from '../../employees/constants/employee.constant';
 import { AttendanceCalculationUtil } from '../utils/attendance-calculation.util';
 import { Branch } from '../../branches/schemas/branch.schema';
 
@@ -242,6 +245,20 @@ export class AttendanceFinalizationService {
     now: Date,
     metrics: FinalizationMetrics,
   ): Promise<void> {
+    // ─── Guard 0: Status & Lifecycle Eligibility ───
+    if (!ActiveEmploymentStatuses.includes(employee.employmentStatus)) {
+      const isSeparated =
+        employee.employmentStatus === EmploymentStatus.TERMINATED ||
+        employee.employmentStatus === EmploymentStatus.RESIGNED;
+
+      // Only separated employees with a valid effectiveEndDate qualify for historical tenure evaluation.
+      // PENDING_APPROVAL employees are strictly excluded from absence finalization.
+      if (!isSeparated || !this.getAuthoritativeEffectiveEndDate(employee)) {
+        metrics.excludedTenureCount++;
+        return;
+      }
+    }
+
     // ─── Guard 1: Employment Tenure Bounds ───
     if (employee.dateOfJoining) {
       const joiningDateStr = AttendanceCalculationUtil.getAttendanceDateString(

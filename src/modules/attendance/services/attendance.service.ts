@@ -251,9 +251,13 @@ export class AttendanceService {
 
     // 3. Status rule: ACTIVE, PROBATION, NOTICE_PERIOD are allowed; TERMINATED, RESIGNED are rejected
     if (!ActiveEmploymentStatuses.includes(employee.employmentStatus)) {
-      if (options?.isHistoricalAdminEntry && effectiveEndDate) {
+      const isSeparated =
+        employee.employmentStatus === EmploymentStatus.TERMINATED ||
+        employee.employmentStatus === EmploymentStatus.RESIGNED;
+
+      if (options?.isHistoricalAdminEntry && isSeparated && effectiveEndDate) {
         // Authorized Admin/HR historical entry within validated legitimate employment period
-        // (between dateOfJoining and authoritative effectiveEndDate).
+        // (between dateOfJoining and authoritative effectiveEndDate) for separated employees.
         return;
       }
 

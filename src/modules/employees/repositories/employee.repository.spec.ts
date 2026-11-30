@@ -2,7 +2,10 @@
 import { Model, Types, ClientSession } from 'mongoose';
 import { EmployeeRepository, EmployeeLean } from './employee.repository';
 import { Employee } from '../schemas/employee.schema';
-import { EmploymentStatus } from '../constants/employee.constant';
+import {
+  ActiveEmploymentStatuses,
+  EmploymentStatus,
+} from '../constants/employee.constant';
 import { OnboardingStatus } from '../constants/onboarding.constant';
 
 describe('EmployeeRepository - updateOnboardingStatusIfEligible', () => {
@@ -12,6 +15,7 @@ describe('EmployeeRepository - updateOnboardingStatusIfEligible', () => {
   beforeEach(() => {
     mockEmployeeModel = {
       findOneAndUpdate: jest.fn(),
+      find: jest.fn(),
     } as unknown as jest.Mocked<Model<Employee>>;
 
     repository = new EmployeeRepository(mockEmployeeModel);
@@ -169,6 +173,81 @@ describe('EmployeeRepository - updateOnboardingStatusIfEligible', () => {
       );
 
       expect(result).toBeNull();
+    });
+  });
+
+  describe('findEligibleForFinalization', () => {
+    it('restricts query to ActiveEmploymentStatuses when minDate is omitted (daily scheduler run)', async () => {
+      const mockEmployees: Partial<EmployeeLean>[] = [
+        {
+          _id: new Types.ObjectId(),
+          employmentStatus: EmploymentStatus.ACTIVE,
+        },
+      ];
+      const mockQuery = {
+        session: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue(mockEmployees),
+      };
+      (mockEmployeeModel.find as jest.Mock).mockReturnValue(mockQuery);
+
+      const branchId = new Types.ObjectId();
+      const result = await repository.findEligibleForFinalization(branchId);
+
+      expect(result).toEqual(mockEmployees);
+      expect(mockEmployeeModel.find).toHaveBeenCalledWith({
+        deletedAt: null,
+        branchId,
+        employmentStatus: {
+          $in: ActiveEmploymentStatuses,
+        },
+      });
+      expect(mockQuery.lean).toHaveBeenCalled();
+      expect(mockQuery.exec).toHaveBeenCalled();
+    });
+
+    it('preserves historical query with $or conditions when minDate is provided', async () => {
+      const minDate = new Date('2026-10-01T00:00:00.000Z');
+      const mockQuery = {
+        session: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue([]),
+      };
+      (mockEmployeeModel.find as jest.Mock).mockReturnValue(mockQuery);
+
+      await repository.findEligibleForFinalization(undefined, minDate);
+
+      expect(mockEmployeeModel.find).toHaveBeenCalledWith({
+        deletedAt: null,
+        $or: [
+          {
+            employmentStatus: {
+              $in: ActiveEmploymentStatuses,
+            },
+          },
+          { lastWorkingDate: { $gte: minDate } },
+          { terminationDate: { $gte: minDate } },
+          { resignationDate: { $gte: minDate } },
+        ],
+      });
+    });
+
+    it('passes session to mongoose query when session is provided', async () => {
+      const mockSession = {} as ClientSession;
+      const mockQuery = {
+        session: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue([]),
+      };
+      (mockEmployeeModel.find as jest.Mock).mockReturnValue(mockQuery);
+
+      await repository.findEligibleForFinalization(
+        undefined,
+        undefined,
+        mockSession,
+      );
+
+      expect(mockQuery.session).toHaveBeenCalledWith(mockSession);
     });
   });
 });

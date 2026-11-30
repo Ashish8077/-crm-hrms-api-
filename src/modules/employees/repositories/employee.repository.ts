@@ -6,7 +6,10 @@ import { ListEmployeesQueryDto } from '../dto/list-employees-query.dto';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import { escapeRegExp } from '../../../common/utils/regex.util';
 import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
-import { EmploymentStatus } from '../constants/employee.constant';
+import {
+  ActiveEmploymentStatuses,
+  EmploymentStatus,
+} from '../constants/employee.constant';
 import { OnboardingStatus } from '../constants/onboarding.constant';
 
 export type EmployeeLean = Employee & { _id: Types.ObjectId };
@@ -346,17 +349,17 @@ export class EmployeeRepository {
       query.$or = [
         {
           employmentStatus: {
-            $in: [
-              EmploymentStatus.ACTIVE,
-              EmploymentStatus.PROBATION,
-              EmploymentStatus.NOTICE_PERIOD,
-            ],
+            $in: ActiveEmploymentStatuses,
           },
         },
         { lastWorkingDate: { $gte: minDate } },
         { terminationDate: { $gte: minDate } },
         { resignationDate: { $gte: minDate } },
       ];
+    } else {
+      query.employmentStatus = {
+        $in: ActiveEmploymentStatuses,
+      };
     }
     const mongooseQuery = this.employeeModel.find(query);
     if (session) {
