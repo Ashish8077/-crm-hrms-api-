@@ -54,6 +54,7 @@ import { DepartmentsModule } from '../departments/departments.module';
 import { DesignationsModule } from '../designations/designations.module';
 import { EmploymentStatus } from '../employees/constants/employee.constant';
 import { EmployeesModule } from '../employees/employees.module';
+import { HrmsAccessGuard } from '../employees/guards/hrms-access.guard';
 import {
   Employee,
   EmployeeDocument,
@@ -237,6 +238,7 @@ describe('ExpensesModule — Real MongoDB Integration, Workflow, RBAC & Concurre
         Reflector,
         { provide: APP_GUARD, useExisting: JwtAuthGuard },
         { provide: APP_GUARD, useExisting: PermissionsGuard },
+        { provide: APP_GUARD, useExisting: HrmsAccessGuard },
       ],
     })
       .overrideProvider(RedisService)
@@ -1629,6 +1631,99 @@ describe('ExpensesModule — Real MongoDB Integration, Workflow, RBAC & Concurre
       createdExpenseIds.push(new Types.ObjectId(created.id));
       expect(created.reportingManagerId).toBe(manager1._id.toHexString());
       expect(created.status).toBe(ExpenseStatus.PENDING_MANAGER_APPROVAL);
+    });
+
+    it('7.9 PENDING_APPROVAL Employee: rejects both creation and historical reading with 403', async () => {
+      const server = app!.getHttpServer();
+      const pendingAuth = await factory.createUserWithRole([
+        PermissionKeys.EXPENSES_VIEW_OWN,
+        PermissionKeys.EXPENSES_CREATE,
+      ]);
+      createdUserIdsForAuditCleanup.push(pendingAuth.user._id);
+      const pendingEmp = await factory.createEmployee({
+        branchId: emp1.branchId,
+        userId: pendingAuth.user._id,
+        reportingManagerId: manager1._id,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+        dateOfJoining: new Date('2024-01-01T00:00:00.000Z'),
+      });
+      const jwtService = new JwtService({
+        secret: moduleRef!.get(ConfigService).getOrThrow<string>('jwt.secret'),
+        signOptions: { algorithm: 'HS256' },
+      });
+      const pendingCookie = `${ACCESS_TOKEN_COOKIE}=${await jwtService.signAsync(
+        {
+          sub: pendingAuth.user._id.toHexString(),
+          sid: pendingAuth.session._id.toHexString(),
+          type: 'access',
+        },
+      )}`;
+
+      // POST /api/v1/expenses blocked
+      await request(server)
+        .post('/api/v1/expenses')
+        .set('Cookie', pendingCookie)
+        .send({ ...validBasePayload(), title: `P0_PENDING_CREATE_${runTag}` })
+        .expect(HttpStatus.FORBIDDEN);
+
+      const pendingCount = await expenseModel
+        .countDocuments({ employeeId: pendingEmp._id })
+        .exec();
+      expect(pendingCount).toBe(0);
+
+      // GET /api/v1/expenses/my blocked
+      await request(server)
+        .get('/api/v1/expenses/my')
+        .set('Cookie', pendingCookie)
+        .expect(HttpStatus.FORBIDDEN);
+    });
+
+    it('7.10 Separated Employee Historical Access: allows RESIGNED and TERMINATED employees to view own historical claims via GET /api/v1/expenses/my and GET /api/v1/expenses/my/:id, and prevents cross-employee access', async () => {
+      const server = app!.getHttpServer();
+
+      // Seed an approved historical expense belonging to terminatedEmp
+      const termUserId = terminatedEmp.userId as Types.ObjectId;
+      const histDoc = await expenseModel.create({
+        employeeId: terminatedEmp._id,
+        reportingManagerId: manager1._id,
+        title: `P0_HISTORICAL_${runTag}`,
+        category: ExpenseCategory.TRAVEL,
+        amount: Types.Decimal128.fromString('420.00'),
+        currency: 'INR',
+        expenseDate: new Date('2024-03-01T00:00:00.000Z'),
+        status: ExpenseStatus.APPROVED,
+        createdBy: termUserId,
+        updatedBy: termUserId,
+      });
+      createdExpenseIds.push(histDoc._id);
+
+      // 1. GET /api/v1/expenses/my succeeds for terminated employee and returns their record
+      const listRes = await request(server)
+        .get('/api/v1/expenses/my')
+        .set('Cookie', terminatedEmpCookie)
+        .expect(HttpStatus.OK);
+
+      const listBody = listRes.body as ApiListBody<ExpenseResponseDto>;
+      expect(listBody.success).toBe(true);
+      const returnedIds = listBody.data.map((item) => item.id);
+      expect(returnedIds).toContain(histDoc._id.toHexString());
+
+      // 2. GET /api/v1/expenses/my/:id succeeds for terminated employee fetching own record
+      const singleRes = await request(server)
+        .get(`/api/v1/expenses/my/${histDoc._id.toHexString()}`)
+        .set('Cookie', terminatedEmpCookie)
+        .expect(HttpStatus.OK);
+
+      const singleBody = singleRes.body as ApiItemBody<ExpenseResponseDto>;
+      expect(singleBody.success).toBe(true);
+      expect(singleBody.data.id).toBe(histDoc._id.toHexString());
+      expect(singleBody.data.title).toBe(`P0_HISTORICAL_${runTag}`);
+
+      // 3. GET /api/v1/expenses/my/:id rejects another active employee (IDOR protection)
+      await request(server)
+        .get(`/api/v1/expenses/my/${histDoc._id.toHexString()}`)
+        .set('Cookie', emp1Cookie)
+        .expect(HttpStatus.FORBIDDEN);
     });
   });
 });

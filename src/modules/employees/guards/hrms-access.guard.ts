@@ -8,8 +8,14 @@ import { Reflector } from '@nestjs/core';
 import { EmployeeRepository } from '../repositories/employee.repository';
 import { REQUIRE_PERMISSIONS_KEY } from '../../../common/decorators/require-permissions.decorator';
 import { AuthenticatedRequest } from '../../auth/types/auth-request.type';
-import { ActiveEmploymentStatuses } from '../constants/employee.constant';
-import { HRMS_MODULES } from '../../permissions/constants/permission.constant';
+import {
+  ActiveEmploymentStatuses,
+  EmploymentStatus,
+} from '../constants/employee.constant';
+import {
+  HRMS_MODULES,
+  PermissionKeys,
+} from '../../permissions/constants/permission.constant';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
 
@@ -56,6 +62,23 @@ export class HrmsAccessGuard implements CanActivate {
     const employee = await this.employeeRepository.findByUserId(user.userId);
     if (!employee) {
       // Do not block Admin/HR users who do not have an employee record
+      return true;
+    }
+
+    // Narrowly scoped read-only historical exception:
+    // Allow separated employees (RESIGNED, TERMINATED) read-only access to their own historical expenses.
+    // PENDING_APPROVAL remains blocked.
+    const isSeparatedEmployee =
+      employee.employmentStatus === EmploymentStatus.RESIGNED ||
+      employee.employmentStatus === EmploymentStatus.TERMINATED;
+
+    const isSeparatedHistoricalExpenseRead =
+      isSeparatedEmployee &&
+      requiredPermissions.every(
+        (permKey) => permKey === PermissionKeys.EXPENSES_VIEW_OWN,
+      );
+
+    if (isSeparatedHistoricalExpenseRead) {
       return true;
     }
 
