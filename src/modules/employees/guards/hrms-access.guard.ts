@@ -32,9 +32,13 @@ export class HrmsAccessGuard implements CanActivate {
     }
 
     // Check if any of the required permissions target operational HRMS modules
+    // Supports both standard single/snake_case modules (attendance, leave_types) and registered compound modules (employee.salaries)
     const isHrmsRequest = requiredPermissions.some((permKey) => {
-      const moduleName = permKey.split('.')[0];
-      return HRMS_MODULES.has(moduleName);
+      const lastDotIndex = permKey.lastIndexOf('.');
+      const fullModule =
+        lastDotIndex !== -1 ? permKey.substring(0, lastDotIndex) : permKey;
+      const rootModule = permKey.split('.')[0];
+      return HRMS_MODULES.has(fullModule) || HRMS_MODULES.has(rootModule);
     });
 
     // If not an HRMS route (e.g. pure CRM, core users/roles/permissions), allow without querying employee

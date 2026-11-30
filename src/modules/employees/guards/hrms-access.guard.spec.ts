@@ -222,5 +222,49 @@ describe('HrmsAccessGuard', () => {
 
       expect(result).toBe(true);
     });
+
+    it('blocks pending-approval employee from compound module employee.salaries.assign', async () => {
+      reflector.getAllAndOverride.mockReturnValue(['employee.salaries.assign']);
+      employeeRepo.findByUserId.mockResolvedValueOnce({
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      } as any);
+
+      await expect(guard.canActivate(context)).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          "Operational HRMS access is not permitted for employees with employment status 'pending_approval'. Only active employees can access HRMS operations.",
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('blocks pending-approval employee from compound module employee.salaries.view', async () => {
+      reflector.getAllAndOverride.mockReturnValue(['employee.salaries.view']);
+      employeeRepo.findByUserId.mockResolvedValueOnce({
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      } as any);
+
+      await expect(guard.canActivate(context)).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          "Operational HRMS access is not permitted for employees with employment status 'pending_approval'. Only active employees can access HRMS operations.",
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('allows active employee access to compound module employee.salaries.view', async () => {
+      reflector.getAllAndOverride.mockReturnValue(['employee.salaries.view']);
+      employeeRepo.findByUserId.mockResolvedValueOnce({
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      } as any);
+
+      const result = await guard.canActivate(context);
+
+      expect(result).toBe(true);
+    });
   });
 });
