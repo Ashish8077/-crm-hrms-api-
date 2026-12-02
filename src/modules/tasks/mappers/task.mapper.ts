@@ -1,12 +1,61 @@
 import { Types } from 'mongoose';
-import { Task, TaskLean, TaskRelatedEntityType } from '../schemas/task.schema';
+import {
+  Task,
+  TaskAiMetadata,
+  TaskLean,
+  TaskRelatedEntityType,
+} from '../schemas/task.schema';
 import { TaskStatus } from '../constants/task-status.constant';
 import { TaskPriority } from '../constants/task-priority.constant';
+import {
+  RecurrenceEndType,
+  RecurrenceFrequency,
+  TaskType,
+} from '../constants/task.constant';
 
 export interface UserSummaryResponse {
   id: string;
   name?: string;
   email?: string;
+}
+
+export interface TaskChecklistItemResponse {
+  itemId: string;
+  title: string;
+  isCompleted: boolean;
+  completedAt: Date | null;
+  completedBy: string | null;
+}
+
+export interface TaskCommentResponse {
+  commentId: string;
+  authorId: string;
+  body: string;
+  mentions: string[];
+  createdAt: Date;
+  updatedAt: Date | null;
+}
+
+export interface TaskAttachmentResponse {
+  attachmentId: string;
+  fileName: string;
+  fileUrl: string;
+  mimeType: string | null;
+  fileSize: number | null;
+  uploadedBy: string;
+  uploadedAt: Date;
+}
+
+export interface TaskRecurrenceResponse {
+  enabled: boolean;
+  frequency: RecurrenceFrequency;
+  interval: number;
+  endType: RecurrenceEndType;
+  endDate: Date | null;
+  maxOccurrences: number | null;
+  seriesId: string | null;
+  occurrenceNumber: number;
+  parentSeriesTaskId: string | null;
 }
 
 export interface TaskResponse {
@@ -33,6 +82,39 @@ export interface TaskResponse {
   isReminderSent: boolean;
   snoozedUntil: Date | null;
   tags: string[];
+  taskType?: TaskType;
+  dueTime?: string | null;
+  estimatedDurationMinutes?: number | null;
+  completionNotes?: string | null;
+  checklist?: TaskChecklistItemResponse[];
+  comments?: TaskCommentResponse[];
+  attachments?: TaskAttachmentResponse[];
+  followerIds?: string[];
+  parentTaskId?: string | null;
+  dependsOnTaskIds?: string[];
+  recurrence?: TaskRecurrenceResponse | null;
+  templateId?: string | null;
+  workflowRuleId?: string | null;
+  reminderOffsetMinutes?: number | null;
+  reminderChannels?: string[];
+  reminderDismissedAt?: Date | null;
+  escalationLevel?: number;
+  escalatedAt?: Date | null;
+  statusHistory?: Array<{
+    fromStatus: TaskStatus | null;
+    toStatus: TaskStatus;
+    changedBy: string;
+    changedAt: Date;
+    reason: string | null;
+  }>;
+  assignmentHistory?: Array<{
+    fromUserId: string | null;
+    toUserId: string;
+    assignedBy: string;
+    assignedAt: Date;
+    reason: string | null;
+  }>;
+  aiMetadata?: TaskAiMetadata | null;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -108,6 +190,80 @@ export class TaskMapper {
       isReminderSent: task.isReminderSent ?? false,
       snoozedUntil: task.snoozedUntil ?? null,
       tags: task.tags ?? [],
+      taskType: task.taskType ?? TaskType.GENERAL,
+      dueTime: task.dueTime ?? null,
+      estimatedDurationMinutes: task.estimatedDurationMinutes ?? null,
+      completionNotes: task.completionNotes ?? null,
+      checklist: (task.checklist ?? []).map((item) => ({
+        itemId: item.itemId,
+        title: item.title,
+        isCompleted: Boolean(item.isCompleted),
+        completedAt: item.completedAt ?? null,
+        completedBy: this.extractId(item.completedBy),
+      })),
+      comments: (task.comments ?? []).map((comment) => ({
+        commentId: comment.commentId,
+        authorId: this.extractId(comment.authorId) ?? '',
+        body: comment.body,
+        mentions: (comment.mentions ?? [])
+          .map((m) => this.extractId(m))
+          .filter((v): v is string => Boolean(v)),
+        createdAt: comment.createdAt,
+        updatedAt: comment.updatedAt ?? null,
+      })),
+      attachments: (task.attachments ?? []).map((att) => ({
+        attachmentId: att.attachmentId,
+        fileName: att.fileName,
+        fileUrl: att.fileUrl,
+        mimeType: att.mimeType ?? null,
+        fileSize: att.fileSize ?? null,
+        uploadedBy: this.extractId(att.uploadedBy) ?? '',
+        uploadedAt: att.uploadedAt,
+      })),
+      followerIds: (task.followerIds ?? [])
+        .map((id) => this.extractId(id))
+        .filter((v): v is string => Boolean(v)),
+      parentTaskId: this.extractId(task.parentTaskId),
+      dependsOnTaskIds: (task.dependsOnTaskIds ?? [])
+        .map((id) => this.extractId(id))
+        .filter((v): v is string => Boolean(v)),
+      recurrence: task.recurrence
+        ? {
+            enabled: Boolean(task.recurrence.enabled),
+            frequency: task.recurrence.frequency,
+            interval: task.recurrence.interval ?? 1,
+            endType: task.recurrence.endType ?? RecurrenceEndType.NEVER,
+            endDate: task.recurrence.endDate ?? null,
+            maxOccurrences: task.recurrence.maxOccurrences ?? null,
+            seriesId: task.recurrence.seriesId ?? null,
+            occurrenceNumber: task.recurrence.occurrenceNumber ?? 1,
+            parentSeriesTaskId: this.extractId(
+              task.recurrence.parentSeriesTaskId,
+            ),
+          }
+        : null,
+      templateId: this.extractId(task.templateId),
+      workflowRuleId: this.extractId(task.workflowRuleId),
+      reminderOffsetMinutes: task.reminderOffsetMinutes ?? null,
+      reminderChannels: task.reminderChannels ?? ['IN_APP'],
+      reminderDismissedAt: task.reminderDismissedAt ?? null,
+      escalationLevel: task.escalationLevel ?? 0,
+      escalatedAt: task.escalatedAt ?? null,
+      statusHistory: (task.statusHistory ?? []).map((entry) => ({
+        fromStatus: entry.fromStatus ?? null,
+        toStatus: entry.toStatus,
+        changedBy: this.extractId(entry.changedBy) ?? '',
+        changedAt: entry.changedAt,
+        reason: entry.reason ?? null,
+      })),
+      assignmentHistory: (task.assignmentHistory ?? []).map((entry) => ({
+        fromUserId: this.extractId(entry.fromUserId),
+        toUserId: this.extractId(entry.toUserId) ?? '',
+        assignedBy: this.extractId(entry.assignedBy) ?? '',
+        assignedAt: entry.assignedAt,
+        reason: entry.reason ?? null,
+      })),
+      aiMetadata: task.aiMetadata ?? null,
       createdAt: task.createdAt,
       updatedAt: task.updatedAt,
     };

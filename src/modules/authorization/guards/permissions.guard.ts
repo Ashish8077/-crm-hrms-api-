@@ -6,7 +6,10 @@ import {
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { AuthorizationService } from '../authorization.service';
-import { REQUIRE_PERMISSIONS_KEY } from '../../../common/decorators/require-permissions.decorator';
+import {
+  REQUIRE_PERMISSIONS_KEY,
+  REQUIRE_ANY_PERMISSION_KEY,
+} from '../../../common/decorators/require-permissions.decorator';
 import { AuthenticatedRequest } from '../../auth/types/auth-request.type';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
@@ -19,12 +22,25 @@ export class PermissionsGuard implements CanActivate {
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
+    const handler = context.getHandler();
+    const targetClass = context.getClass();
+
     const requiredPermissions = this.reflector.getAllAndOverride<string[]>(
       REQUIRE_PERMISSIONS_KEY,
-      [context.getHandler(), context.getClass()],
+      [handler, targetClass],
     );
 
-    if (!requiredPermissions?.length) {
+    const anyPermissions =
+      (handler
+        ? (Reflect.getMetadata(REQUIRE_ANY_PERMISSION_KEY, handler) as
+            string[] | undefined)
+        : undefined) ??
+      (targetClass
+        ? (Reflect.getMetadata(REQUIRE_ANY_PERMISSION_KEY, targetClass) as
+            string[] | undefined)
+        : undefined);
+
+    if (!requiredPermissions?.length && !anyPermissions?.length) {
       return true;
     }
 
@@ -39,18 +55,36 @@ export class PermissionsGuard implements CanActivate {
       );
     }
 
-    // Check permissions in batch (evaluates all required permissions in memory with batch queries)
-    const hasAccess = await this.authorizationService.hasPermissions(
-      user.roleIds,
-      requiredPermissions,
-    );
-
-    if (!hasAccess) {
-      throw new AppError(
-        ErrorCode.FORBIDDEN,
-        `Insufficient permission. Required: ${requiredPermissions.join(', ')}`,
-        HttpStatus.FORBIDDEN,
+    // Check required permissions in batch (AND semantics)
+    if (requiredPermissions?.length) {
+      const hasAccess = await this.authorizationService.hasPermissions(
+        user.roleIds,
+        requiredPermissions,
       );
+
+      if (!hasAccess) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          `Insufficient permission. Required: ${requiredPermissions.join(', ')}`,
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    }
+
+    // Check any-of permissions (OR semantics)
+    if (anyPermissions?.length) {
+      const hasAnyAccess = await this.authorizationService.hasAnyPermission(
+        user.roleIds,
+        anyPermissions,
+      );
+
+      if (!hasAnyAccess) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          `Insufficient permission. Required one of: ${anyPermissions.join(', ')}`,
+          HttpStatus.FORBIDDEN,
+        );
+      }
     }
 
     return true;

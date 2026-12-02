@@ -2,12 +2,21 @@ import { Types } from 'mongoose';
 import { Deal } from '../schemas/deal.schema';
 import { DealProduct } from '../schemas/deal-product.schema';
 import { DealProductDto } from '../dto/create-deal.dto';
-import { fromMinorUnits, toMinorUnits } from '../constants/deal.constant';
+import {
+  DEFAULT_STAGE_FORECAST_MAP,
+  DealApprovalStatus,
+  DealRiskLevel,
+  ForecastCategory,
+  fromMinorUnits,
+  toMinorUnits,
+} from '../constants/deal.constant';
+import { DealStatus } from '../constants/deal-status.constant';
 
 export type DealLean = Deal & { _id: Types.ObjectId };
 
 export interface DealProductResponse {
   id?: string;
+  productId?: string | null;
   name: string;
   sku?: string | null;
   quantity: number;
@@ -25,6 +34,27 @@ export interface DealNoteResponse {
   updatedAt?: Date;
 }
 
+export interface DealDocumentResponse {
+  id: string;
+  fileName: string;
+  fileKey: string;
+  fileType?: string | null;
+  fileSize?: number;
+  uploadedBy: string;
+  uploadedAt: Date;
+}
+
+export interface DealStageHistoryResponse {
+  id: string;
+  previousStage?: string | null;
+  newStage: string;
+  previousProbability?: number | null;
+  newProbability: number;
+  changedBy: string;
+  changedAt: Date;
+  reason?: string | null;
+}
+
 export interface ClosureHistoryResponse {
   id: string;
   closedAt: Date;
@@ -33,6 +63,7 @@ export interface ClosureHistoryResponse {
   closedStage: string;
   lostReason?: string | null;
   lostCompetitor?: string | null;
+  closingQuotationId?: string | null;
   reopenedAt?: Date | null;
   reopenedBy?: string | null;
   reopenReason?: string | null;
@@ -67,9 +98,31 @@ export interface DealResponse {
   products: DealProductResponse[];
   notesCount: number;
   notes?: DealNoteResponse[];
+  documentsCount: number;
+  documents?: DealDocumentResponse[];
   closureHistory: ClosureHistoryResponse[];
+  stageHistory: DealStageHistoryResponse[];
   lostReason?: string | null;
   lostCompetitor?: string | null;
+  lossReasonCategory?: string | null;
+  competitor?: string | null;
+  nextStep?: string | null;
+  forecastCategory: ForecastCategory;
+  lastActivityAt?: Date | null;
+  lastStageChangedAt?: Date | null;
+  source?: string | null;
+  approvalStatus: DealApprovalStatus;
+  approvedBy?: string | null;
+  approvedAt?: Date | null;
+  approvalNote?: string | null;
+  closingQuotationId?: string | null;
+  strategicAccount: boolean;
+  salesCycleDays?: number | null;
+  dealAgeDays: number;
+  daysInCurrentStage: number;
+  isOverdue: boolean;
+  riskLevel: DealRiskLevel;
+  riskReasons: string[];
   tags: string[];
   priority: string;
   createdAt?: Date;
@@ -90,6 +143,7 @@ export class DealMapper {
 
       return {
         _id: new Types.ObjectId(),
+        productId: p.productId ? new Types.ObjectId(p.productId) : null,
         name: p.name.trim(),
         sku: p.sku ? p.sku.trim() : null,
         quantity: p.quantity,
@@ -99,6 +153,88 @@ export class DealMapper {
         description: p.description ? p.description.trim() : null,
       };
     });
+  }
+
+  static computeRiskAssessment(deal: DealLean): {
+    dealAgeDays: number;
+    daysInCurrentStage: number;
+    isOverdue: boolean;
+    riskLevel: DealRiskLevel;
+    riskReasons: string[];
+  } {
+    const now = Date.now();
+    const createdTime = deal.createdAt
+      ? new Date(deal.createdAt).getTime()
+      : now;
+    const stageChangedTime = deal.lastStageChangedAt
+      ? new Date(deal.lastStageChangedAt).getTime()
+      : deal.updatedAt
+        ? new Date(deal.updatedAt).getTime()
+        : createdTime;
+    const lastActivityTime = deal.lastActivityAt
+      ? new Date(deal.lastActivityAt).getTime()
+      : deal.updatedAt
+        ? new Date(deal.updatedAt).getTime()
+        : createdTime;
+
+    const dealAgeDays = Math.max(0, Math.floor((now - createdTime) / 86400000));
+    const daysInCurrentStage = Math.max(
+      0,
+      Math.floor((now - stageChangedTime) / 86400000),
+    );
+    const daysSinceActivity = Math.max(
+      0,
+      Math.floor((now - lastActivityTime) / 86400000),
+    );
+
+    if (deal.status !== DealStatus.OPEN) {
+      return {
+        dealAgeDays,
+        daysInCurrentStage,
+        isOverdue: false,
+        riskLevel: DealRiskLevel.LOW,
+        riskReasons: [],
+      };
+    }
+
+    const riskReasons: string[] = [];
+    let isOverdue = false;
+    if (deal.expectedCloseDate) {
+      const expectedTime = new Date(deal.expectedCloseDate).getTime();
+      if (expectedTime < now) {
+        isOverdue = true;
+        riskReasons.push('Expected close date has passed');
+      }
+    }
+    if (daysSinceActivity >= 14) {
+      riskReasons.push(`No recorded activity in ${daysSinceActivity} days`);
+    }
+    if (daysInCurrentStage >= 21) {
+      riskReasons.push(
+        `Stuck in stage ${deal.stage} for ${daysInCurrentStage} days`,
+      );
+    }
+    if (!deal.nextStep || !deal.nextStep.trim()) {
+      riskReasons.push('Missing concrete next step');
+    }
+    if (!deal.companyId && !deal.contactId) {
+      riskReasons.push('Missing linked company or primary contact');
+    }
+
+    let riskLevel = DealRiskLevel.LOW;
+    if (isOverdue || daysSinceActivity >= 14 || riskReasons.length >= 3) {
+      riskLevel = DealRiskLevel.HIGH;
+    } else if (riskReasons.length >= 1) {
+      riskLevel = DealRiskLevel.MEDIUM;
+    }
+
+    return {
+      dealAgeDays,
+      daysInCurrentStage,
+      isOverdue,
+      riskLevel,
+      riskReasons,
+    };
   }
 
   static calculateWeightedAmount(
@@ -113,7 +249,7 @@ export class DealMapper {
 
   static toResponse(
     deal: DealLean,
-    options?: { includeNotes?: boolean },
+    options?: { includeNotes?: boolean; includeDocuments?: boolean },
   ): DealResponse {
     const dealId = deal._id ? deal._id.toString() : '';
     const currency = deal.currency ?? 'USD';
@@ -126,6 +262,7 @@ export class DealMapper {
     );
 
     const activeNotes = (deal.notes ?? []).filter((n) => !n.deletedAt);
+    const activeDocuments = (deal.documents ?? []).filter((d) => !d.deletedAt);
 
     // Support populated references if available
     let companySummary: { id: string; name: string } | null = null;
@@ -195,6 +332,15 @@ export class DealMapper {
     const contactIdStr = extractId(deal.contactId);
     const ownerIdStr = extractId(deal.ownerId);
     const leadIdStr = extractId(deal.leadId);
+    const approvedByStr = extractId(deal.approvedBy);
+    const closingQuotationIdStr = extractId(deal.closingQuotationId);
+
+    const riskAssessment = this.computeRiskAssessment(deal);
+    const stageEnum = deal.stage;
+    const forecastCategory =
+      deal.forecastCategory ||
+      DEFAULT_STAGE_FORECAST_MAP[stageEnum] ||
+      ForecastCategory.PIPELINE;
 
     const response: DealResponse = {
       id: dealId,
@@ -218,6 +364,7 @@ export class DealMapper {
       leadId: leadIdStr,
       products: (deal.products ?? []).map((p) => ({
         id: p._id ? p._id.toString() : undefined,
+        productId: p.productId ? p.productId.toString() : null,
         name: p.name,
         sku: p.sku ?? null,
         quantity: p.quantity,
@@ -227,6 +374,7 @@ export class DealMapper {
         description: p.description ?? null,
       })),
       notesCount: activeNotes.length,
+      documentsCount: activeDocuments.length,
       closureHistory: (deal.closureHistory ?? []).map((ch) => ({
         id: ch._id ? ch._id.toString() : '',
         closedAt: ch.closedAt,
@@ -235,12 +383,44 @@ export class DealMapper {
         closedStage: ch.closedStage,
         lostReason: ch.lostReason ?? null,
         lostCompetitor: ch.lostCompetitor ?? null,
+        closingQuotationId: ch.closingQuotationId
+          ? ch.closingQuotationId.toString()
+          : null,
         reopenedAt: ch.reopenedAt ?? null,
         reopenedBy: ch.reopenedBy ? ch.reopenedBy.toString() : null,
         reopenReason: ch.reopenReason ?? null,
       })),
+      stageHistory: (deal.stageHistory ?? []).map((sh) => ({
+        id: sh._id ? sh._id.toString() : '',
+        previousStage: sh.previousStage ?? null,
+        newStage: sh.newStage,
+        previousProbability: sh.previousProbability ?? null,
+        newProbability: sh.newProbability,
+        changedBy: sh.changedBy ? sh.changedBy.toString() : '',
+        changedAt: sh.changedAt,
+        reason: sh.reason ?? null,
+      })),
       lostReason: deal.lostReason ?? null,
       lostCompetitor: deal.lostCompetitor ?? null,
+      lossReasonCategory: deal.lossReasonCategory ?? null,
+      competitor: deal.competitor ?? deal.lostCompetitor ?? null,
+      nextStep: deal.nextStep ?? null,
+      forecastCategory,
+      lastActivityAt: deal.lastActivityAt ?? null,
+      lastStageChangedAt: deal.lastStageChangedAt ?? null,
+      source: deal.source ?? null,
+      approvalStatus: deal.approvalStatus ?? DealApprovalStatus.NOT_REQUIRED,
+      approvedBy: approvedByStr,
+      approvedAt: deal.approvedAt ?? null,
+      approvalNote: deal.approvalNote ?? null,
+      closingQuotationId: closingQuotationIdStr,
+      strategicAccount: Boolean(deal.strategicAccount),
+      salesCycleDays: deal.salesCycleDays ?? null,
+      dealAgeDays: riskAssessment.dealAgeDays,
+      daysInCurrentStage: riskAssessment.daysInCurrentStage,
+      isOverdue: riskAssessment.isOverdue,
+      riskLevel: riskAssessment.riskLevel,
+      riskReasons: riskAssessment.riskReasons,
       tags: deal.tags ?? [],
       priority: deal.priority,
       createdAt: deal.createdAt,
@@ -254,6 +434,18 @@ export class DealMapper {
         createdBy: n.createdBy ? n.createdBy.toString() : '',
         createdAt: n.createdAt,
         updatedAt: n.updatedAt,
+      }));
+    }
+
+    if (options?.includeDocuments) {
+      response.documents = activeDocuments.map((d) => ({
+        id: d._id ? d._id.toString() : '',
+        fileName: d.fileName,
+        fileKey: d.fileKey,
+        fileType: d.fileType ?? null,
+        fileSize: d.fileSize ?? 0,
+        uploadedBy: d.uploadedBy ? d.uploadedBy.toString() : '',
+        uploadedAt: d.uploadedAt,
       }));
     }
 

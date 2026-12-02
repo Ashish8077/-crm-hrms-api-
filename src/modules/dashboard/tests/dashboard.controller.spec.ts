@@ -36,6 +36,16 @@ describe('DashboardController', () => {
     getForecast: jest.fn().mockResolvedValue({ forecastPeriod: 'Q4-2026' }),
     runCustomReport: jest.fn().mockResolvedValue({ totalRows: 10 }),
     exportReport: jest.fn().mockResolvedValue(undefined),
+    getContactsCompaniesDashboard: jest.fn().mockResolvedValue({
+      scopeLevel: 'ORGANIZATION',
+      kpis: { totalContacts: 10, totalCompanies: 4 },
+    }),
+    getSalesDashboard: jest.fn().mockResolvedValue({
+      scopeLevel: 'ORGANIZATION',
+      roleView: 'ORGANIZATION',
+      financialDataHidden: false,
+      kpis: { totalDeals: 12, wonDeals: 5 },
+    }),
   };
 
   const mockReq = {
@@ -84,9 +94,9 @@ describe('DashboardController', () => {
     expect(res.data.tasksDueToday).toBe(5);
   });
 
-  it('setQuota: should delegate to service with caller user id', async () => {
+  it('setQuota: should delegate to service with caller user id when target is within scope', async () => {
     const dto = {
-      userId: new Types.ObjectId().toString(),
+      userId: mockDataScope.ownerIds[0].toString(),
       year: 2026,
       quotaAmount: 500000,
     };
@@ -95,6 +105,46 @@ describe('DashboardController', () => {
     expect(mockDashboardService.setQuota).toHaveBeenCalledWith(
       mockReq.user.userId,
       dto,
+    );
+  });
+
+  it('setQuota: should reject non-organization caller attempting to set quota outside team/department scope', async () => {
+    mockDataScopeService.resolveCallerDataScope.mockResolvedValueOnce({
+      scopeLevel: 'TEAM',
+      ownerIds: [mockReq.user.userId],
+      callerUserId: mockReq.user.userId,
+      canViewFinancial: true,
+      canAccessHRData: false,
+    });
+    const outOfScopeUserId = new Types.ObjectId().toString();
+    await expect(
+      controller.setQuota(
+        { userId: outOfScopeUserId, year: 2026, quotaAmount: 500000 },
+        mockReq,
+      ),
+    ).rejects.toMatchObject({ statusCode: 403 });
+  });
+
+  it('getContactsCompaniesDashboard: should resolve caller scope and delegate to dashboardService', async () => {
+    const res = await controller.getContactsCompaniesDashboard(mockReq);
+    expect(res.success).toBe(true);
+    expect(res.data.scopeLevel).toBe('ORGANIZATION');
+    expect(mockDataScopeService.resolveCallerDataScope).toHaveBeenCalledWith(
+      mockReq.user,
+    );
+    expect(
+      mockDashboardService.getContactsCompaniesDashboard,
+    ).toHaveBeenCalledWith(mockDataScope);
+  });
+
+  it('getSalesDashboard: should resolve caller scope and delegate query to dashboardService', async () => {
+    const query = { period: 'month' as const };
+    const res = await controller.getSalesDashboard(query, mockReq);
+    expect(res.success).toBe(true);
+    expect(res.data.roleView).toBe('ORGANIZATION');
+    expect(mockDashboardService.getSalesDashboard).toHaveBeenCalledWith(
+      mockDataScope,
+      query,
     );
   });
 });

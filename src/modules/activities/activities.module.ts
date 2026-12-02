@@ -8,6 +8,7 @@ import { CrmActivityRepository } from '../../common/repositories/crm-activity.re
 import { AuditLogsModule } from '../audit-logs/audit-logs.module';
 import { CompaniesModule } from '../companies/companies.module';
 import { ContactsModule } from '../contacts/contacts.module';
+import { DashboardModule } from '../dashboard/dashboard.module';
 import { DealsModule } from '../deals/deals.module';
 import { EmployeesModule } from '../employees/employees.module';
 import { LeadsModule } from '../leads/leads.module';
@@ -31,6 +32,7 @@ import { ActivitiesService } from './activities.service';
     ContactsModule,
     CompaniesModule,
     DealsModule,
+    DashboardModule,
   ],
   controllers: [ActivitiesController],
   providers: [ActivitiesService, CrmActivityRepository],

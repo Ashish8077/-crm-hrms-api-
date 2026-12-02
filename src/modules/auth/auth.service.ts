@@ -28,6 +28,7 @@ import { TimeUtil } from '../../common/utils/time.util.js';
 import { EmployeeRepository } from '../employees/repositories/employee.repository.js';
 import { InvitationTokenRepository } from '../employees/repositories/invitation-token.repository.js';
 import { RoleRepository } from '../roles/repositories/role.repository.js';
+import { SystemRole } from '../roles/constants/role.constant.js';
 import { AuthorizationService } from '../authorization/authorization.service.js';
 import { InvitationTokenStatus } from '../employees/constants/onboarding.constant.js';
 import { EmploymentStatus } from '../employees/constants/employee.constant.js';
@@ -417,15 +418,79 @@ export class AuthService {
       );
     }
 
-    const access = await this.authorizationService.resolveUserModuleAccess(
-      user.roleIds ?? [],
-    );
+    const roleIds = user.roleIds ?? [];
+    const access =
+      await this.authorizationService.resolveUserModuleAccess(roleIds);
+
+    let resolvedRoles: { id: string; key: string; name: string }[] = [];
+    let resolvedPermissions: string[] = [];
+
+    if (this.connection.db && roleIds.length > 0) {
+      try {
+        const rolesCol = this.connection.db.collection('roles');
+        const permsCol = this.connection.db.collection('permissions');
+
+        const roleObjectIds = roleIds.map(
+          (id) => new Types.ObjectId(id.toString()),
+        );
+        const roleDocs = await rolesCol
+          .find<{
+            _id: Types.ObjectId;
+            key: string;
+            name: string;
+            permissionIds?: Types.ObjectId[];
+          }>({ _id: { $in: roleObjectIds }, isActive: true })
+          .toArray();
+
+        resolvedRoles = roleDocs.map((r) => ({
+          id: r._id.toString(),
+          key: r.key,
+          name: r.name,
+        }));
+
+        const isSuperAdmin = roleDocs.some(
+          (r) => r.key === (SystemRole.SUPER_ADMIN as string),
+        );
+
+        if (isSuperAdmin) {
+          resolvedPermissions = ['*'];
+        } else {
+          const permIdSet = new Set<string>();
+          for (const role of roleDocs) {
+            if (role.permissionIds && Array.isArray(role.permissionIds)) {
+              for (const pid of role.permissionIds) {
+                permIdSet.add(pid.toString());
+              }
+            }
+          }
+
+          if (permIdSet.size > 0) {
+            const objectIds = Array.from(permIdSet).map(
+              (id) => new Types.ObjectId(id),
+            );
+            const permDocs = await permsCol
+              .find<{ key: string }>({
+                _id: { $in: objectIds },
+                isActive: true,
+              })
+              .toArray();
+            resolvedPermissions = permDocs.map((p) => p.key);
+          }
+        }
+      } catch (err) {
+        this.logger.error(
+          `Error resolving roles/permissions in me(): ${String(err)}`,
+        );
+      }
+    }
 
     return {
       id: (user as UserDocument)._id.toString(),
       email: user.email,
       status: user.status,
-      roleIds: (user.roleIds ?? []).map((id) => id.toString()),
+      roleIds: roleIds.map((id) => id.toString()),
+      roles: resolvedRoles,
+      permissions: resolvedPermissions,
       access,
     };
   }

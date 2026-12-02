@@ -2,6 +2,7 @@ import {
   Injectable,
   ForbiddenException,
   BadRequestException,
+  Optional,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types, PipelineStage } from 'mongoose';
@@ -18,6 +19,12 @@ import { DashboardCacheService } from './services/dashboard-cache.service';
 import { LeadAnalyticsService } from './services/lead-analytics.service';
 import { DealAnalyticsService } from './services/deal-analytics.service';
 import { ActivityAnalyticsService } from './services/activity-analytics.service';
+import { ContactCompanyAnalyticsService } from './services/contact-company-analytics.service';
+import { SalesDashboardAnalyticsService } from './services/sales-dashboard-analytics.service';
+import {
+  ProductAnalyticsService,
+  ProductAnalyticsFieldPermissions,
+} from './services/product-analytics.service';
 import { QuotaService } from './services/quota.service';
 import { ExportService } from './services/export.service';
 import {
@@ -42,6 +49,8 @@ import {
   ForecastQueryDto,
   CustomReportDto,
   ExportQueryDto,
+  SalesDashboardQueryDto,
+  ProductsDashboardQueryDto,
 } from './dto';
 
 @Injectable()
@@ -51,6 +60,7 @@ export class DashboardService {
     private readonly leadAnalyticsService: LeadAnalyticsService,
     private readonly dealAnalyticsService: DealAnalyticsService,
     private readonly activityAnalyticsService: ActivityAnalyticsService,
+    private readonly contactCompanyAnalyticsService: ContactCompanyAnalyticsService,
     private readonly quotaService: QuotaService,
     private readonly exportService: ExportService,
     @InjectModel(Lead.name)
@@ -59,14 +69,27 @@ export class DashboardService {
     private readonly dealModel: Model<DealDocumentType>,
     @InjectModel(Employee.name)
     private readonly employeeModel: Model<EmployeeDocument>,
+    @Optional()
+    private readonly salesDashboardAnalyticsService?: SalesDashboardAnalyticsService,
+    @Optional()
+    private readonly productAnalyticsService?: ProductAnalyticsService,
   ) {}
+
+  private async getCurrentDealsEpoch(): Promise<string> {
+    if (typeof this.cacheService.getDealsEpoch === 'function') {
+      return this.cacheService.getDealsEpoch();
+    }
+    return '0';
+  }
 
   // ── 1. Executive KPI Summary ──────────────────────────────────────────────
   async getKpis(scope: DataScope, query: KpiQueryDto) {
+    const epoch = await this.getCurrentDealsEpoch();
     const cacheKey = buildDashboardCacheKey(
       scope,
       'kpis',
       query as unknown as Record<string, unknown>,
+      epoch,
     );
 
     return this.cacheService.getOrSet(
@@ -115,10 +138,12 @@ export class DashboardService {
 
   // ── 2. Lead Funnel & Deal Pipeline ─────────────────────────────────────────
   async getFunnel(scope: DataScope, query: FunnelQueryDto) {
+    const epoch = await this.getCurrentDealsEpoch();
     const cacheKey = buildDashboardCacheKey(
       scope,
       'funnel',
       query as unknown as Record<string, unknown>,
+      epoch,
     );
 
     return this.cacheService.getOrSet(
@@ -149,10 +174,12 @@ export class DashboardService {
 
   // ── 3. Performance & Revenue Trends ────────────────────────────────────────
   async getPerformance(scope: DataScope, query: PerformanceQueryDto) {
+    const epoch = await this.getCurrentDealsEpoch();
     const cacheKey = buildDashboardCacheKey(
       scope,
       'performance',
       query as unknown as Record<string, unknown>,
+      epoch,
     );
 
     return this.cacheService.getOrSet(
@@ -194,10 +221,12 @@ export class DashboardService {
 
   // ── 5. Sales Team Leaderboard ──────────────────────────────────────────────
   async getLeaderboard(scope: DataScope, query: LeaderboardQueryDto) {
+    const epoch = await this.getCurrentDealsEpoch();
     const cacheKey = buildDashboardCacheKey(
       scope,
       'leaderboard',
       query as unknown as Record<string, unknown>,
+      epoch,
     );
 
     return this.cacheService.getOrSet(
@@ -343,7 +372,13 @@ export class DashboardService {
       );
     }
 
-    const cacheKey = buildDashboardCacheKey(scope, `rep:${targetUserIdStr}`);
+    const epoch = await this.getCurrentDealsEpoch();
+    const cacheKey = buildDashboardCacheKey(
+      scope,
+      `rep:${targetUserIdStr}`,
+      undefined,
+      epoch,
+    );
 
     return this.cacheService.getOrSet(
       cacheKey,
@@ -436,10 +471,12 @@ export class DashboardService {
 
   // ── 7. Quota vs Actuals ────────────────────────────────────────────────────
   async getQuota(scope: DataScope, query: QuotaQueryDto) {
+    const epoch = await this.getCurrentDealsEpoch();
     const cacheKey = buildDashboardCacheKey(
       scope,
       'quota',
       query as unknown as Record<string, unknown>,
+      epoch,
     );
 
     return this.cacheService.getOrSet(
@@ -458,13 +495,21 @@ export class DashboardService {
 
   async setQuota(callerUserId: Types.ObjectId, dto: SetQuotaDto) {
     const result = await this.quotaService.setQuota(callerUserId, dto);
-    // Invalidate quota caches
+    if (typeof this.cacheService.bumpDealsEpoch === 'function') {
+      await this.cacheService.bumpDealsEpoch();
+    }
     return result;
   }
 
   // ── 8. Actionable Daily Summary Cockpit ────────────────────────────────────
   async getDailySummary(scope: DataScope) {
-    const cacheKey = buildDashboardCacheKey(scope, 'daily-summary');
+    const epoch = await this.getCurrentDealsEpoch();
+    const cacheKey = buildDashboardCacheKey(
+      scope,
+      'daily-summary',
+      undefined,
+      epoch,
+    );
 
     return this.cacheService.getOrSet(
       cacheKey,
@@ -522,10 +567,12 @@ export class DashboardService {
 
   // ── 10. Forecast & Pipeline Health ─────────────────────────────────────────
   async getForecast(scope: DataScope, query: ForecastQueryDto) {
+    const epoch = await this.getCurrentDealsEpoch();
     const cacheKey = buildDashboardCacheKey(
       scope,
       'forecast',
       query as unknown as Record<string, unknown>,
+      epoch,
     );
 
     return this.cacheService.getOrSet(
@@ -671,5 +718,95 @@ export class DashboardService {
   // ── 12. Streaming Export Report ────────────────────────────────────────────
   async exportReport(scope: DataScope, dto: ExportQueryDto, res: Response) {
     return this.exportService.exportReport(scope, dto, res);
+  }
+
+  // ── 13. Contacts & Companies Role-Scoped Dashboard ────────────────────────
+  async getContactsCompaniesDashboard(scope: DataScope) {
+    const cacheKey = buildDashboardCacheKey(scope, 'contacts-companies');
+
+    return this.cacheService.getOrSet(
+      cacheKey,
+      DASHBOARD_CACHE_TTLS.CONTACTS_COMPANIES,
+      async () => this.contactCompanyAnalyticsService.getDashboard(scope),
+    );
+  }
+
+  // ── 14. Role-Scoped Sales & Deals Dashboard (SELF/TEAM/DEPARTMENT/ORG) ───
+  async getSalesDashboard(scope: DataScope, query: SalesDashboardQueryDto) {
+    if (!this.salesDashboardAnalyticsService) {
+      throw new BadRequestException(
+        'Sales dashboard analytics service is not initialized.',
+      );
+    }
+    const epoch = await this.getCurrentDealsEpoch();
+    const cacheKey = buildDashboardCacheKey(
+      scope,
+      'sales-dashboard',
+      query as unknown as Record<string, unknown>,
+      epoch,
+    );
+
+    return this.cacheService.getOrSet(
+      cacheKey,
+      DASHBOARD_CACHE_TTLS.SALES_DASHBOARD,
+      async () =>
+        this.salesDashboardAnalyticsService!.getSalesDashboard(scope, query),
+    );
+  }
+
+  // ── 15. Role-Scoped Products & CPQ Dashboard (SELF/TEAM/DEPT/ORG) ────────
+  async getProductsDashboard(
+    scope: DataScope,
+    query: ProductsDashboardQueryDto,
+    fieldPermissions: ProductAnalyticsFieldPermissions,
+  ) {
+    if (!this.productAnalyticsService) {
+      throw new BadRequestException(
+        'Product analytics service is not initialized.',
+      );
+    }
+    const epoch = await this.getCurrentDealsEpoch();
+    const cacheKey = buildDashboardCacheKey(
+      scope,
+      'products-dashboard',
+      {
+        ...(query as unknown as Record<string, unknown>),
+        _cost: fieldPermissions.canViewCost,
+        _margin: fieldPermissions.canViewMargin,
+        _floor: fieldPermissions.canViewFloorPrice,
+        _disc: fieldPermissions.canApproveDiscount,
+      },
+      epoch,
+    );
+
+    return this.cacheService.getOrSet(
+      cacheKey,
+      DASHBOARD_CACHE_TTLS.PRODUCTS_DASHBOARD,
+      async () =>
+        this.productAnalyticsService!.getProductsDashboard(
+          scope,
+          query,
+          fieldPermissions,
+        ),
+    );
+  }
+
+  async exportProductsDashboardCsv(
+    scope: DataScope,
+    query: ProductsDashboardQueryDto,
+    fieldPermissions: ProductAnalyticsFieldPermissions,
+    res: Response,
+  ) {
+    if (!this.productAnalyticsService) {
+      throw new BadRequestException(
+        'Product analytics service is not initialized.',
+      );
+    }
+    return this.productAnalyticsService.exportProductsDashboardCsv(
+      scope,
+      query,
+      fieldPermissions,
+      res,
+    );
   }
 }

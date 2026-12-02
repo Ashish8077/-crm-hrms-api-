@@ -101,6 +101,95 @@ export class AuthorizationService {
   }
 
   /**
+   * Evaluates if the user's roles grant AT LEAST ONE of the candidate permission keys (OR semantics).
+   * Returns false if no active permission exists or if the user holds none of them.
+   */
+  async hasAnyPermission(
+    roleIds: Types.ObjectId[],
+    candidatePermissionKeys: string[],
+  ): Promise<boolean> {
+    if (!candidatePermissionKeys?.length) {
+      return true;
+    }
+
+    if (!roleIds?.length) {
+      return false;
+    }
+
+    const uniqueKeys = Array.from(new Set(candidatePermissionKeys));
+    const uniqueRoleIds = Array.from(
+      new Set(roleIds.map((id) => id.toString())),
+    ).map((idStr) => new Types.ObjectId(idStr));
+
+    const [activePermissions, activeRoles] = await Promise.all([
+      this.permissionRepository.findActiveByKeys(uniqueKeys),
+      this.roleRepository.findActiveByIds(uniqueRoleIds),
+    ]);
+
+    if (!activePermissions.length || !activeRoles.length) {
+      return false;
+    }
+
+    const isSuperAdmin = activeRoles.some(
+      (role) => role.key === (SystemRole.SUPER_ADMIN as string),
+    );
+    if (isSuperAdmin) {
+      return true;
+    }
+
+    const grantedPermissionIdSet = new Set<string>();
+    for (const role of activeRoles) {
+      if (role.permissionIds) {
+        for (const permissionId of role.permissionIds) {
+          grantedPermissionIdSet.add(permissionId.toString());
+        }
+      }
+    }
+
+    return activePermissions.some((permission) =>
+      grantedPermissionIdSet.has(permission._id.toString()),
+    );
+  }
+
+  /**
+   * Returns whether the actor is an active Super Admin and the complete set of permission IDs
+   * held across all their active roles. Used to enforce delegation limits (no privilege escalation).
+   */
+  async getActorAuthority(
+    userId: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<{ isSuperAdmin: boolean; heldPermissionIds: Set<string> }> {
+    const user = await this.userRepository.findById(userId, session);
+    if (!user || user.status !== UserStatus.ACTIVE || user.deletedAt) {
+      throw new AppError(
+        ErrorCode.UNAUTHORIZED,
+        'Actor not found or inactive',
+        HttpStatus.UNAUTHORIZED,
+      );
+    }
+
+    if (!user.roleIds?.length) {
+      return { isSuperAdmin: false, heldPermissionIds: new Set<string>() };
+    }
+
+    const activeRoles = await this.roleRepository.findActiveByIds(
+      user.roleIds,
+      session,
+    );
+    const isSuperAdmin = activeRoles.some(
+      (r) => r.key === (SystemRole.SUPER_ADMIN as string),
+    );
+    const heldPermissionIds = new Set<string>();
+    for (const role of activeRoles) {
+      for (const permId of role.permissionIds || []) {
+        heldPermissionIds.add(permId.toString());
+      }
+    }
+
+    return { isSuperAdmin, heldPermissionIds };
+  }
+
+  /**
    * Evaluates if a user (by userId) or a list of roles (by roleIds) has the required permission.
    */
   async hasPermission(

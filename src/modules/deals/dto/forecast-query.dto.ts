@@ -1,5 +1,11 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { IsDateString, IsMongoId, IsOptional, IsString } from 'class-validator';
+import {
+  IsDateString,
+  IsIn,
+  IsMongoId,
+  IsOptional,
+  IsString,
+} from 'class-validator';
 import { DEFAULT_CURRENCY, DEFAULT_PIPELINE } from '../constants/deal.constant';
 
 export class ForecastQueryDto {
@@ -27,4 +33,12 @@ export class ForecastQueryDto {
   @IsMongoId()
   @IsOptional()
   ownerId?: string;
+
+  @ApiPropertyOptional({
+    enum: ['stage', 'owner', 'forecastCategory', 'company'],
+    default: 'stage',
+  })
+  @IsIn(['stage', 'owner', 'forecastCategory', 'company'])
+  @IsOptional()
+  groupBy?: 'stage' | 'owner' | 'forecastCategory' | 'company' = 'stage';
 }

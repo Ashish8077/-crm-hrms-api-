@@ -309,6 +309,47 @@ describe('AuthorizationService', () => {
     });
   });
 
+  describe('hasAnyPermission (OR semantics)', () => {
+    it('should allow if at least one active candidate permission matches user roles', async () => {
+      const roleId = new Types.ObjectId();
+      const salesReportsPermId = new Types.ObjectId();
+
+      permissionRepository.findActiveByKeys.mockResolvedValue([
+        { _id: salesReportsPermId, key: 'sales.reports.view' } as any,
+      ]);
+      roleRepository.findActiveByIds.mockResolvedValue([
+        { _id: roleId, permissionIds: [salesReportsPermId] } as any,
+      ]);
+
+      const result = await service.hasAnyPermission(
+        [roleId],
+        ['reports.view', 'sales.reports.view'],
+      );
+
+      expect(result).toBe(true);
+    });
+
+    it('should deny if user holds none of the candidate permissions', async () => {
+      const roleId = new Types.ObjectId();
+      const perm1Id = new Types.ObjectId();
+      const otherPermId = new Types.ObjectId();
+
+      permissionRepository.findActiveByKeys.mockResolvedValue([
+        { _id: perm1Id, key: 'sales.targets.manage' } as any,
+      ]);
+      roleRepository.findActiveByIds.mockResolvedValue([
+        { _id: roleId, permissionIds: [otherPermId] } as any,
+      ]);
+
+      const result = await service.hasAnyPermission(
+        [roleId],
+        ['sales.targets.manage'],
+      );
+
+      expect(result).toBe(false);
+    });
+  });
+
   describe('resolveUserModuleAccess', () => {
     it('should return no access when roleIds is empty or undefined without querying DB', async () => {
       const resultEmpty = await service.resolveUserModuleAccess([]);

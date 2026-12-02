@@ -12,6 +12,8 @@ import { Type } from 'class-transformer';
 import { PaginationQueryDto } from '../../../common/pagination/dto/pagination-query.dto';
 import { LeadSource } from '../constants/lead-source.constant';
 import { LeadStatus } from '../constants/lead-status.constant';
+import { LeadPriority } from '../constants/lead.constant';
+import { CompanyIndustry } from '../../companies/constants/company-industry.constant';
 
 export class ListLeadsQueryDto extends PaginationQueryDto {
   @ApiPropertyOptional({
@@ -37,6 +39,22 @@ export class ListLeadsQueryDto extends PaginationQueryDto {
   @IsOptional()
   @IsEnum(LeadSource)
   source?: LeadSource;
+
+  @ApiPropertyOptional({
+    description: 'Filter by lead priority',
+    enum: LeadPriority,
+  })
+  @IsOptional()
+  @IsEnum(LeadPriority)
+  priority?: LeadPriority;
+
+  @ApiPropertyOptional({
+    description: 'Filter by industry',
+    enum: CompanyIndustry,
+  })
+  @IsOptional()
+  @IsEnum(CompanyIndustry)
+  industry?: CompanyIndustry;
 
   @ApiPropertyOptional({
     description: 'Filter by assigned Lead Owner (User ID)',

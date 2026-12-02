@@ -316,6 +316,37 @@ export class EmployeeRepository {
     return query.lean().exec();
   }
 
+  async unlinkUser(
+    employeeId: Types.ObjectId,
+    updatedBy: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<EmployeeLean | null> {
+    const query = this.employeeModel.findOneAndUpdate(
+      { _id: employeeId, deletedAt: null },
+      { $set: { userId: null, updatedBy } },
+      { new: true, runValidators: true },
+    );
+    if (session) {
+      query.session(session);
+    }
+    return query.lean().exec();
+  }
+
+  async findAllByUserIds(
+    userIds: Types.ObjectId[],
+    session?: ClientSession,
+  ): Promise<EmployeeLean[]> {
+    if (userIds.length === 0) return [];
+    const query = this.employeeModel.find({
+      userId: { $in: userIds },
+      deletedAt: null,
+    });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean<EmployeeLean[]>().exec();
+  }
+
   async findByReportingManager(
     managerId: Types.ObjectId | string,
     session?: ClientSession,

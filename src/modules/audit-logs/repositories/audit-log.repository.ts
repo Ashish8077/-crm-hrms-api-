@@ -5,6 +5,13 @@ import { AuditLog, AuditLogDocument } from '../schemas/audit-log.schema';
 import { CreateAuditLogParams } from '../audit-logs.service';
 import { AuditTargetModel } from '../constants/audit-log.constant';
 
+export interface AuditLogQueryFilter {
+  targetModels?: string[];
+  targetId?: Types.ObjectId;
+  actorId?: Types.ObjectId;
+  action?: string;
+}
+
 @Injectable()
 export class AuditLogRepository {
   constructor(
@@ -39,5 +46,39 @@ export class AuditLogRepository {
       .limit(limit)
       .lean<AuditLogDocument[]>()
       .exec();
+  }
+
+  async findPaginated(
+    filter: AuditLogQueryFilter,
+    skip: number,
+    limit: number,
+  ): Promise<{ logs: AuditLogDocument[]; total: number }> {
+    const mongoFilter: Record<string, unknown> = {};
+
+    if (filter.targetModels?.length) {
+      mongoFilter.targetModel = { $in: filter.targetModels };
+    }
+    if (filter.targetId) {
+      mongoFilter.targetId = filter.targetId;
+    }
+    if (filter.actorId) {
+      mongoFilter.actorId = filter.actorId;
+    }
+    if (filter.action) {
+      mongoFilter.action = filter.action;
+    }
+
+    const [logs, total] = await Promise.all([
+      this.auditLogModel
+        .find(mongoFilter)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean<AuditLogDocument[]>()
+        .exec(),
+      this.auditLogModel.countDocuments(mongoFilter).exec(),
+    ]);
+
+    return { logs, total };
   }
 }

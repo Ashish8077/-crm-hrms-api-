@@ -5,6 +5,8 @@ import {
   CrmActivity,
   CrmActivitySchema,
 } from '../../common/schemas/crm-activity.schema';
+import { Lead, LeadSchema } from '../leads/schemas/lead.schema';
+import { Deal, DealSchema } from '../deals/schemas/deal.schema';
 import { ContactsController } from './contacts.controller';
 import { ContactsService } from './contacts.service';
 import { ContactRepository } from './repositories/contact.repository';
@@ -15,18 +17,24 @@ import { StorageModule } from '../storage/storage.module';
 import { RedisModule } from '../../common/redis/redis.module';
 import { CompaniesModule } from '../companies/companies.module';
 import { RolesModule } from '../roles/roles.module';
+import { DashboardModule } from '../dashboard/dashboard.module';
+import { AuthorizationModule } from '../authorization/authorization.module';
 
 @Module({
   imports: [
     MongooseModule.forFeature([
       { name: Contact.name, schema: ContactSchema },
       { name: CrmActivity.name, schema: CrmActivitySchema },
+      { name: Lead.name, schema: LeadSchema },
+      { name: Deal.name, schema: DealSchema },
     ]),
     UsersModule,
     RolesModule,
     AuditLogsModule,
     StorageModule,
     RedisModule,
+    DashboardModule,
+    forwardRef(() => AuthorizationModule),
     forwardRef(() => CompaniesModule),
   ],
   controllers: [ContactsController],

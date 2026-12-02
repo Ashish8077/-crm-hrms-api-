@@ -1,12 +1,35 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { RedisService } from '../../../common/redis/redis.service';
+import { DASHBOARD_DEALS_EPOCH_KEY } from '../constants/dashboard-cache.constant';
 
 @Injectable()
 export class DashboardCacheService {
   private readonly logger = new Logger(DashboardCacheService.name);
   private readonly inFlight = new Map<string, Promise<unknown>>();
+  private localFallbackEpoch = 0;
 
   constructor(private readonly redisService: RedisService) {}
+
+  async getDealsEpoch(): Promise<string> {
+    try {
+      const val = await this.redisService.get(DASHBOARD_DEALS_EPOCH_KEY);
+      if (val) return val;
+    } catch {
+      // Fail-open cleanly
+    }
+    return String(this.localFallbackEpoch);
+  }
+
+  async bumpDealsEpoch(): Promise<void> {
+    this.localFallbackEpoch += 1;
+    try {
+      await this.redisService.incr(DASHBOARD_DEALS_EPOCH_KEY);
+    } catch (error) {
+      this.logger.warn(
+        `Redis epoch bump failed: ${(error as Error).message}. Using local epoch.`,
+      );
+    }
+  }
 
   /**
    * Retrieves an item from Redis or executes fetcher with stampede guard and fail-open resilience.

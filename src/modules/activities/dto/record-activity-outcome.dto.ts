@@ -8,8 +8,14 @@ import {
   IsOptional,
   IsString,
 } from 'class-validator';
-import { ActivityOutcome } from '../../../common/schemas/crm-activity.schema';
+import {
+  ActivityOutcome,
+  CallStatus,
+  FollowUpStatus,
+  MeetingStatus,
+} from '../../../common/schemas/crm-activity.schema';
 import { TaskPriority } from '../../tasks/constants/task-priority.constant';
+import { TaskType } from '../../tasks/constants/task.constant';
 
 export class RecordActivityOutcomeDto {
   @ApiProperty({ enum: ActivityOutcome, example: ActivityOutcome.CONNECTED })
@@ -65,4 +71,44 @@ export class RecordActivityOutcomeDto {
   @IsEnum(TaskPriority)
   @IsOptional()
   followUpPriority?: TaskPriority;
+
+  @ApiPropertyOptional({ enum: TaskType, default: TaskType.FOLLOW_UP })
+  @IsEnum(TaskType)
+  @IsOptional()
+  followUpTaskType?: TaskType;
+
+  @ApiPropertyOptional({ example: '11:00' })
+  @IsString()
+  @IsOptional()
+  followUpDueTime?: string;
+
+  @ApiPropertyOptional({ enum: CallStatus })
+  @IsEnum(CallStatus)
+  @IsOptional()
+  callStatus?: CallStatus;
+
+  @ApiPropertyOptional({ enum: MeetingStatus })
+  @IsEnum(MeetingStatus)
+  @IsOptional()
+  meetingStatus?: MeetingStatus;
+
+  @ApiPropertyOptional()
+  @IsString()
+  @IsOptional()
+  meetingNotes?: string;
+
+  @ApiPropertyOptional()
+  @IsDateString()
+  @IsOptional()
+  followUpDate?: string;
+
+  @ApiPropertyOptional()
+  @IsString()
+  @IsOptional()
+  followUpReason?: string;
+
+  @ApiPropertyOptional({ enum: FollowUpStatus })
+  @IsEnum(FollowUpStatus)
+  @IsOptional()
+  followUpStatus?: FollowUpStatus;
 }

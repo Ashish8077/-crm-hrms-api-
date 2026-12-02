@@ -62,4 +62,17 @@ export class ListProductsQueryDto extends PaginationQueryDto {
   @IsString()
   @IsOptional()
   search?: string;
+
+  @ApiPropertyOptional({
+    enum: ['name', 'unitPrice', 'createdAt', 'sku'],
+    example: 'createdAt',
+  })
+  @IsEnum(['name', 'unitPrice', 'createdAt', 'sku'])
+  @IsOptional()
+  sortBy?: 'name' | 'unitPrice' | 'createdAt' | 'sku';
+
+  @ApiPropertyOptional({ enum: ['asc', 'desc'], example: 'desc' })
+  @IsEnum(['asc', 'desc'])
+  @IsOptional()
+  sortOrder?: 'asc' | 'desc';
 }

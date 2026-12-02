@@ -14,6 +14,16 @@ export class CreateDepartmentDto {
   name!: string;
 
   @ApiPropertyOptional({
+    description: 'Code of the department (e.g. ENG, SALES, S120)',
+    example: 'SALES',
+  })
+  @IsOptional()
+  @TrimString()
+  @IsString()
+  @MaxLength(50)
+  code?: string;
+
+  @ApiPropertyOptional({
     description: 'Description of the department',
     example: 'Handles all technical development',
   })

@@ -7,6 +7,7 @@ import {
   CompanyRepository,
   CompanyLean,
 } from './repositories/company.repository';
+import { ContactRepository } from '../contacts/repositories/contact.repository';
 import {
   UserRepository,
   UserLean,
@@ -14,8 +15,22 @@ import {
 import { RoleRepository } from '../roles/repositories/role.repository';
 import { RoleLean } from '../roles/types/role.repository.types';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
+import { AuditAction } from '../audit-logs/constants/audit-log.constant';
 import { StorageService } from '../storage/storage.service';
 import { RedisService } from '../../common/redis/redis.service';
+import { DataScopeService } from '../dashboard/services/data-scope.service';
+import { AuthorizationService } from '../authorization/authorization.service';
+import { Lead } from '../leads/schemas/lead.schema';
+import { Deal } from '../deals/schemas/deal.schema';
+import { Quotation } from '../quotations/schemas/quotation.schema';
+import { PermissionKeys } from '../permissions/constants/permission.constant';
+import {
+  COMPANY_CACHE_KEYS,
+  COMPANY_MAX_DOCUMENTS,
+  COMPANY_MAX_NOTES,
+} from './constants/company.constant';
+import { CONTACT_CACHE_KEYS } from '../contacts/constants/contact.constant';
+import type { AuthenticatedUser } from '../auth/types/auth-request.type';
 import {
   CrmActivityLean,
   CrmActivityRepository,
@@ -34,9 +49,14 @@ import { SystemRole } from '../roles/constants/role.constant';
 describe('CompaniesService', () => {
   let service: CompaniesService;
   let companyRepository: jest.Mocked<CompanyRepository>;
+  let contactRepository: jest.Mocked<ContactRepository>;
   let userRepository: jest.Mocked<UserRepository>;
   let roleRepository: jest.Mocked<RoleRepository>;
   let auditLogsService: jest.Mocked<AuditLogsService>;
+  let storageService: jest.Mocked<StorageService>;
+  let redisService: jest.Mocked<RedisService>;
+  let dataScopeService: jest.Mocked<DataScopeService>;
+  let authorizationService: jest.Mocked<AuthorizationService>;
   let crmActivityRepository: jest.Mocked<CrmActivityRepository>;
 
   const mockSession = {
@@ -104,7 +124,10 @@ describe('CompaniesService', () => {
           useValue: {
             create: jest.fn(),
             findById: jest.fn(),
+            findByIdIncludingDeleted: jest.fn(),
+            findByIds: jest.fn(),
             findList: jest.fn(),
+            findForExport: jest.fn(),
             updateById: jest.fn(),
             softDelete: jest.fn(),
             checkDuplicate: jest.fn(),
@@ -118,9 +141,19 @@ describe('CompaniesService', () => {
           },
         },
         {
+          provide: ContactRepository,
+          useValue: {
+            findByCompanyId: jest.fn().mockResolvedValue([]),
+            findIdsByCompanyId: jest.fn().mockResolvedValue([]),
+            findPrimaryContactByCompanyId: jest.fn().mockResolvedValue(null),
+            clearPrimaryForCompanyContacts: jest.fn().mockResolvedValue(0),
+          },
+        },
+        {
           provide: UserRepository,
           useValue: {
             findById: jest.fn(),
+            findByIds: jest.fn().mockResolvedValue([]),
           },
         },
         {
@@ -138,6 +171,7 @@ describe('CompaniesService', () => {
         {
           provide: StorageService,
           useValue: {
+            uploadFile: jest.fn(),
             getPresignedUploadUrl: jest.fn(),
             getPresignedDownloadUrl: jest.fn(),
             deleteFile: jest.fn(),
@@ -162,9 +196,71 @@ describe('CompaniesService', () => {
           },
         },
         {
+          provide: DataScopeService,
+          useValue: {
+            resolveCallerDataScope: jest.fn().mockResolvedValue({
+              scopeLevel: 'ORGANIZATION',
+              ownerIds: [actorId, ownerId],
+              callerUserId: actorId,
+              canViewFinancial: true,
+              canAccessHRData: false,
+            }),
+            resolveScopedAssigneeSummaries: jest.fn().mockResolvedValue([]),
+          },
+        },
+        {
+          provide: AuthorizationService,
+          useValue: {
+            hasPermission: jest.fn().mockResolvedValue(true),
+            hasAnyPermission: jest.fn().mockResolvedValue(true),
+          },
+        },
+        {
           provide: getModelToken(FailedStorageOperation.name),
           useValue: {
             create: jest.fn(),
+          },
+        },
+        {
+          provide: getModelToken(Lead.name),
+          useValue: {
+            find: jest.fn().mockReturnValue({
+              select: () => ({
+                sort: () => ({
+                  limit: () => ({
+                    lean: () => ({ exec: jest.fn().mockResolvedValue([]) }),
+                  }),
+                }),
+              }),
+            }),
+          },
+        },
+        {
+          provide: getModelToken(Deal.name),
+          useValue: {
+            find: jest.fn().mockReturnValue({
+              select: () => ({
+                sort: () => ({
+                  limit: () => ({
+                    lean: () => ({ exec: jest.fn().mockResolvedValue([]) }),
+                  }),
+                }),
+              }),
+            }),
+          },
+        },
+        {
+          provide: getModelToken(Quotation.name),
+          useValue: {
+            find: jest.fn().mockReturnValue({
+              select: () => ({
+                sort: () => ({
+                  limit: () => ({
+                    lean: () => ({ exec: jest.fn().mockResolvedValue([]) }),
+                  }),
+                }),
+              }),
+            }),
           },
         },
         {
@@ -176,12 +272,26 @@ describe('CompaniesService', () => {
 
     service = module.get<CompaniesService>(CompaniesService);
     companyRepository = module.get(CompanyRepository);
+    contactRepository = module.get(ContactRepository);
     userRepository = module.get(UserRepository);
     roleRepository = module.get(RoleRepository);
     auditLogsService = module.get(AuditLogsService);
+    storageService = module.get(StorageService);
+    redisService = module.get(RedisService);
+    dataScopeService = module.get(DataScopeService);
+    authorizationService = module.get(AuthorizationService);
     crmActivityRepository = module.get(CrmActivityRepository);
 
     jest.clearAllMocks();
+    dataScopeService.resolveCallerDataScope.mockResolvedValue({
+      scopeLevel: 'ORGANIZATION',
+      ownerIds: [actorId, ownerId],
+      callerUserId: actorId,
+      canViewFinancial: true,
+      canAccessHRData: false,
+    });
+    authorizationService.hasPermission.mockResolvedValue(true);
+    authorizationService.hasAnyPermission.mockResolvedValue(true);
   });
 
   describe('create company', () => {
@@ -307,6 +417,7 @@ describe('CompaniesService', () => {
     const otherUserId = new Types.ObjectId();
 
     it('allows author to update activity', async () => {
+      companyRepository.findById.mockResolvedValue(mockCompanyLean);
       crmActivityRepository.findById.mockResolvedValue({
         _id: activityId,
         entityType: ActivityEntityType.COMPANY,
@@ -333,6 +444,7 @@ describe('CompaniesService', () => {
     });
 
     it('allows admin to delete another user activity', async () => {
+      companyRepository.findById.mockResolvedValue(mockCompanyLean);
       crmActivityRepository.findById.mockResolvedValue({
         _id: activityId,
         entityType: ActivityEntityType.COMPANY,
@@ -359,6 +471,7 @@ describe('CompaniesService', () => {
     });
 
     it('rejects non-author non-admin user from deleting activity', async () => {
+      companyRepository.findById.mockResolvedValue(mockCompanyLean);
       crmActivityRepository.findById.mockResolvedValue({
         _id: activityId,
         entityType: ActivityEntityType.COMPANY,
@@ -375,6 +488,267 @@ describe('CompaniesService', () => {
       ).rejects.toMatchObject({
         code: ErrorCode.FORBIDDEN,
       });
+    });
+  });
+
+  describe('Module 5.6 enterprise RBAC, DataScope, Bug fixes & Export', () => {
+    const execUser: AuthenticatedUser = {
+      userId: actorId,
+      roleIds: [new Types.ObjectId()],
+      sessionId: new Types.ObjectId(),
+    };
+    const otherExecId = new Types.ObjectId();
+
+    it('enforces SELF scope on getById including Redis v2 cache entries', async () => {
+      dataScopeService.resolveCallerDataScope.mockResolvedValue({
+        scopeLevel: 'SELF',
+        ownerIds: [actorId],
+        callerUserId: actorId,
+        canViewFinancial: true,
+        canAccessHRData: false,
+      });
+      redisService.get.mockResolvedValue(
+        JSON.stringify({
+          _v: 2,
+          company: {
+            ...mockCompanyLean,
+            ownerId: otherExecId,
+            createdBy: otherExecId,
+          },
+          owner: { id: otherExecId.toString(), email: 'other@test.com' },
+          parentCompany: null,
+        }),
+      );
+
+      await expect(service.getById(companyId, execUser)).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+      });
+    });
+
+    it('blocks IDOR ownerId assignment in create/update without companies.assign or outside scope', async () => {
+      dataScopeService.resolveCallerDataScope.mockResolvedValue({
+        scopeLevel: 'SELF',
+        ownerIds: [actorId],
+        callerUserId: actorId,
+        canViewFinancial: true,
+        canAccessHRData: false,
+      });
+      authorizationService.hasPermission.mockImplementation(
+        (_roleIds: Types.ObjectId | Types.ObjectId[], perm: string) =>
+          Promise.resolve(perm !== PermissionKeys.COMPANIES_ASSIGN),
+      );
+      companyRepository.checkDuplicate.mockResolvedValue(null);
+
+      await expect(
+        service.create(
+          { name: 'Attempt Assign', ownerId: otherExecId.toString() },
+          execUser,
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+      });
+    });
+
+    it('checkDuplicate does not leak out-of-scope company IDs', async () => {
+      dataScopeService.resolveCallerDataScope.mockResolvedValue({
+        scopeLevel: 'SELF',
+        ownerIds: [actorId],
+        callerUserId: actorId,
+        canViewFinancial: true,
+        canAccessHRData: false,
+      });
+      companyRepository.checkDuplicate.mockResolvedValue({
+        ...mockCompanyLean,
+        ownerId: otherExecId,
+        createdBy: otherExecId,
+      });
+
+      const res = await service.checkDuplicate(
+        { domain: 'acme.com' },
+        execUser,
+      );
+      expect(res.exists).toBe(true);
+      expect(res.outsideScope).toBe(true);
+      expect(res.duplicateId).toBeUndefined();
+    });
+
+    it('Bug 2: ignores soft-deleted notes/documents when enforcing active caps', async () => {
+      const deletedNotes = Array.from(
+        { length: COMPANY_MAX_NOTES },
+        (_, i) => ({
+          _id: new Types.ObjectId(),
+          content: `Deleted ${i}`,
+          createdBy: actorId,
+          deletedAt: new Date(),
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        }),
+      );
+      const companyWithDeletedNotes = {
+        ...mockCompanyLean,
+        ownerId: actorId,
+        notes: deletedNotes as unknown as NonNullable<CompanyLean['notes']>,
+      };
+      companyRepository.findById.mockResolvedValue(companyWithDeletedNotes);
+      companyRepository.addNote.mockResolvedValue({
+        ...companyWithDeletedNotes,
+        notes: [
+          ...deletedNotes,
+          {
+            _id: new Types.ObjectId(),
+            content: 'Active note',
+            createdBy: actorId,
+            deletedAt: null,
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          },
+        ] as unknown as NonNullable<CompanyLean['notes']>,
+      });
+
+      const updated = await service.addNote(
+        companyId,
+        { content: 'Active note' },
+        execUser,
+        clientMetadata,
+      );
+      expect(companyRepository.addNote).toHaveBeenCalled();
+      expect(updated.notes?.length).toBeGreaterThan(0);
+
+      // Verify documents cap uses !deletedAt filter too
+      const deletedDocs = Array.from(
+        { length: COMPANY_MAX_DOCUMENTS },
+        (_, i) => ({
+          _id: new Types.ObjectId(),
+          fileName: `old-${i}.pdf`,
+          fileKey: `crm/companies/${companyId.toString()}/old-${i}.pdf`,
+          fileType: 'application/pdf',
+          fileSize: 100,
+          uploadedBy: actorId,
+          uploadedAt: new Date(),
+          deletedAt: new Date(),
+        }),
+      );
+      const companyWithDeletedDocs = {
+        ...mockCompanyLean,
+        ownerId: actorId,
+        documents: deletedDocs as unknown as NonNullable<
+          CompanyLean['documents']
+        >,
+      };
+      companyRepository.findById.mockResolvedValue(companyWithDeletedDocs);
+      storageService.uploadFile.mockResolvedValue({
+        key: `crm/companies/${companyId.toString()}/new.pdf`,
+        url: 'https://s3.test/new.pdf',
+      } as unknown as Awaited<ReturnType<StorageService['uploadFile']>>);
+      companyRepository.addDocument.mockResolvedValue(companyWithDeletedDocs);
+
+      await service.uploadDocument(
+        companyId,
+        {
+          originalname: 'new.pdf',
+          mimetype: 'application/pdf',
+          size: 1024,
+          buffer: Buffer.from('%PDF-1.4'),
+        } as Express.Multer.File,
+        { fileName: 'new.pdf' },
+        execUser,
+        clientMetadata,
+      );
+      expect(companyRepository.addDocument).toHaveBeenCalled();
+    });
+
+    it('Bug 6: softDelete preserves contact historical link, clears isPrimaryContact, invalidates linked contact caches and audits', async () => {
+      const linkedContactId = new Types.ObjectId();
+      companyRepository.findById.mockResolvedValue(mockCompanyLean);
+      contactRepository.findIdsByCompanyId.mockResolvedValue([linkedContactId]);
+      contactRepository.clearPrimaryForCompanyContacts.mockResolvedValue(1);
+      companyRepository.softDelete.mockResolvedValue(mockCompanyLean);
+
+      await service.softDelete(companyId, execUser, clientMetadata);
+
+      expect(
+        contactRepository.clearPrimaryForCompanyContacts,
+      ).toHaveBeenCalledWith(companyId, actorId, mockSession);
+      expect(companyRepository.softDelete).toHaveBeenCalledWith(
+        companyId,
+        actorId,
+        mockSession,
+      );
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: AuditAction.COMPANY_CONTACTS_UPDATED,
+        }),
+        mockSession,
+      );
+      expect(redisService.del).toHaveBeenCalledWith(
+        COMPANY_CACHE_KEYS.DETAIL(companyId.toString()),
+      );
+      expect(redisService.del).toHaveBeenCalledWith(
+        COMPANY_CACHE_KEYS.CONTACTS(companyId.toString()),
+      );
+      expect(redisService.del).toHaveBeenCalledWith(
+        CONTACT_CACHE_KEYS.DETAIL(linkedContactId.toString()),
+      );
+      expect(redisService.del).toHaveBeenCalledTimes(3);
+    });
+
+    it('Bug 5: exportCompanies applies DataScope, neutralizes CSV formula injection, and creates audit log', async () => {
+      companyRepository.findForExport.mockResolvedValue([
+        {
+          ...mockCompanyLean,
+          name: '=CMD("calc")',
+          domain: '+evil.com',
+          email: '@bad@example.com',
+        },
+      ]);
+
+      const mockHeaders: Record<string, string> = {};
+      const sentPayloads: string[] = [];
+      const mockRes = {
+        setHeader: jest.fn((k: string, v: string) => {
+          mockHeaders[k] = v;
+        }),
+        status: jest.fn().mockReturnThis(),
+        send: jest.fn((body: string) => {
+          sentPayloads.push(body);
+        }),
+      };
+
+      await service.exportCompanies(
+        { format: 'csv' },
+        execUser,
+        clientMetadata,
+        mockRes as unknown as import('express').Response,
+      );
+
+      expect(companyRepository.findForExport).toHaveBeenCalled();
+      expect(sentPayloads[0]).toContain("'=CMD");
+      expect(sentPayloads[0]).toContain("'+evil.com");
+      expect(sentPayloads[0]).toContain("'@bad@example.com");
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: AuditAction.COMPANY_EXPORTED,
+        }),
+      );
+    });
+
+    it('Bug 7: maps legacy size field to employeeCountRange cleanly on update', async () => {
+      companyRepository.findById.mockResolvedValue(mockCompanyLean);
+      companyRepository.checkDuplicate.mockResolvedValue(null);
+      companyRepository.updateById.mockResolvedValue({
+        ...mockCompanyLean,
+        employeeCountRange: '201-500',
+      });
+
+      const updated = await service.update(
+        companyId,
+        { size: '201-500' },
+        execUser,
+        clientMetadata,
+      );
+      expect(updated.employeeCountRange).toBe('201-500');
+      expect(updated.size).toBe('201-500');
     });
   });
 });

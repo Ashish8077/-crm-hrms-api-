@@ -217,6 +217,14 @@ export class CreateCompanyDto {
   @IsOptional()
   employeeCountRange?: string;
 
+  @ApiPropertyOptional({
+    example: '11-50',
+    description: 'Legacy size alias mapped to employeeCountRange',
+  })
+  @IsString()
+  @IsOptional()
+  size?: string;
+
   @ApiPropertyOptional({ example: '507f1f77bcf86cd799439011' })
   @IsMongoId()
   @IsOptional()

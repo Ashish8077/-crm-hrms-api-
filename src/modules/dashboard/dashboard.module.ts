@@ -17,11 +17,29 @@ import {
   Quotation,
   QuotationSchema,
 } from '../quotations/schemas/quotation.schema';
+import { Company, CompanySchema } from '../companies/schemas/company.schema';
+import { Contact, ContactSchema } from '../contacts/schemas/contact.schema';
+import { Product, ProductSchema } from '../products/schemas/product.schema';
+import {
+  ProductCategory,
+  ProductCategorySchema,
+} from '../products/schemas/product-category.schema';
+import {
+  DiscountApproval,
+  DiscountApprovalSchema,
+} from '../products/schemas/discount-approval.schema';
+import {
+  Permission,
+  PermissionSchema,
+} from '../permissions/schemas/permission.schema';
 import { DataScopeService } from './services/data-scope.service';
 import { DashboardCacheService } from './services/dashboard-cache.service';
 import { LeadAnalyticsService } from './services/lead-analytics.service';
 import { DealAnalyticsService } from './services/deal-analytics.service';
 import { ActivityAnalyticsService } from './services/activity-analytics.service';
+import { ContactCompanyAnalyticsService } from './services/contact-company-analytics.service';
+import { SalesDashboardAnalyticsService } from './services/sales-dashboard-analytics.service';
+import { ProductAnalyticsService } from './services/product-analytics.service';
 import { QuotaService } from './services/quota.service';
 import { ExportService } from './services/export.service';
 import { DashboardService } from './dashboard.service';
@@ -51,6 +69,12 @@ import { AuthorizationModule } from '../authorization/authorization.module';
       { name: Employee.name, schema: EmployeeSchema },
       { name: Role.name, schema: RoleSchema },
       { name: Quotation.name, schema: QuotationSchema },
+      { name: Company.name, schema: CompanySchema },
+      { name: Contact.name, schema: ContactSchema },
+      { name: Product.name, schema: ProductSchema },
+      { name: ProductCategory.name, schema: ProductCategorySchema },
+      { name: DiscountApproval.name, schema: DiscountApprovalSchema },
+      { name: Permission.name, schema: PermissionSchema },
     ]),
     RedisModule,
     EmployeesModule,
@@ -74,6 +98,9 @@ import { AuthorizationModule } from '../authorization/authorization.module';
     LeadAnalyticsService,
     DealAnalyticsService,
     ActivityAnalyticsService,
+    ContactCompanyAnalyticsService,
+    SalesDashboardAnalyticsService,
+    ProductAnalyticsService,
     QuotaService,
     ExportService,
     DashboardService,
@@ -83,6 +110,8 @@ import { AuthorizationModule } from '../authorization/authorization.module';
   exports: [
     DashboardService,
     DataScopeService,
+    DashboardCacheService,
+    ProductAnalyticsService,
     EmployeeDashboardService,
     HrDashboardService,
   ],

@@ -4,10 +4,12 @@ import {
   Delete,
   Get,
   Param,
+  ParseEnumPipe,
   Patch,
   Post,
   Query,
   Req,
+  Res,
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
@@ -17,7 +19,9 @@ import {
   ApiParam,
   ApiTags,
 } from '@nestjs/swagger';
+import type { Response } from 'express';
 import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
+import { ActivityEntityType } from '../../common/schemas/crm-activity.schema';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 import { PermissionKeys } from '../permissions/constants/permission.constant';
 import { ActivitiesService } from './activities.service';
@@ -84,6 +88,68 @@ export class ActivitiesController {
   @ApiOkResponse({ description: 'Activity metrics summary' })
   async getSummary(@Req() req: AuthenticatedRequest) {
     return this.activitiesService.getSummary(req.user);
+  }
+
+  @Get('conflicts')
+  @RequirePermissions(PermissionKeys.ACTIVITIES_VIEW)
+  @ApiOperation({
+    summary: 'Check scheduled meeting conflicts for a time window',
+  })
+  async checkConflicts(
+    @Query('startAt') startAt: string,
+    @Query('endAt') endAt: string,
+    @Query('excludeActivityId') excludeActivityId: string | undefined,
+    @Query('userId') targetUserId: string | undefined,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.activitiesService.checkMeetingConflicts(
+      startAt,
+      endAt,
+      req.user,
+      excludeActivityId,
+      targetUserId,
+    );
+  }
+
+  @Get('follow-ups')
+  @RequirePermissions(PermissionKeys.ACTIVITIES_VIEW)
+  @ApiOperation({
+    summary: 'List scheduled CRM activity follow-ups within caller scope',
+  })
+  async findFollowUps(@Req() req: AuthenticatedRequest) {
+    return this.activitiesService.findFollowUps(req.user);
+  }
+
+  @Get('timeline/:entityType/:entityId')
+  @RequirePermissions(PermissionKeys.ACTIVITIES_VIEW)
+  @ApiOperation({
+    summary:
+      'Get unified scoped activity timeline for a Lead, Contact, Company, Deal, or Task',
+  })
+  async findEntityTimeline(
+    @Param('entityType', new ParseEnumPipe(ActivityEntityType))
+    entityType: ActivityEntityType,
+    @Param('entityId') entityId: string,
+    @Query() queryDto: ListActivitiesQueryDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.activitiesService.findUnifiedEntityTimeline(
+      entityType,
+      entityId,
+      queryDto,
+      req.user,
+    );
+  }
+
+  @Get('export/csv')
+  @RequirePermissions(PermissionKeys.ACTIVITIES_EXPORT)
+  @ApiOperation({ summary: 'Export scoped activities as formula-safe CSV' })
+  async exportActivitiesCsv(
+    @Query() queryDto: ListActivitiesQueryDto,
+    @Req() req: AuthenticatedRequest,
+    @Res() res: Response,
+  ) {
+    await this.activitiesService.exportActivitiesCsv(queryDto, req.user, res);
   }
 
   // =========================================================================
