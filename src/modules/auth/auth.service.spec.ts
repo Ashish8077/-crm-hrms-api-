@@ -1217,6 +1217,8 @@ describe('AuthService', () => {
         email: mockUser.email,
         status: mockUser.status,
         roleIds: mockUser.roleIds.map((id) => id.toString()),
+        roles: [],
+        permissions: [],
         access: {
           hasCrmAccess: true,
           hasHrmsAccess: true,
@@ -1227,6 +1229,64 @@ describe('AuthService', () => {
       expect(authorizationService.resolveUserModuleAccess).toHaveBeenCalledWith(
         mockUser.roleIds,
       );
+    });
+
+    it('should resolve active roles, permissions, and module access when connection.db is available', async () => {
+      const permId = new Types.ObjectId();
+      const roleDocs = [
+        {
+          _id: mockUserRoleId,
+          key: 'sales-executive',
+          name: 'Sales Executive',
+          permissionIds: [permId],
+        },
+      ];
+      const permDocs = [{ key: 'leads.view' }];
+
+      const mockRolesCollection = {
+        find: jest.fn().mockReturnValue({
+          toArray: jest.fn().mockResolvedValue(roleDocs),
+        }),
+      };
+      const mockPermsCollection = {
+        find: jest.fn().mockReturnValue({
+          toArray: jest.fn().mockResolvedValue(permDocs),
+        }),
+      };
+      (service as unknown as { connection: { db?: unknown } }).connection.db = {
+        collection: jest.fn((name: string) =>
+          name === 'roles' ? mockRolesCollection : mockPermsCollection,
+        ),
+      };
+
+      userRepository.findById.mockResolvedValue(mockUser as any);
+      authorizationService.resolveUserModuleAccess.mockResolvedValue({
+        hasCrmAccess: true,
+        hasHrmsAccess: false,
+        defaultRoute: '/crm',
+      });
+
+      const result = await service.me(mockUser._id);
+
+      expect(result).toEqual({
+        id: mockUser._id.toString(),
+        email: mockUser.email,
+        status: mockUser.status,
+        roleIds: [mockUserRoleId.toString()],
+        roles: [
+          {
+            id: mockUserRoleId.toString(),
+            key: 'sales-executive',
+            name: 'Sales Executive',
+          },
+        ],
+        permissions: ['leads.view'],
+        access: {
+          hasCrmAccess: true,
+          hasHrmsAccess: false,
+          defaultRoute: '/crm',
+        },
+      });
     });
 
     it('should throw UNAUTHORIZED if user is not found', async () => {

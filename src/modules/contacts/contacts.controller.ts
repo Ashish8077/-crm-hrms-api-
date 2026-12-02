@@ -69,7 +69,7 @@ const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
   version: '1',
 })
 export class ContactsController {
-  constructor(private readonly contactsService: ContactsService) { }
+  constructor(private readonly contactsService: ContactsService) {}
 
   // 18. Create Contact
   @Post()

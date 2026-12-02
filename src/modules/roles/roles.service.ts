@@ -297,55 +297,6 @@ export class RolesService {
             await this.roleRepository.clearDefault(id, session);
           }
         }
-        let uniquePermissionIds: Types.ObjectId[] | undefined;
-        let addedPermissionIds: string[] | undefined;
-        let removedPermissionIds: string[] | undefined;
-
-        if (data.permissionIds !== undefined) {
-          uniquePermissionIds = Array.from(
-            new Set(
-              data.permissionIds.map((permissionId) => permissionId.toString()),
-            ),
-          ).map((permissionId) => new Types.ObjectId(permissionId));
-
-          const existingPermissions = new Set(
-            role.permissionIds.map((id) => id.toString()),
-          );
-          const newPermissions = new Set(
-            uniquePermissionIds.map((id) => id.toString()),
-          );
-
-          let isPermissionsChanged =
-            existingPermissions.size !== newPermissions.size;
-          if (!isPermissionsChanged) {
-            for (const perm of existingPermissions) {
-              if (!newPermissions.has(perm)) {
-                isPermissionsChanged = true;
-                break;
-              }
-            }
-          }
-
-          if (isPermissionsChanged) {
-            addedPermissionIds = Array.from(newPermissions).filter(
-              (id) => !existingPermissions.has(id),
-            );
-            removedPermissionIds = Array.from(existingPermissions).filter(
-              (id) => !newPermissions.has(id),
-            );
-            changes.permissionIds = {
-              from: role.permissionIds.map((id) => id.toString()),
-              to: uniquePermissionIds.map((id) => id.toString()),
-            };
-            await this.validatePermissions(uniquePermissionIds);
-            await this.assertActorCanDelegatePermissions(
-              actorId,
-              uniquePermissionIds,
-            );
-          } else {
-            uniquePermissionIds = undefined;
-          }
-        }
 
         if (Object.keys(changes).length === 0) {
           return role as unknown as RoleDocument;
@@ -381,9 +332,6 @@ export class RolesService {
               roleKey: updated.key,
               roleName: updated.name,
               changes,
-              ...(addedPermissionIds !== undefined
-                ? { addedPermissionIds, removedPermissionIds }
-                : {}),
             },
             ipAddress,
             userAgent,
@@ -462,6 +410,8 @@ export class RolesService {
             }
 
             const existingIds = role.permissionIds ?? [];
+            await this.assertActorCanManageTargetRole(actorId, existingIds);
+
             const nextIds = await this.computeAddOrRemovePermissions(
               existingIds,
               uniqueTargetIds,
@@ -470,6 +420,24 @@ export class RolesService {
 
             if (!nextIds) {
               return role as unknown as RoleDocument;
+            }
+
+            const existingSet = new Set(existingIds.map((pid) => pid.toString()));
+            const nextSet = new Set(nextIds.map((pid) => pid.toString()));
+            const addedPermissionIds = hasAdd
+              ? nextIds.filter((pid) => !existingSet.has(pid.toString()))
+              : undefined;
+            const removedPermissionIds = !hasAdd
+              ? existingIds
+                .filter((pid) => !nextSet.has(pid.toString()))
+                .map((pid) => pid.toString())
+              : undefined;
+
+            if (addedPermissionIds && addedPermissionIds.length > 0) {
+              await this.assertActorCanDelegatePermissions(
+                actorId,
+                addedPermissionIds,
+              );
             }
 
             const updated = await this.roleRepository.updateCustomRole(
@@ -505,12 +473,22 @@ export class RolesService {
                 targetId: updated._id,
                 targetModel: AuditTargetModel.ROLE,
                 details: {
+                  roleKey: updated.key,
+                  roleName: updated.name,
                   changes: {
                     permissionIds: {
                       from: existingIds.map((pid) => pid.toString()),
                       to: nextIds.map((pid) => pid.toString()),
                     },
                   },
+                  ...(addedPermissionIds
+                    ? {
+                      addedPermissionIds: addedPermissionIds.map((pid) =>
+                        pid.toString(),
+                      ),
+                    }
+                    : {}),
+                  ...(removedPermissionIds ? { removedPermissionIds } : {}),
                 },
                 ipAddress,
                 userAgent,
@@ -734,6 +712,11 @@ export class RolesService {
             HttpStatus.FORBIDDEN,
           );
         }
+
+        await this.assertActorCanManageTargetRole(
+          actorId,
+          role.permissionIds || [],
+        );
 
         if (!role.isActive) {
           throw new AppError(

@@ -45,8 +45,8 @@ export class DepartmentMapper {
         ...(before.name !== after.name && {
           name: { from: before.name, to: after.name },
         }),
-        ...((before as any).code !== (after as any).code && {
-          code: { from: (before as any).code, to: (after as any).code },
+        ...(before.code !== after.code && {
+          code: { from: before.code, to: after.code },
         }),
         ...(before.description !== after.description && {
           description: { from: before.description, to: after.description },
@@ -59,7 +59,7 @@ export class DepartmentMapper {
     return {
       id: department._id.toString(),
       name: department.name,
-      code: (department as any).code || undefined,
+      code: department.code || undefined,
       description: department.description,
       isActive: department.isActive,
       createdAt: department.createdAt,

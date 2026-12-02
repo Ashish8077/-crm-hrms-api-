@@ -66,7 +66,7 @@ export class ProductsController {
     private readonly productCategoriesService: ProductCategoriesService,
     @Optional()
     private readonly discountApprovalsService?: DiscountApprovalsService,
-  ) { }
+  ) {}
 
   private async resolveAccess(
     user: AuthenticatedRequest['user'],
@@ -339,7 +339,8 @@ export class ProductsController {
   @Post('discount-approvals')
   @RequirePermissions(PermissionKeys.PRODUCTS_VIEW)
   @ApiOperation({
-    summary: 'Create a product discount approval request within permitted guardrails',
+    summary:
+      'Create a product discount approval request within permitted guardrails',
   })
   async createDiscountApproval(
     @Body() dto: CreateDiscountApprovalDto,
@@ -364,7 +365,9 @@ export class ProductsController {
 
   @Get('discount-approvals/:requestId')
   @RequirePermissions(PermissionKeys.PRODUCTS_VIEW)
-  @ApiOperation({ summary: 'Get a DataScope-checked discount approval request' })
+  @ApiOperation({
+    summary: 'Get a DataScope-checked discount approval request',
+  })
   async getDiscountApprovalById(
     @Param('requestId') requestId: string,
     @Req() req: AuthenticatedRequest,
@@ -380,7 +383,8 @@ export class ProductsController {
   @Patch('discount-approvals/:requestId/review')
   @RequirePermissions(PermissionKeys.PRODUCTS_DISCOUNT_APPROVE)
   @ApiOperation({
-    summary: 'Approve or reject a discount request (enforces DataScope & separation of duties)',
+    summary:
+      'Approve or reject a discount request (enforces DataScope & separation of duties)',
   })
   async reviewDiscountApproval(
     @Param('requestId') requestId: string,
@@ -398,7 +402,9 @@ export class ProductsController {
 
   @Patch('discount-approvals/:requestId/escalate')
   @RequirePermissions(PermissionKeys.PRODUCTS_VIEW)
-  @ApiOperation({ summary: 'Escalate a pending discount request to higher tier' })
+  @ApiOperation({
+    summary: 'Escalate a pending discount request to higher tier',
+  })
   async escalateDiscountApproval(
     @Param('requestId') requestId: string,
     @Body() dto: EscalateDiscountApprovalDto,
@@ -415,7 +421,9 @@ export class ProductsController {
 
   @Patch('discount-approvals/:requestId/cancel')
   @RequirePermissions(PermissionKeys.PRODUCTS_VIEW)
-  @ApiOperation({ summary: 'Cancel an active pending discount approval request' })
+  @ApiOperation({
+    summary: 'Cancel an active pending discount approval request',
+  })
   async cancelDiscountApproval(
     @Param('requestId') requestId: string,
     @Req() req: AuthenticatedRequest,
@@ -431,7 +439,9 @@ export class ProductsController {
   @Post('discount-approvals/:requestId/revalidate')
   @HttpCode(HttpStatus.OK)
   @RequirePermissions(PermissionKeys.PRODUCTS_VIEW)
-  @ApiOperation({ summary: 'Revalidate discount request against live catalog pricing' })
+  @ApiOperation({
+    summary: 'Revalidate discount request against live catalog pricing',
+  })
   async revalidateDiscountApproval(
     @Param('requestId') requestId: string,
     @Req() req: AuthenticatedRequest,

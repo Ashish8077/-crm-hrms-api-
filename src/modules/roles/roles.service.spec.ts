@@ -1312,7 +1312,7 @@ describe('RolesService — Role Management & Superadmin Protection', () => {
     });
   });
 
-  describe('5. Privilege Escalation & Delegation Governance', () => {
+  describe('7. Privilege Escalation & Delegation Governance', () => {
     it('MUST block non-SuperAdmin from granting permissions they do not personally hold', async () => {
       authorizationService.getActorAuthority.mockResolvedValue({
         isSuperAdmin: false,
@@ -1339,6 +1339,40 @@ describe('RolesService — Role Management & Superadmin Protection', () => {
       });
 
       expect(roleRepository.createCustomRole).not.toHaveBeenCalled();
+    });
+
+    it('MUST block non-SuperAdmin from adding unheld permissions via updatePermissions', async () => {
+      authorizationService.getActorAuthority.mockResolvedValue({
+        isSuperAdmin: false,
+        heldPermissionIds: new Set([perm1Id.toString()]),
+      });
+
+      roleRepository.findById.mockResolvedValue({
+        _id: customRoleId,
+        key: 'sales-rep',
+        name: 'Sales Rep',
+        isSystemRole: false,
+        isActive: true,
+        permissionIds: [perm1Id],
+      } as any);
+
+      permissionRepository.findActiveByIds.mockResolvedValue([
+        { _id: perm2Id, key: 'roles.edit', isActive: true } as any,
+      ]);
+
+      await expect(
+        service.updatePermissions(
+          customRoleId,
+          { addPermissionIds: [perm2Id] },
+          actorId,
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      expect(roleRepository.updateCustomRole).not.toHaveBeenCalled();
     });
   });
 });

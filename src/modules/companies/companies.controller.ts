@@ -68,7 +68,7 @@ const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
   version: '1',
 })
 export class CompaniesController {
-  constructor(private readonly companiesService: CompaniesService) { }
+  constructor(private readonly companiesService: CompaniesService) {}
 
   // 1. Create Company
   @Post()

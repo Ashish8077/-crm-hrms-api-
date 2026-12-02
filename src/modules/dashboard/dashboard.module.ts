@@ -108,15 +108,12 @@ import { AuthorizationModule } from '../authorization/authorization.module';
     HrDashboardService,
   ],
   exports: [
-
     DashboardService,
-
     DataScopeService,
     DashboardCacheService,
     ProductAnalyticsService,
-    ,
     EmployeeDashboardService,
     HrDashboardService,
   ],
 })
-export class DashboardModule { }
+export class DashboardModule {}

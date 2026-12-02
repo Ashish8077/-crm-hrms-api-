@@ -11,7 +11,8 @@ export class LinkEmployeeDto {
   userId!: string;
 
   @ApiPropertyOptional({
-    description: 'Whether to allow reassigning if the employee or user is already linked',
+    description:
+      'Whether to allow reassigning if the employee or user is already linked',
     example: true,
   })
   @IsOptional()

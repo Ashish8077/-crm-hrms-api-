@@ -125,7 +125,17 @@ export const CRM_MODULES: ReadonlySet<string> = new Set<string>([
   PermissionModule.TASKS,
   PermissionModule.ACTIVITIES,
   PermissionModule.PRODUCTS,
+  PermissionModule.PRODUCTS_COST,
+  PermissionModule.PRODUCTS_MARGIN,
+  PermissionModule.PRODUCTS_FLOOR_PRICE,
+  PermissionModule.PRODUCTS_PRICING,
+  PermissionModule.PRODUCTS_DISCOUNT,
+  PermissionModule.PRODUCTS_ANALYTICS,
+  PermissionModule.PRODUCTS_PRICE,
   PermissionModule.QUOTATIONS,
+  PermissionModule.SALES_REPORTS,
+  PermissionModule.SALES_PERFORMANCE,
+  PermissionModule.SALES_TARGETS,
 ]);
 
 /**

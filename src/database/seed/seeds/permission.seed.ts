@@ -183,7 +183,7 @@ export const GRANULAR_LEAVE_PERMISSIONS: Array<{
 export class PermissionSeed {
   private readonly logger = new Logger(PermissionSeed.name);
 
-  constructor(private readonly permissionModel: Model<Permission>) { }
+  constructor(private readonly permissionModel: Model<Permission>) {}
 
   async run(): Promise<void> {
     this.logger.log('Seeding permissions...');
