@@ -1,0 +1,201 @@
+/* eslint-disable @typescript-eslint/unbound-method, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-argument */
+import { Model, Types } from 'mongoose';
+import { ExpenseRepository } from './expense.repository';
+import { Expense } from '../schemas/expense.schema';
+import { ExpenseStatus } from '../constants/expense.constant';
+
+describe('ExpenseRepository - getOrgExpenseSummary (HR Dashboard)', () => {
+  let repository: ExpenseRepository;
+  let mockExpenseModel: jest.Mocked<Model<Expense>>;
+  let mockEmployeeModel: jest.Mocked<any>;
+
+  beforeEach(() => {
+    mockExpenseModel = {
+      aggregate: jest.fn(),
+    } as unknown as jest.Mocked<Model<Expense>>;
+    mockEmployeeModel = {} as any;
+
+    repository = new ExpenseRepository(
+      mockExpenseModel as any,
+      mockEmployeeModel,
+    );
+  });
+
+  it('aggregates INR-only expenses by status and currency preserving Decimal128 precision and legacy fields', async () => {
+    const mockAggRows = [
+      {
+        _id: {
+          status: ExpenseStatus.PENDING_MANAGER_APPROVAL,
+          currency: 'INR',
+        },
+        count: 4,
+        totalAmount: Types.Decimal128.fromString('15000.75'),
+      },
+      {
+        _id: { status: ExpenseStatus.PENDING_HR_APPROVAL, currency: 'INR' },
+        count: 2,
+        totalAmount: Types.Decimal128.fromString('5000.25'),
+      },
+      {
+        _id: { status: ExpenseStatus.APPROVED, currency: 'INR' },
+        count: 10,
+        totalAmount: Types.Decimal128.fromString('40000.00'),
+      },
+      {
+        _id: { status: ExpenseStatus.PAID, currency: 'INR' },
+        count: 25,
+        totalAmount: Types.Decimal128.fromString('95000.00'),
+      },
+    ];
+
+    (mockExpenseModel.aggregate as jest.Mock).mockResolvedValue(mockAggRows);
+
+    const result = await repository.getOrgExpenseSummary();
+
+    expect(mockExpenseModel.aggregate).toHaveBeenCalledWith([
+      { $match: { deletedAt: null } },
+      {
+        $group: {
+          _id: { status: '$status', currency: '$currency' },
+          count: { $sum: 1 },
+          totalAmount: { $sum: '$amount' },
+        },
+      },
+    ]);
+
+    expect(result).toEqual({
+      pendingManagerApprovals: 4,
+      pendingHrApprovals: 2,
+      approved: 10,
+      paid: 25,
+      totalPendingReimbursementAmount: '20001.00',
+      currency: 'INR',
+      pendingReimbursementsByCurrency: [
+        { currency: 'INR', amount: '20001.00' },
+      ],
+    });
+  });
+
+  it('aggregates USD-only expenses without inflating INR legacy total', async () => {
+    const mockAggRows = [
+      {
+        _id: {
+          status: ExpenseStatus.PENDING_MANAGER_APPROVAL,
+          currency: 'USD',
+        },
+        count: 3,
+        totalAmount: Types.Decimal128.fromString('1250.50'),
+      },
+      {
+        _id: { status: ExpenseStatus.PENDING_HR_APPROVAL, currency: 'USD' },
+        count: 1,
+        totalAmount: Types.Decimal128.fromString('249.50'),
+      },
+    ];
+
+    (mockExpenseModel.aggregate as jest.Mock).mockResolvedValue(mockAggRows);
+
+    const result = await repository.getOrgExpenseSummary();
+
+    expect(result).toEqual({
+      pendingManagerApprovals: 3,
+      pendingHrApprovals: 1,
+      approved: 0,
+      paid: 0,
+      totalPendingReimbursementAmount: '0.00',
+      currency: 'INR',
+      pendingReimbursementsByCurrency: [{ currency: 'USD', amount: '1500.00' }],
+    });
+  });
+
+  it('never mixes currencies across INR, USD, EUR, and GBP while preserving exact Decimal128 arithmetic', async () => {
+    const mockAggRows = [
+      {
+        _id: {
+          status: ExpenseStatus.PENDING_MANAGER_APPROVAL,
+          currency: 'USD',
+        },
+        count: 2,
+        totalAmount: Types.Decimal128.fromString('300.15'),
+      },
+      {
+        _id: { status: ExpenseStatus.PENDING_HR_APPROVAL, currency: 'USD' },
+        count: 1,
+        totalAmount: Types.Decimal128.fromString('199.85'),
+      },
+      {
+        _id: {
+          status: ExpenseStatus.PENDING_MANAGER_APPROVAL,
+          currency: 'INR',
+        },
+        count: 5,
+        totalAmount: Types.Decimal128.fromString('10000000000000.11'),
+      },
+      {
+        _id: { status: ExpenseStatus.PENDING_HR_APPROVAL, currency: 'INR' },
+        count: 3,
+        totalAmount: Types.Decimal128.fromString('2500.22'),
+      },
+      {
+        _id: {
+          status: ExpenseStatus.PENDING_MANAGER_APPROVAL,
+          currency: 'EUR',
+        },
+        count: 2,
+        totalAmount: Types.Decimal128.fromString('750.40'),
+      },
+      {
+        _id: { status: ExpenseStatus.PENDING_HR_APPROVAL, currency: 'GBP' },
+        count: 1,
+        totalAmount: Types.Decimal128.fromString('420.60'),
+      },
+      {
+        _id: { status: ExpenseStatus.APPROVED, currency: 'USD' },
+        count: 4,
+        totalAmount: Types.Decimal128.fromString('800.00'),
+      },
+      {
+        _id: { status: ExpenseStatus.PAID, currency: 'EUR' },
+        count: 6,
+        totalAmount: Types.Decimal128.fromString('1200.00'),
+      },
+    ];
+
+    (mockExpenseModel.aggregate as jest.Mock).mockResolvedValue(mockAggRows);
+
+    const result = await repository.getOrgExpenseSummary();
+
+    expect(result.pendingManagerApprovals).toBe(9);
+    expect(result.pendingHrApprovals).toBe(5);
+    expect(result.approved).toBe(4);
+    expect(result.paid).toBe(6);
+    // Legacy fields reflect INR-only pending sum without float precision loss
+    expect(typeof result.totalPendingReimbursementAmount).toBe('string');
+    expect(typeof result.currency).toBe('string');
+    expect(result.totalPendingReimbursementAmount).toBe('10000000002500.33');
+    expect(result.currency).toBe('INR');
+    // Multi-currency breakdown has INR first, then EUR, GBP, USD alphabetically
+    expect(result.pendingReimbursementsByCurrency).toEqual([
+      { currency: 'INR', amount: '10000000002500.33' },
+      { currency: 'EUR', amount: '750.40' },
+      { currency: 'GBP', amount: '420.60' },
+      { currency: 'USD', amount: '500.00' },
+    ]);
+  });
+
+  it('returns zeroed metrics and empty currency breakdown when no expenses exist', async () => {
+    (mockExpenseModel.aggregate as jest.Mock).mockResolvedValue([]);
+
+    const result = await repository.getOrgExpenseSummary();
+
+    expect(result).toEqual({
+      pendingManagerApprovals: 0,
+      pendingHrApprovals: 0,
+      approved: 0,
+      paid: 0,
+      totalPendingReimbursementAmount: '0.00',
+      currency: 'INR',
+      pendingReimbursementsByCurrency: [],
+    });
+  });
+});

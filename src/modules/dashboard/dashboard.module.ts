@@ -28,12 +28,15 @@ import { DashboardService } from './dashboard.service';
 import { DashboardController } from './dashboard.controller';
 import { EmployeeDashboardController } from './controllers/employee-dashboard.controller';
 import { EmployeeDashboardService } from './services/employee-dashboard.service';
+import { HrDashboardController } from './controllers/hr-dashboard.controller';
+import { HrDashboardService } from './services/hr-dashboard.service';
 import { EmployeesModule } from '../employees/employees.module';
 import { EmployeeSalariesModule } from '../employee-salaries/employee-salaries.module';
 import { AttendanceModule } from '../attendance/attendance.module';
 import { LeavesModule } from '../leaves/leaves.module';
 import { ExpensesModule } from '../expenses/expenses.module';
 import { PayslipsModule } from '../payslips/payslips.module';
+import { PayrollPeriodsModule } from '../payroll-periods/payroll-periods.module';
 import { AuthorizationModule } from '../authorization/authorization.module';
 
 @Module({
@@ -56,9 +59,14 @@ import { AuthorizationModule } from '../authorization/authorization.module';
     LeavesModule,
     ExpensesModule,
     PayslipsModule,
+    PayrollPeriodsModule,
     AuthorizationModule,
   ],
-  controllers: [DashboardController, EmployeeDashboardController],
+  controllers: [
+    DashboardController,
+    EmployeeDashboardController,
+    HrDashboardController,
+  ],
   providers: [
     SalesQuotaRepository,
     DataScopeService,
@@ -70,7 +78,13 @@ import { AuthorizationModule } from '../authorization/authorization.module';
     ExportService,
     DashboardService,
     EmployeeDashboardService,
+    HrDashboardService,
   ],
-  exports: [DashboardService, DataScopeService, EmployeeDashboardService],
+  exports: [
+    DashboardService,
+    DataScopeService,
+    EmployeeDashboardService,
+    HrDashboardService,
+  ],
 })
 export class DashboardModule {}

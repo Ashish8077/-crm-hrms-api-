@@ -1361,6 +1361,13 @@ export class ExpensesService {
     return this.expenseRepository.getEmployeeSummary(employeeId);
   }
 
+  /**
+   * Retrieves organization-wide expense overview metrics for the HR Dashboard.
+   */
+  async getOrgExpenseSummary() {
+    return this.expenseRepository.getOrgExpenseSummary();
+  }
+
   private async runInTransaction<T>(
     work: (session: ClientSession) => Promise<T>,
   ): Promise<T> {

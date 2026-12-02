@@ -3510,4 +3510,11 @@ export class LeavesService {
     }
     return false;
   }
+
+  /**
+   * Retrieves organization-wide leave status counts for the HR Dashboard.
+   */
+  async getLeaveOverviewSummary(now?: Date) {
+    return this.leaveRequestRepo.getLeaveOverviewSummary(now);
+  }
 }

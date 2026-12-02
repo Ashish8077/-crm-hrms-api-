@@ -647,4 +647,65 @@ export class AttendanceRepository implements OnModuleInit {
       ])
       .exec();
   }
+
+  /**
+   * Retrieves aggregated attendance record counts grouped by status for a given calendar date.
+   * Hits the `ix_attendance_date_status` index (`attendanceDate`, `status`, `deletedAt`).
+   */
+  async getDailyStatusCounts(
+    attendanceDate: string,
+  ): Promise<Map<AttendanceStatus, number>> {
+    const rows = await this.attendanceModel.aggregate<{
+      _id: AttendanceStatus;
+      count: number;
+    }>([
+      { $match: { attendanceDate, deletedAt: null } },
+      { $group: { _id: '$status', count: { $sum: 1 } } },
+    ]);
+
+    const statusMap = new Map<AttendanceStatus, number>();
+    for (const row of rows) {
+      statusMap.set(row._id, row.count);
+    }
+    return statusMap;
+  }
+
+  /**
+   * Returns a set of string employee IDs who have at least one attendance record on the specified date.
+   */
+  async findPunchedEmployeeIds(attendanceDate: string): Promise<Set<string>> {
+    const ids = await this.attendanceModel.distinct('employeeId', {
+      attendanceDate,
+      deletedAt: null,
+    });
+    return new Set(ids.map((id: Types.ObjectId) => id.toString()));
+  }
+
+  /**
+   * Returns lightweight attendance status entries across one or more calendar dates.
+   * Enables per-employee date matching when branches span multiple timezones or active overnight shifts cross midnight.
+   */
+  async findDailyStatusesByDates(attendanceDates: string[]): Promise<
+    Array<{
+      employeeId: Types.ObjectId;
+      attendanceDate: string;
+      status: AttendanceStatus;
+    }>
+  > {
+    if (attendanceDates.length === 0) return [];
+    return this.attendanceModel
+      .find({
+        attendanceDate: { $in: attendanceDates },
+        deletedAt: null,
+      })
+      .select('employeeId attendanceDate status')
+      .lean<
+        Array<{
+          employeeId: Types.ObjectId;
+          attendanceDate: string;
+          status: AttendanceStatus;
+        }>
+      >()
+      .exec();
+  }
 }

@@ -239,4 +239,61 @@ export class LeaveRequestRepository implements OnModuleInit {
       .lean<LeaveRequestLean[]>()
       .exec();
   }
+
+  /**
+   * Returns a set of string employee IDs who have an approved leave covering the specified date.
+   */
+  async findApprovedLeaveEmployeeIds(dateStr: string): Promise<Set<string>> {
+    const ids = await this.leaveRequestModel.distinct('employeeId', {
+      status: LeaveRequestStatus.APPROVED,
+      startDate: { $lte: dateStr },
+      endDate: { $gte: dateStr },
+      deletedAt: null,
+    });
+    return new Set(ids.map((id: Types.ObjectId) => id.toString()));
+  }
+
+  /**
+   * Aggregates organization-wide leave overview counts for the HR Dashboard.
+   */
+  async getLeaveOverviewSummary(now: Date = new Date()): Promise<{
+    pendingApprovals: number;
+    approvedThisMonth: number;
+    rejectedThisMonth: number;
+  }> {
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    const endOfMonth = new Date(
+      now.getFullYear(),
+      now.getMonth() + 1,
+      0,
+      23,
+      59,
+      59,
+      999,
+    );
+
+    const [pendingApprovals, approvedThisMonth, rejectedThisMonth] =
+      await Promise.all([
+        this.leaveRequestModel.countDocuments({
+          status: LeaveRequestStatus.PENDING,
+          deletedAt: null,
+        }),
+        this.leaveRequestModel.countDocuments({
+          status: LeaveRequestStatus.APPROVED,
+          updatedAt: { $gte: startOfMonth, $lte: endOfMonth },
+          deletedAt: null,
+        }),
+        this.leaveRequestModel.countDocuments({
+          status: LeaveRequestStatus.REJECTED,
+          updatedAt: { $gte: startOfMonth, $lte: endOfMonth },
+          deletedAt: null,
+        }),
+      ]);
+
+    return {
+      pendingApprovals,
+      approvedThisMonth,
+      rejectedThisMonth,
+    };
+  }
 }

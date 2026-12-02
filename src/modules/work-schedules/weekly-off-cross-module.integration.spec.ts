@@ -342,7 +342,7 @@ describe('Weekly Off Cross-Module Integration Suite (Attendance & Leaves)', () =
     // ─── 9. Leave Request Repository ───
     const leaveRequestRepo = {
       create: jest.fn(async (data: Partial<LeaveRequestLean>) => {
-        const id = new Types.ObjectId();
+        const id = data._id ?? new Types.ObjectId();
         const doc: LeaveRequestLean = {
           _id: id,
           ...data,
@@ -1210,39 +1210,47 @@ describe('Weekly Off Cross-Module Integration Suite (Attendance & Leaves)', () =
 
   describe('5. Attendance Regularization Enforcement on Branch Weekly Offs', () => {
     it('TC-XO-06: Bangalore employee cannot regularize on 2nd Saturday (2026-11-14), but Delhi employee can proceed', async () => {
-      // 2026-11-14 is the 2nd Saturday of November 2026 (within 7-day payroll lockout window)
-      // Bangalore employee attempts regularization for Nov 14 (2nd Saturday weekly off)
-      await expect(
-        attendanceService.createRegularization(
-          blrEmpUserId,
+      // Freeze clock to 2026-11-16 IST so 2026-11-14 (2nd Saturday of Nov 2026) remains deterministically within the 7-day lockout window
+      jest
+        .useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] })
+        .setSystemTime(new Date('2026-11-16T04:30:00.000Z'));
+
+      try {
+        // Bangalore employee attempts regularization for Nov 14 (2nd Saturday weekly off)
+        await expect(
+          attendanceService.createRegularization(
+            blrEmpUserId,
+            {
+              attendanceDate: '2026-11-14',
+              requestedCheckInTime: '2026-11-14T03:30:00.000Z',
+              requestedCheckOutTime: '2026-11-14T12:30:00.000Z',
+              reason: 'Forgot to punch on Saturday',
+            },
+            clientMetadata,
+          ),
+        ).rejects.toThrow(
+          'Cannot regularize attendance on a weekly off (2026-11-14). Regularization is only permitted on scheduled working days. Please submit a Comp-Off or Overtime request instead.',
+        );
+
+        // Delhi employee attempts regularization for Nov 14 (normal working Saturday for Delhi)
+        // Because Nov 14 is NOT a weekly off for Delhi, Guard 5 passes without throwing weekly off error
+        const delRegularization = await attendanceService.createRegularization(
+          delEmpUserId,
           {
             attendanceDate: '2026-11-14',
             requestedCheckInTime: '2026-11-14T03:30:00.000Z',
             requestedCheckOutTime: '2026-11-14T12:30:00.000Z',
-            reason: 'Forgot to punch on Saturday',
+            reason: 'Forgot to punch on scheduled Saturday shift',
           },
           clientMetadata,
-        ),
-      ).rejects.toThrow(
-        'Cannot regularize attendance on a weekly off (2026-11-14). Regularization is only permitted on scheduled working days. Please submit a Comp-Off or Overtime request instead.',
-      );
+        );
 
-      // Delhi employee attempts regularization for Nov 14 (normal working Saturday for Delhi)
-      // Because Nov 14 is NOT a weekly off for Delhi, Guard 5 passes without throwing weekly off error
-      const delRegularization = await attendanceService.createRegularization(
-        delEmpUserId,
-        {
-          attendanceDate: '2026-11-14',
-          requestedCheckInTime: '2026-11-14T03:30:00.000Z',
-          requestedCheckOutTime: '2026-11-14T12:30:00.000Z',
-          reason: 'Forgot to punch on scheduled Saturday shift',
-        },
-        clientMetadata,
-      );
-
-      expect(delRegularization).toBeDefined();
-      expect(delRegularization.attendanceDate).toBe('2026-11-14');
-      expect(delRegularization.status).toBe('PENDING');
+        expect(delRegularization).toBeDefined();
+        expect(delRegularization.attendanceDate).toBe('2026-11-14');
+        expect(delRegularization.status).toBe('PENDING');
+      } finally {
+        jest.useRealTimers();
+      }
     });
   });
 
