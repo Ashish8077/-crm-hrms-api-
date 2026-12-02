@@ -10,7 +10,10 @@ import {
   ActiveEmploymentStatuses,
   EmploymentStatus,
 } from '../constants/employee.constant';
-import { OnboardingStatus } from '../constants/onboarding.constant';
+import {
+  InvitationTokenStatus,
+  OnboardingStatus,
+} from '../constants/onboarding.constant';
 
 export type EmployeeLean = Employee & { _id: Types.ObjectId };
 
@@ -589,5 +592,192 @@ export class EmployeeRepository {
     }
 
     return mongooseQuery.lean<EmployeeLean>().exec();
+  }
+
+  /**
+   * Aggregates employee counts grouped by employmentStatus for the HR Dashboard.
+   * Excludes soft-deleted employees and returns 0 for any status with no records.
+   */
+  async getEmploymentStatusSummary(): Promise<{
+    totalEmployees: number;
+    active: number;
+    probation: number;
+    noticePeriod: number;
+    pendingApproval: number;
+    resigned: number;
+    terminated: number;
+  }> {
+    const rows = await this.employeeModel.aggregate<{
+      _id: EmploymentStatus;
+      count: number;
+    }>([
+      { $match: { deletedAt: null } },
+      { $group: { _id: '$employmentStatus', count: { $sum: 1 } } },
+    ]);
+
+    const counts: Record<EmploymentStatus, number> = {
+      [EmploymentStatus.ACTIVE]: 0,
+      [EmploymentStatus.PROBATION]: 0,
+      [EmploymentStatus.NOTICE_PERIOD]: 0,
+      [EmploymentStatus.PENDING_APPROVAL]: 0,
+      [EmploymentStatus.RESIGNED]: 0,
+      [EmploymentStatus.TERMINATED]: 0,
+    };
+
+    let totalEmployees = 0;
+    for (const row of rows) {
+      if (counts[row._id] !== undefined) {
+        counts[row._id] = row.count;
+        totalEmployees += row.count;
+      }
+    }
+
+    return {
+      totalEmployees,
+      active: counts[EmploymentStatus.ACTIVE],
+      probation: counts[EmploymentStatus.PROBATION],
+      noticePeriod: counts[EmploymentStatus.NOTICE_PERIOD],
+      pendingApproval: counts[EmploymentStatus.PENDING_APPROVAL],
+      resigned: counts[EmploymentStatus.RESIGNED],
+      terminated: counts[EmploymentStatus.TERMINATED],
+    };
+  }
+
+  /**
+   * Aggregates onboarding lifecycle metrics for the HR Dashboard in one aggregation pass.
+   * Counts pendingInvite strictly for non-deleted employees in invitation-eligible status who hold
+   * at least one active, unexpired PENDING invitation token in `invitation_tokens` (without double-counting).
+   */
+  async getOnboardingOverviewSummary(now: Date = new Date()): Promise<{
+    awaitingHrApproval: number;
+    inProgress: number;
+    completed: number;
+    pendingInvite: number;
+  }> {
+    const rows = await this.employeeModel.aggregate<{
+      awaitingHrApproval: number;
+      inProgress: number;
+      completed: number;
+      pendingInvite: number;
+    }>([
+      { $match: { deletedAt: null } },
+      {
+        $lookup: {
+          from: 'invitation_tokens',
+          let: { empId: '$_id', empStatus: '$onboardingStatus' },
+          pipeline: [
+            {
+              $match: {
+                status: InvitationTokenStatus.PENDING,
+                expiresAt: { $gt: now },
+                $expr: {
+                  $and: [
+                    {
+                      $in: [
+                        '$$empStatus',
+                        [
+                          OnboardingStatus.PENDING_INVITE,
+                          OnboardingStatus.INVITED,
+                        ],
+                      ],
+                    },
+                    { $eq: ['$employeeId', '$$empId'] },
+                  ],
+                },
+              },
+            },
+            { $limit: 1 },
+            { $project: { _id: 1 } },
+          ],
+          as: 'activePendingTokens',
+        },
+      },
+      {
+        $group: {
+          _id: null,
+          awaitingHrApproval: {
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    { $eq: ['$onboardingStatus', OnboardingStatus.COMPLETED] },
+                    {
+                      $eq: [
+                        '$employmentStatus',
+                        EmploymentStatus.PENDING_APPROVAL,
+                      ],
+                    },
+                    {
+                      $or: [
+                        { $eq: ['$onboardingChecklist.verifiedAt', null] },
+                        { $not: ['$onboardingChecklist.verifiedAt'] },
+                      ],
+                    },
+                  ],
+                },
+                1,
+                0,
+              ],
+            },
+          },
+          inProgress: {
+            $sum: {
+              $cond: [
+                { $eq: ['$onboardingStatus', OnboardingStatus.IN_PROGRESS] },
+                1,
+                0,
+              ],
+            },
+          },
+          completed: {
+            $sum: {
+              $cond: [
+                { $eq: ['$onboardingStatus', OnboardingStatus.COMPLETED] },
+                1,
+                0,
+              ],
+            },
+          },
+          pendingInvite: {
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    {
+                      $in: [
+                        '$onboardingStatus',
+                        [
+                          OnboardingStatus.PENDING_INVITE,
+                          OnboardingStatus.INVITED,
+                        ],
+                      ],
+                    },
+                    { $gt: [{ $size: '$activePendingTokens' }, 0] },
+                  ],
+                },
+                1,
+                0,
+              ],
+            },
+          },
+        },
+      },
+    ]);
+
+    if (!rows || rows.length === 0) {
+      return {
+        awaitingHrApproval: 0,
+        inProgress: 0,
+        completed: 0,
+        pendingInvite: 0,
+      };
+    }
+
+    return {
+      awaitingHrApproval: rows[0].awaitingHrApproval || 0,
+      inProgress: rows[0].inProgress || 0,
+      completed: rows[0].completed || 0,
+      pendingInvite: rows[0].pendingInvite || 0,
+    };
   }
 }

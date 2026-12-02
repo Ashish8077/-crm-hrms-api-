@@ -55,6 +55,7 @@ import {
   EmploymentType,
 } from '../../employees/constants/employee.constant';
 import { ShiftLean } from '../../attendance/repositories/shift.repository';
+import { AttendanceCalculationUtil } from '../../attendance/utils/attendance-calculation.util';
 import { AdjustLeaveBalanceDto } from '../dto/adjust-leave-balance.dto';
 
 describe('LeavesService', () => {
@@ -6363,76 +6364,119 @@ describe('LeavesService', () => {
       // 3. Leave Cancellation Creates Correct Reversal
       // -------------------------------------------------------------------------
       it('3. Cancellation: should restore balance and record CANCELLATION_CREDIT reversal without modifying debit history', async () => {
-        const approvedReq: LeaveRequestLean = {
-          ...pendingRequest,
-          status: LeaveRequestStatus.APPROVED,
-          totalDays: 2,
-          startDate: '2026-12-01',
-          endDate: '2026-12-02',
-          yearBreakdown: [{ year: 2026, days: 2 }],
-        };
-        leaveRequestRepo.findById.mockResolvedValue(approvedReq);
-        employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+        // Freeze clock deterministically in Asia/Kolkata so future vs past startDate rules are timezone- and wall-clock-independent
+        const controlledNow = new Date('2026-11-15T04:30:00.000Z'); // 2026-11-15 10:00:00 IST
+        jest
+          .useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] })
+          .setSystemTime(controlledNow);
 
-        const cancelledReq: LeaveRequestLean = {
-          ...approvedReq,
-          status: LeaveRequestStatus.CANCELLED,
-        };
-        leaveRequestRepo.updateStatus.mockResolvedValue(cancelledReq);
+        try {
+          const todayStr = AttendanceCalculationUtil.getAttendanceDateString(
+            new Date(),
+          );
+          const futureStartDate =
+            AttendanceCalculationUtil.getNextDateString(todayStr);
+          const futureEndDate =
+            AttendanceCalculationUtil.getNextDateString(futureStartDate);
+          const leaveYear = Number(futureStartDate.slice(0, 4));
 
-        const restoredBalance: LeaveBalanceLean = {
-          ...mockBalance,
-          usedDays: 0,
-          availableBalance: 12,
-        };
-        leaveBalanceRepo.creditCancelledBalance.mockResolvedValue(
-          restoredBalance,
-        );
-        attendanceRepo.removeFutureLeaveAttendance.mockResolvedValue(undefined);
+          const approvedReq: LeaveRequestLean = {
+            ...pendingRequest,
+            status: LeaveRequestStatus.APPROVED,
+            totalDays: 2,
+            startDate: futureStartDate,
+            endDate: futureEndDate,
+            yearBreakdown: [{ year: leaveYear, days: 2 }],
+          };
+          leaveRequestRepo.findById.mockResolvedValue(approvedReq);
+          employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
 
-        await service.cancelLeave(actorUserId, requestId, {
-          reason: 'Emergency travel cancelled',
-        });
+          const cancelledReq: LeaveRequestLean = {
+            ...approvedReq,
+            status: LeaveRequestStatus.CANCELLED,
+          };
+          leaveRequestRepo.updateStatus.mockResolvedValue(cancelledReq);
 
-        expect(leaveBalanceRepo.creditCancelledBalance).toHaveBeenCalledTimes(
-          1,
-        );
-        expect(leaveBalanceRepo.creditCancelledBalance).toHaveBeenCalledWith(
-          mockEmployee._id,
-          mockLeaveType._id,
-          2026,
-          2,
-          actorUserId,
-          expect.anything(),
-        );
-        expect(leaveTransactionRepo.create).toHaveBeenCalledWith(
-          {
-            employeeId: mockEmployee._id,
-            leaveTypeId: mockLeaveType._id,
-            year: 2026,
-            transactionType: LeaveTransactionType.CANCELLATION_CREDIT,
-            days: 2,
-            previousAvailable: 10,
-            newAvailable: 12,
-            referenceId: requestId,
-            referenceType: 'LeaveRequest',
-            remarks:
-              'Approved leave cancelled; balance restored: Emergency travel cancelled',
-            actorId: actorUserId,
-          },
-          expect.anything(),
-        );
+          const restoredBalance: LeaveBalanceLean = {
+            ...mockBalance,
+            usedDays: 0,
+            availableBalance: 12,
+          };
+          leaveBalanceRepo.creditCancelledBalance.mockResolvedValue(
+            restoredBalance,
+          );
+          attendanceRepo.removeFutureLeaveAttendance.mockResolvedValue(
+            undefined,
+          );
 
-        // Verify cancellation occurs exactly once: retry on already cancelled request fails
-        leaveRequestRepo.findById.mockResolvedValue(cancelledReq);
-        await expect(
-          service.cancelLeave(actorUserId, requestId, {
-            reason: 'Duplicate cancel click',
-          }),
-        ).rejects.toThrow(AppError);
-        expect(leaveBalanceRepo.creditCancelledBalance).toHaveBeenCalledTimes(
-          1,
-        ); // Not credited twice
+          await service.cancelLeave(actorUserId, requestId, {
+            reason: 'Emergency travel cancelled',
+          });
+
+          expect(leaveBalanceRepo.creditCancelledBalance).toHaveBeenCalledTimes(
+            1,
+          );
+          expect(leaveBalanceRepo.creditCancelledBalance).toHaveBeenCalledWith(
+            mockEmployee._id,
+            mockLeaveType._id,
+            leaveYear,
+            2,
+            actorUserId,
+            expect.anything(),
+          );
+          expect(leaveTransactionRepo.create).toHaveBeenCalledWith(
+            {
+              employeeId: mockEmployee._id,
+              leaveTypeId: mockLeaveType._id,
+              year: leaveYear,
+              transactionType: LeaveTransactionType.CANCELLATION_CREDIT,
+              days: 2,
+              previousAvailable: 10,
+              newAvailable: 12,
+              referenceId: requestId,
+              referenceType: 'LeaveRequest',
+              remarks:
+                'Approved leave cancelled; balance restored: Emergency travel cancelled',
+              actorId: actorUserId,
+            },
+            expect.anything(),
+          );
+
+          // Verify cancellation occurs exactly once: retry on already cancelled request fails
+          leaveRequestRepo.findById.mockResolvedValue(cancelledReq);
+          await expect(
+            service.cancelLeave(actorUserId, requestId, {
+              reason: 'Duplicate cancel click',
+            }),
+          ).rejects.toThrow(AppError);
+          expect(leaveBalanceRepo.creditCancelledBalance).toHaveBeenCalledTimes(
+            1,
+          ); // Not credited twice
+
+          // Verify same-day/past approved leave (when controlled clock reaches startDate) routes to CANCELLATION_REQUESTED instead of immediate credit
+          jest.setSystemTime(new Date('2026-11-16T04:30:00.000Z'));
+          leaveRequestRepo.findById.mockResolvedValue(approvedReq);
+          leaveRequestRepo.updateStatus.mockResolvedValue({
+            ...approvedReq,
+            status: LeaveRequestStatus.CANCELLATION_REQUESTED,
+          });
+
+          const onStartDateResult = await service.cancelLeave(
+            actorUserId,
+            requestId,
+            {
+              reason: 'Started leave cancellation requires HR review',
+            },
+          );
+          expect(onStartDateResult.status).toBe(
+            LeaveRequestStatus.CANCELLATION_REQUESTED,
+          );
+          expect(leaveBalanceRepo.creditCancelledBalance).toHaveBeenCalledTimes(
+            1,
+          );
+        } finally {
+          jest.useRealTimers();
+        }
       });
 
       // -------------------------------------------------------------------------

@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-unsafe-member-access */
 import { HttpStatus } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { Types } from 'mongoose';
@@ -1991,6 +1992,49 @@ describe('EmployeesService', () => {
           expect(profile.id).toBe(empId.toString());
         },
       );
+    });
+
+    describe('getEmploymentStatusSummary (HR Dashboard)', () => {
+      it('delegates to employeeRepository.getEmploymentStatusSummary', async () => {
+        const mockSummary = {
+          totalEmployees: 10,
+          active: 8,
+          probation: 1,
+          noticePeriod: 1,
+          pendingApproval: 0,
+          resigned: 0,
+          terminated: 0,
+        };
+        (employeeRepo as any).getEmploymentStatusSummary = jest
+          .fn()
+          .mockResolvedValue(mockSummary);
+
+        const result = await service.getEmploymentStatusSummary();
+        expect(result).toEqual(mockSummary);
+        expect(
+          (employeeRepo as any).getEmploymentStatusSummary,
+        ).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    describe('getOnboardingOverviewSummary (HR Dashboard)', () => {
+      it('delegates to employeeRepository.getOnboardingOverviewSummary', async () => {
+        const mockSummary = {
+          awaitingHrApproval: 2,
+          inProgress: 3,
+          completed: 5,
+          pendingInvite: 1,
+        };
+        (employeeRepo as any).getOnboardingOverviewSummary = jest
+          .fn()
+          .mockResolvedValue(mockSummary);
+
+        const result = await service.getOnboardingOverviewSummary();
+        expect(result).toEqual(mockSummary);
+        expect(
+          (employeeRepo as any).getOnboardingOverviewSummary,
+        ).toHaveBeenCalledTimes(1);
+      });
     });
   });
 });

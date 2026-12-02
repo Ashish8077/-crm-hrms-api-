@@ -3,11 +3,16 @@ import { InjectModel } from '@nestjs/mongoose';
 import { ClientSession, Model, Types } from 'mongoose';
 import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
+import { Decimal, toDecimal } from '../../../common/utils/financial-math.util';
 import {
   Employee,
   EmployeeDocument,
 } from '../../employees/schemas/employee.schema';
-import { ExpenseStatus } from '../constants/expense.constant';
+import { decimal128ToString } from '../../payroll-calculations/constants/payroll-calculation.constant';
+import {
+  EXPENSE_CONSTANTS,
+  ExpenseStatus,
+} from '../constants/expense.constant';
 import {
   Expense,
   ExpenseDocument,
@@ -260,6 +265,103 @@ export class ExpenseRepository {
       reimbursedCount,
       totalCount,
       totalPendingAmount,
+    };
+  }
+
+  /**
+   * Aggregates organization-wide expense metrics for the HR Dashboard.
+   * Groups by status and currency in MongoDB and sums Decimal128 reimbursement amounts per currency
+   * using Decimal arithmetic (never mixing currencies or falling back to JS floating-point math).
+   */
+  async getOrgExpenseSummary(): Promise<{
+    pendingManagerApprovals: number;
+    pendingHrApprovals: number;
+    approved: number;
+    paid: number;
+    totalPendingReimbursementAmount: string;
+    currency: string;
+    pendingReimbursementsByCurrency: Array<{
+      currency: string;
+      amount: string;
+    }>;
+  }> {
+    const rows = await this.expenseModel.aggregate<{
+      _id: { status: ExpenseStatus; currency?: string | null };
+      count: number;
+      totalAmount: Types.Decimal128;
+    }>([
+      { $match: { deletedAt: null } },
+      {
+        $group: {
+          _id: { status: '$status', currency: '$currency' },
+          count: { $sum: 1 },
+          totalAmount: { $sum: '$amount' },
+        },
+      },
+    ]);
+
+    let pendingManagerApprovals = 0;
+    let pendingHrApprovals = 0;
+    let approved = 0;
+    let paid = 0;
+    const pendingByCurrency = new Map<string, Decimal>();
+
+    for (const row of rows) {
+      const status = row._id?.status;
+      const currency = (row._id?.currency || EXPENSE_CONSTANTS.DEFAULT_CURRENCY)
+        .toUpperCase()
+        .trim();
+
+      if (status === ExpenseStatus.PENDING_MANAGER_APPROVAL) {
+        pendingManagerApprovals += row.count;
+        const rowAmountDec = toDecimal(
+          decimal128ToString(row.totalAmount ?? '0'),
+        );
+        const existingDec = pendingByCurrency.get(currency) ?? toDecimal(0);
+        pendingByCurrency.set(currency, existingDec.plus(rowAmountDec));
+      } else if (status === ExpenseStatus.PENDING_HR_APPROVAL) {
+        pendingHrApprovals += row.count;
+        const rowAmountDec = toDecimal(
+          decimal128ToString(row.totalAmount ?? '0'),
+        );
+        const existingDec = pendingByCurrency.get(currency) ?? toDecimal(0);
+        pendingByCurrency.set(currency, existingDec.plus(rowAmountDec));
+      } else if (status === ExpenseStatus.APPROVED) {
+        approved += row.count;
+      } else if (status === ExpenseStatus.PAID) {
+        paid += row.count;
+      }
+    }
+
+    const defaultCurrency = EXPENSE_CONSTANTS.DEFAULT_CURRENCY;
+    const pendingReimbursementsByCurrency = Array.from(
+      pendingByCurrency.entries(),
+    )
+      .sort(([a], [b]) => {
+        if (a === defaultCurrency) return -1;
+        if (b === defaultCurrency) return 1;
+        return a.localeCompare(b);
+      })
+      .map(([currency, amountDec]) => ({
+        currency,
+        amount: amountDec
+          .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+          .toFixed(2),
+      }));
+
+    const defaultCurrencyPendingDec =
+      pendingByCurrency.get(defaultCurrency) ?? toDecimal(0);
+
+    return {
+      pendingManagerApprovals,
+      pendingHrApprovals,
+      approved,
+      paid,
+      totalPendingReimbursementAmount: defaultCurrencyPendingDec
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+        .toFixed(2),
+      currency: defaultCurrency,
+      pendingReimbursementsByCurrency,
     };
   }
 }

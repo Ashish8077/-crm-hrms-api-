@@ -1195,4 +1195,18 @@ export class EmployeesService {
         : 'Invitation created successfully, but the invitation email could not be delivered.',
     };
   }
+
+  /**
+   * Retrieves employee counts grouped by employment status for the HR Dashboard.
+   */
+  async getEmploymentStatusSummary() {
+    return this.employeeRepository.getEmploymentStatusSummary();
+  }
+
+  /**
+   * Retrieves onboarding progress metrics for the HR Dashboard.
+   */
+  async getOnboardingOverviewSummary() {
+    return this.employeeRepository.getOnboardingOverviewSummary();
+  }
 }

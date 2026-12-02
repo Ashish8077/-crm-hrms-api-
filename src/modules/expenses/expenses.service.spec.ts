@@ -71,6 +71,7 @@ describe('ExpensesService (Unit)', () => {
     updatePendingClaimAtomically: jest.fn(),
     softDeletePendingAtomically: jest.fn(),
     transitionStatusAtomically: jest.fn(),
+    getOrgExpenseSummary: jest.fn(),
   };
 
   const mockEmployeeRepo = {
@@ -472,9 +473,8 @@ describe('ExpensesService (Unit)', () => {
       ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
 
       mockEmployeeRepo.findByUserId.mockResolvedValue(activeEmployee);
-      const tomorrow = new Date(Date.now() + 86_400_000)
-        .toISOString()
-        .slice(0, 10);
+      mockExpenseRepo.create.mockReset();
+      const tomorrow = '2099-01-01';
       await expect(
         service.submitExpense(employeeUserId, {
           title: 'Future expense',
@@ -1528,6 +1528,27 @@ describe('ExpensesService (Unit)', () => {
           }),
           mockSession,
         );
+      });
+    });
+
+    describe('getOrgExpenseSummary (HR Dashboard)', () => {
+      it('delegates to expenseRepository.getOrgExpenseSummary', async () => {
+        const mockSummary = {
+          pendingManagerApprovals: 5,
+          pendingHrApprovals: 3,
+          approved: 12,
+          paid: 45,
+          totalPendingReimbursementAmount: '24500.00',
+          currency: 'INR',
+          pendingReimbursementsByCurrency: [
+            { currency: 'INR', amount: '24500.00' },
+          ],
+        };
+        mockExpenseRepo.getOrgExpenseSummary.mockResolvedValue(mockSummary);
+
+        const result = await service.getOrgExpenseSummary();
+        expect(result).toEqual(mockSummary);
+        expect(mockExpenseRepo.getOrgExpenseSummary).toHaveBeenCalledTimes(1);
       });
     });
   });
