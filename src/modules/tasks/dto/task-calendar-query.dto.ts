@@ -1,10 +1,14 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsDateString,
+  IsEnum,
   IsMongoId,
   IsNotEmpty,
   IsOptional,
 } from 'class-validator';
+import { TaskStatus } from '../constants/task-status.constant';
+import { TaskPriority } from '../constants/task-priority.constant';
+import { TaskType } from '../constants/task.constant';
 
 export class TaskCalendarQueryDto {
   @ApiProperty({
@@ -30,4 +34,19 @@ export class TaskCalendarQueryDto {
   @IsMongoId()
   @IsOptional()
   assignedTo?: string;
+
+  @ApiPropertyOptional({ enum: TaskStatus })
+  @IsEnum(TaskStatus)
+  @IsOptional()
+  status?: TaskStatus;
+
+  @ApiPropertyOptional({ enum: TaskPriority })
+  @IsEnum(TaskPriority)
+  @IsOptional()
+  priority?: TaskPriority;
+
+  @ApiPropertyOptional({ enum: TaskType })
+  @IsEnum(TaskType)
+  @IsOptional()
+  taskType?: TaskType;
 }

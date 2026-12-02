@@ -2,6 +2,12 @@ import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument, Types } from 'mongoose';
 import { LeadSource } from '../constants/lead-source.constant';
 import { LeadStatus } from '../constants/lead-status.constant';
+import { LeadPriority } from '../constants/lead.constant';
+import { CompanyIndustry } from '../../companies/constants/company-industry.constant';
+import {
+  AddressSubdocument,
+  AddressSubdocumentSchema,
+} from '../../../common/schemas/address.schema';
 import { LeadNote, LeadNoteSchema } from './lead-note.schema';
 import { LeadFollowUp, LeadFollowUpSchema } from './lead-follow-up.schema';
 import { LeadDocument, LeadDocumentSchema } from './lead-document.schema';
@@ -40,6 +46,17 @@ export class Lead {
 
   @Prop({
     type: String,
+    enum: [...Object.values(CompanyIndustry), null],
+    default: null,
+    index: true,
+  })
+  industry?: CompanyIndustry | null;
+
+  @Prop({ type: String, trim: true, default: null })
+  alternatePhone?: string | null;
+
+  @Prop({
+    type: String,
     enum: Object.values(LeadSource),
     default: LeadSource.OTHER,
     index: true,
@@ -53,6 +70,26 @@ export class Lead {
     index: true,
   })
   status!: LeadStatus;
+
+  @Prop({
+    type: String,
+    enum: Object.values(LeadPriority),
+    default: LeadPriority.MEDIUM,
+    index: true,
+  })
+  priority?: LeadPriority;
+
+  @Prop({ type: Number, default: null, min: 0 })
+  estimatedValue?: number | null;
+
+  @Prop({ type: AddressSubdocumentSchema, default: null })
+  address?: AddressSubdocument | null;
+
+  @Prop({ type: Date, default: null, index: true })
+  nextFollowUpDate?: Date | null;
+
+  @Prop({ type: String, trim: true, default: null })
+  description?: string | null;
 
   @Prop({ type: Number, default: 0, index: true })
   score!: number;
@@ -71,6 +108,21 @@ export class Lead {
 
   @Prop({ type: [LeadDocumentSchema], default: [] })
   documents!: LeadDocument[];
+
+  @Prop({ type: Date, default: null })
+  convertedAt?: Date | null;
+
+  @Prop({ type: Types.ObjectId, ref: 'User', default: null })
+  convertedBy?: Types.ObjectId | null;
+
+  @Prop({ type: Types.ObjectId, ref: 'Company', default: null })
+  convertedCompanyId?: Types.ObjectId | null;
+
+  @Prop({ type: Types.ObjectId, ref: 'Contact', default: null })
+  convertedContactId?: Types.ObjectId | null;
+
+  @Prop({ type: Types.ObjectId, ref: 'Deal', default: null })
+  convertedDealId?: Types.ObjectId | null;
 
   @Prop({ type: Date, default: null, index: true })
   deletedAt!: Date | null;

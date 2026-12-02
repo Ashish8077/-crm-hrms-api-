@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/unbound-method */
 import { Test, TestingModule } from '@nestjs/testing';
 import { getConnectionToken } from '@nestjs/mongoose';
+import { HttpStatus } from '@nestjs/common';
 import { Types } from 'mongoose';
 import { LeadsService } from './leads.service';
 import { LeadRepository, LeadLean } from './repositories/lead.repository';
@@ -10,18 +11,26 @@ import {
 } from '../users/repositories/user.repository';
 import { UserStatus } from '../users/constants/user-status.constant';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
+import { DataScopeService } from '../dashboard/services/data-scope.service';
+import { AuthorizationService } from '../authorization/authorization.service';
+import type { AuthenticatedUser } from '../auth/types/auth-request.type';
+import type { DataScope } from '../dashboard/types/data-scope.types';
 import { ErrorCode } from '../../common/errors/error-codes';
 import { ClientMetadata } from '../../common/types/client-metadata.type';
 import { LeadSource } from './constants/lead-source.constant';
 import { LeadStatus } from './constants/lead-status.constant';
-import { FollowUpStatus } from './constants/lead.constant';
+import { FollowUpStatus, LeadPriority } from './constants/lead.constant';
+import { CompanyIndustry } from '../companies/constants/company-industry.constant';
 import { PermissionKeys } from '../permissions/constants/permission.constant';
+import { AuditAction } from '../audit-logs/constants/audit-log.constant';
 
 describe('LeadsService', () => {
   let service: LeadsService;
   let leadRepository: jest.Mocked<LeadRepository>;
   let userRepository: jest.Mocked<UserRepository>;
   let auditLogsService: jest.Mocked<AuditLogsService>;
+  let dataScopeService: jest.Mocked<DataScopeService>;
+  let authorizationService: jest.Mocked<AuthorizationService>;
 
   const mockSession = {
     withTransaction: jest
@@ -38,7 +47,23 @@ describe('LeadsService', () => {
 
   const actorId = new Types.ObjectId();
   const ownerId = new Types.ObjectId();
+  const otherUserId = new Types.ObjectId();
   const leadId = new Types.ObjectId();
+  const roleId = new Types.ObjectId();
+
+  const caller: AuthenticatedUser = {
+    userId: actorId,
+    sessionId: new Types.ObjectId(),
+    roleIds: [roleId],
+  };
+
+  const orgScope: DataScope = {
+    scopeLevel: 'ORGANIZATION',
+    ownerIds: [actorId, ownerId],
+    callerUserId: actorId,
+    canViewFinancial: true,
+    canAccessHRData: true,
+  };
 
   const clientMetadata: ClientMetadata = {
     ipAddress: '127.0.0.1',
@@ -55,6 +80,13 @@ describe('LeadsService', () => {
     jobTitle: 'VP Sales',
     source: LeadSource.WEBSITE,
     status: LeadStatus.NEW,
+    priority: LeadPriority.MEDIUM,
+    industry: null,
+    alternatePhone: null,
+    estimatedValue: null,
+    address: null,
+    nextFollowUpDate: null,
+    description: null,
     score: 50,
     tags: ['hot', 'enterprise'],
     ownerId: ownerId,
@@ -84,9 +116,12 @@ describe('LeadsService', () => {
           useValue: {
             create: jest.fn(),
             findById: jest.fn(),
+            findByIds: jest.fn(),
+            findDeletedById: jest.fn(),
             findList: jest.fn(),
             updateById: jest.fn(),
             softDelete: jest.fn(),
+            restore: jest.fn(),
             checkDuplicate: jest.fn(),
             bulkAssign: jest.fn(),
             addNote: jest.fn(),
@@ -112,6 +147,19 @@ describe('LeadsService', () => {
           },
         },
         {
+          provide: DataScopeService,
+          useValue: {
+            resolveCallerDataScope: jest.fn().mockResolvedValue(orgScope),
+            resolveScopedAssigneeSummaries: jest.fn().mockResolvedValue([]),
+          },
+        },
+        {
+          provide: AuthorizationService,
+          useValue: {
+            hasPermission: jest.fn().mockResolvedValue(true),
+          },
+        },
+        {
           provide: getConnectionToken(),
           useValue: mockConnection,
         },
@@ -122,8 +170,12 @@ describe('LeadsService', () => {
     leadRepository = module.get(LeadRepository);
     userRepository = module.get(UserRepository);
     auditLogsService = module.get(AuditLogsService);
+    dataScopeService = module.get(DataScopeService);
+    authorizationService = module.get(AuthorizationService);
 
     jest.clearAllMocks();
+    dataScopeService.resolveCallerDataScope.mockResolvedValue(orgScope);
+    authorizationService.hasPermission.mockResolvedValue(true);
   });
 
   describe('1. CRUD - Create Lead', () => {
@@ -143,7 +195,7 @@ describe('LeadsService', () => {
           score: 50,
           ownerId: ownerId.toString(),
         },
-        actorId,
+        caller,
         clientMetadata,
       );
 
@@ -163,7 +215,7 @@ describe('LeadsService', () => {
             email: 'alice@example.com',
             phone: '+1234567890',
           },
-          actorId,
+          caller,
           clientMetadata,
         ),
       ).rejects.toMatchObject({
@@ -184,7 +236,7 @@ describe('LeadsService', () => {
             phone: '+1234567890',
             ownerId: ownerId.toString(),
           },
-          actorId,
+          caller,
           clientMetadata,
         ),
       ).rejects.toMatchObject({
@@ -208,20 +260,80 @@ describe('LeadsService', () => {
             phone: '+1234567890',
             ownerId: ownerId.toString(),
           },
-          actorId,
+          caller,
           clientMetadata,
         ),
       ).rejects.toMatchObject({
         code: ErrorCode.VALIDATION_ERROR,
       });
     });
+
+    it('should auto-assign ownerId to caller on create when SELF scope omits ownerId', async () => {
+      dataScopeService.resolveCallerDataScope.mockResolvedValue({
+        scopeLevel: 'SELF',
+        ownerIds: [actorId],
+        callerUserId: actorId,
+        canViewFinancial: true,
+        canAccessHRData: false,
+      });
+      leadRepository.checkDuplicate.mockResolvedValue(null);
+      userRepository.findById.mockResolvedValue({
+        ...mockUserLean,
+        _id: actorId,
+      });
+      leadRepository.create.mockImplementation((data) =>
+        Promise.resolve({ ...mockLeadLean, ...data } as LeadLean),
+      );
+
+      const res = await service.create(
+        {
+          firstName: 'Self',
+          lastName: 'Lead',
+          email: 'self@example.com',
+          phone: '+1999999999',
+        },
+        caller,
+        clientMetadata,
+      );
+
+      expect(res.ownerId).toBe(actorId.toString());
+    });
+
+    it('should block creating a lead assigned to another user without leads.assign', async () => {
+      dataScopeService.resolveCallerDataScope.mockResolvedValue({
+        scopeLevel: 'SELF',
+        ownerIds: [actorId],
+        callerUserId: actorId,
+        canViewFinancial: true,
+        canAccessHRData: false,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+      leadRepository.checkDuplicate.mockResolvedValue(null);
+
+      await expect(
+        service.create(
+          {
+            firstName: 'Blocked',
+            lastName: 'Assign',
+            email: 'blocked@example.com',
+            phone: '+1888888888',
+            ownerId: otherUserId.toString(),
+          },
+          caller,
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+    });
   });
 
   describe('1. CRUD - Read & List', () => {
-    it('should get lead by ID', async () => {
+    it('should get lead by ID within scope', async () => {
       leadRepository.findById.mockResolvedValue(mockLeadLean);
 
-      const result = await service.findById(leadId);
+      const result = await service.findById(leadId, caller);
       expect(result.id).toBe(leadId.toString());
       expect(result.firstName).toBe('Alice');
     });
@@ -229,12 +341,12 @@ describe('LeadsService', () => {
     it('should throw NOT_FOUND if lead does not exist', async () => {
       leadRepository.findById.mockResolvedValue(null);
 
-      await expect(service.findById(leadId)).rejects.toMatchObject({
+      await expect(service.findById(leadId, caller)).rejects.toMatchObject({
         code: ErrorCode.RESOURCE_NOT_FOUND,
       });
     });
 
-    it('should list leads with pagination and filters', async () => {
+    it('should list leads intersecting resolved DataScope', async () => {
       leadRepository.findList.mockResolvedValue({
         data: [mockLeadLean],
         meta: {
@@ -247,17 +359,24 @@ describe('LeadsService', () => {
         },
       });
 
-      const result = await service.list({
-        page: 1,
-        limit: 20,
-        search: 'Alice',
-      });
+      const result = await service.list(
+        {
+          page: 1,
+          limit: 20,
+          search: 'Alice',
+        },
+        caller,
+      );
       expect(result.data).toHaveLength(1);
       expect(result.meta.total).toBe(1);
+      expect(leadRepository.findList).toHaveBeenCalledWith(
+        { page: 1, limit: 20, search: 'Alice' },
+        orgScope,
+      );
     });
   });
 
-  describe('1. CRUD - Update & Soft Delete', () => {
+  describe('1. CRUD - Update, Soft Delete & Restore', () => {
     it('should update lead and log audit event', async () => {
       leadRepository.findById.mockResolvedValue(mockLeadLean);
       const updatedLean = { ...mockLeadLean, firstName: 'Alicia' };
@@ -266,7 +385,7 @@ describe('LeadsService', () => {
       const result = await service.update(
         leadId,
         { firstName: 'Alicia' },
-        actorId,
+        caller,
         clientMetadata,
       );
 
@@ -282,7 +401,7 @@ describe('LeadsService', () => {
         deletedBy: actorId,
       });
 
-      await service.softDelete(leadId, actorId, clientMetadata);
+      await service.softDelete(leadId, caller, clientMetadata);
 
       expect(leadRepository.softDelete).toHaveBeenCalledWith(
         leadId,
@@ -290,6 +409,31 @@ describe('LeadsService', () => {
         mockSession,
       );
       expect(auditLogsService.createAuditLog).toHaveBeenCalled();
+    });
+
+    it('should restore soft-deleted lead within scope and log LEAD_RESTORED', async () => {
+      leadRepository.findDeletedById.mockResolvedValue({
+        ...mockLeadLean,
+        deletedAt: new Date(),
+        deletedBy: actorId,
+      });
+      leadRepository.restore.mockResolvedValue(mockLeadLean);
+
+      const result = await service.restore(leadId, caller, clientMetadata);
+
+      expect(result.id).toBe(leadId.toString());
+      expect(leadRepository.restore).toHaveBeenCalledWith(
+        leadId,
+        actorId,
+        mockSession,
+      );
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: AuditAction.LEAD_RESTORED,
+          targetId: leadId,
+        }),
+        mockSession,
+      );
     });
   });
 
@@ -304,7 +448,7 @@ describe('LeadsService', () => {
       const result = await service.updateStatus(
         leadId,
         LeadStatus.QUALIFIED,
-        actorId,
+        caller,
         clientMetadata,
       );
 
@@ -314,14 +458,14 @@ describe('LeadsService', () => {
   });
 
   describe('4 & 5. Assignment & Transfer', () => {
-    const newOwnerId = new Types.ObjectId();
+    const newOwnerId = ownerId;
     const newOwnerLean = {
       _id: newOwnerId,
       email: 'newowner@example.com',
       status: UserStatus.ACTIVE,
     } as unknown as UserLean;
 
-    it('should assign owner successfully', async () => {
+    it('should assign owner successfully within scope', async () => {
       leadRepository.findById.mockResolvedValue(mockLeadLean);
       userRepository.findById.mockResolvedValue(newOwnerLean);
       leadRepository.updateById.mockResolvedValue({
@@ -332,7 +476,7 @@ describe('LeadsService', () => {
       const result = await service.assignOwner(
         leadId,
         newOwnerId,
-        actorId,
+        caller,
         clientMetadata,
       );
 
@@ -352,7 +496,7 @@ describe('LeadsService', () => {
         leadId,
         newOwnerId,
         'Territory reassignment',
-        actorId,
+        caller,
         clientMetadata,
       );
 
@@ -372,7 +516,7 @@ describe('LeadsService', () => {
       const result = await service.updateScore(
         leadId,
         95,
-        actorId,
+        caller,
         clientMetadata,
       );
 
@@ -395,7 +539,7 @@ describe('LeadsService', () => {
       const result = await service.update(
         leadId,
         { tags: ['vip', 'vip', 'priority', 'vip'] },
-        actorId,
+        caller,
         clientMetadata,
       );
 
@@ -426,7 +570,7 @@ describe('LeadsService', () => {
       const result = await service.addNote(
         leadId,
         { content: 'Discussed Q4 roadmap' },
-        actorId,
+        caller,
         clientMetadata,
       );
 
@@ -460,7 +604,7 @@ describe('LeadsService', () => {
       const result = await service.deleteNote(
         leadId,
         noteId,
-        actorId,
+        caller,
         clientMetadata,
       );
 
@@ -498,7 +642,7 @@ describe('LeadsService', () => {
           assignedTo: ownerId.toString(),
           notes: 'Contract review call',
         },
-        actorId,
+        caller,
         clientMetadata,
       );
 
@@ -539,7 +683,7 @@ describe('LeadsService', () => {
         leadId,
         followUpId,
         { status: FollowUpStatus.COMPLETED },
-        actorId,
+        caller,
         clientMetadata,
       );
 
@@ -577,7 +721,7 @@ describe('LeadsService', () => {
           fileName: 'agreement.pdf',
           fileUrl: 'https://storage.example.com/agreement.pdf',
         },
-        actorId,
+        caller,
         clientMetadata,
       );
 
@@ -613,7 +757,7 @@ describe('LeadsService', () => {
       const result = await service.deleteDocument(
         leadId,
         documentId,
-        actorId,
+        caller,
         clientMetadata,
       );
 
@@ -626,7 +770,7 @@ describe('LeadsService', () => {
     it('should import leads batch, skipping or erroring invalid/duplicate items safely', async () => {
       leadRepository.checkDuplicate
         .mockResolvedValueOnce(null)
-        .mockResolvedValueOnce(mockLeadLean); // second item is duplicate
+        .mockResolvedValueOnce(mockLeadLean);
       leadRepository.create.mockResolvedValue(mockLeadLean);
 
       const importResult = await service.importLeads(
@@ -646,7 +790,7 @@ describe('LeadsService', () => {
             },
           ],
         },
-        actorId,
+        caller,
         clientMetadata,
       );
 
@@ -656,28 +800,44 @@ describe('LeadsService', () => {
       expect(importResult.errors[0].row).toBe(2);
     });
 
-    it('should export leads matching query filters', async () => {
+    it('should export leads matching query filters with scope enforcement and audit log', async () => {
       leadRepository.findForExport.mockResolvedValue([mockLeadLean]);
 
-      const result = await service.exportLeads({ status: LeadStatus.NEW });
+      const result = await service.exportLeads(
+        { status: LeadStatus.NEW },
+        caller,
+        clientMetadata,
+      );
       expect(result).toHaveLength(1);
       expect(result[0].email).toBe('alice@example.com');
+      expect(leadRepository.findForExport).toHaveBeenCalledWith(
+        { status: LeadStatus.NEW },
+        orgScope,
+      );
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: AuditAction.LEAD_EXPORTED,
+        }),
+      );
     });
   });
 
   describe('13. Bulk Assignment', () => {
-    it('should bulk assign leads to active owner', async () => {
+    it('should bulk assign scoped leads to active authorized owner', async () => {
+      const id1 = new Types.ObjectId();
+      const id2 = new Types.ObjectId();
       userRepository.findById.mockResolvedValue(mockUserLean);
+      leadRepository.findByIds.mockResolvedValue([
+        { ...mockLeadLean, _id: id1 },
+        { ...mockLeadLean, _id: id2 },
+      ]);
       leadRepository.bulkAssign.mockResolvedValue(2);
 
-      const leadIds = [
-        new Types.ObjectId().toString(),
-        new Types.ObjectId().toString(),
-      ];
+      const leadIds = [id1.toString(), id2.toString()];
 
       const result = await service.bulkAssign(
         { leadIds, ownerId: ownerId.toString() },
-        actorId,
+        caller,
         clientMetadata,
       );
 
@@ -687,25 +847,53 @@ describe('LeadsService', () => {
   });
 
   describe('14. Duplicate Detection', () => {
-    it('should return isDuplicate: true when matching lead exists', async () => {
+    it('should return isDuplicate: true with details when matching lead is inside scope', async () => {
       leadRepository.checkDuplicate.mockResolvedValue(mockLeadLean);
 
-      const res = await service.checkDuplicate({ email: 'alice@example.com' });
+      const res = await service.checkDuplicate(
+        { email: 'alice@example.com' },
+        caller,
+      );
       expect(res.isDuplicate).toBe(true);
       expect(res.duplicate?.email).toBe('alice@example.com');
+    });
+
+    it('should redact duplicate payload when matching lead belongs to another rep outside scope', async () => {
+      dataScopeService.resolveCallerDataScope.mockResolvedValue({
+        scopeLevel: 'SELF',
+        ownerIds: [actorId],
+        callerUserId: actorId,
+        canViewFinancial: true,
+        canAccessHRData: false,
+      });
+      leadRepository.checkDuplicate.mockResolvedValue({
+        ...mockLeadLean,
+        ownerId: otherUserId,
+      });
+
+      const res = await service.checkDuplicate(
+        { email: 'alice@example.com' },
+        caller,
+      );
+      expect(res.isDuplicate).toBe(true);
+      expect(res.duplicate).toBeNull();
+      expect(res.outsideScope).toBe(true);
     });
 
     it('should return isDuplicate: false when no duplicate found', async () => {
       leadRepository.checkDuplicate.mockResolvedValue(null);
 
-      const res = await service.checkDuplicate({ email: 'unique@example.com' });
+      const res = await service.checkDuplicate(
+        { email: 'unique@example.com' },
+        caller,
+      );
       expect(res.isDuplicate).toBe(false);
       expect(res.duplicate).toBeNull();
     });
   });
 
   describe('15. Activity Timeline', () => {
-    it('should return timeline events from audit logs for lead', async () => {
+    it('should return timeline events from audit logs for scoped lead', async () => {
       leadRepository.findById.mockResolvedValue(mockLeadLean);
       auditLogsService.findByTarget.mockResolvedValue([
         {
@@ -719,20 +907,250 @@ describe('LeadsService', () => {
         } as unknown as import('../audit-logs/schemas/audit-log.schema').AuditLogDocument,
       ]);
 
-      const timeline = await service.getTimeline(leadId);
+      const timeline = await service.getTimeline(leadId, caller);
       expect(timeline).toHaveLength(1);
       expect(timeline[0]?.action).toBe('LEAD_CREATED');
     });
   });
 
-  describe('RBAC Permissions', () => {
-    it('should verify lead permission keys are defined', () => {
+  describe('16. Enterprise RBAC Data-Scope & IDOR Security Boundaries', () => {
+    it('Scenario 1: Sales Executive (SELF) cannot view another executive lead (IDOR blocked)', async () => {
+      dataScopeService.resolveCallerDataScope.mockResolvedValue({
+        scopeLevel: 'SELF',
+        ownerIds: [actorId],
+        callerUserId: actorId,
+        canViewFinancial: true,
+        canAccessHRData: false,
+      });
+      leadRepository.findById.mockResolvedValue({
+        ...mockLeadLean,
+        ownerId: otherUserId,
+      });
+
+      await expect(service.findById(leadId, caller)).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+    });
+
+    it('Scenario 1b/12: Sales Executive cannot update, softDelete, restore, addNote, or view timeline of out-of-scope lead', async () => {
+      dataScopeService.resolveCallerDataScope.mockResolvedValue({
+        scopeLevel: 'SELF',
+        ownerIds: [actorId],
+        callerUserId: actorId,
+        canViewFinancial: true,
+        canAccessHRData: false,
+      });
+      const foreignLead = { ...mockLeadLean, ownerId: otherUserId };
+      leadRepository.findById.mockResolvedValue(foreignLead);
+      leadRepository.findDeletedById.mockResolvedValue({
+        ...foreignLead,
+        deletedAt: new Date(),
+      });
+
+      await expect(
+        service.update(leadId, { firstName: 'Hack' }, caller, clientMetadata),
+      ).rejects.toMatchObject({ code: ErrorCode.FORBIDDEN });
+      await expect(
+        service.softDelete(leadId, caller, clientMetadata),
+      ).rejects.toMatchObject({ code: ErrorCode.FORBIDDEN });
+      await expect(
+        service.restore(leadId, caller, clientMetadata),
+      ).rejects.toMatchObject({ code: ErrorCode.FORBIDDEN });
+      await expect(
+        service.addNote(
+          leadId,
+          { content: 'Injected' },
+          caller,
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({ code: ErrorCode.FORBIDDEN });
+      await expect(service.getTimeline(leadId, caller)).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+      });
+    });
+
+    it('Scenario 3 & 4: Sales Manager (TEAM) can access subordinate lead but blocked from another manager team lead', async () => {
+      const subId = new Types.ObjectId();
+      const otherMgrExecId = new Types.ObjectId();
+      dataScopeService.resolveCallerDataScope.mockResolvedValue({
+        scopeLevel: 'TEAM',
+        ownerIds: [actorId, subId],
+        callerUserId: actorId,
+        canViewFinancial: true,
+        canAccessHRData: false,
+      });
+
+      leadRepository.findById.mockResolvedValueOnce({
+        ...mockLeadLean,
+        ownerId: subId,
+      });
+      const teamLead = await service.findById(leadId, caller);
+      expect(teamLead.ownerId).toBe(subId.toString());
+
+      leadRepository.findById.mockResolvedValueOnce({
+        ...mockLeadLean,
+        ownerId: otherMgrExecId,
+      });
+      await expect(service.findById(leadId, caller)).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+      });
+    });
+
+    it('Scenario 5: Sales Manager cannot assign, transfer, or bulkAssign across teams', async () => {
+      const subId = new Types.ObjectId();
+      const outsideTeamExecId = new Types.ObjectId();
+      dataScopeService.resolveCallerDataScope.mockResolvedValue({
+        scopeLevel: 'TEAM',
+        ownerIds: [actorId, subId],
+        callerUserId: actorId,
+        canViewFinancial: true,
+        canAccessHRData: false,
+      });
+      leadRepository.findById.mockResolvedValue({
+        ...mockLeadLean,
+        ownerId: subId,
+      });
+      userRepository.findById.mockResolvedValue({
+        ...mockUserLean,
+        _id: outsideTeamExecId,
+      });
+
+      await expect(
+        service.assignOwner(leadId, outsideTeamExecId, caller, clientMetadata),
+      ).rejects.toMatchObject({ code: ErrorCode.FORBIDDEN });
+
+      await expect(
+        service.transferOwner(
+          leadId,
+          outsideTeamExecId,
+          'cross-team attempt',
+          caller,
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({ code: ErrorCode.FORBIDDEN });
+
+      leadRepository.findByIds.mockResolvedValue([
+        { ...mockLeadLean, ownerId: subId },
+        {
+          ...mockLeadLean,
+          _id: new Types.ObjectId(),
+          ownerId: outsideTeamExecId,
+        },
+      ]);
+      userRepository.findById.mockResolvedValue({
+        ...mockUserLean,
+        _id: subId,
+      });
+
+      await expect(
+        service.bulkAssign(
+          {
+            leadIds: [leadId.toString(), new Types.ObjectId().toString()],
+            ownerId: subId.toString(),
+          },
+          caller,
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({ code: ErrorCode.FORBIDDEN });
+    });
+
+    it('Scenario 6 & 13: Sales Head (SALES_DEPARTMENT) accesses Sales Dept leads but is blocked from non-Sales department leads', async () => {
+      const salesRepId = new Types.ObjectId();
+      const engineeringUserId = new Types.ObjectId();
+
+      dataScopeService.resolveCallerDataScope.mockResolvedValue({
+        scopeLevel: 'SALES_DEPARTMENT',
+        ownerIds: [actorId, salesRepId],
+        callerUserId: actorId,
+        canViewFinancial: true,
+        canAccessHRData: false,
+      });
+
+      leadRepository.findById.mockResolvedValueOnce({
+        ...mockLeadLean,
+        ownerId: salesRepId,
+      });
+      const deptLead = await service.findById(leadId, caller);
+      expect(deptLead.id).toBe(leadId.toString());
+
+      leadRepository.findById.mockResolvedValueOnce({
+        ...mockLeadLean,
+        ownerId: engineeringUserId,
+      });
+      await expect(service.findById(leadId, caller)).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+      });
+    });
+
+    it('should create lead with extended classification, address, follow-up, and initial note fields', async () => {
+      leadRepository.checkDuplicate.mockResolvedValue(null);
+      userRepository.findById.mockResolvedValue(mockUserLean);
+      leadRepository.create.mockImplementation((data) =>
+        Promise.resolve({ _id: leadId, ...data } as LeadLean),
+      );
+
+      const followUpDate = new Date('2026-12-05T10:00:00.000Z');
+      const res = await service.create(
+        {
+          firstName: 'Rahul',
+          lastName: 'Sharma',
+          email: 'rahul.sharma@company.com',
+          phone: '+919876543210',
+          alternatePhone: '+919876500000',
+          companyName: 'TechNova India',
+          jobTitle: 'Manager',
+          industry: CompanyIndustry.TECHNOLOGY,
+          source: LeadSource.WEBSITE,
+          status: LeadStatus.NEW,
+          priority: LeadPriority.HIGH,
+          estimatedValue: 50000,
+          address: {
+            street: 'MG Road',
+            city: 'Bengaluru',
+            state: 'Karnataka',
+            country: 'India',
+            postalCode: '560001',
+          },
+          nextFollowUpDate: followUpDate,
+          description: 'Interested in annual CRM + HRMS bundle',
+          ownerId: ownerId.toString(),
+        },
+        caller,
+        clientMetadata,
+      );
+
+      expect(res.industry).toBe(CompanyIndustry.TECHNOLOGY);
+      expect(res.alternatePhone).toBe('+919876500000');
+      expect(res.priority).toBe(LeadPriority.HIGH);
+      expect(res.estimatedValue).toBe(50000);
+      expect(res.address?.city).toBe('Bengaluru');
+      expect(res.notes).toHaveLength(1);
+      expect(res.notes[0].content).toBe(
+        'Interested in annual CRM + HRMS bundle',
+      );
+      expect(res.followUps).toHaveLength(1);
+      expect(res.followUps[0].scheduledAt).toEqual(followUpDate);
+      expect(res.followUps[0].assignedTo).toBe(ownerId.toString());
+    });
+
+    it('should verify all Lead & Sales permission keys are defined', () => {
       expect(PermissionKeys.LEADS_VIEW).toBe('leads.view');
       expect(PermissionKeys.LEADS_CREATE).toBe('leads.create');
       expect(PermissionKeys.LEADS_EDIT).toBe('leads.edit');
       expect(PermissionKeys.LEADS_DELETE).toBe('leads.delete');
       expect(PermissionKeys.LEADS_ASSIGN).toBe('leads.assign');
+      expect(PermissionKeys.LEADS_TRANSFER).toBe('leads.transfer');
+      expect(PermissionKeys.LEADS_BULK_ASSIGN).toBe('leads.bulk_assign');
+      expect(PermissionKeys.LEADS_IMPORT).toBe('leads.import');
       expect(PermissionKeys.LEADS_EXPORT).toBe('leads.export');
+      expect(PermissionKeys.LEADS_RESTORE).toBe('leads.restore');
+      expect(PermissionKeys.SALES_REPORTS_VIEW).toBe('sales.reports.view');
+      expect(PermissionKeys.SALES_PERFORMANCE_VIEW).toBe(
+        'sales.performance.view',
+      );
+      expect(PermissionKeys.SALES_TARGETS_VIEW).toBe('sales.targets.view');
+      expect(PermissionKeys.SALES_TARGETS_MANAGE).toBe('sales.targets.manage');
     });
   });
 });

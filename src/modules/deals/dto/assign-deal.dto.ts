@@ -1,5 +1,11 @@
-import { ApiProperty } from '@nestjs/swagger';
-import { IsMongoId, IsNotEmpty } from 'class-validator';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import {
+  IsMongoId,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  MaxLength,
+} from 'class-validator';
 
 export class AssignDealDto {
   @ApiProperty({
@@ -9,4 +15,13 @@ export class AssignDealDto {
   @IsMongoId()
   @IsNotEmpty()
   ownerId!: string;
+
+  @ApiPropertyOptional({
+    example: 'Territory rebalance to regional sales executive',
+    description: 'Optional reason for ownership assignment or transfer',
+  })
+  @IsString()
+  @IsOptional()
+  @MaxLength(500)
+  reason?: string;
 }

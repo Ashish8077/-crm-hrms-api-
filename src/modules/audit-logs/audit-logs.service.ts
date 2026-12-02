@@ -140,4 +140,50 @@ export class AuditLogsService {
   ) {
     return this.auditLogRepository.findByTarget(targetModel, targetId, limit);
   }
+
+  async listLogs(params: {
+    targetModels?: string[];
+    targetId?: Types.ObjectId;
+    actorId?: Types.ObjectId;
+    action?: string;
+    page?: number;
+    limit?: number;
+  }) {
+    const page = Math.max(1, params.page ?? 1);
+    const limit = Math.min(100, Math.max(1, params.limit ?? 30));
+    const skip = (page - 1) * limit;
+
+    const { logs, total } = await this.auditLogRepository.findPaginated(
+      {
+        targetModels: params.targetModels,
+        targetId: params.targetId,
+        actorId: params.actorId,
+        action: params.action,
+      },
+      skip,
+      limit,
+    );
+
+    const totalPages = Math.ceil(total / limit) || 1;
+    return {
+      data: logs.map((log) => ({
+        id: log._id.toString(),
+        actorId: log.actorId ? log.actorId.toString() : null,
+        action: log.action,
+        targetId: log.targetId ? log.targetId.toString() : null,
+        targetModel: log.targetModel ?? null,
+        details: log.details ?? {},
+        ipAddress: log.ipAddress ?? null,
+        createdAt: (log as unknown as { createdAt?: Date }).createdAt ?? null,
+      })),
+      meta: {
+        total,
+        page,
+        limit,
+        totalPages,
+        hasNextPage: page < totalPages,
+        hasPreviousPage: page > 1,
+      },
+    };
+  }
 }

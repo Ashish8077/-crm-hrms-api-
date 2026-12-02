@@ -307,6 +307,21 @@ export class EmployeeRepository {
     return query.lean().exec();
   }
 
+  async findAllByUserIds(
+    userIds: Types.ObjectId[],
+    session?: ClientSession,
+  ): Promise<EmployeeLean[]> {
+    if (userIds.length === 0) return [];
+    const query = this.employeeModel.find({
+      userId: { $in: userIds },
+      deletedAt: null,
+    });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean<EmployeeLean[]>().exec();
+  }
+
   async findByReportingManager(
     managerId: Types.ObjectId | string,
     session?: ClientSession,

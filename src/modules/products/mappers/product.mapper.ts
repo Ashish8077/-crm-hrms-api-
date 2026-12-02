@@ -8,6 +8,37 @@ import {
   ProductLean,
 } from '../schemas/product.schema';
 
+export interface ProductVisibilityContext {
+  canViewCost: boolean;
+  canViewFloorPrice: boolean;
+  canViewMargin: boolean;
+  canApproveDiscount: boolean;
+  canManagePricing: boolean;
+  canViewAnalytics: boolean;
+  canExport: boolean;
+  canOverridePrice: boolean;
+  isSuperAdmin: boolean;
+}
+
+export function normalizeProductVisibility(
+  access: boolean | ProductVisibilityContext,
+): ProductVisibilityContext {
+  if (typeof access !== 'boolean') {
+    return access;
+  }
+  return {
+    canViewCost: access,
+    canViewFloorPrice: access,
+    canViewMargin: access,
+    canApproveDiscount: access,
+    canManagePricing: access,
+    canViewAnalytics: access,
+    canExport: access,
+    canOverridePrice: access,
+    isSuperAdmin: access,
+  };
+}
+
 export interface ProductResponse {
   id: string;
   name: string;
@@ -48,6 +79,8 @@ export interface PriceHistoryResponseItem {
   newUnitPrice: number;
   oldCostPrice?: number | null;
   newCostPrice?: number | null;
+  oldFloorPrice?: number | null;
+  newFloorPrice?: number | null;
   reason: string;
   changedBy: string;
   changedAt: Date;
@@ -56,8 +89,9 @@ export interface PriceHistoryResponseItem {
 export class ProductMapper {
   static toResponse(
     doc: ProductLean,
-    callerIsAdminOrManager: boolean,
+    access: boolean | ProductVisibilityContext,
   ): ProductResponse {
+    const vis = normalizeProductVisibility(access);
     const cost = doc.costPrice || 0;
     const marginPercent =
       doc.unitPrice > 0
@@ -118,10 +152,10 @@ export class ProductMapper {
       description: doc.description ?? null,
       isActive: doc.isActive,
       unitPrice: doc.unitPrice,
-      // Sensitive financial masking
-      costPrice: callerIsAdminOrManager ? doc.costPrice : undefined,
-      floorPrice: callerIsAdminOrManager ? doc.floorPrice : undefined,
-      grossMarginPercent: callerIsAdminOrManager ? marginPercent : undefined,
+      // Sensitive financial masking (strict permission-based)
+      costPrice: vis.canViewCost ? doc.costPrice : undefined,
+      floorPrice: vis.canViewFloorPrice ? doc.floorPrice : undefined,
+      grossMarginPercent: vis.canViewMargin ? marginPercent : undefined,
       currency: doc.currency,
       pricingType: doc.pricingType,
       billingCycle: doc.billingCycle,
@@ -143,16 +177,19 @@ export class ProductMapper {
 
   static toPriceHistoryResponse(
     history: PriceHistoryEntry[],
-    callerIsAdminOrManager: boolean,
+    access: boolean | ProductVisibilityContext,
   ): PriceHistoryResponseItem[] {
+    const vis = normalizeProductVisibility(access);
     return history.map((entry) => ({
       oldUnitPrice: entry.oldUnitPrice,
       newUnitPrice: entry.newUnitPrice,
-      oldCostPrice: callerIsAdminOrManager
-        ? (entry.oldCostPrice ?? null)
+      oldCostPrice: vis.canViewCost ? (entry.oldCostPrice ?? null) : undefined,
+      newCostPrice: vis.canViewCost ? (entry.newCostPrice ?? null) : undefined,
+      oldFloorPrice: vis.canViewFloorPrice
+        ? (entry.oldFloorPrice ?? null)
         : undefined,
-      newCostPrice: callerIsAdminOrManager
-        ? (entry.newCostPrice ?? null)
+      newFloorPrice: vis.canViewFloorPrice
+        ? (entry.newFloorPrice ?? null)
         : undefined,
       reason: entry.reason,
       changedBy: entry.changedBy ? entry.changedBy.toString() : '',

@@ -5,11 +5,13 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  Optional,
   Param,
   Patch,
   Post,
   Query,
   Req,
+  Res,
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
@@ -19,8 +21,12 @@ import {
   ApiParam,
   ApiTags,
 } from '@nestjs/swagger';
+import type { Response } from 'express';
 import { Types } from 'mongoose';
-import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
+import {
+  RequireAnyPermission,
+  RequirePermissions,
+} from '../../common/decorators/require-permissions.decorator';
 import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
 import { PaginationQueryDto } from '../../common/pagination/dto/pagination-query.dto';
@@ -30,6 +36,12 @@ import { BulkUpdateProductStatusDto } from './dto/bulk-update-product-status.dto
 import { CalculateQuotePriceDto } from './dto/calculate-quote-price.dto';
 import { CreateProductCategoryDto } from './dto/create-product-category.dto';
 import { CreateProductDto } from './dto/create-product.dto';
+import {
+  CreateDiscountApprovalDto,
+  EscalateDiscountApprovalDto,
+  ListDiscountApprovalsQueryDto,
+  ReviewDiscountApprovalDto,
+} from './dto/discount-approval.dto';
 import { ListProductCategoriesQueryDto } from './dto/list-product-categories-query.dto';
 import { ListProductsQueryDto } from './dto/list-products-query.dto';
 import { ToggleProductStatusDto } from './dto/toggle-product-status.dto';
@@ -37,6 +49,11 @@ import { UpdateBundleItemsDto } from './dto/update-bundle-items.dto';
 import { UpdateProductCategoryDto } from './dto/update-product-category.dto';
 import { UpdateProductPricingDto } from './dto/update-product-pricing.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
+import {
+  ProductVisibilityContext,
+  normalizeProductVisibility,
+} from './mappers/product.mapper';
+import { DiscountApprovalsService } from './services/discount-approvals.service';
 import { ProductCategoriesService } from './services/product-categories.service';
 import { ProductsService } from './services/products.service';
 
@@ -47,7 +64,35 @@ export class ProductsController {
   constructor(
     private readonly productsService: ProductsService,
     private readonly productCategoriesService: ProductCategoriesService,
-  ) {}
+    @Optional()
+    private readonly discountApprovalsService?: DiscountApprovalsService,
+  ) { }
+
+  private async resolveAccess(
+    user: AuthenticatedRequest['user'],
+  ): Promise<boolean | ProductVisibilityContext> {
+    if (typeof this.productsService.resolveVisibilityContext === 'function') {
+      return this.productsService.resolveVisibilityContext(user);
+    }
+    return this.productsService.isUserAdminOrManager(user);
+  }
+
+  private async resolveVisibilityObject(
+    user: AuthenticatedRequest['user'],
+  ): Promise<ProductVisibilityContext> {
+    return normalizeProductVisibility(await this.resolveAccess(user));
+  }
+
+  private requireDiscountService(): DiscountApprovalsService {
+    if (!this.discountApprovalsService) {
+      throw new AppError(
+        ErrorCode.INTERNAL_SERVER_ERROR,
+        'DiscountApprovalsService is unavailable',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+    return this.discountApprovalsService;
+  }
 
   private parseObjectId(id: string, entityName: string = 'ID'): Types.ObjectId {
     if (!Types.ObjectId.isValid(id)) {
@@ -148,13 +193,11 @@ export class ProductsController {
     @Body() dto: CreateProductDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isManagerOrAdmin = await this.productsService.isUserAdminOrManager(
-      req.user,
-    );
+    const access = await this.resolveAccess(req.user);
     return this.productsService.create(
       dto,
       new Types.ObjectId(req.user.userId),
-      isManagerOrAdmin,
+      access,
     );
   }
 
@@ -168,10 +211,8 @@ export class ProductsController {
     @Query() queryDto: ListProductsQueryDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isManagerOrAdmin = await this.productsService.isUserAdminOrManager(
-      req.user,
-    );
-    return this.productsService.findAll(queryDto, isManagerOrAdmin);
+    const access = await this.resolveAccess(req.user);
+    return this.productsService.findAll(queryDto, access);
   }
 
   @Get('active')
@@ -185,10 +226,8 @@ export class ProductsController {
     @Query() queryDto: ListProductsQueryDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isManagerOrAdmin = await this.productsService.isUserAdminOrManager(
-      req.user,
-    );
-    return this.productsService.findActiveCatalog(queryDto, isManagerOrAdmin);
+    const access = await this.resolveAccess(req.user);
+    return this.productsService.findActiveCatalog(queryDto, access);
   }
 
   @Get('bundles')
@@ -201,24 +240,50 @@ export class ProductsController {
     @Query() queryDto: PaginationQueryDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isManagerOrAdmin = await this.productsService.isUserAdminOrManager(
-      req.user,
-    );
+    const access = await this.resolveAccess(req.user);
     return this.productsService.findBundles(
       queryDto.page,
       queryDto.limit,
-      isManagerOrAdmin,
+      access,
     );
   }
 
   @Get('summary')
   @RequirePermissions(PermissionKeys.PRODUCTS_VIEW)
   @ApiOperation({
-    summary: 'Get catalog aggregate summary, margins, and breakdown',
+    summary:
+      'Get catalog aggregate summary and breakdown (gross margin strictly masked without products.margin.view)',
   })
   @ApiOkResponse({ description: 'Product catalog summary metrics' })
-  async getCatalogSummary() {
+  async getCatalogSummary(@Req() req?: AuthenticatedRequest) {
+    if (req?.user) {
+      const access = await this.resolveAccess(req.user);
+      return this.productsService.getSummary(access);
+    }
     return this.productsService.getSummary();
+  }
+
+  @Get('export/csv')
+  @RequireAnyPermission(
+    PermissionKeys.PRODUCTS_EXPORT,
+    PermissionKeys.REPORTS_EXPORT,
+  )
+  @ApiOperation({
+    summary:
+      'Export filtered product catalog to CSV (sensitive cost/floor/margin columns strictly permission-controlled)',
+  })
+  async exportCatalogCsv(
+    @Query() queryDto: ListProductsQueryDto,
+    @Req() req: AuthenticatedRequest,
+    @Res() res: Response,
+  ) {
+    const access = await this.resolveAccess(req.user);
+    await this.productsService.exportCatalogCsv(
+      queryDto,
+      new Types.ObjectId(req.user.userId),
+      access,
+      res,
+    );
   }
 
   @Get('sku/:sku')
@@ -230,10 +295,8 @@ export class ProductsController {
     @Param('sku') sku: string,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isManagerOrAdmin = await this.productsService.isUserAdminOrManager(
-      req.user,
-    );
-    return this.productsService.findBySku(sku, isManagerOrAdmin);
+    const access = await this.resolveAccess(req.user);
+    return this.productsService.findBySku(sku, access);
   }
 
   @Post('calculate-price')
@@ -248,10 +311,8 @@ export class ProductsController {
     @Body() dto: CalculateQuotePriceDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isManagerOrAdmin = await this.productsService.isUserAdminOrManager(
-      req.user,
-    );
-    return this.productsService.calculatePrice(dto, isManagerOrAdmin);
+    const access = await this.resolveAccess(req.user);
+    return this.productsService.calculatePrice(dto, access);
   }
 
   @Post('bulk-status')
@@ -272,14 +333,127 @@ export class ProductsController {
   }
 
   // =========================================================================
-  // Part C: Dynamic Parameter Routes (7 APIs)
+  // Part B2: Discount Approval Workflow (Static Prefixes Before :id)
+  // =========================================================================
+
+  @Post('discount-approvals')
+  @RequirePermissions(PermissionKeys.PRODUCTS_VIEW)
+  @ApiOperation({
+    summary: 'Create a product discount approval request within permitted guardrails',
+  })
+  async createDiscountApproval(
+    @Body() dto: CreateDiscountApprovalDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const vis = await this.resolveVisibilityObject(req.user);
+    return this.requireDiscountService().createRequest(dto, req.user, vis);
+  }
+
+  @Get('discount-approvals')
+  @RequirePermissions(PermissionKeys.PRODUCTS_VIEW)
+  @ApiOperation({
+    summary: 'List DataScope-filtered discount approval requests',
+  })
+  async listDiscountApprovals(
+    @Query() query: ListDiscountApprovalsQueryDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const vis = await this.resolveVisibilityObject(req.user);
+    return this.requireDiscountService().listRequests(query, req.user, vis);
+  }
+
+  @Get('discount-approvals/:requestId')
+  @RequirePermissions(PermissionKeys.PRODUCTS_VIEW)
+  @ApiOperation({ summary: 'Get a DataScope-checked discount approval request' })
+  async getDiscountApprovalById(
+    @Param('requestId') requestId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const vis = await this.resolveVisibilityObject(req.user);
+    return this.requireDiscountService().getRequestById(
+      this.parseObjectId(requestId, 'Request ID'),
+      req.user,
+      vis,
+    );
+  }
+
+  @Patch('discount-approvals/:requestId/review')
+  @RequirePermissions(PermissionKeys.PRODUCTS_DISCOUNT_APPROVE)
+  @ApiOperation({
+    summary: 'Approve or reject a discount request (enforces DataScope & separation of duties)',
+  })
+  async reviewDiscountApproval(
+    @Param('requestId') requestId: string,
+    @Body() dto: ReviewDiscountApprovalDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const vis = await this.resolveVisibilityObject(req.user);
+    return this.requireDiscountService().reviewRequest(
+      this.parseObjectId(requestId, 'Request ID'),
+      dto,
+      req.user,
+      vis,
+    );
+  }
+
+  @Patch('discount-approvals/:requestId/escalate')
+  @RequirePermissions(PermissionKeys.PRODUCTS_VIEW)
+  @ApiOperation({ summary: 'Escalate a pending discount request to higher tier' })
+  async escalateDiscountApproval(
+    @Param('requestId') requestId: string,
+    @Body() dto: EscalateDiscountApprovalDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const vis = await this.resolveVisibilityObject(req.user);
+    return this.requireDiscountService().escalateRequest(
+      this.parseObjectId(requestId, 'Request ID'),
+      dto,
+      req.user,
+      vis,
+    );
+  }
+
+  @Patch('discount-approvals/:requestId/cancel')
+  @RequirePermissions(PermissionKeys.PRODUCTS_VIEW)
+  @ApiOperation({ summary: 'Cancel an active pending discount approval request' })
+  async cancelDiscountApproval(
+    @Param('requestId') requestId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const vis = await this.resolveVisibilityObject(req.user);
+    return this.requireDiscountService().cancelRequest(
+      this.parseObjectId(requestId, 'Request ID'),
+      req.user,
+      vis,
+    );
+  }
+
+  @Post('discount-approvals/:requestId/revalidate')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(PermissionKeys.PRODUCTS_VIEW)
+  @ApiOperation({ summary: 'Revalidate discount request against live catalog pricing' })
+  async revalidateDiscountApproval(
+    @Param('requestId') requestId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const vis = await this.resolveVisibilityObject(req.user);
+    return this.requireDiscountService().revalidateRequest(
+      this.parseObjectId(requestId, 'Request ID'),
+      req.user,
+      vis,
+    );
+  }
+
+  // =========================================================================
+  // Part C: Dynamic Parameter Routes
   // (@Get(':id'), @Patch(':id'), @Delete(':id'))
   // =========================================================================
 
   @Get(':id')
   @RequirePermissions(PermissionKeys.PRODUCTS_VIEW)
   @ApiOperation({
-    summary: 'Get product detail by ID (masks financial fields for sales reps)',
+    summary:
+      'Get product detail by ID (masks cost/floor/margin unless explicitly authorized)',
   })
   @ApiParam({ name: 'id', description: 'Product ID' })
   @ApiOkResponse({ description: 'Product details' })
@@ -287,12 +461,10 @@ export class ProductsController {
     @Param('id') id: string,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isManagerOrAdmin = await this.productsService.isUserAdminOrManager(
-      req.user,
-    );
+    const access = await this.resolveAccess(req.user);
     return this.productsService.findById(
       this.parseObjectId(id, 'Product ID'),
-      isManagerOrAdmin,
+      access,
     );
   }
 
@@ -307,12 +479,61 @@ export class ProductsController {
     @Param('id') id: string,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isManagerOrAdmin = await this.productsService.isUserAdminOrManager(
-      req.user,
-    );
+    const access = await this.resolveAccess(req.user);
     return this.productsService.getPriceHistory(
       this.parseObjectId(id, 'Product ID'),
-      isManagerOrAdmin,
+      access,
+    );
+  }
+
+  @Get(':id/audit-history')
+  @RequirePermissions(PermissionKeys.PRODUCTS_VIEW)
+  @ApiOperation({
+    summary: 'Get audit history for a product with field-level masking',
+  })
+  @ApiParam({ name: 'id', description: 'Product ID' })
+  async getProductAuditHistory(
+    @Param('id') id: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const access = await this.resolveAccess(req.user);
+    return this.productsService.getAuditHistory(
+      this.parseObjectId(id, 'Product ID'),
+      access,
+    );
+  }
+
+  @Get(':id/usage')
+  @RequirePermissions(PermissionKeys.PRODUCTS_VIEW)
+  @ApiOperation({
+    summary: 'Get DataScope-filtered Deals and Quotations usage for a product',
+  })
+  @ApiParam({ name: 'id', description: 'Product ID' })
+  async getProductUsage(
+    @Param('id') id: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.productsService.getProductUsage(
+      this.parseObjectId(id, 'Product ID'),
+      req.user,
+    );
+  }
+
+  @Post(':id/duplicate')
+  @RequirePermissions(PermissionKeys.PRODUCTS_CREATE)
+  @ApiOperation({
+    summary: 'Duplicate an existing product/service/bundle with new auto-SKU',
+  })
+  @ApiParam({ name: 'id', description: 'Product ID' })
+  async duplicateProduct(
+    @Param('id') id: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const access = await this.resolveAccess(req.user);
+    return this.productsService.duplicateProduct(
+      this.parseObjectId(id, 'Product ID'),
+      new Types.ObjectId(req.user.userId),
+      access,
     );
   }
 
@@ -329,19 +550,20 @@ export class ProductsController {
     @Body() dto: UpdateProductDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isManagerOrAdmin = await this.productsService.isUserAdminOrManager(
-      req.user,
-    );
+    const access = await this.resolveAccess(req.user);
     return this.productsService.update(
       this.parseObjectId(id, 'Product ID'),
       dto,
       new Types.ObjectId(req.user.userId),
-      isManagerOrAdmin,
+      access,
     );
   }
 
   @Patch(':id/pricing')
-  @RequirePermissions(PermissionKeys.PRODUCTS_EDIT)
+  @RequireAnyPermission(
+    PermissionKeys.PRODUCTS_EDIT,
+    PermissionKeys.PRODUCTS_PRICING_MANAGE,
+  )
   @ApiOperation({
     summary:
       'Dedicated product pricing update (appends to price ledger with $slice: -100)',
@@ -353,14 +575,12 @@ export class ProductsController {
     @Body() dto: UpdateProductPricingDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isManagerOrAdmin = await this.productsService.isUserAdminOrManager(
-      req.user,
-    );
+    const access = await this.resolveAccess(req.user);
     return this.productsService.updatePricing(
       this.parseObjectId(id, 'Product ID'),
       dto,
       new Types.ObjectId(req.user.userId),
-      isManagerOrAdmin,
+      access,
     );
   }
 
@@ -376,14 +596,12 @@ export class ProductsController {
     @Body() dto: UpdateBundleItemsDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isManagerOrAdmin = await this.productsService.isUserAdminOrManager(
-      req.user,
-    );
+    const access = await this.resolveAccess(req.user);
     return this.productsService.updateBundleItems(
       this.parseObjectId(id, 'Product ID'),
       dto,
       new Types.ObjectId(req.user.userId),
-      isManagerOrAdmin,
+      access,
     );
   }
 
@@ -397,14 +615,12 @@ export class ProductsController {
     @Body() dto: ToggleProductStatusDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isManagerOrAdmin = await this.productsService.isUserAdminOrManager(
-      req.user,
-    );
+    const access = await this.resolveAccess(req.user);
     return this.productsService.toggleStatus(
       this.parseObjectId(id, 'Product ID'),
       dto,
       new Types.ObjectId(req.user.userId),
-      isManagerOrAdmin,
+      access,
     );
   }
 

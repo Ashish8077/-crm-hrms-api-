@@ -1,4 +1,4 @@
-import { HttpStatus, Injectable, Logger } from '@nestjs/common';
+import { HttpStatus, Injectable, Logger, Optional } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { ClientSession, Connection, Types } from 'mongoose';
 import { createHash, randomBytes } from 'crypto';
@@ -16,6 +16,9 @@ import { PriceCalculatorService } from '../../products/services/price-calculator
 import { DealsService } from '../../deals/deals.service';
 import { DealRepository } from '../../deals/repositories/deal.repository';
 import { DealStage } from '../../deals/constants/deal-stage.constant';
+import { DealStatus } from '../../deals/constants/deal-status.constant';
+import { DEAL_CACHE_KEYS } from '../../deals/constants/deal.constant';
+import { DashboardCacheService } from '../../dashboard/services/dashboard-cache.service';
 import { StorageService } from '../../storage/storage.service';
 import { RedisService } from '../../../common/redis/redis.service';
 import {
@@ -85,6 +88,7 @@ export class QuotationsService {
     private readonly storageService: StorageService,
     private readonly pdfGeneratorService: PdfGeneratorService,
     private readonly emailOutboxProcessorService: EmailOutboxProcessorService,
+    @Optional() private readonly dashboardCacheService?: DashboardCacheService,
   ) {}
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -217,7 +221,11 @@ export class QuotationsService {
         if (cycle === 'MONTHLY') {
           totalMrrMinor += calc.netLineTotalMinor;
           totalArrMinor += calc.netLineTotalMinor * 12;
-        } else if (cycle === 'ANNUAL' || cycle === 'YEARLY') {
+        } else if (
+          cycle === 'ANNUALLY' ||
+          cycle === 'ANNUAL' ||
+          cycle === 'YEARLY'
+        ) {
           totalMrrMinor += Math.round(calc.netLineTotalMinor / 12);
           totalArrMinor += calc.netLineTotalMinor;
         } else if (cycle === 'QUARTERLY') {
@@ -542,9 +550,16 @@ export class QuotationsService {
           if (cycle === 'MONTHLY') {
             totalMrrMinor += calc.netLineTotalMinor;
             totalArrMinor += calc.netLineTotalMinor * 12;
-          } else if (cycle === 'ANNUAL' || cycle === 'YEARLY') {
+          } else if (
+            cycle === 'ANNUALLY' ||
+            cycle === 'ANNUAL' ||
+            cycle === 'YEARLY'
+          ) {
             totalMrrMinor += Math.round(calc.netLineTotalMinor / 12);
             totalArrMinor += calc.netLineTotalMinor;
+          } else if (cycle === 'QUARTERLY') {
+            totalMrrMinor += Math.round(calc.netLineTotalMinor / 3);
+            totalArrMinor += calc.netLineTotalMinor * 4;
           }
         }
       }
@@ -692,28 +707,65 @@ export class QuotationsService {
       if (dto.rejectionReason) updateData.rejectionReason = dto.rejectionReason;
     }
 
-    const updated = await this.quotationRepository.updateById(
-      companyId,
-      id,
-      updateData,
-    );
-    if (!updated) {
-      throw new AppError(
-        ErrorCode.VALIDATION_ERROR,
-        'Failed to update status due to concurrency conflict.',
-        HttpStatus.CONFLICT,
-      );
-    }
-
-    // Auto-close deal as CLOSED_WON if quote accepted and deal is linked
-    if (targetStatus === QuotationStatus.ACCEPTED && quote.dealId) {
+    let updated: QuotationLean | null = null;
+    if (
+      targetStatus === QuotationStatus.ACCEPTED &&
+      quote.dealId &&
+      typeof this.connection?.startSession === 'function'
+    ) {
+      const session = await this.connection.startSession();
       try {
-        await this.dealServiceCloseDealWon(quote.dealId, actorId);
-      } catch (err: unknown) {
-        this.logger.warn(
-          `Could not auto-close deal ${quote.dealId.toString()} as WON: ${this.getErrorMessage(err)}`,
+        await session.withTransaction(async (txSession: ClientSession) => {
+          updated = await this.quotationRepository.updateById(
+            companyId,
+            id,
+            updateData,
+            txSession,
+          );
+          if (!updated) {
+            throw new AppError(
+              ErrorCode.VALIDATION_ERROR,
+              'Failed to update status due to concurrency conflict.',
+              HttpStatus.CONFLICT,
+            );
+          }
+          await this.dealServiceCloseDealWon(
+            quote.dealId!,
+            actorId,
+            quote._id,
+            txSession,
+          );
+        });
+      } finally {
+        await session.endSession();
+      }
+      await this.invalidateDealCachesSafe(quote.dealId.toString());
+    } else {
+      updated = await this.quotationRepository.updateById(
+        companyId,
+        id,
+        updateData,
+      );
+      if (!updated) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Failed to update status due to concurrency conflict.',
+          HttpStatus.CONFLICT,
         );
       }
+
+      if (targetStatus === QuotationStatus.ACCEPTED && quote.dealId) {
+        await this.dealServiceCloseDealWon(quote.dealId, actorId, quote._id);
+        await this.invalidateDealCachesSafe(quote.dealId.toString());
+      }
+    }
+
+    if (!updated) {
+      throw new AppError(
+        ErrorCode.INTERNAL_SERVER_ERROR,
+        'Failed to load updated quotation.',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
     }
 
     await this.activityLogRepository.logActivity(
@@ -1623,17 +1675,6 @@ export class QuotationsService {
       updateData.status = QuotationStatus.ACCEPTED;
       updateData.acceptedAt = new Date();
       updateData.digitalSignatureName = dto.digitalSignatureName.trim();
-
-      // Trigger deal won if deal is linked
-      if (quote.dealId) {
-        try {
-          await this.dealServiceCloseDealWon(quote.dealId, quote.ownerId);
-        } catch (err: unknown) {
-          this.logger.warn(
-            `Could not close linked deal ${quote.dealId.toString()} as WON: ${this.getErrorMessage(err)}`,
-          );
-        }
-      }
     } else if (action === CustomerResponseAction.REJECT) {
       updateData.status = QuotationStatus.REJECTED;
       updateData.rejectedAt = new Date();
@@ -1646,11 +1687,47 @@ export class QuotationsService {
       );
     }
 
-    const updated = await this.quotationRepository.updateById(
-      quote.companyId,
-      quote._id,
-      updateData,
-    );
+    let updated: QuotationLean | null = null;
+    if (
+      action === CustomerResponseAction.ACCEPT &&
+      quote.dealId &&
+      typeof this.connection?.startSession === 'function'
+    ) {
+      const session = await this.connection.startSession();
+      try {
+        await session.withTransaction(async (txSession: ClientSession) => {
+          updated = await this.quotationRepository.updateById(
+            quote.companyId,
+            quote._id,
+            updateData,
+            txSession,
+          );
+          await this.dealServiceCloseDealWon(
+            quote.dealId!,
+            quote.ownerId,
+            quote._id,
+            txSession,
+          );
+        });
+      } finally {
+        await session.endSession();
+      }
+      await this.invalidateDealCachesSafe(quote.dealId.toString());
+    } else {
+      updated = await this.quotationRepository.updateById(
+        quote.companyId,
+        quote._id,
+        updateData,
+      );
+      if (action === CustomerResponseAction.ACCEPT && quote.dealId) {
+        await this.dealServiceCloseDealWon(
+          quote.dealId,
+          quote.ownerId,
+          quote._id,
+        );
+        await this.invalidateDealCachesSafe(quote.dealId.toString());
+      }
+    }
 
     await this.activityLogRepository.logActivity(
       quote.companyId,
@@ -1930,24 +2007,109 @@ export class QuotationsService {
     return undefined;
   }
 
+  private async invalidateDealCachesSafe(dealIdStr: string): Promise<void> {
+    try {
+      await this.redisService.del(DEAL_CACHE_KEYS.DETAIL(dealIdStr));
+    } catch {
+      // Ignore cache failure
+    }
+    if (this.dashboardCacheService) {
+      await this.dashboardCacheService.bumpDealsEpoch();
+    }
+  }
+
   // ─────────────────────────────────────────────────────────────────────────────
-  // Private Helper: Auto Close Deal Won
+  // Private Helper: Auto Close Deal Won (Idempotent & Atomic)
   // ─────────────────────────────────────────────────────────────────────────────
   private async dealServiceCloseDealWon(
     dealId: Types.ObjectId,
     actorId: Types.ObjectId,
+    quotationId?: Types.ObjectId,
+    session?: ClientSession,
   ): Promise<void> {
     try {
-      await this.dealRepository.updateStage(
-        dealId,
-        DealStage.CLOSED_WON,
-        100,
-        actorId,
-      );
+      const existingDeal = await this.dealRepository.findById(dealId, session);
+      if (!existingDeal) {
+        this.logger.warn(
+          `Linked deal ${dealId.toString()} not found when accepting quotation`,
+        );
+        return;
+      }
+
+      if (
+        existingDeal.status === DealStatus.WON &&
+        existingDeal.stage === DealStage.CLOSED_WON
+      ) {
+        // Idempotent: already properly closed as WON
+        return;
+      }
+
+      const salesCycleDays = existingDeal.createdAt
+        ? Math.max(
+            0,
+            Math.round(
+              (Date.now() - new Date(existingDeal.createdAt).getTime()) /
+                86400000,
+            ),
+          )
+        : null;
+
+      let closed: unknown = null;
+      if (typeof this.dealRepository.closeDeal === 'function') {
+        closed = await this.dealRepository.closeDeal(
+          dealId,
+          DealStage.CLOSED_WON,
+          DealStatus.WON,
+          null,
+          null,
+          actorId,
+          session,
+          {
+            closingQuotationId: quotationId ?? null,
+            salesCycleDays,
+            previousStage: existingDeal.stage,
+            previousProbability: existingDeal.probability,
+          },
+        );
+      } else {
+        // Fallback only for partial unit-test mocks without closeDeal
+        closed = await this.dealRepository.updateStage(
+          dealId,
+          DealStage.CLOSED_WON,
+          100,
+          actorId,
+          session,
+        );
+      }
+
+      if (closed) {
+        await this.auditLogsService.createAuditLog(
+          {
+            actorId,
+            action: AuditAction.DEAL_CLOSED_WON,
+            targetId: dealId,
+            targetModel: AuditTargetModel.DEAL,
+            details: {
+              stage: DealStage.CLOSED_WON,
+              status: DealStatus.WON,
+              closedVia: 'QUOTATION_ACCEPTED',
+              closingQuotationId: quotationId?.toString() ?? null,
+              amount: existingDeal.amount,
+              currency: existingDeal.currency,
+            },
+            ipAddress: null,
+            userAgent: null,
+          },
+          session,
+        );
+      }
     } catch (err: unknown) {
       this.logger.warn(
-        `Could not update deal ${dealId.toString()} stage: ${this.getErrorMessage(err)}`,
+        `Could not update deal ${dealId.toString()} as WON: ${this.getErrorMessage(err)}`,
       );
+      if (session) {
+        throw err;
+      }
     }
   }
 }

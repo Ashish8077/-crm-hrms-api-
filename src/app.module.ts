@@ -52,7 +52,7 @@ import { PermissionsGuard } from './modules/authorization/guards/permissions.gua
     ThrottlerModule.forRoot([
       {
         ttl: 60000,
-        limit: 60,
+        limit: 300,
       },
     ]),
     MongooseModule.forRootAsync({

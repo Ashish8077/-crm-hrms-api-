@@ -409,9 +409,7 @@ export class AuthService {
           name: r.name,
         }));
 
-        const isSuperAdmin =
-          user.email?.toLowerCase() === 'ashish@webmatictechnology.com' ||
-          roleDocs.some((r) => r.key === 'super-admin');
+        const isSuperAdmin = roleDocs.some((r) => r.key === 'super-admin');
 
         if (isSuperAdmin) {
           resolvedPermissions = ['*'];
@@ -430,7 +428,10 @@ export class AuthService {
               (id) => new Types.ObjectId(id),
             );
             const permDocs = await permsCol
-              .find<{ key: string }>({ _id: { $in: objectIds }, isActive: true })
+              .find<{ key: string }>({
+                _id: { $in: objectIds },
+                isActive: true,
+              })
               .toArray();
             resolvedPermissions = permDocs.map((p) => p.key);
           }

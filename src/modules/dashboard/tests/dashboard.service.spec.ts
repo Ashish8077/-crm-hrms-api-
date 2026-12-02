@@ -7,6 +7,7 @@ import { DashboardCacheService } from '../services/dashboard-cache.service';
 import { LeadAnalyticsService } from '../services/lead-analytics.service';
 import { DealAnalyticsService } from '../services/deal-analytics.service';
 import { ActivityAnalyticsService } from '../services/activity-analytics.service';
+import { ContactCompanyAnalyticsService } from '../services/contact-company-analytics.service';
 import { QuotaService } from '../services/quota.service';
 import { ExportService } from '../services/export.service';
 import { Lead } from '../../leads/schemas/lead.schema';
@@ -149,6 +150,68 @@ describe('DashboardService', () => {
     setQuota: jest.fn().mockResolvedValue({ success: true }),
   };
 
+  const mockContactCompanyAnalyticsService = {
+    getDashboard: jest.fn().mockImplementation((scope: DataScope) =>
+      Promise.resolve({
+        scopeLevel: scope.scopeLevel,
+        kpis: {
+          totalContacts: scope.scopeLevel === 'SELF' ? 5 : 25,
+          totalCompanies: scope.scopeLevel === 'SELF' ? 3 : 12,
+          activeContacts: 4,
+          inactiveContacts: 1,
+          prospectiveCompanies: 2,
+          activeCustomers: 1,
+          decisionMakers: 2,
+          strategicAccounts: 1,
+          unassignedContacts: scope.scopeLevel === 'SELF' ? 0 : 3,
+          unassignedCompanies: scope.scopeLevel === 'SELF' ? 0 : 1,
+          contactsWithoutCompany: 1,
+          companiesWithoutContacts: 1,
+          companiesWithoutPrimaryContacts: 1,
+          upcomingFollowUpsCount: 2,
+          overdueFollowUpsCount: 1,
+          duplicateContactAlertsCount: 0,
+          duplicateCompanyAlertsCount: 0,
+        },
+        charts: {
+          contactsByStatus: [],
+          companiesByIndustry: [],
+          companiesByType: [],
+          companiesByTier: [],
+          companiesByLocation: [],
+          decisionRoleDistribution: [],
+          monthlyContactCreation: [],
+          monthlyCompanyCreation: [],
+          activityDistribution: [],
+        },
+        lists: {
+          recentContacts: [],
+          recentlyAddedCompanies: [],
+          recentActivities: [],
+          upcomingFollowUps: [],
+          overdueFollowUps: [],
+          companiesWithoutContacts: [],
+          contactsWithoutCompany: [],
+          highValueCompanies: [],
+          companiesWithoutPrimaryContacts: [],
+          unassignedContacts: [],
+          unassignedCompanies: [],
+          duplicateContactAlerts: [],
+          duplicateCompanyAlerts: [],
+        },
+        ...(scope.scopeLevel !== 'SELF'
+          ? {
+              teamDistribution: {
+                byExecutive: [],
+                byManager: [],
+                executivePerformance: [],
+              },
+            }
+          : {}),
+      }),
+    ),
+  };
+
   const mockExportService = {
     exportReport: jest.fn().mockResolvedValue(undefined),
   };
@@ -208,6 +271,10 @@ describe('DashboardService', () => {
         {
           provide: ActivityAnalyticsService,
           useValue: mockActivityAnalyticsService,
+        },
+        {
+          provide: ContactCompanyAnalyticsService,
+          useValue: mockContactCompanyAnalyticsService,
         },
         { provide: QuotaService, useValue: mockQuotaService },
         { provide: ExportService, useValue: mockExportService },
@@ -288,5 +355,37 @@ describe('DashboardService', () => {
 
     expect(result.entity).toBe('deals');
     expect(result.rows).toBeDefined();
+  });
+
+  it('getContactsCompaniesDashboard: should cache by scope and return role-scoped metrics for SELF vs TEAM vs SALES_DEPARTMENT', async () => {
+    const selfScope: DataScope = {
+      scopeLevel: 'SELF',
+      ownerIds: [new Types.ObjectId()],
+      callerUserId: new Types.ObjectId(),
+      canViewFinancial: true,
+    };
+    const teamScope: DataScope = {
+      scopeLevel: 'TEAM',
+      ownerIds: [selfScope.ownerIds[0], new Types.ObjectId()],
+      callerUserId: selfScope.ownerIds[0],
+      canViewFinancial: true,
+    };
+
+    const selfResult = await service.getContactsCompaniesDashboard(selfScope);
+    const teamResult = await service.getContactsCompaniesDashboard(teamScope);
+
+    expect(selfResult.scopeLevel).toBe('SELF');
+    expect(selfResult.kpis.totalContacts).toBe(5);
+    expect(selfResult).not.toHaveProperty('teamDistribution');
+    expect(teamResult.scopeLevel).toBe('TEAM');
+    expect(teamResult.kpis.totalContacts).toBe(25);
+    expect(teamResult).toHaveProperty('teamDistribution');
+    expect(mockCacheService.getOrSet).toHaveBeenCalledTimes(2);
+    expect(
+      mockContactCompanyAnalyticsService.getDashboard,
+    ).toHaveBeenCalledWith(selfScope);
+    expect(
+      mockContactCompanyAnalyticsService.getDashboard,
+    ).toHaveBeenCalledWith(teamScope);
   });
 });

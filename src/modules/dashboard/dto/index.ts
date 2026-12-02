@@ -8,3 +8,5 @@ export * from './set-quota.dto';
 export * from './forecast-query.dto';
 export * from './custom-report.dto';
 export * from './export-query.dto';
+export * from './sales-dashboard-query.dto';
+export * from './products-dashboard-query.dto';

@@ -20,6 +20,18 @@ export enum PermissionAction {
   VIEW_PENDING_APPROVALS = 'view_pending_approvals',
   VIEW_OWN_TRANSACTIONS = 'view_own_transactions',
   VIEW_TEAM_TRANSACTIONS = 'view_team_transactions',
+  /** Transfer lead/record ownership with audit trail (distinct from ASSIGN) */
+  TRANSFER = 'transfer',
+  /** Bulk-assign multiple records to an owner at once */
+  BULK_ASSIGN = 'bulk_assign',
+  /** Restore a soft-deleted record */
+  RESTORE = 'restore',
+  /** Import records from an external source */
+  IMPORT = 'import',
+  /** Manage team/department targets or configurations */
+  MANAGE = 'manage',
+  /** Override guarded pricing limits (floor / maximum discount thresholds) */
+  OVERRIDE = 'override',
 }
 
 export enum PermissionModule {
@@ -43,7 +55,17 @@ export enum PermissionModule {
   TASKS = 'tasks',
   ACTIVITIES = 'activities',
   PRODUCTS = 'products',
+  PRODUCTS_COST = 'products.cost',
+  PRODUCTS_MARGIN = 'products.margin',
+  PRODUCTS_FLOOR_PRICE = 'products.floor_price',
+  PRODUCTS_PRICING = 'products.pricing',
+  PRODUCTS_DISCOUNT = 'products.discount',
+  PRODUCTS_ANALYTICS = 'products.analytics',
+  PRODUCTS_PRICE = 'products.price',
   QUOTATIONS = 'quotations',
+  SALES_REPORTS = 'sales.reports',
+  SALES_PERFORMANCE = 'sales.performance',
+  SALES_TARGETS = 'sales.targets',
 
   // HR
   EMPLOYEES = 'employees',
@@ -360,8 +382,56 @@ export const PermissionKeys = {
     PermissionModule.LEADS,
     PermissionAction.ASSIGN,
   ),
+  LEADS_TRANSFER: PermissionKey.of(
+    PermissionModule.LEADS,
+    PermissionAction.TRANSFER,
+  ),
+  LEADS_BULK_ASSIGN: PermissionKey.of(
+    PermissionModule.LEADS,
+    PermissionAction.BULK_ASSIGN,
+  ),
+  LEADS_IMPORT: PermissionKey.of(
+    PermissionModule.LEADS,
+    PermissionAction.IMPORT,
+  ),
   LEADS_EXPORT: PermissionKey.of(
     PermissionModule.LEADS,
+    PermissionAction.EXPORT,
+  ),
+  LEADS_RESTORE: PermissionKey.of(
+    PermissionModule.LEADS,
+    PermissionAction.RESTORE,
+  ),
+
+  // Sales Reports, Performance & Targets
+  SALES_REPORTS_VIEW: PermissionKey.of(
+    PermissionModule.SALES_REPORTS,
+    PermissionAction.VIEW,
+  ),
+  SALES_PERFORMANCE_VIEW: PermissionKey.of(
+    PermissionModule.SALES_PERFORMANCE,
+    PermissionAction.VIEW,
+  ),
+  SALES_TARGETS_VIEW: PermissionKey.of(
+    PermissionModule.SALES_TARGETS,
+    PermissionAction.VIEW,
+  ),
+  SALES_TARGETS_MANAGE: PermissionKey.of(
+    PermissionModule.SALES_TARGETS,
+    PermissionAction.MANAGE,
+  ),
+
+  // Audit & Permissions Governance
+  PERMISSIONS_VIEW: PermissionKey.of(
+    PermissionModule.PERMISSIONS,
+    PermissionAction.VIEW,
+  ),
+  AUDIT_LOGS_VIEW: PermissionKey.of(
+    PermissionModule.AUDIT_LOGS,
+    PermissionAction.VIEW,
+  ),
+  AUDIT_LOGS_EXPORT: PermissionKey.of(
+    PermissionModule.AUDIT_LOGS,
     PermissionAction.EXPORT,
   ),
 
@@ -456,6 +526,14 @@ export const PermissionKeys = {
     PermissionModule.TASKS,
     PermissionAction.ASSIGN,
   ),
+  TASKS_EXPORT: PermissionKey.of(
+    PermissionModule.TASKS,
+    PermissionAction.EXPORT,
+  ),
+  TASKS_MANAGE: PermissionKey.of(
+    PermissionModule.TASKS,
+    PermissionAction.MANAGE,
+  ),
 
   // Activities
   ACTIVITIES_VIEW: PermissionKey.of(
@@ -474,6 +552,10 @@ export const PermissionKeys = {
     PermissionModule.ACTIVITIES,
     PermissionAction.DELETE,
   ),
+  ACTIVITIES_EXPORT: PermissionKey.of(
+    PermissionModule.ACTIVITIES,
+    PermissionAction.EXPORT,
+  ),
 
   // Products & Services
   PRODUCTS_VIEW: PermissionKey.of(
@@ -491,6 +573,38 @@ export const PermissionKeys = {
   PRODUCTS_DELETE: PermissionKey.of(
     PermissionModule.PRODUCTS,
     PermissionAction.DELETE,
+  ),
+  PRODUCTS_EXPORT: PermissionKey.of(
+    PermissionModule.PRODUCTS,
+    PermissionAction.EXPORT,
+  ),
+  PRODUCTS_COST_VIEW: PermissionKey.of(
+    PermissionModule.PRODUCTS_COST,
+    PermissionAction.VIEW,
+  ),
+  PRODUCTS_MARGIN_VIEW: PermissionKey.of(
+    PermissionModule.PRODUCTS_MARGIN,
+    PermissionAction.VIEW,
+  ),
+  PRODUCTS_FLOOR_PRICE_VIEW: PermissionKey.of(
+    PermissionModule.PRODUCTS_FLOOR_PRICE,
+    PermissionAction.VIEW,
+  ),
+  PRODUCTS_PRICING_MANAGE: PermissionKey.of(
+    PermissionModule.PRODUCTS_PRICING,
+    PermissionAction.MANAGE,
+  ),
+  PRODUCTS_DISCOUNT_APPROVE: PermissionKey.of(
+    PermissionModule.PRODUCTS_DISCOUNT,
+    PermissionAction.APPROVE,
+  ),
+  PRODUCTS_PRICE_OVERRIDE: PermissionKey.of(
+    PermissionModule.PRODUCTS_PRICE,
+    PermissionAction.OVERRIDE,
+  ),
+  PRODUCTS_ANALYTICS_VIEW: PermissionKey.of(
+    PermissionModule.PRODUCTS_ANALYTICS,
+    PermissionAction.VIEW,
   ),
 
   // Quotations

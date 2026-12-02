@@ -33,6 +33,7 @@ import { RolesModule } from '../roles/roles.module';
 import { AuditLogsModule } from '../audit-logs/audit-logs.module';
 import { RedisModule } from '../../common/redis/redis.module';
 import { StorageModule } from '../storage/storage.module';
+import { DashboardModule } from '../dashboard/dashboard.module';
 
 @Module({
   imports: [
@@ -51,6 +52,7 @@ import { StorageModule } from '../storage/storage.module';
     AuditLogsModule,
     RedisModule,
     StorageModule,
+    DashboardModule,
   ],
   controllers: [QuotationsController],
   providers: [

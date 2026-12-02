@@ -7,8 +7,12 @@ import {
   Param,
   Delete,
   Req,
+  Res,
   Query,
+  UseInterceptors,
+  UploadedFile,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import {
   ApiTags,
   ApiOperation,
@@ -16,13 +20,17 @@ import {
   ApiCreatedResponse,
   ApiParam,
   ApiBearerAuth,
+  ApiConsumes,
+  ApiBody,
 } from '@nestjs/swagger';
+import type { Response } from 'express';
 import { Types } from 'mongoose';
 import { ParseObjectIdPipe } from '@nestjs/mongoose';
 import { DealsService } from './deals.service';
 import { CreateDealDto } from './dto/create-deal.dto';
 import { UpdateDealDto } from './dto/update-deal.dto';
 import { ListDealsQueryDto } from './dto/list-deals-query.dto';
+import { ExportDealsQueryDto } from './dto/export-deals-query.dto';
 import { AssignDealDto } from './dto/assign-deal.dto';
 import { ChangeDealStageDto } from './dto/change-deal-stage.dto';
 import { CloseDealDto } from './dto/close-deal.dto';
@@ -32,12 +40,18 @@ import { AddDealNoteDto } from './dto/add-deal-note.dto';
 import { LogDealActivityDto } from './dto/log-deal-activity.dto';
 import { UpdateDealActivityDto } from './dto/update-deal-activity.dto';
 import { ForecastQueryDto } from './dto/forecast-query.dto';
+import { ApproveDealDto } from './dto/approve-deal.dto';
+import { UploadDealDocumentDto } from './dto/upload-deal-document.dto';
 import { PaginationQueryDto } from '../../common/pagination/dto/pagination-query.dto';
-import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
+import {
+  RequirePermissions,
+  RequireAnyPermission,
+} from '../../common/decorators/require-permissions.decorator';
 import {
   PermissionModule,
   PermissionAction,
   PermissionKey,
+  PermissionKeys,
 } from '../permissions/constants/permission.constant';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 
@@ -89,6 +103,21 @@ export class DealsController {
     return { success: true, data: result.data, meta: result.meta };
   }
 
+  @Get('assignable-owners')
+  @ApiOperation({
+    summary: 'List active users within caller data scope for deal assignment',
+  })
+  @ApiOkResponse({ description: 'Assignable users returned successfully' })
+  @RequireAnyPermission(
+    PermissionKeys.DEALS_VIEW,
+    PermissionKeys.DEALS_CREATE,
+    PermissionKeys.DEALS_ASSIGN,
+  )
+  async getAssignableOwners(@Req() request: AuthenticatedRequest) {
+    const data = await this.dealsService.getAssignableOwners(request.user);
+    return { success: true, data };
+  }
+
   @Get('pipeline')
   @ApiOperation({ summary: 'Get Kanban pipeline view grouped by stages' })
   @ApiOkResponse({
@@ -125,6 +154,30 @@ export class DealsController {
       request.user.userId,
     );
     return { success: true, data: forecast };
+  }
+
+  @Get('export/csv')
+  @ApiOperation({
+    summary:
+      'Stream scoped deals export as formula-safe CSV (max 1000 records)',
+  })
+  @ApiOkResponse({ description: 'CSV stream downloaded' })
+  @RequirePermissions(
+    PermissionKey.of(PermissionModule.DEALS, PermissionAction.EXPORT),
+  )
+  async exportDealsCsv(
+    @Query() queryDto: ExportDealsQueryDto,
+    @Req() request: AuthenticatedRequest,
+    @Res() res: Response,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    await this.dealsService.exportDealsCsv(
+      queryDto,
+      request.user,
+      { ipAddress, userAgent },
+      res,
+    );
   }
 
   @Get('export')
@@ -183,6 +236,62 @@ export class DealsController {
     @Req() request: AuthenticatedRequest,
   ) {
     const deal = await this.dealsService.findById(id, request.user.userId);
+    return { success: true, data: deal };
+  }
+
+  @Get(':id/related')
+  @ApiOperation({
+    summary:
+      'Get related CRM entities for Deal 360 (Company, Contact, Lead, Quotations, Tasks) scoped by RBAC & DataScope',
+  })
+  @ApiParam({ name: 'id', description: 'Deal ID', type: String })
+  @ApiOkResponse({ description: 'Related entities summary' })
+  @RequirePermissions(
+    PermissionKey.of(PermissionModule.DEALS, PermissionAction.VIEW),
+  )
+  async getRelated(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const data = await this.dealsService.getRelatedSummary(id, request.user);
+    return { success: true, data };
+  }
+
+  @Get(':id/audit-history')
+  @ApiOperation({
+    summary:
+      'Get audit trail entries for a deal (requires deals.view & audit_logs.view)',
+  })
+  @ApiParam({ name: 'id', description: 'Deal ID', type: String })
+  @ApiOkResponse({ description: 'Deal audit history retrieved' })
+  @RequirePermissions(PermissionKeys.DEALS_VIEW, PermissionKeys.AUDIT_LOGS_VIEW)
+  async getAuditHistory(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const data = await this.dealsService.getAuditHistory(id, request.user);
+    return { success: true, data };
+  }
+
+  @Patch(':id/approve')
+  @ApiOperation({
+    summary:
+      'Approve or reject high-value/strategic deal forecast commitment (requires deals.approve)',
+  })
+  @ApiParam({ name: 'id', description: 'Deal ID', type: String })
+  @ApiOkResponse({ description: 'Deal approval decision recorded' })
+  @RequirePermissions(PermissionKeys.DEALS_APPROVE)
+  async approveDeal(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Body() dto: ApproveDealDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const deal = await this.dealsService.approveDeal(id, dto, request.user, {
+      ipAddress,
+      userAgent,
+    });
     return { success: true, data: deal };
   }
 
@@ -368,6 +477,87 @@ export class DealsController {
       { ipAddress, userAgent },
     );
     return { success: true, data: deal };
+  }
+
+  @Post(':id/documents')
+  @UseInterceptors(FileInterceptor('file'))
+  @ApiConsumes('multipart/form-data')
+  @ApiOperation({ summary: 'Upload an attachment document to a deal' })
+  @ApiParam({ name: 'id', description: 'Deal ID', type: String })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', format: 'binary' },
+        fileName: { type: 'string' },
+      },
+    },
+  })
+  @ApiCreatedResponse({ description: 'Document uploaded successfully' })
+  @RequirePermissions(
+    PermissionKey.of(PermissionModule.DEALS, PermissionAction.EDIT),
+  )
+  async uploadDocument(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @UploadedFile() file: Express.Multer.File,
+    @Body() dto: UploadDealDocumentDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const deal = await this.dealsService.uploadDocument(
+      id,
+      file,
+      dto,
+      request.user,
+      { ipAddress, userAgent },
+    );
+    return { success: true, data: deal };
+  }
+
+  @Get(':id/documents/:docId/download')
+  @ApiOperation({
+    summary: 'Generate pre-signed S3 download URL for a deal document',
+  })
+  @ApiParam({ name: 'id', description: 'Deal ID', type: String })
+  @ApiParam({ name: 'docId', description: 'Document ID', type: String })
+  @ApiOkResponse({ description: 'Pre-signed download URL' })
+  @RequirePermissions(
+    PermissionKey.of(PermissionModule.DEALS, PermissionAction.VIEW),
+  )
+  async downloadDocument(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Param('docId', ParseObjectIdPipe) docId: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const data = await this.dealsService.getDocumentDownloadUrl(
+      id,
+      docId,
+      request.user,
+    );
+    return { success: true, data };
+  }
+
+  @Delete(':id/documents/:docId')
+  @ApiOperation({ summary: 'Soft delete a document from a deal' })
+  @ApiParam({ name: 'id', description: 'Deal ID', type: String })
+  @ApiParam({ name: 'docId', description: 'Document ID', type: String })
+  @ApiOkResponse({ description: 'Document deleted successfully' })
+  @RequirePermissions(
+    PermissionKey.of(PermissionModule.DEALS, PermissionAction.DELETE),
+  )
+  async deleteDocument(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Param('docId', ParseObjectIdPipe) docId: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    await this.dealsService.deleteDocument(id, docId, request.user, {
+      ipAddress,
+      userAgent,
+    });
+    return { success: true, message: 'Document deleted successfully' };
   }
 
   @Post(':id/activities')

@@ -209,6 +209,86 @@ describe('DataScopeService', () => {
     expect(scope.ownerIds).toHaveLength(1);
     expect(scope.ownerIds[0].equals(execUserId)).toBe(true);
     expect(scope.canViewFinancial).toBe(true);
+    expect(scope.canAccessHRData).toBe(false);
+  });
+
+  it('should resolve SALES_DEPARTMENT scope for SALES_HEAD scoped strictly to Sales department members', async () => {
+    const headUserId = new Types.ObjectId();
+    const headEmpId = new Types.ObjectId();
+    const salesDeptId = new Types.ObjectId();
+    const mgrUserId = new Types.ObjectId();
+    const execUserId = new Types.ObjectId();
+    const roleId = new Types.ObjectId();
+
+    mockRoleModel.find.mockReturnValue({
+      lean: () => ({
+        exec: jest
+          .fn()
+          .mockResolvedValue([{ _id: roleId, key: SystemRole.SALES_HEAD }]),
+      }),
+    });
+
+    mockEmployeeModel.findOne.mockReturnValue({
+      select: () => ({
+        lean: () => ({
+          exec: jest
+            .fn()
+            .mockResolvedValue({ _id: headEmpId, departmentId: salesDeptId }),
+        }),
+      }),
+    });
+
+    mockEmployeeModel.find
+      .mockReturnValueOnce({
+        select: () => ({
+          lean: () => ({
+            exec: jest.fn().mockResolvedValue([
+              { _id: new Types.ObjectId(), userId: mgrUserId },
+              { _id: new Types.ObjectId(), userId: execUserId },
+            ]),
+          }),
+        }),
+      })
+      .mockReturnValueOnce({
+        select: () => ({
+          lean: () => ({
+            exec: jest.fn().mockResolvedValue([]),
+          }),
+        }),
+      })
+      .mockReturnValueOnce({
+        select: () => ({
+          lean: () => ({
+            exec: jest.fn().mockResolvedValue([]),
+          }),
+        }),
+      })
+      .mockReturnValue({
+        select: () => ({
+          lean: () => ({
+            exec: jest.fn().mockResolvedValue([]),
+          }),
+        }),
+      });
+
+    const caller: AuthenticatedUser = {
+      userId: headUserId,
+      roleIds: [roleId],
+      sessionId: new Types.ObjectId(),
+    };
+
+    const scope = await service.resolveCallerDataScope(caller);
+
+    expect(scope.scopeLevel).toBe('SALES_DEPARTMENT');
+    expect(scope.ownerIds.map((id) => id.toString())).toEqual(
+      expect.arrayContaining([
+        headUserId.toString(),
+        mgrUserId.toString(),
+        execUserId.toString(),
+      ]),
+    );
+    expect(scope.canViewFinancial).toBe(true);
+    expect(scope.canAccessHRData).toBe(false);
   });
 
   it('CRITICAL: empty ownerIds never results in unrestricted access', async () => {

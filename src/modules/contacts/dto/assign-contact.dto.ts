@@ -1,5 +1,5 @@
-import { ApiProperty } from '@nestjs/swagger';
-import { IsMongoId, IsNotEmpty } from 'class-validator';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { IsMongoId, IsNotEmpty, IsOptional, IsString } from 'class-validator';
 
 export class AssignContactDto {
   @ApiProperty({
@@ -9,4 +9,12 @@ export class AssignContactDto {
   @IsMongoId()
   @IsNotEmpty()
   ownerId!: string;
+
+  @ApiPropertyOptional({
+    example: 'Account reassigned within territory',
+    description: 'Optional reason for ownership assignment or transfer',
+  })
+  @IsString()
+  @IsOptional()
+  reason?: string;
 }

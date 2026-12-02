@@ -9,6 +9,7 @@ import {
   Res,
   HttpStatus,
   HttpCode,
+  Optional,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -20,11 +21,17 @@ import {
 } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { Types } from 'mongoose';
-import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
+import {
+  RequirePermissions,
+  RequireAnyPermission,
+} from '../../common/decorators/require-permissions.decorator';
 import { PermissionKeys } from '../permissions/constants/permission.constant';
+import { AppError } from '../../common/errors/app-error';
+import { ErrorCode } from '../../common/errors/error-codes';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 import { DataScopeService } from './services/data-scope.service';
 import { DashboardService } from './dashboard.service';
+import { ProductAnalyticsService } from './services/product-analytics.service';
 import {
   KpiQueryDto,
   FunnelQueryDto,
@@ -36,6 +43,8 @@ import {
   ForecastQueryDto,
   CustomReportDto,
   ExportQueryDto,
+  SalesDashboardQueryDto,
+  ProductsDashboardQueryDto,
 } from './dto';
 
 @ApiTags('CRM - Analytics & Reports')
@@ -45,12 +54,17 @@ export class DashboardController {
   constructor(
     private readonly dataScopeService: DataScopeService,
     private readonly dashboardService: DashboardService,
+    @Optional()
+    private readonly productAnalyticsService?: ProductAnalyticsService,
   ) {}
 
   @Get('kpis')
   @ApiOperation({ summary: 'Executive KPI summary across all CRM modules' })
   @ApiOkResponse({ description: 'Executive aggregated KPIs' })
-  @RequirePermissions(PermissionKeys.REPORTS_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.REPORTS_VIEW,
+    PermissionKeys.SALES_REPORTS_VIEW,
+  )
   async getKpis(@Query() query: KpiQueryDto, @Req() req: AuthenticatedRequest) {
     const scope = await this.dataScopeService.resolveCallerDataScope(req.user);
     const data = await this.dashboardService.getKpis(scope, query);
@@ -64,7 +78,10 @@ export class DashboardController {
   @ApiOkResponse({
     description: 'Lead funnel and opportunity pipeline distribution',
   })
-  @RequirePermissions(PermissionKeys.REPORTS_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.REPORTS_VIEW,
+    PermissionKeys.SALES_REPORTS_VIEW,
+  )
   async getFunnel(
     @Query() query: FunnelQueryDto,
     @Req() req: AuthenticatedRequest,
@@ -77,7 +94,11 @@ export class DashboardController {
   @Get('performance')
   @ApiOperation({ summary: 'Sales performance and revenue trends over time' })
   @ApiOkResponse({ description: 'Historical revenue and conversion trends' })
-  @RequirePermissions(PermissionKeys.REPORTS_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.REPORTS_VIEW,
+    PermissionKeys.SALES_PERFORMANCE_VIEW,
+    PermissionKeys.SALES_REPORTS_VIEW,
+  )
   async getPerformance(
     @Query() query: PerformanceQueryDto,
     @Req() req: AuthenticatedRequest,
@@ -92,7 +113,10 @@ export class DashboardController {
     summary: 'CRM activities breakdown and task completion analytics',
   })
   @ApiOkResponse({ description: 'Activity metrics and task completion rates' })
-  @RequirePermissions(PermissionKeys.REPORTS_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.REPORTS_VIEW,
+    PermissionKeys.SALES_REPORTS_VIEW,
+  )
   async getActivities(
     @Query() query: ActivityQueryDto,
     @Req() req: AuthenticatedRequest,
@@ -107,7 +131,11 @@ export class DashboardController {
   @ApiOkResponse({
     description: 'Ranked sales representative performance metrics',
   })
-  @RequirePermissions(PermissionKeys.REPORTS_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.REPORTS_VIEW,
+    PermissionKeys.SALES_PERFORMANCE_VIEW,
+    PermissionKeys.SALES_REPORTS_VIEW,
+  )
   async getLeaderboard(
     @Query() query: LeaderboardQueryDto,
     @Req() req: AuthenticatedRequest,
@@ -127,7 +155,11 @@ export class DashboardController {
     example: '6af1234567890abcdef12345',
   })
   @ApiOkResponse({ description: 'Individual sales rep KPIs and attainment' })
-  @RequirePermissions(PermissionKeys.REPORTS_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.REPORTS_VIEW,
+    PermissionKeys.SALES_PERFORMANCE_VIEW,
+    PermissionKeys.SALES_REPORTS_VIEW,
+  )
   async getRepDashboard(
     @Param('userId') userId: string,
     @Req() req: AuthenticatedRequest,
@@ -140,7 +172,10 @@ export class DashboardController {
   @Get('quota')
   @ApiOperation({ summary: 'Sales quota attainment vs actual closed revenue' })
   @ApiOkResponse({ description: 'Quota attainment records' })
-  @RequirePermissions(PermissionKeys.REPORTS_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.REPORTS_VIEW,
+    PermissionKeys.SALES_TARGETS_VIEW,
+  )
   async getQuota(
     @Query() query: QuotaQueryDto,
     @Req() req: AuthenticatedRequest,
@@ -156,8 +191,21 @@ export class DashboardController {
     summary: 'Set or update sales quota target for a representative',
   })
   @ApiCreatedResponse({ description: 'Quota assigned successfully' })
-  @RequirePermissions(PermissionKeys.REPORTS_VIEW)
+  @RequirePermissions(PermissionKeys.SALES_TARGETS_MANAGE)
   async setQuota(@Body() dto: SetQuotaDto, @Req() req: AuthenticatedRequest) {
+    const scope = await this.dataScopeService.resolveCallerDataScope(req.user);
+    const targetUserId = new Types.ObjectId(dto.userId);
+    if (
+      scope.scopeLevel !== 'ORGANIZATION' &&
+      !scope.ownerIds.some((id) => id.equals(targetUserId))
+    ) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Cannot manage sales target outside your authorized data scope',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
     const callerUserId = new Types.ObjectId(req.user.userId);
     const data = await this.dashboardService.setQuota(callerUserId, dto);
     return { success: true, data };
@@ -168,7 +216,10 @@ export class DashboardController {
     summary: 'Actionable daily summary for immediate focus and follow-ups',
   })
   @ApiOkResponse({ description: 'Daily summary counts and priorities' })
-  @RequirePermissions(PermissionKeys.REPORTS_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.REPORTS_VIEW,
+    PermissionKeys.SALES_REPORTS_VIEW,
+  )
   async getDailySummary(@Req() req: AuthenticatedRequest) {
     const scope = await this.dataScopeService.resolveCallerDataScope(req.user);
     const data = await this.dashboardService.getDailySummary(scope);
@@ -182,7 +233,10 @@ export class DashboardController {
   @ApiOkResponse({
     description: 'Conversion analytics across channels and stages',
   })
-  @RequirePermissions(PermissionKeys.REPORTS_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.REPORTS_VIEW,
+    PermissionKeys.SALES_REPORTS_VIEW,
+  )
   async getConversion(
     @Query() query: KpiQueryDto,
     @Req() req: AuthenticatedRequest,
@@ -199,7 +253,10 @@ export class DashboardController {
   @ApiOkResponse({
     description: 'Forecast projections and stalled opportunities',
   })
-  @RequirePermissions(PermissionKeys.REPORTS_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.REPORTS_VIEW,
+    PermissionKeys.SALES_REPORTS_VIEW,
+  )
   async getForecast(
     @Query() query: ForecastQueryDto,
     @Req() req: AuthenticatedRequest,
@@ -215,7 +272,10 @@ export class DashboardController {
     summary: 'On-demand custom tabular and grouped report generator',
   })
   @ApiOkResponse({ description: 'Custom report data payload' })
-  @RequirePermissions(PermissionKeys.REPORTS_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.REPORTS_VIEW,
+    PermissionKeys.SALES_REPORTS_VIEW,
+  )
   async runCustomReport(
     @Body() dto: CustomReportDto,
     @Req() req: AuthenticatedRequest,
@@ -236,5 +296,113 @@ export class DashboardController {
   ) {
     const scope = await this.dataScopeService.resolveCallerDataScope(req.user);
     await this.dashboardService.exportReport(scope, query, res);
+  }
+
+  @Get('contacts-companies')
+  @ApiOperation({
+    summary:
+      'Role-scoped Contacts & Companies dashboard analytics (SELF / TEAM / SALES_DEPARTMENT / ORGANIZATION)',
+  })
+  @ApiOkResponse({
+    description:
+      'Scoped contacts & companies KPIs, chart distributions, follow-ups, duplicates, and activity summaries',
+  })
+  @RequireAnyPermission(
+    PermissionKeys.CONTACTS_VIEW,
+    PermissionKeys.COMPANIES_VIEW,
+    PermissionKeys.SALES_REPORTS_VIEW,
+    PermissionKeys.REPORTS_VIEW,
+  )
+  async getContactsCompaniesDashboard(@Req() req: AuthenticatedRequest) {
+    const scope = await this.dataScopeService.resolveCallerDataScope(req.user);
+    const data =
+      await this.dashboardService.getContactsCompaniesDashboard(scope);
+    return { success: true, data };
+  }
+
+  @Get('sales-dashboard')
+  @ApiOperation({
+    summary:
+      'Role-scoped Sales & Deals dashboard analytics (SELF / TEAM / SALES_DEPARTMENT / ORGANIZATION)',
+  })
+  @ApiOkResponse({
+    description:
+      'Scoped sales pipeline, KPIs, multi-currency forecast, team/manager comparison, aging, loss, risk & action center',
+  })
+  @RequireAnyPermission(
+    PermissionKeys.DEALS_VIEW,
+    PermissionKeys.SALES_REPORTS_VIEW,
+    PermissionKeys.SALES_PERFORMANCE_VIEW,
+    PermissionKeys.REPORTS_VIEW,
+  )
+  async getSalesDashboard(
+    @Query() query: SalesDashboardQueryDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const scope = await this.dataScopeService.resolveCallerDataScope(req.user);
+    const data = await this.dashboardService.getSalesDashboard(scope, query);
+    return { success: true, data };
+  }
+
+  @Get('products-dashboard')
+  @ApiOperation({
+    summary:
+      'Role-scoped Products & CPQ Performance Dashboard (SELF / TEAM / SALES_DEPARTMENT / ORGANIZATION)',
+  })
+  @ApiOkResponse({
+    description:
+      'Scoped product usage, category mix, won value, discount guardrails, recurring MRR/ARR, and team/manager comparisons',
+  })
+  @RequirePermissions(PermissionKeys.PRODUCTS_ANALYTICS_VIEW)
+  async getProductsDashboard(
+    @Query() query: ProductsDashboardQueryDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const scope = await this.dataScopeService.resolveCallerDataScope(req.user);
+    const fieldPerms = this.productAnalyticsService
+      ? await this.productAnalyticsService.resolveFieldPermissions(req.user)
+      : {
+          canViewCost: false,
+          canViewMargin: false,
+          canViewFloorPrice: false,
+          canApproveDiscount: false,
+        };
+    const data = await this.dashboardService.getProductsDashboard(
+      scope,
+      query,
+      fieldPerms,
+    );
+    return { success: true, data };
+  }
+
+  @Get('products-dashboard/export')
+  @ApiOperation({
+    summary: 'Export role-scoped Products & CPQ analytics CSV',
+  })
+  @RequirePermissions(PermissionKeys.PRODUCTS_ANALYTICS_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.PRODUCTS_EXPORT,
+    PermissionKeys.REPORTS_EXPORT,
+  )
+  async exportProductsDashboardCsv(
+    @Query() query: ProductsDashboardQueryDto,
+    @Req() req: AuthenticatedRequest,
+    @Res() res: Response,
+  ) {
+    const scope = await this.dataScopeService.resolveCallerDataScope(req.user);
+    const fieldPerms = this.productAnalyticsService
+      ? await this.productAnalyticsService.resolveFieldPermissions(req.user)
+      : {
+          canViewCost: false,
+          canViewMargin: false,
+          canViewFloorPrice: false,
+          canApproveDiscount: false,
+        };
+    await this.dashboardService.exportProductsDashboardCsv(
+      scope,
+      query,
+      fieldPerms,
+      res,
+    );
   }
 }

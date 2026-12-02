@@ -7,6 +7,7 @@ import {
   Param,
   Delete,
   Req,
+  Res,
   Query,
   UseInterceptors,
   UploadedFile,
@@ -23,12 +24,14 @@ import {
   ApiConsumes,
   ApiBody,
 } from '@nestjs/swagger';
+import type { Response } from 'express';
 import { Types } from 'mongoose';
 import { ParseObjectIdPipe } from '@nestjs/mongoose';
 import { ContactsService } from './contacts.service';
 import { CreateContactDto } from './dto/create-contact.dto';
 import { UpdateContactDto } from './dto/update-contact.dto';
 import { ListContactsQueryDto } from './dto/list-contacts-query.dto';
+import { ExportContactsQueryDto } from './dto/export-contacts-query.dto';
 import { LinkCompanyDto } from './dto/link-company.dto';
 import { AssignContactDto } from './dto/assign-contact.dto';
 import { AddContactNoteDto } from './dto/add-contact-note.dto';
@@ -37,11 +40,15 @@ import { UpdateContactActivityDto } from './dto/update-contact-activity.dto';
 import { UploadContactDocumentDto } from './dto/upload-contact-document.dto';
 import { CheckDuplicateContactDto } from './dto/check-duplicate-contact.dto';
 import { PaginationQueryDto } from '../../common/pagination/dto/pagination-query.dto';
-import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
+import {
+  RequirePermissions,
+  RequireAnyPermission,
+} from '../../common/decorators/require-permissions.decorator';
 import {
   PermissionModule,
   PermissionAction,
   PermissionKey,
+  PermissionKeys,
 } from '../permissions/constants/permission.constant';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 import { AppError } from '../../common/errors/app-error';
@@ -62,7 +69,7 @@ const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
   version: '1',
 })
 export class ContactsController {
-  constructor(private readonly contactsService: ContactsService) {}
+  constructor(private readonly contactsService: ContactsService) { }
 
   // 18. Create Contact
   @Post()
@@ -77,15 +84,14 @@ export class ContactsController {
   ) {
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    const contact = await this.contactsService.create(
-      dto,
-      request.user.userId,
-      { ipAddress, userAgent },
-    );
+    const contact = await this.contactsService.create(dto, request.user, {
+      ipAddress,
+      userAgent,
+    });
     return { success: true, data: contact };
   }
 
-  // 19. List Contacts
+  // 19. List Contacts (DataScope Enforced)
   @Get()
   @ApiOperation({
     summary: 'List contacts with filters, search, and pagination',
@@ -94,24 +100,82 @@ export class ContactsController {
   @RequirePermissions(
     PermissionKey.of(PermissionModule.CONTACTS, PermissionAction.VIEW),
   )
-  async list(@Query() query: ListContactsQueryDto) {
-    const result = await this.contactsService.list(query);
+  async list(
+    @Query() query: ListContactsQueryDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const result = await this.contactsService.list(query, request.user);
     return { success: true, data: result.data, meta: result.meta };
   }
 
-  // 26. Check Duplicate
+  // Static Route: Assignable Owners within caller's scope
+  @Get('assignable-owners')
+  @ApiOperation({
+    summary:
+      'List active users within caller data scope for contact assignment',
+  })
+  @ApiOkResponse({ description: 'Assignable users returned successfully.' })
+  @RequireAnyPermission(
+    PermissionKeys.CONTACTS_VIEW,
+    PermissionKeys.CONTACTS_CREATE,
+    PermissionKeys.CONTACTS_ASSIGN,
+  )
+  async getAssignableOwners(@Req() request: AuthenticatedRequest) {
+    const data = await this.contactsService.getAssignableOwners(request.user);
+    return { success: true, data };
+  }
+
+  // Static Route: Export Contacts (CSV / JSON with DataScope & Formula Injection Guard)
+  @Get('export')
+  @ApiOperation({
+    summary: 'Export scoped contacts dataset as CSV or JSON',
+  })
+  @ApiOkResponse({ description: 'Contacts exported successfully.' })
+  @RequirePermissions(
+    PermissionKey.of(PermissionModule.CONTACTS, PermissionAction.EXPORT),
+  )
+  async export(
+    @Query() query: ExportContactsQueryDto,
+    @Req() request: AuthenticatedRequest,
+    @Res() res: Response,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+
+    if (query.format === 'json') {
+      const data = await this.contactsService.exportContacts(
+        query,
+        request.user,
+        { ipAddress, userAgent },
+      );
+      res.json({ success: true, data });
+      return;
+    }
+
+    await this.contactsService.exportContacts(
+      query,
+      request.user,
+      { ipAddress, userAgent },
+      res,
+    );
+  }
+
+  // 26. Check Duplicate (DataScope Safe)
   @Post('check-duplicate')
   @ApiOperation({ summary: 'Check if email or phone already exists' })
   @ApiOkResponse({ description: 'Duplicate check result.' })
   @RequirePermissions(
     PermissionKey.of(PermissionModule.CONTACTS, PermissionAction.VIEW),
   )
-  async checkDuplicate(@Body() dto: CheckDuplicateContactDto) {
-    const result = await this.contactsService.checkDuplicate(dto);
+  async checkDuplicate(
+    @Body() dto: CheckDuplicateContactDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const result = await this.contactsService.checkDuplicate(dto, request.user);
     return { success: true, data: result };
   }
 
-  // 20. Get Contact by ID
+  // 20. Get Contact by ID (DataScope Enforced)
   @Get(':id')
   @ApiOperation({ summary: 'Get contact details by ID' })
   @ApiParam({ name: 'id', description: 'Contact ID', type: String })
@@ -119,9 +183,50 @@ export class ContactsController {
   @RequirePermissions(
     PermissionKey.of(PermissionModule.CONTACTS, PermissionAction.VIEW),
   )
-  async getById(@Param('id', ParseObjectIdPipe) id: Types.ObjectId) {
-    const contact = await this.contactsService.getById(id);
+  async getById(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const contact = await this.contactsService.getById(id, request.user);
     return { success: true, data: contact };
+  }
+
+  // 20b. Get Related 360 Entities for Contact (Company, Leads, Deals)
+  @Get(':id/related')
+  @ApiOperation({
+    summary:
+      'Get related CRM entities for Contact 360 view filtered by RBAC and DataScope',
+  })
+  @ApiParam({ name: 'id', description: 'Contact ID', type: String })
+  @ApiOkResponse({ description: 'Scoped related entities summary.' })
+  @RequirePermissions(
+    PermissionKey.of(PermissionModule.CONTACTS, PermissionAction.VIEW),
+  )
+  async getRelated(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const data = await this.contactsService.getRelatedSummary(id, request.user);
+    return { success: true, data };
+  }
+
+  // 20c. Get Audit History for Contact (Authorized users only)
+  @Get(':id/audit-history')
+  @ApiOperation({
+    summary: 'Get audit trail entries for a contact (requires audit_logs.view)',
+  })
+  @ApiParam({ name: 'id', description: 'Contact ID', type: String })
+  @ApiOkResponse({ description: 'Contact audit history retrieved.' })
+  @RequirePermissions(
+    PermissionKeys.CONTACTS_VIEW,
+    PermissionKeys.AUDIT_LOGS_VIEW,
+  )
+  async getAuditHistory(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const data = await this.contactsService.getAuditHistory(id, request.user);
+    return { success: true, data };
   }
 
   // 21. Update Contact
@@ -139,12 +244,10 @@ export class ContactsController {
   ) {
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    const contact = await this.contactsService.update(
-      id,
-      dto,
-      request.user.userId,
-      { ipAddress, userAgent },
-    );
+    const contact = await this.contactsService.update(id, dto, request.user, {
+      ipAddress,
+      userAgent,
+    });
     return { success: true, data: contact };
   }
 
@@ -162,7 +265,7 @@ export class ContactsController {
   ) {
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    await this.contactsService.softDelete(id, request.user.userId, {
+    await this.contactsService.softDelete(id, request.user, {
       ipAddress,
       userAgent,
     });
@@ -187,7 +290,7 @@ export class ContactsController {
     const contact = await this.contactsService.linkCompany(
       id,
       dto,
-      request.user.userId,
+      request.user,
       { ipAddress, userAgent },
     );
     return { success: true, data: contact };
@@ -207,21 +310,20 @@ export class ContactsController {
   ) {
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    const contact = await this.contactsService.unlinkCompany(
-      id,
-      request.user.userId,
-      { ipAddress, userAgent },
-    );
+    const contact = await this.contactsService.unlinkCompany(id, request.user, {
+      ipAddress,
+      userAgent,
+    });
     return { success: true, data: contact };
   }
 
-  // 25. Assign Contact Owner
+  // 25. Assign Contact Owner (Bug 4 fix: uses contacts.assign permission + DataScope validation)
   @Patch(':id/owner')
   @ApiOperation({ summary: 'Reassign contact sales representative' })
   @ApiParam({ name: 'id', description: 'Contact ID', type: String })
   @ApiOkResponse({ description: 'Owner reassigned successfully.' })
   @RequirePermissions(
-    PermissionKey.of(PermissionModule.CONTACTS, PermissionAction.EDIT),
+    PermissionKey.of(PermissionModule.CONTACTS, PermissionAction.ASSIGN),
   )
   async assignOwner(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
@@ -233,7 +335,7 @@ export class ContactsController {
     const contact = await this.contactsService.assignOwner(
       id,
       dto,
-      request.user.userId,
+      request.user,
       { ipAddress, userAgent },
     );
     return { success: true, data: contact };
@@ -254,12 +356,10 @@ export class ContactsController {
   ) {
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    const contact = await this.contactsService.addNote(
-      id,
-      dto,
-      request.user.userId,
-      { ipAddress, userAgent },
-    );
+    const contact = await this.contactsService.addNote(id, dto, request.user, {
+      ipAddress,
+      userAgent,
+    });
     return { success: true, data: contact };
   }
 
@@ -279,7 +379,7 @@ export class ContactsController {
   ) {
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    await this.contactsService.deleteNote(id, noteId, request.user.userId, {
+    await this.contactsService.deleteNote(id, noteId, request.user, {
       ipAddress,
       userAgent,
     });
@@ -339,13 +439,13 @@ export class ContactsController {
       id,
       file,
       dto,
-      request.user.userId,
+      request.user,
       { ipAddress, userAgent },
     );
     return { success: true, data: contact };
   }
 
-  // 30. Download Document
+  // 30. Download Document (DataScope Enforced)
   @Get(':id/documents/:docId/download')
   @ApiOperation({
     summary: 'Generate pre-signed S3 download URL for contact document',
@@ -359,8 +459,13 @@ export class ContactsController {
   async downloadDocument(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Param('docId', ParseObjectIdPipe) docId: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
   ) {
-    const result = await this.contactsService.getDocumentDownloadUrl(id, docId);
+    const result = await this.contactsService.getDocumentDownloadUrl(
+      id,
+      docId,
+      request.user,
+    );
     return { success: true, data: result };
   }
 
@@ -380,7 +485,7 @@ export class ContactsController {
   ) {
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    await this.contactsService.deleteDocument(id, docId, request.user.userId, {
+    await this.contactsService.deleteDocument(id, docId, request.user, {
       ipAddress,
       userAgent,
     });
@@ -405,13 +510,13 @@ export class ContactsController {
     const activity = await this.contactsService.logActivity(
       id,
       dto,
-      request.user.userId,
+      request.user,
       { ipAddress, userAgent },
     );
     return { success: true, data: activity };
   }
 
-  // 33. Get Activities Timeline
+  // 33. Get Activities Timeline (DataScope Enforced)
   @Get(':id/activities')
   @ApiOperation({
     summary: 'Get paginated communication timeline for the contact',
@@ -424,8 +529,13 @@ export class ContactsController {
   async getActivities(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Query() query: PaginationQueryDto,
+    @Req() request: AuthenticatedRequest,
   ) {
-    const result = await this.contactsService.getActivities(id, query);
+    const result = await this.contactsService.getActivities(
+      id,
+      query,
+      request.user,
+    );
     return { success: true, data: result.data, meta: result.meta };
   }
 
@@ -450,7 +560,7 @@ export class ContactsController {
       id,
       activityId,
       dto,
-      request.user.userId,
+      request.user,
     );
     return { success: true, data: activity };
   }
@@ -471,11 +581,7 @@ export class ContactsController {
     @Param('activityId', ParseObjectIdPipe) activityId: Types.ObjectId,
     @Req() request: AuthenticatedRequest,
   ) {
-    await this.contactsService.deleteActivity(
-      id,
-      activityId,
-      request.user.userId,
-    );
+    await this.contactsService.deleteActivity(id, activityId, request.user);
     return { success: true, message: 'Activity successfully deleted' };
   }
 }

@@ -4,8 +4,19 @@ import { CreateLeadDto } from '../dto/create-lead.dto';
 import { UpdateLeadDto } from '../dto/update-lead.dto';
 import { LeadSource } from '../constants/lead-source.constant';
 import { LeadStatus } from '../constants/lead-status.constant';
+import { LeadPriority } from '../constants/lead.constant';
+import { CompanyIndustry } from '../../companies/constants/company-industry.constant';
+import { AddressDto } from '../../companies/dto/create-company.dto';
 
 export type LeadMapperInput = Lead & { _id: Types.ObjectId };
+
+export interface LeadAddressResponse {
+  street?: string | null;
+  city?: string | null;
+  state?: string | null;
+  postalCode?: string | null;
+  country?: string | null;
+}
 
 export interface LeadNoteResponse {
   id: string;
@@ -42,18 +53,44 @@ export interface LeadResponse {
   lastName: string;
   email: string;
   phone: string;
+  alternatePhone?: string | null;
   companyName?: string | null;
   jobTitle?: string | null;
+  industry?: CompanyIndustry | string | null;
   source: string;
   status: string;
+  priority: LeadPriority | string;
+  estimatedValue?: number | null;
+  address?: LeadAddressResponse | null;
+  nextFollowUpDate?: Date | null;
+  description?: string | null;
   score: number;
   tags: string[];
   ownerId: string | null;
   notes: LeadNoteResponse[];
   followUps: LeadFollowUpResponse[];
   documents: LeadDocumentResponse[];
+  convertedAt?: Date | null;
+  convertedCompanyId?: string | null;
+  convertedContactId?: string | null;
+  convertedDealId?: string | null;
   createdAt?: Date;
   updatedAt?: Date;
+}
+
+function normalizeAddress(
+  addr?: AddressDto | null,
+): LeadAddressResponse | null {
+  if (!addr) return null;
+  const normalized: LeadAddressResponse = {
+    street: addr.street?.trim() || null,
+    city: addr.city?.trim() || null,
+    state: addr.state?.trim() || null,
+    postalCode: addr.postalCode?.trim() || null,
+    country: addr.country?.trim() || null,
+  };
+  const hasValue = Object.values(normalized).some((v) => v !== null);
+  return hasValue ? normalized : null;
 }
 
 export class LeadMapper {
@@ -68,10 +105,25 @@ export class LeadMapper {
       lastName: lead.lastName,
       email: lead.email,
       phone: lead.phone,
+      alternatePhone: lead.alternatePhone ?? null,
       companyName: lead.companyName ?? null,
       jobTitle: lead.jobTitle ?? null,
+      industry: lead.industry ?? null,
       source: lead.source,
       status: lead.status,
+      priority: lead.priority ?? LeadPriority.MEDIUM,
+      estimatedValue: lead.estimatedValue ?? null,
+      address: lead.address
+        ? {
+            street: lead.address.street ?? null,
+            city: lead.address.city ?? null,
+            state: lead.address.state ?? null,
+            postalCode: lead.address.postalCode ?? null,
+            country: lead.address.country ?? null,
+          }
+        : null,
+      nextFollowUpDate: lead.nextFollowUpDate ?? null,
+      description: lead.description ?? null,
       score: lead.score ?? 0,
       tags: lead.tags ?? [],
       ownerId: lead.ownerId ? lead.ownerId.toString() : null,
@@ -101,6 +153,16 @@ export class LeadMapper {
         uploadedBy: doc.uploadedBy.toString(),
         uploadedAt: doc.uploadedAt,
       })),
+      convertedAt: lead.convertedAt ?? null,
+      convertedCompanyId: lead.convertedCompanyId
+        ? lead.convertedCompanyId.toString()
+        : null,
+      convertedContactId: lead.convertedContactId
+        ? lead.convertedContactId.toString()
+        : null,
+      convertedDealId: lead.convertedDealId
+        ? lead.convertedDealId.toString()
+        : null,
       createdAt: lead.createdAt,
       updatedAt: lead.updatedAt,
     };
@@ -113,20 +175,39 @@ export class LeadMapper {
     const cleanTags = dto.tags
       ? Array.from(new Set(dto.tags.map((t) => t.trim()))).filter(Boolean)
       : [];
+    const cleanDescription = dto.description?.trim() || null;
 
     return {
       firstName: dto.firstName.trim(),
       lastName: dto.lastName.trim(),
       email: dto.email.trim().toLowerCase(),
       phone: dto.phone.trim(),
-      companyName: dto.companyName?.trim() ?? null,
-      jobTitle: dto.jobTitle?.trim() ?? null,
+      alternatePhone: dto.alternatePhone?.trim() || null,
+      companyName: dto.companyName?.trim() || null,
+      jobTitle: dto.jobTitle?.trim() || null,
+      industry: dto.industry ?? null,
       source: dto.source ?? LeadSource.OTHER,
       status: dto.status ?? LeadStatus.NEW,
+      priority: dto.priority ?? LeadPriority.MEDIUM,
+      estimatedValue: dto.estimatedValue ?? null,
+      address: normalizeAddress(dto.address),
+      nextFollowUpDate: dto.nextFollowUpDate ?? null,
+      description: cleanDescription,
       score: dto.score ?? 0,
       tags: cleanTags,
       ownerId: dto.ownerId ? new Types.ObjectId(dto.ownerId) : null,
-      notes: [],
+      notes:
+        cleanDescription && createdBy
+          ? [
+              {
+                _id: new Types.ObjectId(),
+                content: cleanDescription,
+                createdBy,
+                deletedAt: null,
+                deletedBy: null,
+              },
+            ]
+          : [],
       followUps: [],
       documents: [],
       createdBy: createdBy ?? null,
@@ -144,12 +225,27 @@ export class LeadMapper {
     if (dto.lastName !== undefined) data.lastName = dto.lastName.trim();
     if (dto.email !== undefined) data.email = dto.email.trim().toLowerCase();
     if (dto.phone !== undefined) data.phone = dto.phone.trim();
+    if (dto.alternatePhone !== undefined)
+      data.alternatePhone = dto.alternatePhone
+        ? dto.alternatePhone.trim()
+        : null;
     if (dto.companyName !== undefined)
       data.companyName = dto.companyName ? dto.companyName.trim() : null;
     if (dto.jobTitle !== undefined)
       data.jobTitle = dto.jobTitle ? dto.jobTitle.trim() : null;
+    if (dto.industry !== undefined) data.industry = dto.industry ?? null;
     if (dto.source !== undefined) data.source = dto.source;
     if (dto.status !== undefined) data.status = dto.status;
+    if (dto.priority !== undefined) data.priority = dto.priority;
+    if (dto.estimatedValue !== undefined)
+      data.estimatedValue = dto.estimatedValue ?? null;
+    if (dto.address !== undefined) {
+      data.address = normalizeAddress(dto.address);
+    }
+    if (dto.nextFollowUpDate !== undefined)
+      data.nextFollowUpDate = dto.nextFollowUpDate ?? null;
+    if (dto.description !== undefined)
+      data.description = dto.description ? dto.description.trim() : null;
     if (dto.score !== undefined) data.score = dto.score;
     if (dto.tags !== undefined) {
       data.tags = Array.from(new Set(dto.tags.map((t) => t.trim()))).filter(
@@ -189,10 +285,17 @@ export class LeadMapper {
     checkField('lastName');
     checkField('email');
     checkField('phone');
+    checkField('alternatePhone');
     checkField('companyName');
     checkField('jobTitle');
+    checkField('industry');
     checkField('source');
     checkField('status');
+    checkField('priority');
+    checkField('estimatedValue');
+    checkField('address');
+    checkField('nextFollowUpDate');
+    checkField('description');
     checkField('score');
     checkField('ownerId');
 

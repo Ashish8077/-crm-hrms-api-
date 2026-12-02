@@ -1,9 +1,16 @@
-import { Injectable, HttpStatus } from '@nestjs/common';
+import {
+  Injectable,
+  HttpStatus,
+  Inject,
+  Optional,
+  forwardRef,
+} from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { Types, Connection, ClientSession } from 'mongoose';
 import { RoleRepository } from './repositories/role.repository';
 import { PermissionRepository } from '../permissions/repositories/permission.repository';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
+import { AuthorizationService } from '../authorization/authorization.service';
 import {
   AuditAction,
   AuditTargetModel,
@@ -38,7 +45,74 @@ export class RolesService {
     private readonly permissionRepository: PermissionRepository,
     private readonly auditLogsService: AuditLogsService,
     @InjectConnection() private readonly connection: Connection,
+    @Optional()
+    @Inject(forwardRef(() => AuthorizationService))
+    private readonly authorizationService?: AuthorizationService,
   ) {}
+
+  /**
+   * Enforces RBAC Rule 7 & 8: Only Super Admin may delegate arbitrary permissions;
+   * any non-Super Admin explicitly authorized to create/edit roles cannot grant permissions
+   * that they do not personally hold.
+   */
+  private async assertActorCanDelegatePermissions(
+    actorId: Types.ObjectId,
+    permissionIds: Types.ObjectId[],
+  ): Promise<void> {
+    if (!this.authorizationService || permissionIds.length === 0) {
+      return;
+    }
+
+    const { isSuperAdmin, heldPermissionIds } =
+      await this.authorizationService.getActorAuthority(actorId);
+
+    if (isSuperAdmin) {
+      return;
+    }
+
+    const unauthorizedIds = permissionIds.filter(
+      (id) => !heldPermissionIds.has(id.toString()),
+    );
+
+    if (unauthorizedIds.length > 0) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Privilege escalation blocked: cannot grant permissions you are not authorized to delegate',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+  }
+
+  /**
+   * Ensures a non-Super Admin actor cannot weaken, hijack, or delete a role
+   * that carries permissions outside the actor's own authority.
+   */
+  private async assertActorCanManageTargetRole(
+    actorId: Types.ObjectId,
+    targetRolePermissionIds: Types.ObjectId[],
+  ): Promise<void> {
+    if (!this.authorizationService) {
+      return;
+    }
+
+    const { isSuperAdmin, heldPermissionIds } =
+      await this.authorizationService.getActorAuthority(actorId);
+
+    if (isSuperAdmin) {
+      return;
+    }
+
+    const outOfScope = targetRolePermissionIds.some(
+      (id) => !heldPermissionIds.has(id.toString()),
+    );
+    if (outOfScope) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Only Super Admin or an actor holding all target role permissions may manage this role',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+  }
 
   async create(
     dto: CreateRoleDto,
@@ -69,6 +143,7 @@ export class RolesService {
     ).map((id) => new Types.ObjectId(id));
 
     await this.validatePermissions(uniquePermissionIds);
+    await this.assertActorCanDelegatePermissions(actorId, uniquePermissionIds);
 
     const roleData = RoleMapper.toCreateRole(dto, uniquePermissionIds);
 
@@ -174,6 +249,11 @@ export class RolesService {
       );
     }
 
+    await this.assertActorCanManageTargetRole(
+      actorId,
+      role.permissionIds || [],
+    );
+
     const changes: Record<string, RoleChange> = {};
 
     if (data.name !== undefined && data.name !== role.name) {
@@ -191,6 +271,8 @@ export class RolesService {
     }
 
     let uniquePermissionIds: Types.ObjectId[] | undefined;
+    let addedPermissionIds: string[] | undefined;
+    let removedPermissionIds: string[] | undefined;
 
     if (data.permissionIds !== undefined) {
       uniquePermissionIds = Array.from(
@@ -218,11 +300,21 @@ export class RolesService {
       }
 
       if (isPermissionsChanged) {
+        addedPermissionIds = Array.from(newPermissions).filter(
+          (id) => !existingPermissions.has(id),
+        );
+        removedPermissionIds = Array.from(existingPermissions).filter(
+          (id) => !newPermissions.has(id),
+        );
         changes.permissionIds = {
           from: role.permissionIds.map((id) => id.toString()),
           to: uniquePermissionIds.map((id) => id.toString()),
         };
         await this.validatePermissions(uniquePermissionIds);
+        await this.assertActorCanDelegatePermissions(
+          actorId,
+          uniquePermissionIds,
+        );
       } else {
         uniquePermissionIds = undefined;
       }
@@ -261,7 +353,14 @@ export class RolesService {
             action: AuditAction.ROLE_UPDATED,
             targetId: updated._id,
             targetModel: AuditTargetModel.ROLE,
-            details: { changes },
+            details: {
+              roleKey: updated.key,
+              roleName: updated.name,
+              changes,
+              ...(addedPermissionIds !== undefined
+                ? { addedPermissionIds, removedPermissionIds }
+                : {}),
+            },
             ipAddress,
             userAgent,
           },
@@ -299,6 +398,11 @@ export class RolesService {
       );
     }
 
+    await this.assertActorCanManageTargetRole(
+      actorId,
+      role.permissionIds || [],
+    );
+
     if (role.isActive === data.isActive) {
       return RoleMapper.toResponse(role as RoleDocument);
     }
@@ -325,6 +429,7 @@ export class RolesService {
             targetId: updated._id,
             targetModel: AuditTargetModel.ROLE,
             details: {
+              roleKey: role.key,
               isActive: {
                 from: role.isActive,
                 to: data.isActive,
@@ -378,6 +483,11 @@ export class RolesService {
         HttpStatus.FORBIDDEN,
       );
     }
+
+    await this.assertActorCanManageTargetRole(
+      actorId,
+      role.permissionIds || [],
+    );
 
     // Preserve existing user-role relationships: cannot delete role if assigned to users
     const isAssigned = await this.connection

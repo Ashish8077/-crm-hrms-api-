@@ -46,6 +46,7 @@ export class DataScopeService {
 
     const isSuperAdmin = roleKeys.has(SystemRole.SUPER_ADMIN);
     const isAdmin = roleKeys.has(SystemRole.ADMIN);
+    const isSalesHead = roleKeys.has(SystemRole.SALES_HEAD);
     const isSalesManager = roleKeys.has(SystemRole.SALES_MANAGER);
     const isFinance = roleKeys.has(SystemRole.FINANCE);
     const isHr =
@@ -68,11 +69,29 @@ export class DataScopeService {
         scopeLevel: 'ORGANIZATION',
         ownerIds: allUserIds, // if no active users, returns [] (safe)
         callerUserId,
-        canViewFinancial: !isHr || isSuperAdmin || isAdmin || isFinance, // HR has financial data hidden
+        canViewFinancial: !isHr || isSuperAdmin || isAdmin || isFinance, // HR has CRM revenue hidden
+        canAccessHRData: true,
       };
     }
 
-    // 3. Team Scope: Sales Manager (or any manager with active reporting subordinates)
+    // 3a. Sales Department Scope: Sales Head
+    // Resolves active users belonging to the Sales Head's department + reporting hierarchy.
+    // Falls back strictly to users holding Sales roles if no employee profile is bound.
+    // Never grants HR module access (canAccessHRData: false) or cross-department access.
+    if (isSalesHead) {
+      const salesDeptUserIds =
+        await this.resolveSalesDepartmentUserIds(callerUserId);
+
+      return {
+        scopeLevel: 'SALES_DEPARTMENT',
+        ownerIds: salesDeptUserIds,
+        callerUserId,
+        canViewFinancial: true, // Sales Head monitors department pipeline & revenue targets
+        canAccessHRData: false,
+      };
+    }
+
+    // 3b. Team Scope: Sales Manager (or any manager with active reporting subordinates)
     if (isSalesManager) {
       const subordinateIds = await this.resolveSubordinates(callerUserId, 3);
       const teamUserIds = Array.from(
@@ -87,6 +106,7 @@ export class DataScopeService {
         ownerIds: teamUserIds,
         callerUserId,
         canViewFinancial: true,
+        canAccessHRData: false,
       };
     }
 
@@ -108,6 +128,7 @@ export class DataScopeService {
         ownerIds: teamUserIds,
         callerUserId,
         canViewFinancial: true,
+        canAccessHRData: false,
       };
     }
 
@@ -116,8 +137,92 @@ export class DataScopeService {
       scopeLevel: 'SELF',
       ownerIds: [callerUserId],
       callerUserId,
-      canViewFinancial: true, // Can view own financial metrics
+      canViewFinancial: true, // Can view own CRM financial metrics
+      canAccessHRData: false,
     };
+  }
+
+  /**
+   * Resolves all active userIds belonging to the Sales Head's department and reporting tree.
+   * Cross-department isolation guarantee: non-sales departments (e.g. Engineering, HR)
+   * are excluded when resolving department members.
+   */
+  private async resolveSalesDepartmentUserIds(
+    salesHeadUserId: Types.ObjectId,
+  ): Promise<Types.ObjectId[]> {
+    const idSet = new Set<string>([salesHeadUserId.toString()]);
+
+    const [headEmp, subordinateIds] = await Promise.all([
+      this.employeeModel
+        .findOne({
+          userId: salesHeadUserId,
+          employmentStatus: { $ne: EmploymentStatus.TERMINATED },
+          deletedAt: null,
+        })
+        .select('_id departmentId')
+        .lean()
+        .exec(),
+      this.resolveSubordinates(salesHeadUserId, 5),
+    ]);
+
+    for (const subId of subordinateIds) {
+      idSet.add(subId.toString());
+    }
+
+    if (headEmp?.departmentId) {
+      const deptEmployees = await this.employeeModel
+        .find({
+          departmentId: headEmp.departmentId,
+          userId: { $ne: null },
+          employmentStatus: { $ne: EmploymentStatus.TERMINATED },
+          deletedAt: null,
+        })
+        .select('userId')
+        .lean()
+        .exec();
+
+      for (const emp of deptEmployees) {
+        if (emp.userId) {
+          idSet.add(emp.userId.toString());
+        }
+      }
+    } else {
+      // Fallback when Sales Head user has no linked Employee department profile:
+      // scope strictly to users holding canonical Sales hierarchy roles.
+      const salesRoles = await this.roleModel
+        .find({
+          key: {
+            $in: [
+              SystemRole.SALES_HEAD,
+              SystemRole.SALES_MANAGER,
+              SystemRole.SALES_EXECUTIVE,
+            ],
+          },
+          isActive: true,
+        })
+        .select('_id')
+        .lean()
+        .exec();
+
+      if (salesRoles.length > 0) {
+        const salesRoleIds = salesRoles.map((r) => r._id);
+        const salesUsers = await this.userModel
+          .find({
+            roleIds: { $in: salesRoleIds },
+            status: UserStatus.ACTIVE,
+            deletedAt: null,
+          })
+          .select('_id')
+          .lean()
+          .exec();
+
+        for (const user of salesUsers) {
+          idSet.add(user._id.toString());
+        }
+      }
+    }
+
+    return Array.from(idSet).map((id) => new Types.ObjectId(id));
   }
 
   /**
@@ -132,6 +237,7 @@ export class DataScopeService {
       .findOne({
         userId: managerUserId,
         employmentStatus: { $ne: EmploymentStatus.TERMINATED },
+        deletedAt: null,
       })
       .select('_id')
       .lean()
@@ -160,6 +266,7 @@ export class DataScopeService {
         .find({
           reportingManagerId: employeeId,
           employmentStatus: { $ne: EmploymentStatus.TERMINATED },
+          deletedAt: null,
         })
         .select('_id userId')
         .lean()
@@ -174,5 +281,90 @@ export class DataScopeService {
     }
 
     return subordinateUserIds;
+  }
+
+  /**
+   * Returns active users within the caller's resolved data scope for CRM assignee pickers.
+   * Excludes confidential HR/compensation attributes while exposing display name & email.
+   */
+  async resolveScopedAssigneeSummaries(caller: AuthenticatedUser): Promise<
+    Array<{
+      id: string;
+      email: string;
+      name: string;
+      employeeCode: string | null;
+      roles: Array<{ key: string; name: string }>;
+    }>
+  > {
+    const scope = await this.resolveCallerDataScope(caller);
+    if (scope.ownerIds.length === 0) {
+      return [];
+    }
+
+    const [users, employees, roles] = await Promise.all([
+      this.userModel
+        .find({
+          _id: { $in: scope.ownerIds },
+          status: UserStatus.ACTIVE,
+          deletedAt: null,
+        })
+        .select('_id email roleIds')
+        .lean()
+        .exec(),
+      this.employeeModel
+        .find({
+          userId: { $in: scope.ownerIds },
+          employmentStatus: { $ne: EmploymentStatus.TERMINATED },
+          deletedAt: null,
+        })
+        .select('userId firstName lastName employeeCode')
+        .lean()
+        .exec(),
+      this.roleModel
+        .find({ isActive: true })
+        .select('_id key name')
+        .lean()
+        .exec(),
+    ]);
+
+    const empMap = new Map<
+      string,
+      { firstName: string; lastName: string; employeeCode: string }
+    >();
+    for (const emp of employees) {
+      if (emp.userId) {
+        empMap.set(emp.userId.toString(), {
+          firstName: emp.firstName,
+          lastName: emp.lastName,
+          employeeCode: emp.employeeCode,
+        });
+      }
+    }
+
+    const roleMap = new Map<string, { key: string; name: string }>();
+    for (const role of roles) {
+      roleMap.set(role._id.toString(), { key: role.key, name: role.name });
+    }
+
+    return users
+      .map((u) => {
+        const uid = u._id.toString();
+        const emp = empMap.get(uid);
+        const fullName = emp
+          ? `${emp.firstName} ${emp.lastName}`.trim()
+          : u.email.split('@')[0];
+        const userRoles = (u.roleIds || [])
+          .map((rid) => roleMap.get(rid.toString()))
+          .filter((r): r is { key: string; name: string } => Boolean(r));
+
+        return {
+          id: uid,
+          email: u.email,
+          name: fullName,
+          employeeCode: emp?.employeeCode ?? null,
+          roles: userRoles,
+        };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name));
   }
 }

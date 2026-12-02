@@ -50,6 +50,12 @@ export class PriceHistoryEntry {
   @Prop({ type: Number, default: null })
   newCostPrice?: number | null;
 
+  @Prop({ type: Number, default: null })
+  oldFloorPrice?: number | null;
+
+  @Prop({ type: Number, default: null })
+  newFloorPrice?: number | null;
+
   @Prop({ type: String, required: true, trim: true })
   reason!: string;
 
