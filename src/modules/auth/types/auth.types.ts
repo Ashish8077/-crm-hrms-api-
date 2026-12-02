@@ -1,5 +1,11 @@
 import { Types } from 'mongoose';
 
+export interface UserAccessSummary {
+  hasCrmAccess: boolean;
+  hasHrmsAccess: boolean;
+  defaultRoute: '/crm' | '/hrms' | null;
+}
+
 /** Result of a successful login operation. */
 export interface LoginResult {
   accessToken: string;
@@ -9,6 +15,7 @@ export interface LoginResult {
     id: string;
     email: string;
   };
+  access: UserAccessSummary;
 }
 
 /** Client metadata required for audit and security tracking. */

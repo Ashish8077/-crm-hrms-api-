@@ -374,6 +374,26 @@ describe('CompOffService', () => {
       );
     });
 
+    it('should reject claim if employee employmentStatus is PENDING_APPROVAL', async () => {
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockEmployee,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      });
+
+      await expect(
+        service.claimCompOff(actorUserId, {
+          attendanceDate: '2026-10-25',
+          reason: 'Weekend work claim',
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Employees with status pending_approval cannot claim comp-off',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
     it('should reject claim if attendance record is absent or on leave', async () => {
       employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
       compOffRepo.findByEmployeeAndAttendanceDate.mockResolvedValue(null);
@@ -554,6 +574,109 @@ describe('CompOffService', () => {
           HttpStatus.FORBIDDEN,
         ),
       );
+    });
+
+    it('should forbid pending_approval manager from reviewing comp-off claim', async () => {
+      compOffRepo.findById.mockResolvedValue(mockCompOffRecord);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManager,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      });
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.reviewCompOff(managerUserId, compOffId, {
+          status: 'APPROVED',
+          earnedDays: 1,
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Only the assigned reporting manager or authorized HR can review comp-off claims',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('should forbid resigned manager from reviewing comp-off claim', async () => {
+      compOffRepo.findById.mockResolvedValue(mockCompOffRecord);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManager,
+        employmentStatus: EmploymentStatus.RESIGNED,
+      });
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.reviewCompOff(managerUserId, compOffId, {
+          status: 'APPROVED',
+          earnedDays: 1,
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Only the assigned reporting manager or authorized HR can review comp-off claims',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('should forbid terminated manager from reviewing comp-off claim', async () => {
+      compOffRepo.findById.mockResolvedValue(mockCompOffRecord);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManager,
+        employmentStatus: EmploymentStatus.TERMINATED,
+      });
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.reviewCompOff(managerUserId, compOffId, {
+          status: 'APPROVED',
+          earnedDays: 1,
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Only the assigned reporting manager or authorized HR can review comp-off claims',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('should allow probation reporting manager to review comp-off claim', async () => {
+      compOffRepo.findById.mockResolvedValue(mockCompOffRecord);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManager,
+        employmentStatus: EmploymentStatus.PROBATION,
+      });
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      leaveTypeRepo.findByCode.mockResolvedValue(mockCompOffType);
+      leaveBalanceRepo.upsertAllocation.mockResolvedValue(
+        {} as unknown as LeaveBalanceLean,
+      );
+      leaveBalanceRepo.manualAdjust.mockResolvedValue({
+        availableBalance: 1,
+      } as unknown as LeaveBalanceLean);
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      const approvedRecord: CompOffRecordLean = {
+        ...mockCompOffRecord,
+        status: CompOffStatus.APPROVED,
+        earnedDays: 1,
+        reviewedBy: managerUserId,
+        reviewedAt: new Date(),
+      };
+      compOffRepo.updateStatus.mockResolvedValue(approvedRecord);
+
+      const result = await service.reviewCompOff(managerUserId, compOffId, {
+        status: 'APPROVED',
+        earnedDays: 1,
+        remarks: 'Approved by probation manager',
+      });
+
+      expect(result.status).toBe(CompOffStatus.APPROVED);
     });
   });
 });

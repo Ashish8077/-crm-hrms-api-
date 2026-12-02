@@ -6,9 +6,30 @@ import { ListEmployeesQueryDto } from '../dto/list-employees-query.dto';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import { escapeRegExp } from '../../../common/utils/regex.util';
 import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
-import { EmploymentStatus } from '../constants/employee.constant';
+import {
+  ActiveEmploymentStatuses,
+  EmploymentStatus,
+} from '../constants/employee.constant';
+import {
+  InvitationTokenStatus,
+  OnboardingStatus,
+} from '../constants/onboarding.constant';
 
 export type EmployeeLean = Employee & { _id: Types.ObjectId };
+
+export interface PayrollAttendanceEmployeeProjection {
+  _id: Types.ObjectId;
+  employeeCode: string;
+  firstName: string;
+  lastName: string;
+  dateOfJoining: Date;
+  lastWorkingDate?: Date | null;
+  terminationDate?: Date | null;
+  employmentStatus: EmploymentStatus;
+  branchId: Types.ObjectId;
+  departmentId: Types.ObjectId;
+  designationId: Types.ObjectId;
+}
 
 @Injectable()
 export class EmployeeRepository {
@@ -151,6 +172,10 @@ export class EmployeeRepository {
 
     if (employmentStatus) {
       query.employmentStatus = employmentStatus;
+    }
+
+    if (queryDto.onboardingStatus) {
+      query.onboardingStatus = queryDto.onboardingStatus;
     }
 
     const [data, total] = await Promise.all([
@@ -358,6 +383,55 @@ export class EmployeeRepository {
       query.$or = [
         {
           employmentStatus: {
+            $in: ActiveEmploymentStatuses,
+          },
+        },
+        { lastWorkingDate: { $gte: minDate } },
+        { terminationDate: { $gte: minDate } },
+        { resignationDate: { $gte: minDate } },
+      ];
+    } else {
+      query.employmentStatus = {
+        $in: ActiveEmploymentStatuses,
+      };
+    }
+    const mongooseQuery = this.employeeModel.find(query);
+    if (session) {
+      mongooseQuery.session(session);
+    }
+    return mongooseQuery.lean<EmployeeLean[]>().exec();
+  }
+
+  /**
+   * Batch read-only projection of employees potentially overlapping a payroll period.
+   * Deliberately excludes `resignationDate` fallback so only explicit exit dates
+   * (`lastWorkingDate` / `terminationDate`) qualify separated employees.
+   */
+  async findForPayrollAttendanceSummary(options?: {
+    branchId?: Types.ObjectId;
+    departmentId?: Types.ObjectId;
+    employeeId?: Types.ObjectId;
+    minExitDate?: Date;
+    maxJoiningDate?: Date;
+  }): Promise<PayrollAttendanceEmployeeProjection[]> {
+    const query: Record<string, unknown> = { deletedAt: null };
+
+    if (options?.employeeId) {
+      query._id = options.employeeId;
+    }
+    if (options?.branchId) {
+      query.branchId = options.branchId;
+    }
+    if (options?.departmentId) {
+      query.departmentId = options.departmentId;
+    }
+    if (options?.maxJoiningDate) {
+      query.dateOfJoining = { $lte: options.maxJoiningDate };
+    }
+    if (options?.minExitDate) {
+      query.$or = [
+        {
+          employmentStatus: {
             $in: [
               EmploymentStatus.ACTIVE,
               EmploymentStatus.PROBATION,
@@ -365,15 +439,376 @@ export class EmployeeRepository {
             ],
           },
         },
-        { lastWorkingDate: { $gte: minDate } },
-        { terminationDate: { $gte: minDate } },
-        { resignationDate: { $gte: minDate } },
+        { lastWorkingDate: { $gte: options.minExitDate } },
+        { terminationDate: { $gte: options.minExitDate } },
       ];
     }
-    const mongooseQuery = this.employeeModel.find(query);
+
+    return this.employeeModel
+      .find(query)
+      .select(
+        '_id employeeCode firstName lastName dateOfJoining lastWorkingDate terminationDate employmentStatus branchId departmentId designationId',
+      )
+      .sort({ employeeCode: 1, _id: 1 })
+      .lean<PayrollAttendanceEmployeeProjection[]>()
+      .exec();
+  }
+
+  /**
+   * Conditionally updates the employee's onboarding status only if the employee
+   * remains unlinked to any user, not offboarded (RESIGNED/TERMINATED), and in an eligible onboarding state.
+   * Returns null if any precondition fails or the record was concurrently modified.
+   */
+  async updateOnboardingStatusIfEligible(
+    id: Types.ObjectId,
+    newStatus: OnboardingStatus,
+    updatedBy: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<EmployeeLean | null> {
+    const query: Record<string, unknown> = {
+      _id: id,
+      deletedAt: null,
+      $or: [{ userId: null }, { userId: { $exists: false } }],
+      employmentStatus: {
+        $nin: [EmploymentStatus.RESIGNED, EmploymentStatus.TERMINATED],
+      },
+      onboardingStatus: {
+        $in: [OnboardingStatus.PENDING_INVITE, OnboardingStatus.INVITED],
+      },
+    };
+
+    const mongooseQuery = this.employeeModel.findOneAndUpdate(
+      query,
+      {
+        $set: {
+          onboardingStatus: newStatus,
+          updatedBy,
+        },
+      },
+      { new: true },
+    );
+
     if (session) {
       mongooseQuery.session(session);
     }
-    return mongooseQuery.lean<EmployeeLean[]>().exec();
+
+    return mongooseQuery.lean<EmployeeLean>().exec();
+  }
+
+  /**
+   * Links a user to an employee and activates onboarding:
+   * Sets userId, onboardingStatus to IN_PROGRESS, and accountActivated to true.
+   * Atomically asserts that employee exists, is not soft-deleted, is not offboarded, and is not already linked.
+   * Returns null if any precondition fails or the record was concurrently modified.
+   */
+  async linkUserAndActivateAccount(
+    employeeId: Types.ObjectId,
+    userId: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<EmployeeLean | null> {
+    const query: Record<string, unknown> = {
+      _id: employeeId,
+      deletedAt: null,
+      $or: [{ userId: null }, { userId: { $exists: false } }],
+      employmentStatus: {
+        $nin: [EmploymentStatus.RESIGNED, EmploymentStatus.TERMINATED],
+      },
+    };
+
+    const mongooseQuery = this.employeeModel.findOneAndUpdate(
+      query,
+      {
+        $set: {
+          userId,
+          onboardingStatus: OnboardingStatus.IN_PROGRESS,
+          'onboardingChecklist.accountActivated': true,
+          updatedBy: userId,
+        },
+      },
+      { new: true, runValidators: true },
+    );
+
+    if (session) {
+      mongooseQuery.session(session);
+    }
+
+    return mongooseQuery.lean<EmployeeLean>().exec();
+  }
+
+  /**
+   * Atomically approves an employee's onboarding:
+   * Sets employmentStatus to ACTIVE or PROBATION, records verifiedAt, verifiedBy, remarks,
+   * clears any previous rejection metadata, and asserts that employmentStatus is PENDING_APPROVAL,
+   * onboardingStatus is COMPLETED, and the employee is not already verified or soft-deleted.
+   * Returns null if preconditions fail (e.g. concurrent modification/approval).
+   */
+  async approveOnboarding(
+    employeeId: Types.ObjectId,
+    employmentStatus: EmploymentStatus.ACTIVE | EmploymentStatus.PROBATION,
+    verifiedBy: Types.ObjectId,
+    remarks: string | null,
+    session?: ClientSession,
+  ): Promise<EmployeeLean | null> {
+    const now = new Date();
+    const query: Record<string, unknown> = {
+      _id: employeeId,
+      deletedAt: null,
+      employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      onboardingStatus: OnboardingStatus.COMPLETED,
+      'onboardingChecklist.verifiedAt': null,
+    };
+
+    const update: Record<string, unknown> = {
+      $set: {
+        employmentStatus,
+        'onboardingChecklist.verifiedAt': now,
+        'onboardingChecklist.verifiedBy': verifiedBy,
+        'onboardingChecklist.remarks': remarks,
+        updatedBy: verifiedBy,
+        updatedAt: now,
+      },
+    };
+
+    const mongooseQuery = this.employeeModel.findOneAndUpdate(query, update, {
+      new: true,
+      runValidators: true,
+    });
+
+    if (session) {
+      mongooseQuery.session(session);
+    }
+
+    return mongooseQuery.lean<EmployeeLean>().exec();
+  }
+
+  /**
+   * Atomically rejects an employee's onboarding submission:
+   * Records rejectedAt, rejectedBy, rejectionReason, and asserts that
+   * employee is in PENDING_APPROVAL status, onboardingStatus is COMPLETED,
+   * and the employee has not already been verified/approved.
+   * Returns null if preconditions fail.
+   */
+  async rejectOnboarding(
+    employeeId: Types.ObjectId,
+    rejectedBy: Types.ObjectId,
+    rejectionReason: string,
+    session?: ClientSession,
+  ): Promise<EmployeeLean | null> {
+    const now = new Date();
+    const query: Record<string, unknown> = {
+      _id: employeeId,
+      deletedAt: null,
+      employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      onboardingStatus: OnboardingStatus.COMPLETED,
+      'onboardingChecklist.verifiedAt': null,
+    };
+
+    const update: Record<string, unknown> = {
+      $set: {
+        'onboardingChecklist.rejectedAt': now,
+        'onboardingChecklist.rejectedBy': rejectedBy,
+        'onboardingChecklist.rejectionReason': rejectionReason,
+        updatedBy: rejectedBy,
+        updatedAt: now,
+      },
+    };
+
+    const mongooseQuery = this.employeeModel.findOneAndUpdate(query, update, {
+      new: true,
+      runValidators: true,
+    });
+
+    if (session) {
+      mongooseQuery.session(session);
+    }
+
+    return mongooseQuery.lean<EmployeeLean>().exec();
+  }
+
+  /**
+   * Aggregates employee counts grouped by employmentStatus for the HR Dashboard.
+   * Excludes soft-deleted employees and returns 0 for any status with no records.
+   */
+  async getEmploymentStatusSummary(): Promise<{
+    totalEmployees: number;
+    active: number;
+    probation: number;
+    noticePeriod: number;
+    pendingApproval: number;
+    resigned: number;
+    terminated: number;
+  }> {
+    const rows = await this.employeeModel.aggregate<{
+      _id: EmploymentStatus;
+      count: number;
+    }>([
+      { $match: { deletedAt: null } },
+      { $group: { _id: '$employmentStatus', count: { $sum: 1 } } },
+    ]);
+
+    const counts: Record<EmploymentStatus, number> = {
+      [EmploymentStatus.ACTIVE]: 0,
+      [EmploymentStatus.PROBATION]: 0,
+      [EmploymentStatus.NOTICE_PERIOD]: 0,
+      [EmploymentStatus.PENDING_APPROVAL]: 0,
+      [EmploymentStatus.RESIGNED]: 0,
+      [EmploymentStatus.TERMINATED]: 0,
+    };
+
+    let totalEmployees = 0;
+    for (const row of rows) {
+      if (counts[row._id] !== undefined) {
+        counts[row._id] = row.count;
+        totalEmployees += row.count;
+      }
+    }
+
+    return {
+      totalEmployees,
+      active: counts[EmploymentStatus.ACTIVE],
+      probation: counts[EmploymentStatus.PROBATION],
+      noticePeriod: counts[EmploymentStatus.NOTICE_PERIOD],
+      pendingApproval: counts[EmploymentStatus.PENDING_APPROVAL],
+      resigned: counts[EmploymentStatus.RESIGNED],
+      terminated: counts[EmploymentStatus.TERMINATED],
+    };
+  }
+
+  /**
+   * Aggregates onboarding lifecycle metrics for the HR Dashboard in one aggregation pass.
+   * Counts pendingInvite strictly for non-deleted employees in invitation-eligible status who hold
+   * at least one active, unexpired PENDING invitation token in `invitation_tokens` (without double-counting).
+   */
+  async getOnboardingOverviewSummary(now: Date = new Date()): Promise<{
+    awaitingHrApproval: number;
+    inProgress: number;
+    completed: number;
+    pendingInvite: number;
+  }> {
+    const rows = await this.employeeModel.aggregate<{
+      awaitingHrApproval: number;
+      inProgress: number;
+      completed: number;
+      pendingInvite: number;
+    }>([
+      { $match: { deletedAt: null } },
+      {
+        $lookup: {
+          from: 'invitation_tokens',
+          let: { empId: '$_id', empStatus: '$onboardingStatus' },
+          pipeline: [
+            {
+              $match: {
+                status: InvitationTokenStatus.PENDING,
+                expiresAt: { $gt: now },
+                $expr: {
+                  $and: [
+                    {
+                      $in: [
+                        '$$empStatus',
+                        [
+                          OnboardingStatus.PENDING_INVITE,
+                          OnboardingStatus.INVITED,
+                        ],
+                      ],
+                    },
+                    { $eq: ['$employeeId', '$$empId'] },
+                  ],
+                },
+              },
+            },
+            { $limit: 1 },
+            { $project: { _id: 1 } },
+          ],
+          as: 'activePendingTokens',
+        },
+      },
+      {
+        $group: {
+          _id: null,
+          awaitingHrApproval: {
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    { $eq: ['$onboardingStatus', OnboardingStatus.COMPLETED] },
+                    {
+                      $eq: [
+                        '$employmentStatus',
+                        EmploymentStatus.PENDING_APPROVAL,
+                      ],
+                    },
+                    {
+                      $or: [
+                        { $eq: ['$onboardingChecklist.verifiedAt', null] },
+                        { $not: ['$onboardingChecklist.verifiedAt'] },
+                      ],
+                    },
+                  ],
+                },
+                1,
+                0,
+              ],
+            },
+          },
+          inProgress: {
+            $sum: {
+              $cond: [
+                { $eq: ['$onboardingStatus', OnboardingStatus.IN_PROGRESS] },
+                1,
+                0,
+              ],
+            },
+          },
+          completed: {
+            $sum: {
+              $cond: [
+                { $eq: ['$onboardingStatus', OnboardingStatus.COMPLETED] },
+                1,
+                0,
+              ],
+            },
+          },
+          pendingInvite: {
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    {
+                      $in: [
+                        '$onboardingStatus',
+                        [
+                          OnboardingStatus.PENDING_INVITE,
+                          OnboardingStatus.INVITED,
+                        ],
+                      ],
+                    },
+                    { $gt: [{ $size: '$activePendingTokens' }, 0] },
+                  ],
+                },
+                1,
+                0,
+              ],
+            },
+          },
+        },
+      },
+    ]);
+
+    if (!rows || rows.length === 0) {
+      return {
+        awaitingHrApproval: 0,
+        inProgress: 0,
+        completed: 0,
+        pendingInvite: 0,
+      };
+    }
+
+    return {
+      awaitingHrApproval: rows[0].awaitingHrApproval || 0,
+      inProgress: rows[0].inProgress || 0,
+      completed: rows[0].completed || 0,
+      pendingInvite: rows[0].pendingInvite || 0,
+    };
   }
 }

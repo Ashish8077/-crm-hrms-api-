@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
+import { ClientSession, Model, Types } from 'mongoose';
 import { Permission, PermissionDocument } from '../schemas/permission.schema';
 
 @Injectable()
@@ -11,19 +11,40 @@ export class PermissionRepository {
   ) {}
 
   /**
+   * Find permissions by their IDs (including inactive ones, e.g. for cleanup/removal validation).
+   */
+  async findByIds(
+    permissionIds: Types.ObjectId[],
+    session?: ClientSession,
+  ): Promise<(Permission & { _id: Types.ObjectId })[]> {
+    if (permissionIds.length === 0) {
+      return [];
+    }
+    const query = this.permissionModel.find({
+      _id: { $in: permissionIds },
+    });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean().exec();
+  }
+
+  /**
    * Find active permissions by their IDs.
    * Uses lean() for performance since these are read-only validation queries.
    */
   async findActiveByIds(
     permissionIds: Types.ObjectId[],
+    session?: ClientSession,
   ): Promise<(Permission & { _id: Types.ObjectId })[]> {
-    return this.permissionModel
-      .find({
-        _id: { $in: permissionIds },
-        isActive: true,
-      })
-      .lean()
-      .exec();
+    const query = this.permissionModel.find({
+      _id: { $in: permissionIds },
+      isActive: true,
+    });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean().exec();
   }
 
   /**

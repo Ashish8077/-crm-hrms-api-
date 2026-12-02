@@ -251,9 +251,13 @@ export class AttendanceService {
 
     // 3. Status rule: ACTIVE, PROBATION, NOTICE_PERIOD are allowed; TERMINATED, RESIGNED are rejected
     if (!ActiveEmploymentStatuses.includes(employee.employmentStatus)) {
-      if (options?.isHistoricalAdminEntry && effectiveEndDate) {
+      const isSeparated =
+        employee.employmentStatus === EmploymentStatus.TERMINATED ||
+        employee.employmentStatus === EmploymentStatus.RESIGNED;
+
+      if (options?.isHistoricalAdminEntry && isSeparated && effectiveEndDate) {
         // Authorized Admin/HR historical entry within validated legitimate employment period
-        // (between dateOfJoining and authoritative effectiveEndDate).
+        // (between dateOfJoining and authoritative effectiveEndDate) for separated employees.
         return;
       }
 
@@ -2193,10 +2197,13 @@ export class AttendanceService {
       );
     }
 
-    const isReportingManager =
+    const isReportingManager = Boolean(
+      approverEmployee &&
+      ActiveEmploymentStatuses.includes(approverEmployee.employmentStatus) &&
       requestedEmployee.reportingManagerId &&
       requestedEmployee.reportingManagerId.toString() ===
-        approverEmployee._id.toString();
+        approverEmployee._id.toString(),
+    );
 
     const hasApprovePermission = await this.authorizationService.hasPermission(
       actorId,
@@ -2524,10 +2531,13 @@ export class AttendanceService {
       );
     }
 
-    const isReportingManager =
+    const isReportingManager = Boolean(
+      approverEmployee &&
+      ActiveEmploymentStatuses.includes(approverEmployee.employmentStatus) &&
       requestedEmployee.reportingManagerId &&
       requestedEmployee.reportingManagerId.toString() ===
-        approverEmployee._id.toString();
+        approverEmployee._id.toString(),
+    );
 
     const hasApprovePermission = await this.authorizationService.hasPermission(
       actorId,
@@ -2665,6 +2675,450 @@ export class AttendanceService {
     return {
       data: AttendanceMapper.toResponseList(result.data),
       meta: result.meta,
+    };
+  }
+
+  /**
+   * Resolves timezone strings for all branches referenced by the given employees in minimal queries.
+   */
+  private async resolveBranchTimezonesForEmployees(
+    employees: EmployeeLean[],
+  ): Promise<Map<string, string>> {
+    const timezoneMap = new Map<string, string>([
+      ['default', ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE],
+    ]);
+
+    const uniqueBranchIds: Types.ObjectId[] = [];
+    const seenKeys = new Set<string>();
+    for (const emp of employees) {
+      if (!emp.branchId) continue;
+      const bKey = emp.branchId.toString();
+      if (!seenKeys.has(bKey)) {
+        seenKeys.add(bKey);
+        uniqueBranchIds.push(emp.branchId);
+      }
+    }
+
+    if (uniqueBranchIds.length === 0) {
+      return timezoneMap;
+    }
+
+    if (typeof this.branchRepository.findByIds === 'function') {
+      const branches = await this.branchRepository.findByIds(uniqueBranchIds);
+      if (Array.isArray(branches)) {
+        for (const branch of branches) {
+          timezoneMap.set(
+            branch._id.toString(),
+            branch.timezone?.trim() || ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
+          );
+        }
+      }
+    }
+
+    // Fallback for any branch not loaded above (or unit test mocks providing only findById)
+    const missingBranchIds = uniqueBranchIds.filter(
+      (bId) => !timezoneMap.has(bId.toString()),
+    );
+    if (missingBranchIds.length > 0) {
+      await Promise.all(
+        missingBranchIds.map(async (bId) => {
+          const branch = await this.branchRepository.findById(bId);
+          timezoneMap.set(
+            bId.toString(),
+            branch?.timezone?.trim() || ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
+          );
+        }),
+      );
+    }
+
+    return timezoneMap;
+  }
+
+  /**
+   * Resolves applicable shifts once per distinct employee shift assignment (including default shift fallback).
+   */
+  private async resolveShiftsForEmployees(
+    employees: EmployeeLean[],
+  ): Promise<Map<string, ShiftSnapshotSource | null>> {
+    const shiftCache = new Map<string, ShiftSnapshotSource | null>();
+    const uniqueShiftAssignments = new Map<
+      string,
+      Types.ObjectId | null | undefined
+    >();
+
+    for (const emp of employees) {
+      const shiftKey = emp.shiftId ? emp.shiftId.toString() : 'default';
+      if (!uniqueShiftAssignments.has(shiftKey)) {
+        uniqueShiftAssignments.set(shiftKey, emp.shiftId ?? null);
+      }
+    }
+
+    await Promise.all(
+      Array.from(uniqueShiftAssignments.entries()).map(
+        async ([shiftKey, shiftId]) => {
+          try {
+            const resolved = await this.shiftService.resolveShift(shiftId);
+            shiftCache.set(shiftKey, resolved ?? null);
+          } catch {
+            shiftCache.set(shiftKey, null);
+          }
+        },
+      ),
+    );
+
+    return shiftCache;
+  }
+
+  /**
+   * Evaluates an employee's applicable attendance date, tenure bounds, and whether
+   * their local current time has reached shift start + configured grace period.
+   */
+  private evaluateEmployeeShiftSummaryContext(
+    emp: EmployeeLean,
+    timezone: string,
+    shift: ShiftSnapshotSource | null,
+    now: Date,
+    targetDate?: string,
+  ): {
+    empDate: string;
+    isWithinTenure: boolean;
+    shiftGraceReached: boolean;
+  } {
+    const localDate =
+      targetDate ??
+      AttendanceCalculationUtil.getAttendanceDateString(now, timezone);
+
+    let empDate = localDate;
+    let shiftGraceReached = false;
+
+    if (shift) {
+      const shiftParams: ShiftCalculationParams = {
+        startTime: shift.startTime,
+        endTime: shift.endTime,
+        isOvernight: shift.isOvernight,
+        gracePeriodMinutes: shift.gracePeriodMinutes,
+        minWorkMinutesForFullDay: shift.minWorkMinutesForFullDay,
+        minWorkMinutesForHalfDay: shift.minWorkMinutesForHalfDay,
+        overtimeThresholdMinutes: shift.overtimeThresholdMinutes,
+      };
+
+      if (targetDate !== undefined) {
+        empDate = targetDate;
+        const shiftWindow = AttendanceCalculationUtil.getShiftWindow(
+          empDate,
+          shiftParams,
+          timezone,
+        );
+        shiftGraceReached =
+          now.getTime() >= shiftWindow.gracePeriodEnd.getTime();
+      } else if (shift.isOvernight) {
+        const prevDate =
+          AttendanceCalculationUtil.getPreviousDateString(localDate);
+        const prevWindow = AttendanceCalculationUtil.getShiftWindow(
+          prevDate,
+          shiftParams,
+          timezone,
+        );
+
+        if (
+          now.getTime() >= prevWindow.shiftStart.getTime() &&
+          now.getTime() <= prevWindow.shiftEnd.getTime()
+        ) {
+          empDate = prevDate;
+          shiftGraceReached =
+            now.getTime() >= prevWindow.gracePeriodEnd.getTime();
+        } else {
+          empDate = localDate;
+          const todayWindow = AttendanceCalculationUtil.getShiftWindow(
+            localDate,
+            shiftParams,
+            timezone,
+          );
+          shiftGraceReached =
+            now.getTime() >= todayWindow.gracePeriodEnd.getTime();
+        }
+      } else {
+        empDate = localDate;
+        const todayWindow = AttendanceCalculationUtil.getShiftWindow(
+          localDate,
+          shiftParams,
+          timezone,
+        );
+        shiftGraceReached =
+          now.getTime() >= todayWindow.gracePeriodEnd.getTime();
+      }
+    }
+
+    let isWithinTenure = true;
+    if (emp.dateOfJoining) {
+      const joiningDateStr = AttendanceCalculationUtil.getAttendanceDateString(
+        emp.dateOfJoining,
+        timezone,
+      );
+      if (empDate < joiningDateStr) {
+        isWithinTenure = false;
+      }
+    }
+
+    if (isWithinTenure) {
+      const effectiveEndDate = this.getAuthoritativeEffectiveEndDate(emp);
+      if (effectiveEndDate) {
+        const endDateStr = AttendanceCalculationUtil.getAttendanceDateString(
+          effectiveEndDate,
+          timezone,
+        );
+        if (empDate > endDateStr) {
+          isWithinTenure = false;
+        }
+      }
+    }
+
+    return { empDate, isWithinTenure, shiftGraceReached };
+  }
+
+  /**
+   * Aggregates organization-wide daily attendance summary for the HR Dashboard.
+   * Resolves branch timezones, shift start + grace period (including overnight shifts),
+   * weekly offs, branch holidays, and approved leaves without double counting.
+   */
+  async getTodayOrgAttendanceSummary(
+    targetDate?: string,
+    referenceNow?: Date,
+  ): Promise<{
+    attendanceDate: string;
+    present: number;
+    currentlyCheckedIn: number;
+    onBreak: number;
+    onLeave: number;
+    absentFinalized: number;
+    notCheckedIn: number;
+  }> {
+    const now = referenceNow ?? new Date();
+    const attendanceDate =
+      targetDate ??
+      AttendanceCalculationUtil.getAttendanceDateString(
+        now,
+        ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
+      );
+
+    const activeEmployees =
+      await this.employeeRepository.findEligibleForFinalization();
+
+    const [branchTimezoneMap, shiftMap] = await Promise.all([
+      this.resolveBranchTimezonesForEmployees(activeEmployees),
+      this.resolveShiftsForEmployees(activeEmployees),
+    ]);
+
+    const evaluatedEmployees = activeEmployees.map((emp) => {
+      const empIdStr = emp._id.toString();
+      const bKey = emp.branchId ? emp.branchId.toString() : 'default';
+      const timezone =
+        branchTimezoneMap.get(bKey) ?? ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE;
+      const shiftKey = emp.shiftId ? emp.shiftId.toString() : 'default';
+      const shift = shiftMap.get(shiftKey) ?? null;
+
+      const context = this.evaluateEmployeeShiftSummaryContext(
+        emp,
+        timezone,
+        shift,
+        now,
+        targetDate,
+      );
+
+      return {
+        emp,
+        empIdStr,
+        ...context,
+      };
+    });
+
+    const uniqueDates = new Set<string>([attendanceDate]);
+    const expectedDateByEmpId = new Map<string, string>();
+    for (const item of evaluatedEmployees) {
+      uniqueDates.add(item.empDate);
+      expectedDateByEmpId.set(item.empIdStr, item.empDate);
+    }
+
+    let currentlyCheckedIn = 0;
+    let onBreak = 0;
+    let present = 0;
+    let absentFinalized = 0;
+    let onLeave = 0;
+
+    const countedEmployeeIds = new Set<string>();
+    const punchedForEmpDate = new Set<string>();
+    const leaveMapByDate = new Map<string, Set<string>>();
+
+    const hasBatchStatusMethod =
+      typeof this.attendanceRepository.findDailyStatusesByDates === 'function';
+
+    if (hasBatchStatusMethod) {
+      const datesToQuery = Array.from(uniqueDates);
+      const [attendanceRecords, leaveEntries] = await Promise.all([
+        this.attendanceRepository.findDailyStatusesByDates(datesToQuery),
+        Promise.all(
+          datesToQuery.map(async (d) => {
+            const set = this.leaveRequestRepository
+              ? await this.leaveRequestRepository.findApprovedLeaveEmployeeIds(
+                  d,
+                )
+              : new Set<string>();
+            return [d, set] as const;
+          }),
+        ),
+      ]);
+
+      for (const [d, set] of leaveEntries) {
+        leaveMapByDate.set(d, set);
+      }
+
+      for (const rec of attendanceRecords) {
+        const eid = rec.employeeId.toString();
+        const expectedDate = expectedDateByEmpId.get(eid);
+        const matchesApplicableDate =
+          expectedDate !== undefined
+            ? rec.attendanceDate === expectedDate
+            : rec.attendanceDate === attendanceDate;
+
+        if (!matchesApplicableDate) {
+          continue;
+        }
+
+        punchedForEmpDate.add(eid);
+
+        if (countedEmployeeIds.has(eid)) {
+          continue;
+        }
+
+        if (rec.status === AttendanceStatus.CHECKED_IN) {
+          currentlyCheckedIn++;
+          countedEmployeeIds.add(eid);
+        } else if (rec.status === AttendanceStatus.ON_BREAK) {
+          onBreak++;
+          countedEmployeeIds.add(eid);
+        } else if (
+          rec.status === AttendanceStatus.PRESENT ||
+          rec.status === AttendanceStatus.LATE ||
+          rec.status === AttendanceStatus.HALF_DAY
+        ) {
+          present++;
+          countedEmployeeIds.add(eid);
+        } else if (rec.status === AttendanceStatus.ABSENT) {
+          absentFinalized++;
+          countedEmployeeIds.add(eid);
+        }
+      }
+
+      for (const item of evaluatedEmployees) {
+        const leaveSet = leaveMapByDate.get(item.empDate);
+        if (
+          leaveSet?.has(item.empIdStr) &&
+          !countedEmployeeIds.has(item.empIdStr)
+        ) {
+          onLeave++;
+          countedEmployeeIds.add(item.empIdStr);
+        }
+      }
+
+      const orgLeaveSet = leaveMapByDate.get(attendanceDate);
+      if (orgLeaveSet) {
+        for (const eid of orgLeaveSet) {
+          if (!expectedDateByEmpId.has(eid) && !countedEmployeeIds.has(eid)) {
+            onLeave++;
+            countedEmployeeIds.add(eid);
+          }
+        }
+      }
+    } else {
+      const [statusMap, punchedEmployeeIds, onLeaveEmployeeIds] =
+        await Promise.all([
+          this.attendanceRepository.getDailyStatusCounts(attendanceDate),
+          this.attendanceRepository.findPunchedEmployeeIds(attendanceDate),
+          this.leaveRequestRepository
+            ? this.leaveRequestRepository.findApprovedLeaveEmployeeIds(
+                attendanceDate,
+              )
+            : Promise.resolve(new Set<string>()),
+        ]);
+
+      currentlyCheckedIn = statusMap.get(AttendanceStatus.CHECKED_IN) || 0;
+      onBreak = statusMap.get(AttendanceStatus.ON_BREAK) || 0;
+      present =
+        (statusMap.get(AttendanceStatus.PRESENT) || 0) +
+        (statusMap.get(AttendanceStatus.LATE) || 0) +
+        (statusMap.get(AttendanceStatus.HALF_DAY) || 0);
+      absentFinalized = statusMap.get(AttendanceStatus.ABSENT) || 0;
+      onLeave = onLeaveEmployeeIds.size;
+
+      for (const id of punchedEmployeeIds) {
+        punchedForEmpDate.add(id);
+      }
+      for (const id of onLeaveEmployeeIds) {
+        countedEmployeeIds.add(id);
+      }
+      leaveMapByDate.set(attendanceDate, onLeaveEmployeeIds);
+    }
+
+    // Cache branch + date non-working evaluation (weekly off / holiday) to avoid repeated queries
+    const branchNonWorkingCache = new Map<string, boolean>();
+
+    let notCheckedIn = 0;
+    for (const item of evaluatedEmployees) {
+      if (!item.isWithinTenure || !item.shiftGraceReached) {
+        continue;
+      }
+
+      if (
+        countedEmployeeIds.has(item.empIdStr) ||
+        punchedForEmpDate.has(item.empIdStr)
+      ) {
+        continue;
+      }
+
+      const leaveSet = leaveMapByDate.get(item.empDate);
+      if (leaveSet?.has(item.empIdStr)) {
+        continue;
+      }
+
+      const bKey = `${item.emp.branchId ? item.emp.branchId.toString() : 'default'}:${item.empDate}`;
+      let isNonWorking = branchNonWorkingCache.get(bKey);
+      if (isNonWorking === undefined) {
+        const isWeeklyOff = this.weeklyOffService
+          ? await this.weeklyOffService.isWeeklyOff(
+              item.empDate,
+              item.emp.branchId,
+            )
+          : AttendanceCalculationUtil.isWeeklyOff(item.empDate);
+
+        let isHoliday = false;
+        if (this.holidayRepository) {
+          const holidays = await this.holidayRepository.findApplicableHolidays(
+            item.empDate,
+            item.empDate,
+            item.emp.branchId,
+          );
+          isHoliday = holidays.some((h) => h.isActive && !h.deletedAt);
+        }
+
+        isNonWorking = isWeeklyOff || isHoliday;
+        branchNonWorkingCache.set(bKey, isNonWorking);
+      }
+
+      if (isNonWorking) {
+        continue;
+      }
+
+      notCheckedIn++;
+    }
+
+    return {
+      attendanceDate,
+      present,
+      currentlyCheckedIn,
+      onBreak,
+      onLeave,
+      absentFinalized,
+      notCheckedIn,
     };
   }
 }

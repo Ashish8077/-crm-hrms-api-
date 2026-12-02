@@ -20,6 +20,9 @@ export enum PermissionAction {
   VIEW_PENDING_APPROVALS = 'view_pending_approvals',
   VIEW_OWN_TRANSACTIONS = 'view_own_transactions',
   VIEW_TEAM_TRANSACTIONS = 'view_team_transactions',
+  MANAGER_APPROVE = 'manager_approve',
+  HR_APPROVE = 'hr_approve',
+  REIMBURSE = 'reimburse',
   /** Transfer lead/record ownership with audit trail (distinct from ASSIGN) */
   TRANSFER = 'transfer',
   /** Bulk-assign multiple records to an owner at once */
@@ -87,6 +90,10 @@ export enum PermissionModule {
   SALARY_STRUCTURES = 'salary.structures',
   EMPLOYEE_SALARIES = 'employee.salaries',
   PAYROLL = 'payroll',
+  PAYROLL_SETTINGS = 'payroll.settings',
+  PAYROLL_CALCULATIONS = 'payroll.calculations',
+  PAYROLL_HISTORY = 'payroll.history',
+  PAYROLL_REPORTS = 'payroll.reports',
   PAYSLIPS = 'payslips',
   TAX = 'tax',
 
@@ -105,6 +112,72 @@ export enum PermissionModule {
   AUDIT_LOGS = 'audit_logs',
   REPORTS = 'reports',
 }
+
+/**
+ * Modules strictly categorized under the CRM suite.
+ * Permissions in these modules grant CRM dashboard access.
+ */
+export const CRM_MODULES: ReadonlySet<string> = new Set<string>([
+  PermissionModule.LEADS,
+  PermissionModule.CONTACTS,
+  PermissionModule.COMPANIES,
+  PermissionModule.DEALS,
+  PermissionModule.TASKS,
+  PermissionModule.ACTIVITIES,
+  PermissionModule.PRODUCTS,
+  PermissionModule.QUOTATIONS,
+]);
+
+/**
+ * Modules strictly categorized under the HRMS suite.
+ * Permissions in these modules grant HRMS dashboard access.
+ * Shared organization modules (departments, teams, branches, etc.) are excluded here
+ * so shared org access alone does not grant HRMS dashboard access.
+ */
+export const HRMS_MODULES: ReadonlySet<string> = new Set<string>([
+  PermissionModule.EMPLOYEES,
+  PermissionModule.ATTENDANCE,
+  PermissionModule.LEAVES,
+  PermissionModule.LEAVE_TYPES,
+  PermissionModule.HOLIDAYS,
+  PermissionModule.LEAVE_BALANCES,
+  PermissionModule.LEAVE_REQUESTS,
+  PermissionModule.LEAVE_CALENDAR,
+  PermissionModule.COMP_OFF,
+  PermissionModule.PERFORMANCE,
+  PermissionModule.EXPENSES,
+  PermissionModule.TRAVEL,
+  PermissionModule.SALARY,
+  PermissionModule.SALARY_COMPONENTS,
+  PermissionModule.SALARY_STRUCTURES,
+  PermissionModule.EMPLOYEE_SALARIES,
+  PermissionModule.PAYROLL,
+  PermissionModule.PAYROLL_SETTINGS,
+  PermissionModule.PAYROLL_CALCULATIONS,
+  PermissionModule.PAYROLL_HISTORY,
+  PermissionModule.PAYROLL_REPORTS,
+  PermissionModule.PAYSLIPS,
+  PermissionModule.TAX,
+  PermissionModule.RECRUITMENT,
+  PermissionModule.ONBOARDING,
+  PermissionModule.OFFBOARDING,
+  PermissionModule.ASSETS,
+  PermissionModule.HELPDESK,
+  PermissionModule.TRAINING,
+]);
+
+/**
+ * Modules evaluated during employee offboarding role cleanup.
+ * Includes both HRMS operational modules and employee-scoped org structures.
+ */
+export const HRMS_OFFBOARDING_MODULES: ReadonlySet<string> = new Set<string>([
+  ...HRMS_MODULES,
+  PermissionModule.DEPARTMENTS,
+  PermissionModule.TEAMS,
+  PermissionModule.DESIGNATIONS,
+  PermissionModule.BRANCHES,
+  PermissionModule.WORK_SCHEDULES,
+]);
 
 export const PermissionKey = {
   of: (module: PermissionModule, action: PermissionAction): string =>
@@ -688,4 +761,123 @@ export const PermissionKeys = {
     PermissionModule.EMPLOYEE_SALARIES,
     PermissionAction.ASSIGN,
   ),
+
+  // Payroll Configuration
+  PAYROLL_SETTINGS_VIEW: PermissionKey.of(
+    PermissionModule.PAYROLL_SETTINGS,
+    PermissionAction.VIEW,
+  ),
+  PAYROLL_SETTINGS_EDIT: PermissionKey.of(
+    PermissionModule.PAYROLL_SETTINGS,
+    PermissionAction.EDIT,
+  ),
+
+  // Payroll Periods
+  PAYROLL_PERIODS_VIEW: PermissionKey.of(
+    PermissionModule.PAYROLL,
+    PermissionAction.VIEW,
+  ),
+  PAYROLL_PERIODS_CREATE: PermissionKey.of(
+    PermissionModule.PAYROLL,
+    PermissionAction.CREATE,
+  ),
+  PAYROLL_PERIODS_EDIT: PermissionKey.of(
+    PermissionModule.PAYROLL,
+    PermissionAction.EDIT,
+  ),
+  PAYROLL_PERIODS_APPROVE: PermissionKey.of(
+    PermissionModule.PAYROLL,
+    PermissionAction.APPROVE,
+  ),
+
+  // Payroll Calculations
+  PAYROLL_CALCULATIONS_VIEW: PermissionKey.of(
+    PermissionModule.PAYROLL_CALCULATIONS,
+    PermissionAction.VIEW,
+  ),
+  PAYROLL_CALCULATIONS_CREATE: PermissionKey.of(
+    PermissionModule.PAYROLL_CALCULATIONS,
+    PermissionAction.CREATE,
+  ),
+
+  // Payslips
+  PAYSLIPS_VIEW: PermissionKey.of(
+    PermissionModule.PAYSLIPS,
+    PermissionAction.VIEW,
+  ),
+  PAYSLIPS_VIEW_OWN: PermissionKey.of(
+    PermissionModule.PAYSLIPS,
+    PermissionAction.VIEW_OWN,
+  ),
+  PAYSLIPS_CREATE: PermissionKey.of(
+    PermissionModule.PAYSLIPS,
+    PermissionAction.CREATE,
+  ),
+  PAYSLIPS_EXPORT: PermissionKey.of(
+    PermissionModule.PAYSLIPS,
+    PermissionAction.EXPORT,
+  ),
+
+  // Payroll History & Reports
+  PAYROLL_HISTORY_VIEW: PermissionKey.of(
+    PermissionModule.PAYROLL_HISTORY,
+    PermissionAction.VIEW,
+  ),
+  PAYROLL_HISTORY_VIEW_OWN: PermissionKey.of(
+    PermissionModule.PAYROLL_HISTORY,
+    PermissionAction.VIEW_OWN,
+  ),
+  PAYROLL_REPORTS_VIEW: PermissionKey.of(
+    PermissionModule.PAYROLL_REPORTS,
+    PermissionAction.VIEW,
+  ),
+  PAYROLL_REPORTS_EXPORT: PermissionKey.of(
+    PermissionModule.PAYROLL_REPORTS,
+    PermissionAction.EXPORT,
+  ),
+
+  // Expenses
+  EXPENSES_VIEW: PermissionKey.of(
+    PermissionModule.EXPENSES,
+    PermissionAction.VIEW,
+  ),
+  EXPENSES_VIEW_OWN: PermissionKey.of(
+    PermissionModule.EXPENSES,
+    PermissionAction.VIEW_OWN,
+  ),
+  EXPENSES_CREATE: PermissionKey.of(
+    PermissionModule.EXPENSES,
+    PermissionAction.CREATE,
+  ),
+  EXPENSES_EDIT: PermissionKey.of(
+    PermissionModule.EXPENSES,
+    PermissionAction.EDIT,
+  ),
+  EXPENSES_DELETE: PermissionKey.of(
+    PermissionModule.EXPENSES,
+    PermissionAction.DELETE,
+  ),
+  EXPENSES_MANAGER_APPROVE: PermissionKey.of(
+    PermissionModule.EXPENSES,
+    PermissionAction.MANAGER_APPROVE,
+  ),
+  EXPENSES_HR_APPROVE: PermissionKey.of(
+    PermissionModule.EXPENSES,
+    PermissionAction.HR_APPROVE,
+  ),
+  EXPENSES_REIMBURSE: PermissionKey.of(
+    PermissionModule.EXPENSES,
+    PermissionAction.REIMBURSE,
+  ),
 } as const;
+
+/**
+ * Individual permissions that grant suite access based on actual endpoint ownership.
+ * Specifically, `reports.view` and `reports.export` protect the CRM Analytics & Reports dashboard (/analytics).
+ * We check granular keys rather than adding the generic 'reports' module to CRM_MODULES to prevent
+ * unintentional grant of CRM access should other generic reports be added in the future.
+ */
+export const CRM_PERMISSION_KEYS: ReadonlySet<string> = new Set<string>([
+  PermissionKeys.REPORTS_VIEW,
+  PermissionKeys.REPORTS_EXPORT,
+]);

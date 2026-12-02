@@ -55,6 +55,7 @@ import {
   EmploymentType,
 } from '../../employees/constants/employee.constant';
 import { ShiftLean } from '../../attendance/repositories/shift.repository';
+import { AttendanceCalculationUtil } from '../../attendance/utils/attendance-calculation.util';
 import { AdjustLeaveBalanceDto } from '../dto/adjust-leave-balance.dto';
 
 describe('LeavesService', () => {
@@ -577,6 +578,29 @@ describe('LeavesService', () => {
         new AppError(
           ErrorCode.FORBIDDEN,
           "Employees with status 'terminated' cannot apply for leave",
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('should forbid pending_approval employees from applying for leave', async () => {
+      const pendingApprovalEmp: EmployeeLean = {
+        ...mockEmployee,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      };
+      employeeRepo.findByUserId.mockResolvedValue(pendingApprovalEmp);
+
+      await expect(
+        service.applyLeave(actorUserId, {
+          leaveTypeId: leaveTypeId.toString(),
+          startDate: '2026-05-11',
+          endDate: '2026-05-12',
+          reason: 'Pre-approval leave application',
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          "Employees with status 'pending_approval' cannot apply for leave",
           HttpStatus.FORBIDDEN,
         ),
       );
@@ -1684,6 +1708,33 @@ describe('LeavesService', () => {
         new AppError(
           ErrorCode.FORBIDDEN,
           "Cannot adjust leave balance for employee with status 'resigned'",
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+
+      expect(leaveBalanceRepo.manualAdjust).not.toHaveBeenCalled();
+      expect(leaveTransactionRepo.create).not.toHaveBeenCalled();
+    });
+
+    it('Test 11d: should reject balance adjustment for pending_approval employee with 403 Forbidden', async () => {
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      });
+
+      await expect(
+        service.adjustBalance(actorUserId, {
+          employeeId: employeeId.toString(),
+          leaveTypeId: leaveTypeId.toString(),
+          year: 2026,
+          adjustmentType: 'CREDIT',
+          days: 1,
+          reason: 'Adjust pending approval employee balance',
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          "Cannot adjust leave balance for employee with status 'pending_approval'",
           HttpStatus.FORBIDDEN,
         ),
       );
@@ -5670,6 +5721,29 @@ describe('LeavesService', () => {
       );
     });
 
+    it('should reject allocation when employee is pending_approval with 403 Forbidden', async () => {
+      leaveTypeRepo.findById.mockResolvedValue(mockLeaveType);
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      });
+
+      await expect(
+        service.allocateLeave(actorUserId, {
+          employeeId: employeeId.toString(),
+          leaveTypeId: leaveTypeId.toString(),
+          year: 2026,
+          days: 12,
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          "Cannot allocate leave balance to employee with status 'pending_approval'",
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
     it('should reject allocation when leave type is inactive with 400 Bad Request', async () => {
       employeeRepo.findById.mockResolvedValue(mockEmployee);
       leaveTypeRepo.findById.mockResolvedValue({
@@ -6290,76 +6364,119 @@ describe('LeavesService', () => {
       // 3. Leave Cancellation Creates Correct Reversal
       // -------------------------------------------------------------------------
       it('3. Cancellation: should restore balance and record CANCELLATION_CREDIT reversal without modifying debit history', async () => {
-        const approvedReq: LeaveRequestLean = {
-          ...pendingRequest,
-          status: LeaveRequestStatus.APPROVED,
-          totalDays: 2,
-          startDate: '2026-12-01',
-          endDate: '2026-12-02',
-          yearBreakdown: [{ year: 2026, days: 2 }],
-        };
-        leaveRequestRepo.findById.mockResolvedValue(approvedReq);
-        employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+        // Freeze clock deterministically in Asia/Kolkata so future vs past startDate rules are timezone- and wall-clock-independent
+        const controlledNow = new Date('2026-11-15T04:30:00.000Z'); // 2026-11-15 10:00:00 IST
+        jest
+          .useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] })
+          .setSystemTime(controlledNow);
 
-        const cancelledReq: LeaveRequestLean = {
-          ...approvedReq,
-          status: LeaveRequestStatus.CANCELLED,
-        };
-        leaveRequestRepo.updateStatus.mockResolvedValue(cancelledReq);
+        try {
+          const todayStr = AttendanceCalculationUtil.getAttendanceDateString(
+            new Date(),
+          );
+          const futureStartDate =
+            AttendanceCalculationUtil.getNextDateString(todayStr);
+          const futureEndDate =
+            AttendanceCalculationUtil.getNextDateString(futureStartDate);
+          const leaveYear = Number(futureStartDate.slice(0, 4));
 
-        const restoredBalance: LeaveBalanceLean = {
-          ...mockBalance,
-          usedDays: 0,
-          availableBalance: 12,
-        };
-        leaveBalanceRepo.creditCancelledBalance.mockResolvedValue(
-          restoredBalance,
-        );
-        attendanceRepo.removeFutureLeaveAttendance.mockResolvedValue(undefined);
+          const approvedReq: LeaveRequestLean = {
+            ...pendingRequest,
+            status: LeaveRequestStatus.APPROVED,
+            totalDays: 2,
+            startDate: futureStartDate,
+            endDate: futureEndDate,
+            yearBreakdown: [{ year: leaveYear, days: 2 }],
+          };
+          leaveRequestRepo.findById.mockResolvedValue(approvedReq);
+          employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
 
-        await service.cancelLeave(actorUserId, requestId, {
-          reason: 'Emergency travel cancelled',
-        });
+          const cancelledReq: LeaveRequestLean = {
+            ...approvedReq,
+            status: LeaveRequestStatus.CANCELLED,
+          };
+          leaveRequestRepo.updateStatus.mockResolvedValue(cancelledReq);
 
-        expect(leaveBalanceRepo.creditCancelledBalance).toHaveBeenCalledTimes(
-          1,
-        );
-        expect(leaveBalanceRepo.creditCancelledBalance).toHaveBeenCalledWith(
-          mockEmployee._id,
-          mockLeaveType._id,
-          2026,
-          2,
-          actorUserId,
-          expect.anything(),
-        );
-        expect(leaveTransactionRepo.create).toHaveBeenCalledWith(
-          {
-            employeeId: mockEmployee._id,
-            leaveTypeId: mockLeaveType._id,
-            year: 2026,
-            transactionType: LeaveTransactionType.CANCELLATION_CREDIT,
-            days: 2,
-            previousAvailable: 10,
-            newAvailable: 12,
-            referenceId: requestId,
-            referenceType: 'LeaveRequest',
-            remarks:
-              'Approved leave cancelled; balance restored: Emergency travel cancelled',
-            actorId: actorUserId,
-          },
-          expect.anything(),
-        );
+          const restoredBalance: LeaveBalanceLean = {
+            ...mockBalance,
+            usedDays: 0,
+            availableBalance: 12,
+          };
+          leaveBalanceRepo.creditCancelledBalance.mockResolvedValue(
+            restoredBalance,
+          );
+          attendanceRepo.removeFutureLeaveAttendance.mockResolvedValue(
+            undefined,
+          );
 
-        // Verify cancellation occurs exactly once: retry on already cancelled request fails
-        leaveRequestRepo.findById.mockResolvedValue(cancelledReq);
-        await expect(
-          service.cancelLeave(actorUserId, requestId, {
-            reason: 'Duplicate cancel click',
-          }),
-        ).rejects.toThrow(AppError);
-        expect(leaveBalanceRepo.creditCancelledBalance).toHaveBeenCalledTimes(
-          1,
-        ); // Not credited twice
+          await service.cancelLeave(actorUserId, requestId, {
+            reason: 'Emergency travel cancelled',
+          });
+
+          expect(leaveBalanceRepo.creditCancelledBalance).toHaveBeenCalledTimes(
+            1,
+          );
+          expect(leaveBalanceRepo.creditCancelledBalance).toHaveBeenCalledWith(
+            mockEmployee._id,
+            mockLeaveType._id,
+            leaveYear,
+            2,
+            actorUserId,
+            expect.anything(),
+          );
+          expect(leaveTransactionRepo.create).toHaveBeenCalledWith(
+            {
+              employeeId: mockEmployee._id,
+              leaveTypeId: mockLeaveType._id,
+              year: leaveYear,
+              transactionType: LeaveTransactionType.CANCELLATION_CREDIT,
+              days: 2,
+              previousAvailable: 10,
+              newAvailable: 12,
+              referenceId: requestId,
+              referenceType: 'LeaveRequest',
+              remarks:
+                'Approved leave cancelled; balance restored: Emergency travel cancelled',
+              actorId: actorUserId,
+            },
+            expect.anything(),
+          );
+
+          // Verify cancellation occurs exactly once: retry on already cancelled request fails
+          leaveRequestRepo.findById.mockResolvedValue(cancelledReq);
+          await expect(
+            service.cancelLeave(actorUserId, requestId, {
+              reason: 'Duplicate cancel click',
+            }),
+          ).rejects.toThrow(AppError);
+          expect(leaveBalanceRepo.creditCancelledBalance).toHaveBeenCalledTimes(
+            1,
+          ); // Not credited twice
+
+          // Verify same-day/past approved leave (when controlled clock reaches startDate) routes to CANCELLATION_REQUESTED instead of immediate credit
+          jest.setSystemTime(new Date('2026-11-16T04:30:00.000Z'));
+          leaveRequestRepo.findById.mockResolvedValue(approvedReq);
+          leaveRequestRepo.updateStatus.mockResolvedValue({
+            ...approvedReq,
+            status: LeaveRequestStatus.CANCELLATION_REQUESTED,
+          });
+
+          const onStartDateResult = await service.cancelLeave(
+            actorUserId,
+            requestId,
+            {
+              reason: 'Started leave cancellation requires HR review',
+            },
+          );
+          expect(onStartDateResult.status).toBe(
+            LeaveRequestStatus.CANCELLATION_REQUESTED,
+          );
+          expect(leaveBalanceRepo.creditCancelledBalance).toHaveBeenCalledTimes(
+            1,
+          );
+        } finally {
+          jest.useRealTimers();
+        }
       });
 
       // -------------------------------------------------------------------------
@@ -7535,6 +7652,194 @@ describe('LeavesService', () => {
         // LeaveRequest must not be created
         expect(leaveRequestRepo.create).not.toHaveBeenCalled();
       });
+    });
+  });
+
+  describe('Phase 2 Final Remediation: Manager Approval Eligibility (Scenarios 11-13, 17, 18a)', () => {
+    it('Scenario 11: Active reporting manager can approve leave', async () => {
+      leaveRequestRepo.findById.mockResolvedValue(pendingRequest);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManager,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManager._id,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+      leaveRequestRepo.updateStatus.mockResolvedValue({
+        ...pendingRequest,
+        status: LeaveRequestStatus.APPROVED,
+      });
+      leaveBalanceRepo.debitApprovedBalance.mockResolvedValue({
+        ...mockBalance,
+        pendingDays: 0,
+        usedDays: 2,
+        availableBalance: 10,
+      });
+
+      const res = await service.approveLeave(managerUserId, requestId, {
+        remarks: 'Approved by active manager',
+      });
+
+      expect(res.status).toBe(LeaveRequestStatus.APPROVED);
+    });
+
+    it('Scenario 12: Resigned reporting manager cannot approve leave', async () => {
+      leaveRequestRepo.findById.mockResolvedValue(pendingRequest);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManager,
+        employmentStatus: EmploymentStatus.RESIGNED,
+      });
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManager._id,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.approveLeave(managerUserId, requestId, {
+          remarks: 'Attempted by resigned manager',
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Only the assigned reporting manager or authorized HR can approve leave requests',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('Scenario 13: Terminated reporting manager cannot approve leave', async () => {
+      leaveRequestRepo.findById.mockResolvedValue(pendingRequest);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManager,
+        employmentStatus: EmploymentStatus.TERMINATED,
+      });
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManager._id,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.approveLeave(managerUserId, requestId, {
+          remarks: 'Attempted by terminated manager',
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Only the assigned reporting manager or authorized HR can approve leave requests',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('Scenario 14: PENDING_APPROVAL reporting manager cannot approve leave', async () => {
+      leaveRequestRepo.findById.mockResolvedValue(pendingRequest);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManager,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      });
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManager._id,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.approveLeave(managerUserId, requestId, {
+          remarks: 'Attempted by pending approval manager',
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Only the assigned reporting manager or authorized HR can approve leave requests',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('Scenario 15: PENDING_APPROVAL reporting manager cannot reject leave', async () => {
+      leaveRequestRepo.findById.mockResolvedValue(pendingRequest);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManager,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      });
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManager._id,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.rejectLeave(managerUserId, requestId, {
+          reason: 'Attempted rejection by pending approval manager',
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Only the assigned reporting manager or authorized HR can reject leave requests',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('Scenario 17: Authorized HR administrator can approve leave regardless of manager employment status', async () => {
+      const hrAdminUserId = new Types.ObjectId();
+      leaveRequestRepo.findById.mockResolvedValue(pendingRequest);
+      // Target employee has a resigned manager
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManager._id,
+      });
+      // Approver is HR Admin (not reporting manager)
+      employeeRepo.findByUserId.mockResolvedValue(null);
+      authorizationService.hasPermission.mockResolvedValue(true);
+      leaveRequestRepo.updateStatus.mockResolvedValue({
+        ...pendingRequest,
+        status: LeaveRequestStatus.APPROVED,
+      });
+      leaveBalanceRepo.debitApprovedBalance.mockResolvedValue({
+        ...mockBalance,
+        pendingDays: 0,
+        usedDays: 2,
+        availableBalance: 10,
+      });
+
+      const res = await service.approveLeave(hrAdminUserId, requestId, {
+        remarks: 'Approved by HR admin override',
+      });
+
+      expect(res.status).toBe(LeaveRequestStatus.APPROVED);
+    });
+
+    it('Scenario 18a: Unauthorized user cannot approve leave', async () => {
+      const unauthorizedUserId = new Types.ObjectId();
+      const unrelatedEmployee = {
+        ...mockManager,
+        _id: new Types.ObjectId(),
+        employmentStatus: EmploymentStatus.ACTIVE,
+      };
+      leaveRequestRepo.findById.mockResolvedValue(pendingRequest);
+      employeeRepo.findByUserId.mockResolvedValue(unrelatedEmployee);
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManager._id,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.approveLeave(unauthorizedUserId, requestId, {
+          remarks: 'Unauthorized approval attempt',
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Only the assigned reporting manager or authorized HR can approve leave requests',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
     });
   });
 });

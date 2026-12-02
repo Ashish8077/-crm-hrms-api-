@@ -211,4 +211,89 @@ export class LeaveRequestRepository implements OnModuleInit {
     );
     return query.lean<LeaveRequestLean>().exec();
   }
+
+  /**
+   * Batch query for leave requests overlapping a payroll period across multiple employees.
+   * Uses the ix_leave_requests_status_dates index (`status`, `startDate`, `endDate`, `deletedAt`).
+   */
+  async findOverlappingForEmployees(
+    employeeIds: Types.ObjectId[],
+    startDate: string,
+    endDate: string,
+    statuses: LeaveRequestStatus[],
+  ): Promise<LeaveRequestLean[]> {
+    if (employeeIds.length === 0 || statuses.length === 0) return [];
+
+    return this.leaveRequestModel
+      .find({
+        status: { $in: statuses },
+        startDate: { $lte: endDate },
+        endDate: { $gte: startDate },
+        deletedAt: null,
+        employeeId: { $in: employeeIds },
+      })
+      .select(
+        '_id employeeId leaveTypeId leaveTypeSnapshot startDate endDate totalDays isHalfDay halfDaySession excludedDates status',
+      )
+      .sort({ employeeId: 1, startDate: 1, _id: 1 })
+      .lean<LeaveRequestLean[]>()
+      .exec();
+  }
+
+  /**
+   * Returns a set of string employee IDs who have an approved leave covering the specified date.
+   */
+  async findApprovedLeaveEmployeeIds(dateStr: string): Promise<Set<string>> {
+    const ids = await this.leaveRequestModel.distinct('employeeId', {
+      status: LeaveRequestStatus.APPROVED,
+      startDate: { $lte: dateStr },
+      endDate: { $gte: dateStr },
+      deletedAt: null,
+    });
+    return new Set(ids.map((id: Types.ObjectId) => id.toString()));
+  }
+
+  /**
+   * Aggregates organization-wide leave overview counts for the HR Dashboard.
+   */
+  async getLeaveOverviewSummary(now: Date = new Date()): Promise<{
+    pendingApprovals: number;
+    approvedThisMonth: number;
+    rejectedThisMonth: number;
+  }> {
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    const endOfMonth = new Date(
+      now.getFullYear(),
+      now.getMonth() + 1,
+      0,
+      23,
+      59,
+      59,
+      999,
+    );
+
+    const [pendingApprovals, approvedThisMonth, rejectedThisMonth] =
+      await Promise.all([
+        this.leaveRequestModel.countDocuments({
+          status: LeaveRequestStatus.PENDING,
+          deletedAt: null,
+        }),
+        this.leaveRequestModel.countDocuments({
+          status: LeaveRequestStatus.APPROVED,
+          updatedAt: { $gte: startOfMonth, $lte: endOfMonth },
+          deletedAt: null,
+        }),
+        this.leaveRequestModel.countDocuments({
+          status: LeaveRequestStatus.REJECTED,
+          updatedAt: { $gte: startOfMonth, $lte: endOfMonth },
+          deletedAt: null,
+        }),
+      ]);
+
+    return {
+      pendingApprovals,
+      approvedThisMonth,
+      rejectedThisMonth,
+    };
+  }
 }

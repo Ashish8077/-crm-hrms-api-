@@ -15,6 +15,7 @@ import type { Request, Response } from 'express';
 import { AuthService } from './auth.service.js';
 import { LoginResponseDto } from './dto/login-response.dto.js';
 import { LoginDto } from './dto/login.dto.js';
+import { AcceptInviteDto } from './dto/accept-invite.dto.js';
 import { MeResponseDto } from './dto/me-response.dto.js';
 import {
   ACCESS_TOKEN_COOKIE,
@@ -92,6 +93,82 @@ export class AuthController {
       success: true,
       data: {
         user: loginResult.user,
+        access: loginResult.access,
+        expiresIn: loginResult.expiresIn,
+      },
+    };
+  }
+
+  @Post('accept-invite')
+  @Public()
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
+  @ApiOperation({
+    summary: 'Accept employee invitation and activate user account',
+  })
+  @ApiResponse({
+    status: HttpStatus.OK,
+    description: 'Invitation successfully accepted and user logged in',
+    type: LoginResponseDto,
+  })
+  @ApiResponse({
+    status: HttpStatus.BAD_REQUEST,
+    description: 'Invalid, expired, or already accepted token',
+  })
+  @ApiResponse({
+    status: HttpStatus.CONFLICT,
+    description: 'Account or invitation conflict',
+  })
+  @ApiResponse({
+    status: HttpStatus.FORBIDDEN,
+    description: 'Offboarded employee cannot accept invitation',
+  })
+  async acceptInvite(
+    @Body() acceptInviteDto: AcceptInviteDto,
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<{ success: boolean; data: LoginResponseDto }> {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const loginResult = await this.authService.acceptInvite(acceptInviteDto, {
+      ipAddress,
+      userAgent,
+    });
+
+    const secure = this.configService.get<boolean>('cookie.secure');
+    const domain = this.configService.get<string | undefined>('cookie.domain');
+
+    // Access token cookie (SameSite=Lax for top-level navigation, Path=/api)
+    response.cookie(ACCESS_TOKEN_COOKIE, loginResult.accessToken, {
+      httpOnly: true,
+      secure,
+      sameSite: 'lax',
+      path: '/api',
+      domain,
+      maxAge: loginResult.expiresIn * MILLISECONDS_PER_SECOND,
+    });
+
+    // Refresh token cookie (SameSite=Strict, scoped to /refresh)
+    const refreshExpiresInStr = this.configService.getOrThrow<string>(
+      'jwt.refreshTokenExpiresIn',
+    );
+    const expiresInMs =
+      TimeUtil.parseDurationToMilliseconds(refreshExpiresInStr);
+
+    response.cookie(REFRESH_TOKEN_COOKIE, loginResult.refreshToken, {
+      httpOnly: true,
+      secure,
+      sameSite: 'strict',
+      path: '/api/v1/auth/refresh',
+      domain,
+      maxAge: expiresInMs,
+    });
+
+    return {
+      success: true,
+      data: {
+        user: loginResult.user,
+        access: loginResult.access,
         expiresIn: loginResult.expiresIn,
       },
     };

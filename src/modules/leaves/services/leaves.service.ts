@@ -701,6 +701,61 @@ export class LeavesService {
     );
   }
 
+  async getLeaveDashboardSummary(
+    employeeId: Types.ObjectId,
+    year: number,
+  ): Promise<{
+    totalAvailableDays: number;
+    totalPendingDays: number;
+    pendingRequestsCount: number;
+    balances: Array<{
+      leaveTypeId: string;
+      leaveTypeName: string;
+      allocated: number;
+      used: number;
+      pending: number;
+      available: number;
+    }>;
+  }> {
+    const [balances, pendingRequests, leaveTypes] = await Promise.all([
+      this.leaveBalanceRepo.findAllByEmployeeAndYear(employeeId, year),
+      this.leaveRequestRepo.findList(
+        { employeeId, status: LeaveRequestStatus.PENDING },
+        1,
+        1,
+      ),
+      this.leaveTypeRepo.findAllActive(),
+    ]);
+
+    const typeMap = new Map(
+      leaveTypes.map((t: LeaveTypeLean) => [t._id.toString(), t.name]),
+    );
+
+    let totalAvailableDays = 0;
+    let totalPendingDays = 0;
+
+    const mappedBalances = balances.map((b: LeaveBalanceLean) => {
+      totalAvailableDays += b.availableBalance ?? 0;
+      totalPendingDays += b.pendingDays ?? 0;
+      const typeIdStr = b.leaveTypeId.toString();
+      return {
+        leaveTypeId: typeIdStr,
+        leaveTypeName: typeMap.get(typeIdStr) ?? 'Unknown',
+        allocated: b.allocatedDays ?? 0,
+        used: b.usedDays ?? 0,
+        pending: b.pendingDays ?? 0,
+        available: b.availableBalance ?? 0,
+      };
+    });
+
+    return {
+      totalAvailableDays,
+      totalPendingDays,
+      pendingRequestsCount: pendingRequests.meta.total,
+      balances: mappedBalances,
+    };
+  }
+
   async getEmployeeBalances(
     actorId: Types.ObjectId,
     employeeId: Types.ObjectId,
@@ -1246,7 +1301,8 @@ export class LeavesService {
     // 1. Employment status guard
     if (
       employee.employmentStatus === EmploymentStatus.TERMINATED ||
-      employee.employmentStatus === EmploymentStatus.RESIGNED
+      employee.employmentStatus === EmploymentStatus.RESIGNED ||
+      employee.employmentStatus === EmploymentStatus.PENDING_APPROVAL
     ) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
@@ -1736,6 +1792,7 @@ export class LeavesService {
     // Guard: Reporting Manager or HR Override
     const isReportingManager = Boolean(
       currentEmployee &&
+      ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus) &&
       targetEmployee.reportingManagerId &&
       targetEmployee.reportingManagerId.toString() ===
         currentEmployee._id.toString(),
@@ -1984,6 +2041,7 @@ export class LeavesService {
 
     const isReportingManager = Boolean(
       currentEmployee &&
+      ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus) &&
       targetEmployee.reportingManagerId &&
       targetEmployee.reportingManagerId.toString() ===
         currentEmployee._id.toString(),
@@ -3451,5 +3509,12 @@ export class LeavesService {
       );
     }
     return false;
+  }
+
+  /**
+   * Retrieves organization-wide leave status counts for the HR Dashboard.
+   */
+  async getLeaveOverviewSummary(now?: Date) {
+    return this.leaveRequestRepo.getLeaveOverviewSummary(now);
   }
 }

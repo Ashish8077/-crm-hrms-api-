@@ -11,6 +11,9 @@ import { JwtAuthGuard } from './guards/jwt-auth.guard.js';
 
 import { UsersModule } from '../users/users.module.js';
 import { AuditLogsModule } from '../audit-logs/audit-logs.module.js';
+import { EmployeesModule } from '../employees/employees.module.js';
+import { RolesModule } from '../roles/roles.module.js';
+import { AuthorizationModule } from '../authorization/authorization.module.js';
 
 @Module({
   imports: [
@@ -27,6 +30,9 @@ import { AuditLogsModule } from '../audit-logs/audit-logs.module.js';
     }),
     forwardRef(() => UsersModule),
     AuditLogsModule,
+    forwardRef(() => EmployeesModule),
+    RolesModule,
+    AuthorizationModule,
   ],
   controllers: [AuthController],
   providers: [

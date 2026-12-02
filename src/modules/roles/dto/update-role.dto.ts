@@ -1,14 +1,11 @@
+import { ApiPropertyOptional } from '@nestjs/swagger';
 import {
+  IsBoolean,
+  IsNotEmpty,
+  IsOptional,
   IsString,
   MaxLength,
-  IsOptional,
-  IsArray,
-  IsMongoId,
-  ArrayMinSize,
-  IsNotEmpty,
 } from 'class-validator';
-import { Types } from 'mongoose';
-import { ApiPropertyOptional } from '@nestjs/swagger';
 import { TrimString } from '../../../common/decorators/trim-string.decorator.js';
 
 export class UpdateRoleDto {
@@ -34,13 +31,11 @@ export class UpdateRoleDto {
   description?: string;
 
   @ApiPropertyOptional({
-    type: [String],
-    example: ['60d5ec49f1b2c8a2b4b8b4a2'],
-    description: 'List of permission ObjectIds',
+    example: true,
+    description:
+      'Whether this role is the default role assigned to employees during invitation acceptance',
   })
-  @IsArray()
+  @IsBoolean()
   @IsOptional()
-  @IsMongoId({ each: true })
-  @ArrayMinSize(1, { message: 'A role must have at least one permission' })
-  permissionIds?: Types.ObjectId[];
+  isDefault?: boolean;
 }

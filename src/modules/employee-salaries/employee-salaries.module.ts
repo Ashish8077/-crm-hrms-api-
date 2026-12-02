@@ -16,6 +16,7 @@ import {
 import { EmployeeSalaryRepository } from './repositories/employee-salary.repository';
 import { EmployeeSalariesService } from './services/employee-salaries.service';
 import { EmployeeSalariesController } from './employee-salaries.controller';
+import { EmployeeSalariesMeController } from './employee-salaries-me.controller';
 import { AuditLogsModule } from '../audit-logs/audit-logs.module';
 import { SalaryStructuresModule } from '../salary-structures/salary-structures.module';
 import { EmployeesModule } from '../employees/employees.module';
@@ -32,7 +33,7 @@ import { EmployeesModule } from '../employees/employees.module';
     SalaryStructuresModule,
     EmployeesModule,
   ],
-  controllers: [EmployeeSalariesController],
+  controllers: [EmployeeSalariesController, EmployeeSalariesMeController],
   providers: [EmployeeSalaryRepository, EmployeeSalariesService],
   exports: [EmployeeSalariesService, EmployeeSalaryRepository],
 })

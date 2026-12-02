@@ -1,0 +1,582 @@
+/* eslint-disable @typescript-eslint/unbound-method, @typescript-eslint/no-unsafe-member-access */
+import { Model, Types, ClientSession } from 'mongoose';
+import { EmployeeRepository, EmployeeLean } from './employee.repository';
+import { Employee } from '../schemas/employee.schema';
+import {
+  ActiveEmploymentStatuses,
+  EmploymentStatus,
+} from '../constants/employee.constant';
+import {
+  InvitationTokenStatus,
+  OnboardingStatus,
+} from '../constants/onboarding.constant';
+
+describe('EmployeeRepository - updateOnboardingStatusIfEligible', () => {
+  let repository: EmployeeRepository;
+  let mockEmployeeModel: jest.Mocked<Model<Employee>>;
+
+  beforeEach(() => {
+    mockEmployeeModel = {
+      findOneAndUpdate: jest.fn(),
+      find: jest.fn(),
+    } as unknown as jest.Mocked<Model<Employee>>;
+
+    repository = new EmployeeRepository(mockEmployeeModel);
+  });
+
+  it('builds conditional query filtering out offboarded employees and users with linked accounts', async () => {
+    const employeeId = new Types.ObjectId();
+    const updatedBy = new Types.ObjectId();
+    const mockSession = {} as ClientSession;
+
+    const mockUpdatedDoc: Partial<EmployeeLean> = {
+      _id: employeeId,
+      onboardingStatus: OnboardingStatus.INVITED,
+    };
+
+    const mockQuery = {
+      session: jest.fn().mockReturnThis(),
+      lean: jest.fn().mockReturnThis(),
+      exec: jest.fn().mockResolvedValue(mockUpdatedDoc),
+    };
+
+    (mockEmployeeModel.findOneAndUpdate as jest.Mock).mockReturnValue(
+      mockQuery,
+    );
+
+    const result = await repository.updateOnboardingStatusIfEligible(
+      employeeId,
+      OnboardingStatus.INVITED,
+      updatedBy,
+      mockSession,
+    );
+
+    expect(result).toEqual(mockUpdatedDoc);
+
+    expect(mockEmployeeModel.findOneAndUpdate).toHaveBeenCalledWith(
+      {
+        _id: employeeId,
+        deletedAt: null,
+        $or: [{ userId: null }, { userId: { $exists: false } }],
+        employmentStatus: {
+          $nin: [EmploymentStatus.RESIGNED, EmploymentStatus.TERMINATED],
+        },
+        onboardingStatus: {
+          $in: [OnboardingStatus.PENDING_INVITE, OnboardingStatus.INVITED],
+        },
+      },
+      {
+        $set: {
+          onboardingStatus: OnboardingStatus.INVITED,
+          updatedBy,
+        },
+      },
+      { new: true },
+    );
+
+    expect(mockQuery.session).toHaveBeenCalledWith(mockSession);
+    expect(mockQuery.lean).toHaveBeenCalled();
+    expect(mockQuery.exec).toHaveBeenCalled();
+  });
+
+  it('returns null when the conditional filter fails to match (e.g. concurrent modification)', async () => {
+    const employeeId = new Types.ObjectId();
+    const updatedBy = new Types.ObjectId();
+
+    const mockQuery = {
+      session: jest.fn().mockReturnThis(),
+      lean: jest.fn().mockReturnThis(),
+      exec: jest.fn().mockResolvedValue(null),
+    };
+
+    (mockEmployeeModel.findOneAndUpdate as jest.Mock).mockReturnValue(
+      mockQuery,
+    );
+
+    const result = await repository.updateOnboardingStatusIfEligible(
+      employeeId,
+      OnboardingStatus.INVITED,
+      updatedBy,
+    );
+
+    expect(result).toBeNull();
+    expect(mockQuery.lean).toHaveBeenCalled();
+    expect(mockQuery.exec).toHaveBeenCalled();
+  });
+
+  describe('linkUserAndActivateAccount', () => {
+    it('atomically sets userId, onboardingStatus to IN_PROGRESS, and accountActivated to true', async () => {
+      const employeeId = new Types.ObjectId();
+      const userId = new Types.ObjectId();
+      const mockSession = {} as ClientSession;
+
+      const mockUpdatedDoc: Partial<EmployeeLean> = {
+        _id: employeeId,
+        userId,
+        onboardingStatus: OnboardingStatus.IN_PROGRESS,
+      };
+
+      const mockQuery = {
+        session: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue(mockUpdatedDoc),
+      };
+
+      (mockEmployeeModel.findOneAndUpdate as jest.Mock).mockReturnValue(
+        mockQuery,
+      );
+
+      const result = await repository.linkUserAndActivateAccount(
+        employeeId,
+        userId,
+        mockSession,
+      );
+
+      expect(result).toEqual(mockUpdatedDoc);
+      expect(mockEmployeeModel.findOneAndUpdate).toHaveBeenCalledWith(
+        {
+          _id: employeeId,
+          deletedAt: null,
+          $or: [{ userId: null }, { userId: { $exists: false } }],
+          employmentStatus: {
+            $nin: [EmploymentStatus.RESIGNED, EmploymentStatus.TERMINATED],
+          },
+        },
+        {
+          $set: {
+            userId,
+            onboardingStatus: OnboardingStatus.IN_PROGRESS,
+            'onboardingChecklist.accountActivated': true,
+            updatedBy: userId,
+          },
+        },
+        { new: true, runValidators: true },
+      );
+      expect(mockQuery.session).toHaveBeenCalledWith(mockSession);
+      expect(mockQuery.lean).toHaveBeenCalled();
+    });
+
+    it('returns null if preconditions fail (e.g. employee already linked or offboarded)', async () => {
+      const employeeId = new Types.ObjectId();
+      const userId = new Types.ObjectId();
+
+      const mockQuery = {
+        session: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue(null),
+      };
+
+      (mockEmployeeModel.findOneAndUpdate as jest.Mock).mockReturnValue(
+        mockQuery,
+      );
+
+      const result = await repository.linkUserAndActivateAccount(
+        employeeId,
+        userId,
+      );
+
+      expect(result).toBeNull();
+    });
+  });
+
+  describe('findEligibleForFinalization', () => {
+    it('restricts query to ActiveEmploymentStatuses when minDate is omitted (daily scheduler run)', async () => {
+      const mockEmployees: Partial<EmployeeLean>[] = [
+        {
+          _id: new Types.ObjectId(),
+          employmentStatus: EmploymentStatus.ACTIVE,
+        },
+      ];
+      const mockQuery = {
+        session: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue(mockEmployees),
+      };
+      (mockEmployeeModel.find as jest.Mock).mockReturnValue(mockQuery);
+
+      const branchId = new Types.ObjectId();
+      const result = await repository.findEligibleForFinalization(branchId);
+
+      expect(result).toEqual(mockEmployees);
+      expect(mockEmployeeModel.find).toHaveBeenCalledWith({
+        deletedAt: null,
+        branchId,
+        employmentStatus: {
+          $in: ActiveEmploymentStatuses,
+        },
+      });
+      expect(mockQuery.lean).toHaveBeenCalled();
+      expect(mockQuery.exec).toHaveBeenCalled();
+    });
+
+    it('preserves historical query with $or conditions when minDate is provided', async () => {
+      const minDate = new Date('2026-10-01T00:00:00.000Z');
+      const mockQuery = {
+        session: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue([]),
+      };
+      (mockEmployeeModel.find as jest.Mock).mockReturnValue(mockQuery);
+
+      await repository.findEligibleForFinalization(undefined, minDate);
+
+      expect(mockEmployeeModel.find).toHaveBeenCalledWith({
+        deletedAt: null,
+        $or: [
+          {
+            employmentStatus: {
+              $in: ActiveEmploymentStatuses,
+            },
+          },
+          { lastWorkingDate: { $gte: minDate } },
+          { terminationDate: { $gte: minDate } },
+          { resignationDate: { $gte: minDate } },
+        ],
+      });
+    });
+
+    it('passes session to mongoose query when session is provided', async () => {
+      const mockSession = {} as ClientSession;
+      const mockQuery = {
+        session: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue([]),
+      };
+      (mockEmployeeModel.find as jest.Mock).mockReturnValue(mockQuery);
+
+      await repository.findEligibleForFinalization(
+        undefined,
+        undefined,
+        mockSession,
+      );
+
+      expect(mockQuery.session).toHaveBeenCalledWith(mockSession);
+    });
+  });
+
+  describe('getEmploymentStatusSummary', () => {
+    it('aggregates employee counts grouped by employmentStatus and returns 0 for missing statuses', async () => {
+      const mockAggRows = [
+        { _id: EmploymentStatus.ACTIVE, count: 12 },
+        { _id: EmploymentStatus.PROBATION, count: 3 },
+        { _id: EmploymentStatus.NOTICE_PERIOD, count: 1 },
+      ];
+      (mockEmployeeModel as any).aggregate = jest
+        .fn()
+        .mockResolvedValue(mockAggRows);
+
+      const result = await repository.getEmploymentStatusSummary();
+
+      expect(mockEmployeeModel.aggregate).toHaveBeenCalledWith([
+        { $match: { deletedAt: null } },
+        { $group: { _id: '$employmentStatus', count: { $sum: 1 } } },
+      ]);
+
+      expect(result).toEqual({
+        totalEmployees: 16,
+        active: 12,
+        probation: 3,
+        noticePeriod: 1,
+        pendingApproval: 0,
+        resigned: 0,
+        terminated: 0,
+      });
+    });
+
+    it('returns all zeros when aggregate returns empty array', async () => {
+      (mockEmployeeModel as any).aggregate = jest.fn().mockResolvedValue([]);
+
+      const result = await repository.getEmploymentStatusSummary();
+
+      expect(result).toEqual({
+        totalEmployees: 0,
+        active: 0,
+        probation: 0,
+        noticePeriod: 0,
+        pendingApproval: 0,
+        resigned: 0,
+        terminated: 0,
+      });
+    });
+  });
+
+  describe('getOnboardingOverviewSummary', () => {
+    it('returns grouped onboarding metrics using $lookup on active unexpired pending invitation tokens', async () => {
+      const now = new Date('2026-12-01T12:00:00.000Z');
+      const mockAggRows = [
+        {
+          awaitingHrApproval: 4,
+          inProgress: 6,
+          completed: 15,
+          pendingInvite: 2,
+        },
+      ];
+      (mockEmployeeModel as any).aggregate = jest
+        .fn()
+        .mockResolvedValue(mockAggRows);
+
+      const result = await repository.getOnboardingOverviewSummary(now);
+
+      expect(mockEmployeeModel.aggregate).toHaveBeenCalledTimes(1);
+      const pipeline = (mockEmployeeModel.aggregate as jest.Mock).mock
+        .calls[0][0] as Array<Record<string, any>>;
+
+      // Stage 1: Exclude soft-deleted employees
+      expect(pipeline[0]).toEqual({ $match: { deletedAt: null } });
+
+      // Stage 2: Lookup active unexpired PENDING tokens from invitation_tokens with $limit: 1
+      expect(pipeline[1].$lookup).toBeDefined();
+      expect(pipeline[1].$lookup.from).toBe('invitation_tokens');
+      expect(pipeline[1].$lookup.as).toBe('activePendingTokens');
+      expect(pipeline[1].$lookup.pipeline).toEqual([
+        {
+          $match: {
+            status: InvitationTokenStatus.PENDING,
+            expiresAt: { $gt: now },
+            $expr: {
+              $and: [
+                {
+                  $in: [
+                    '$$empStatus',
+                    [OnboardingStatus.PENDING_INVITE, OnboardingStatus.INVITED],
+                  ],
+                },
+                { $eq: ['$employeeId', '$$empId'] },
+              ],
+            },
+          },
+        },
+        { $limit: 1 },
+        { $project: { _id: 1 } },
+      ]);
+
+      // Stage 3: Group metrics preserving awaitingHrApproval/inProgress/completed and requiring token match for pendingInvite
+      expect(pipeline[2].$group.pendingInvite).toEqual({
+        $sum: {
+          $cond: [
+            {
+              $and: [
+                {
+                  $in: [
+                    '$onboardingStatus',
+                    [OnboardingStatus.PENDING_INVITE, OnboardingStatus.INVITED],
+                  ],
+                },
+                { $gt: [{ $size: '$activePendingTokens' }, 0] },
+              ],
+            },
+            1,
+            0,
+          ],
+        },
+      });
+      expect(pipeline[2].$group.awaitingHrApproval).toBeDefined();
+      expect(pipeline[2].$group.inProgress).toBeDefined();
+      expect(pipeline[2].$group.completed).toBeDefined();
+
+      expect(result).toEqual({
+        awaitingHrApproval: 4,
+        inProgress: 6,
+        completed: 15,
+        pendingInvite: 2,
+      });
+    });
+
+    it('verifies pipeline semantics across valid, expired, accepted, missing, duplicate-token, and soft-deleted employees', async () => {
+      const now = new Date('2026-12-01T12:00:00.000Z');
+      (mockEmployeeModel as any).aggregate = jest
+        .fn()
+        .mockImplementation(async (pipeline: Array<Record<string, any>>) => {
+          const validEmpId = new Types.ObjectId();
+          const expiredDateEmpId = new Types.ObjectId();
+          const expiredStatusEmpId = new Types.ObjectId();
+          const acceptedEmpId = new Types.ObjectId();
+          const noTokenEmpId = new Types.ObjectId();
+          const dupTokensEmpId = new Types.ObjectId();
+          const deletedEmpId = new Types.ObjectId();
+          const awaitingApprovalEmpId = new Types.ObjectId();
+
+          const employees = [
+            {
+              _id: validEmpId,
+              onboardingStatus: OnboardingStatus.INVITED,
+              employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+              deletedAt: null,
+            },
+            {
+              _id: expiredDateEmpId,
+              onboardingStatus: OnboardingStatus.INVITED,
+              employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+              deletedAt: null,
+            },
+            {
+              _id: expiredStatusEmpId,
+              onboardingStatus: OnboardingStatus.INVITED,
+              employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+              deletedAt: null,
+            },
+            {
+              _id: acceptedEmpId,
+              onboardingStatus: OnboardingStatus.IN_PROGRESS,
+              employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+              deletedAt: null,
+            },
+            {
+              _id: noTokenEmpId,
+              onboardingStatus: OnboardingStatus.INVITED,
+              employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+              deletedAt: null,
+            },
+            {
+              _id: dupTokensEmpId,
+              onboardingStatus: OnboardingStatus.INVITED,
+              employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+              deletedAt: null,
+            },
+            {
+              _id: deletedEmpId,
+              onboardingStatus: OnboardingStatus.INVITED,
+              employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+              deletedAt: new Date('2026-11-20T00:00:00.000Z'),
+            },
+            {
+              _id: awaitingApprovalEmpId,
+              onboardingStatus: OnboardingStatus.COMPLETED,
+              employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+              onboardingChecklist: { verifiedAt: null },
+              deletedAt: null,
+            },
+          ];
+
+          const tokens = [
+            // Valid unexpired PENDING token
+            {
+              employeeId: validEmpId,
+              status: InvitationTokenStatus.PENDING,
+              expiresAt: new Date('2026-12-08T12:00:00.000Z'),
+            },
+            // Expired by expiresAt <= now while still marked PENDING
+            {
+              employeeId: expiredDateEmpId,
+              status: InvitationTokenStatus.PENDING,
+              expiresAt: new Date('2026-11-30T12:00:00.000Z'),
+            },
+            // Explicitly marked EXPIRED
+            {
+              employeeId: expiredStatusEmpId,
+              status: InvitationTokenStatus.EXPIRED,
+              expiresAt: new Date('2026-12-08T12:00:00.000Z'),
+            },
+            // Accepted invitation
+            {
+              employeeId: acceptedEmpId,
+              status: InvitationTokenStatus.ACCEPTED,
+              expiresAt: new Date('2026-12-08T12:00:00.000Z'),
+            },
+            // Multiple valid pending tokens for same employee (must count once)
+            {
+              employeeId: dupTokensEmpId,
+              status: InvitationTokenStatus.PENDING,
+              expiresAt: new Date('2026-12-08T12:00:00.000Z'),
+            },
+            {
+              employeeId: dupTokensEmpId,
+              status: InvitationTokenStatus.PENDING,
+              expiresAt: new Date('2026-12-09T12:00:00.000Z'),
+            },
+            // Soft-deleted employee's valid token (must still be excluded)
+            {
+              employeeId: deletedEmpId,
+              status: InvitationTokenStatus.PENDING,
+              expiresAt: new Date('2026-12-08T12:00:00.000Z'),
+            },
+          ];
+
+          const lookupStage = pipeline[1] as {
+            $lookup: {
+              pipeline: Array<{
+                $match: {
+                  status: InvitationTokenStatus;
+                  expiresAt: { $gt: Date };
+                  $expr: {
+                    $and: [{ $in: [string, OnboardingStatus[]] }, unknown];
+                  };
+                };
+              }>;
+            };
+          };
+          const lookupMatch = lookupStage.$lookup.pipeline[0].$match;
+          const allowedStatuses = lookupMatch.$expr.$and[0].$in[1];
+          const requiredTokenStatus = lookupMatch.status;
+          const gtNow = lookupMatch.expiresAt.$gt;
+
+          const activeEmployees = employees.filter((e) => e.deletedAt === null);
+
+          let awaitingHrApproval = 0;
+          let inProgress = 0;
+          let completed = 0;
+          let pendingInvite = 0;
+
+          for (const emp of activeEmployees) {
+            if (
+              emp.onboardingStatus === OnboardingStatus.COMPLETED &&
+              emp.employmentStatus === EmploymentStatus.PENDING_APPROVAL &&
+              !emp.onboardingChecklist?.verifiedAt
+            ) {
+              awaitingHrApproval++;
+            }
+            if (emp.onboardingStatus === OnboardingStatus.IN_PROGRESS) {
+              inProgress++;
+            }
+            if (emp.onboardingStatus === OnboardingStatus.COMPLETED) {
+              completed++;
+            }
+            const matchingTokens = allowedStatuses.includes(
+              emp.onboardingStatus,
+            )
+              ? tokens
+                  .filter(
+                    (t) =>
+                      t.employeeId.equals(emp._id) &&
+                      t.status === requiredTokenStatus &&
+                      t.expiresAt.getTime() > gtNow.getTime(),
+                  )
+                  .slice(0, 1)
+              : [];
+            if (
+              allowedStatuses.includes(emp.onboardingStatus) &&
+              matchingTokens.length > 0
+            ) {
+              pendingInvite++;
+            }
+          }
+
+          return Promise.resolve([
+            { awaitingHrApproval, inProgress, completed, pendingInvite },
+          ]);
+        });
+
+      const result = await repository.getOnboardingOverviewSummary(now);
+
+      expect(result).toEqual({
+        awaitingHrApproval: 1,
+        inProgress: 1,
+        completed: 1,
+        pendingInvite: 2, // Only validEmpId + dupTokensEmpId (counted once)
+      });
+    });
+
+    it('returns all zeros when aggregate returns empty array', async () => {
+      (mockEmployeeModel as any).aggregate = jest.fn().mockResolvedValue([]);
+
+      const result = await repository.getOnboardingOverviewSummary();
+
+      expect(result).toEqual({
+        awaitingHrApproval: 0,
+        inProgress: 0,
+        completed: 0,
+        pendingInvite: 0,
+      });
+    });
+  });
+});

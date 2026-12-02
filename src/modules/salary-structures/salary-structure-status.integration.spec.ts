@@ -889,32 +889,52 @@ describe('PATCH /api/v1/salary-structures/:id/status (Production Integration Tes
       code: ErrorCode.VALIDATION_ERROR,
     });
 
-    // Subcase 5: DTO Validation - Valid status with version
+    // Subcase 5: DTO Validation - Valid status without version, and rejects client-supplied version
     const validDto = (await validationPipe.transform(
-      { isActive: false, version: 1 },
+      { isActive: false },
       { type: 'body', metatype: UpdateSalaryStructureStatusDto },
     )) as UpdateSalaryStructureStatusDto;
     expect(validDto.isActive).toBe(false);
-    expect(validDto.version).toBe(1);
+
+    await expect(
+      validationPipe.transform(
+        { isActive: false, version: 1 },
+        { type: 'body', metatype: UpdateSalaryStructureStatusDto },
+      ),
+    ).rejects.toMatchObject({
+      code: ErrorCode.VALIDATION_ERROR,
+      statusCode: HttpStatus.BAD_REQUEST,
+    });
   });
 
-  it('TC-STAT-13: Enforces optimistic concurrency control: handles matching version, rejects stale version with 409, and prevents race conditions', async () => {
-    // 1. Subcase 1: Matching version succeeds
+  it('TC-STAT-13: Enforces backend-managed optimistic concurrency control without client version and prevents race conditions', async () => {
+    // 1. Subcase 1: Normal status toggle without version succeeds and increments __v
     const seeded = await seedGrossStructure({ isActive: true });
     expect(seeded.__v).toBe(0);
 
     const successRes = await controller.updateStatus(
       seeded._id,
-      { isActive: false, version: 0 },
+      { isActive: false },
       mockRequest,
     );
     expect(successRes.data.version).toBe(1);
 
-    // 2. Subcase 2: Stale version rejects with 409 Conflict
+    // 2. Subcase 2: Stale read / concurrent DB update between read and CAS write rejects with 409 Conflict
+    const origFindById = inMemoryRepo.findById.bind(inMemoryRepo);
+    const staleSpy = jest
+      .spyOn(inMemoryRepo, 'findById')
+      .mockImplementationOnce(async (id) => {
+        const staleDoc = await origFindById(id);
+        await origFindById(id).then(async () => {
+          // Concurrent update bumps __v from 1 -> 2 before updateStatus runs
+          await inMemoryRepo.updateStatus(seeded._id, false, anotherActorId, 1);
+        });
+        return staleDoc;
+      });
     try {
       await controller.updateStatus(
         seeded._id,
-        { isActive: true, version: 0 }, // Stale! Current __v is 1
+        { isActive: true },
         mockRequest,
       );
       fail('Expected updateStatus to reject with CONCURRENT_MODIFICATION');
@@ -926,21 +946,15 @@ describe('PATCH /api/v1/salary-structures/:id/status (Production Integration Tes
       expect(appErr.message).toContain(
         'Salary structure was modified concurrently by another user',
       );
+    } finally {
+      staleSpy.mockRestore();
     }
 
     // 3. Subcase 3: Concurrent executions (Race condition simulation)
-    // Both callers try to update status starting from version 1
+    // Both callers try to update status concurrently without sending version
     const [p1, p2] = await Promise.allSettled([
-      controller.updateStatus(
-        seeded._id,
-        { isActive: true, version: 1 },
-        mockRequest,
-      ),
-      controller.updateStatus(
-        seeded._id,
-        { isActive: true, version: 1 },
-        mockRequest,
-      ),
+      controller.updateStatus(seeded._id, { isActive: true }, mockRequest),
+      controller.updateStatus(seeded._id, { isActive: true }, mockRequest),
     ]);
 
     const fulfilled = [p1, p2].filter((r) => r.status === 'fulfilled');

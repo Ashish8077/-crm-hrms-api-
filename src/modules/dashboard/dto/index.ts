@@ -10,3 +10,5 @@ export * from './custom-report.dto';
 export * from './export-query.dto';
 export * from './sales-dashboard-query.dto';
 export * from './products-dashboard-query.dto';
+export * from './employee-dashboard-response.dto';
+export * from './hr-dashboard-response.dto';

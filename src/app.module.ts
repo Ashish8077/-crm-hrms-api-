@@ -25,6 +25,12 @@ import { WorkSchedulesModule } from './modules/work-schedules/work-schedules.mod
 import { SalaryComponentsModule } from './modules/salary-components/salary-components.module';
 import { SalaryStructuresModule } from './modules/salary-structures/salary-structures.module';
 import { EmployeeSalariesModule } from './modules/employee-salaries/employee-salaries.module';
+import { PayrollConfigurationModule } from './modules/payroll-configuration/payroll-configuration.module';
+import { PayrollPeriodsModule } from './modules/payroll-periods/payroll-periods.module';
+import { PayrollCalculationsModule } from './modules/payroll-calculations/payroll-calculations.module';
+import { PayslipsModule } from './modules/payslips/payslips.module';
+import { PayrollReportingModule } from './modules/payroll-reporting/payroll-reporting.module';
+import { ExpensesModule } from './modules/expenses/expenses.module';
 import { LeadsModule } from './modules/leads/leads.module';
 import { CompaniesModule } from './modules/companies/companies.module';
 import { ContactsModule } from './modules/contacts/contacts.module';
@@ -39,6 +45,7 @@ import { RedisModule } from './common/redis/redis.module';
 import { CsrfGuard } from './common/guards/csrf.guard';
 import { JwtAuthGuard } from './modules/auth/guards/jwt-auth.guard';
 import { PermissionsGuard } from './modules/authorization/guards/permissions.guard';
+import { HrmsAccessGuard } from './modules/employees/guards/hrms-access.guard';
 
 @Module({
   imports: [
@@ -91,6 +98,12 @@ import { PermissionsGuard } from './modules/authorization/guards/permissions.gua
     SalaryComponentsModule,
     SalaryStructuresModule,
     EmployeeSalariesModule,
+    PayrollConfigurationModule,
+    PayrollPeriodsModule,
+    PayrollCalculationsModule,
+    PayslipsModule,
+    PayrollReportingModule,
+    ExpensesModule,
   ],
   controllers: [AppController],
   providers: [
@@ -106,6 +119,10 @@ import { PermissionsGuard } from './modules/authorization/guards/permissions.gua
     {
       provide: APP_GUARD,
       useExisting: PermissionsGuard,
+    },
+    {
+      provide: APP_GUARD,
+      useExisting: HrmsAccessGuard,
     },
     {
       provide: APP_GUARD,

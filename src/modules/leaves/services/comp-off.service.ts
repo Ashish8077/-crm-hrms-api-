@@ -28,7 +28,10 @@ import {
   LeaveTransactionType,
 } from '../constants/leaves.constant';
 import { AttendanceStatus } from '../../attendance/constants/attendance.constant';
-import { EmploymentStatus } from '../../employees/constants/employee.constant';
+import {
+  ActiveEmploymentStatuses,
+  EmploymentStatus,
+} from '../../employees/constants/employee.constant';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
@@ -90,7 +93,8 @@ export class CompOffService {
     // Guard: Employment status
     if (
       employee.employmentStatus === EmploymentStatus.TERMINATED ||
-      employee.employmentStatus === EmploymentStatus.RESIGNED
+      employee.employmentStatus === EmploymentStatus.RESIGNED ||
+      employee.employmentStatus === EmploymentStatus.PENDING_APPROVAL
     ) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
@@ -263,11 +267,13 @@ export class CompOffService {
       );
     }
 
-    const isReportingManager =
+    const isReportingManager = Boolean(
       currentEmployee &&
+      ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus) &&
       targetEmployee.reportingManagerId &&
       targetEmployee.reportingManagerId.toString() ===
-        currentEmployee._id.toString();
+        currentEmployee._id.toString(),
+    );
 
     const hasApprovePermission =
       (await this.authorizationService.hasPermission(

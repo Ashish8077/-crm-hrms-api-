@@ -28,7 +28,7 @@ describe('EmployeeSalariesService', () => {
   let service: EmployeeSalariesService;
   let mockEmployeeSalaryRepo: Partial<jest.Mocked<EmployeeSalaryRepository>>;
   let mockAuditLogsService: Partial<jest.Mocked<AuditLogsService>>;
-  let mockEmployeeModel: { findById: jest.Mock };
+  let mockEmployeeModel: { findById: jest.Mock; findOne: jest.Mock };
   let mockSalaryStructureModel: { findById: jest.Mock };
   let mockSalaryComponentModel: { find: jest.Mock };
   let mockSession: { withTransaction: jest.Mock; endSession: jest.Mock };
@@ -153,6 +153,11 @@ describe('EmployeeSalariesService', () => {
 
     mockEmployeeModel = {
       findById: jest.fn().mockReturnValue({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue(activeEmployee),
+        }),
+      }),
+      findOne: jest.fn().mockReturnValue({
         lean: jest.fn().mockReturnValue({
           exec: jest.fn().mockResolvedValue(activeEmployee),
         }),
@@ -306,6 +311,77 @@ describe('EmployeeSalariesService', () => {
         statusCode: HttpStatus.BAD_REQUEST,
         code: ErrorCode.VALIDATION_ERROR,
       });
+    });
+
+    it('rejects assignment when employee is PENDING_APPROVAL', async () => {
+      mockEmployeeModel.findById.mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue({
+            ...activeEmployee,
+            employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+          }),
+        }),
+      });
+
+      const dto = {
+        salaryStructureId: structureId.toString(),
+        effectiveFrom: '2026-07-01',
+      };
+
+      await expect(
+        service.assignSalary(employeeId, dto, actorId),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.BAD_REQUEST,
+        code: ErrorCode.VALIDATION_ERROR,
+      });
+
+      expect(mockEmployeeSalaryRepo.create).not.toHaveBeenCalled();
+    });
+
+    it('allows assignment when employee is in PROBATION', async () => {
+      mockEmployeeModel.findById.mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue({
+            ...activeEmployee,
+            employmentStatus: EmploymentStatus.PROBATION,
+          }),
+        }),
+      });
+
+      const dto = {
+        salaryStructureId: structureId.toString(),
+        effectiveFrom: '2026-07-01',
+      };
+
+      const result = await service.assignSalary(employeeId, dto, actorId);
+
+      expect(result).toBeDefined();
+      expect(result.employeeId).toEqual(employeeId);
+      expect(result.status).toBe(EmployeeSalaryStatus.ACTIVE);
+      expect(mockEmployeeSalaryRepo.create).toHaveBeenCalled();
+    });
+
+    it('allows assignment when employee is in NOTICE_PERIOD', async () => {
+      mockEmployeeModel.findById.mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue({
+            ...activeEmployee,
+            employmentStatus: EmploymentStatus.NOTICE_PERIOD,
+          }),
+        }),
+      });
+
+      const dto = {
+        salaryStructureId: structureId.toString(),
+        effectiveFrom: '2026-07-01',
+      };
+
+      const result = await service.assignSalary(employeeId, dto, actorId);
+
+      expect(result).toBeDefined();
+      expect(result.employeeId).toEqual(employeeId);
+      expect(result.status).toBe(EmployeeSalaryStatus.ACTIVE);
+      expect(mockEmployeeSalaryRepo.create).toHaveBeenCalled();
     });
 
     it('rejects assignment when salary structure is not found', async () => {
@@ -567,6 +643,7 @@ describe('EmployeeSalariesService', () => {
         employeeId,
         effectiveFrom: new Date('2026-07-01T00:00:00.000Z'),
         effectiveTo: null,
+        status: EmployeeSalaryStatus.ACTIVE,
       } as EmployeeSalaryLean;
 
       (
@@ -604,6 +681,7 @@ describe('EmployeeSalariesService', () => {
         employeeId,
         effectiveFrom: new Date('2026-07-01T00:00:00.000Z'),
         effectiveTo: null,
+        status: EmployeeSalaryStatus.ACTIVE,
       } as EmployeeSalaryLean;
 
       (
@@ -633,6 +711,7 @@ describe('EmployeeSalariesService', () => {
         employeeId,
         effectiveFrom: new Date('2026-10-01T00:00:00.000Z'),
         effectiveTo: null,
+        status: EmployeeSalaryStatus.ACTIVE,
       } as EmployeeSalaryLean;
 
       const currentAssignment = {
@@ -640,6 +719,7 @@ describe('EmployeeSalariesService', () => {
         employeeId,
         effectiveFrom: new Date('2026-01-01T00:00:00.000Z'),
         effectiveTo: new Date('2026-10-01T00:00:00.000Z'),
+        status: EmployeeSalaryStatus.SUPERSEDED,
       } as EmployeeSalaryLean;
 
       // Note: findAllByEmployeeId returns newest first
@@ -652,7 +732,7 @@ describe('EmployeeSalariesService', () => {
         effectiveFrom: '2026-08-01', // Between current and future!
       };
 
-      // Because latestAssignment is 2026-10-01, 2026-08-01 <= 2026-10-01, so it is rejected!
+      // Because activeAssignment is 2026-10-01, 2026-08-01 <= 2026-10-01, so it is rejected!
       await expect(
         service.assignSalary(employeeId, dto, actorId),
       ).rejects.toMatchObject({
@@ -667,6 +747,7 @@ describe('EmployeeSalariesService', () => {
         employeeId,
         effectiveFrom: new Date('2026-01-01T00:00:00.000Z'),
         effectiveTo: null,
+        status: EmployeeSalaryStatus.ACTIVE,
       } as EmployeeSalaryLean;
 
       (
@@ -688,6 +769,184 @@ describe('EmployeeSalariesService', () => {
         statusCode: HttpStatus.CONFLICT,
         code: ErrorCode.CONCURRENT_MODIFICATION,
       });
+    });
+
+    it('allows new non-overlapping ACTIVE assignment when only closed SUPERSEDED history exists (2026-10-27 to 2027-01-01 -> new 2027-06-01)', async () => {
+      const closedHistorical = {
+        _id: new Types.ObjectId(),
+        employeeId,
+        salaryStructureId: structureId,
+        effectiveFrom: new Date('2026-10-27T00:00:00.000Z'),
+        effectiveTo: new Date('2027-01-01T00:00:00.000Z'),
+        status: EmployeeSalaryStatus.SUPERSEDED,
+        __v: 0,
+      } as EmployeeSalaryLean;
+
+      (
+        mockEmployeeSalaryRepo.findAllByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce([closedHistorical]);
+
+      const result = await service.assignSalary(
+        employeeId,
+        {
+          salaryStructureId: structureId.toString(),
+          effectiveFrom: '2027-06-01',
+        },
+        actorId,
+      );
+
+      expect(result.status).toBe(EmployeeSalaryStatus.ACTIVE);
+      expect(result.effectiveFrom).toEqual(
+        new Date('2027-06-01T00:00:00.000Z'),
+      );
+      expect(result.effectiveTo).toBeNull();
+      expect(
+        mockEmployeeSalaryRepo.closePreviousAssignment,
+      ).not.toHaveBeenCalled();
+      expect(mockEmployeeSalaryRepo.create).toHaveBeenCalledTimes(1);
+      expect(mockAuditLogsService.createAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'EMPLOYEE_SALARY_ASSIGNED',
+        }),
+        mockSession,
+      );
+    });
+
+    it('allows contiguous boundary assignment immediately after closed SUPERSEDED effectiveTo (2027-01-01)', async () => {
+      const closedHistorical = {
+        _id: new Types.ObjectId(),
+        employeeId,
+        salaryStructureId: structureId,
+        effectiveFrom: new Date('2026-10-27T00:00:00.000Z'),
+        effectiveTo: new Date('2027-01-01T00:00:00.000Z'),
+        status: EmployeeSalaryStatus.SUPERSEDED,
+        __v: 0,
+      } as EmployeeSalaryLean;
+
+      (
+        mockEmployeeSalaryRepo.findAllByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce([closedHistorical]);
+
+      const result = await service.assignSalary(
+        employeeId,
+        {
+          salaryStructureId: structureId.toString(),
+          effectiveFrom: '2027-01-01',
+        },
+        actorId,
+      );
+
+      expect(result.status).toBe(EmployeeSalaryStatus.ACTIVE);
+      expect(result.effectiveTo).toBeNull();
+      expect(
+        mockEmployeeSalaryRepo.closePreviousAssignment,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('rejects overlapping or future-conflicting assignments when only SUPERSEDED history exists', async () => {
+      const closedHistorical = {
+        _id: new Types.ObjectId(),
+        employeeId,
+        salaryStructureId: structureId,
+        effectiveFrom: new Date('2026-10-27T00:00:00.000Z'),
+        effectiveTo: new Date('2027-01-01T00:00:00.000Z'),
+        status: EmployeeSalaryStatus.SUPERSEDED,
+        __v: 0,
+      } as EmployeeSalaryLean;
+
+      for (const overlappingDate of [
+        '2026-12-01',
+        '2026-10-27',
+        '2026-09-01',
+      ]) {
+        (
+          mockEmployeeSalaryRepo.findAllByEmployeeId as jest.Mock
+        ).mockResolvedValueOnce([closedHistorical]);
+
+        await expect(
+          service.assignSalary(
+            employeeId,
+            {
+              salaryStructureId: structureId.toString(),
+              effectiveFrom: overlappingDate,
+            },
+            actorId,
+          ),
+        ).rejects.toMatchObject({
+          statusCode: HttpStatus.CONFLICT,
+          code: ErrorCode.RESOURCE_ALREADY_EXISTS,
+        });
+      }
+
+      // Future bounded historical interval also blocks overlapping open-ended assignment
+      const futureBoundedHistorical = {
+        _id: new Types.ObjectId(),
+        employeeId,
+        salaryStructureId: structureId,
+        effectiveFrom: new Date('2027-08-01T00:00:00.000Z'),
+        effectiveTo: new Date('2027-10-01T00:00:00.000Z'),
+        status: EmployeeSalaryStatus.SUPERSEDED,
+      } as EmployeeSalaryLean;
+
+      (
+        mockEmployeeSalaryRepo.findAllByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce([futureBoundedHistorical, closedHistorical]);
+
+      await expect(
+        service.assignSalary(
+          employeeId,
+          {
+            salaryStructureId: structureId.toString(),
+            effectiveFrom: '2027-06-01',
+          },
+          actorId,
+        ),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.CONFLICT,
+        code: ErrorCode.RESOURCE_ALREADY_EXISTS,
+      });
+
+      expect(mockEmployeeSalaryRepo.create).not.toHaveBeenCalled();
+    });
+
+    it('rejects ACTIVE revision when another future-dated historical assignment overlaps the requested interval', async () => {
+      const futureClosed = {
+        _id: new Types.ObjectId(),
+        employeeId,
+        effectiveFrom: new Date('2027-10-01T00:00:00.000Z'),
+        effectiveTo: new Date('2027-12-01T00:00:00.000Z'),
+        status: EmployeeSalaryStatus.SUPERSEDED,
+      } as EmployeeSalaryLean;
+      const openActive = {
+        _id: new Types.ObjectId(),
+        employeeId,
+        effectiveFrom: new Date('2026-01-01T00:00:00.000Z'),
+        effectiveTo: null,
+        status: EmployeeSalaryStatus.ACTIVE,
+      } as EmployeeSalaryLean;
+
+      (
+        mockEmployeeSalaryRepo.findAllByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce([futureClosed, openActive]);
+
+      await expect(
+        service.assignSalary(
+          employeeId,
+          {
+            salaryStructureId: structureId.toString(),
+            effectiveFrom: '2027-06-01',
+          },
+          actorId,
+        ),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.CONFLICT,
+        code: ErrorCode.RESOURCE_ALREADY_EXISTS,
+      });
+
+      expect(
+        mockEmployeeSalaryRepo.closePreviousAssignment,
+      ).not.toHaveBeenCalled();
+      expect(mockEmployeeSalaryRepo.create).not.toHaveBeenCalled();
     });
   });
 
@@ -763,6 +1022,186 @@ describe('EmployeeSalariesService', () => {
         mockEmployeeSalaryRepo.findCurrentByEmployeeId,
       ).not.toHaveBeenCalled();
     });
+
+    it('returns salary assignment for separated (RESIGNED / TERMINATED) employee', async () => {
+      mockEmployeeModel.findById.mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue({
+            ...activeEmployee,
+            employmentStatus: EmploymentStatus.RESIGNED,
+          }),
+        }),
+      });
+
+      const historicalSalary = {
+        _id: new Types.ObjectId(),
+        employeeId,
+        salaryAmount: 50000,
+        status: EmployeeSalaryStatus.SUPERSEDED,
+      } as EmployeeSalaryLean;
+
+      (
+        mockEmployeeSalaryRepo.findCurrentByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce(historicalSalary);
+
+      const result = await service.getCurrentSalary(employeeId, '2026-07-15');
+
+      expect(result).toBe(historicalSalary);
+    });
+
+    it('returns null for PENDING_APPROVAL employee without salary assignment', async () => {
+      mockEmployeeModel.findById.mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue({
+            ...activeEmployee,
+            employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+          }),
+        }),
+      });
+
+      (
+        mockEmployeeSalaryRepo.findCurrentByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce(null);
+
+      const result = await service.getCurrentSalary(employeeId, '2026-07-15');
+
+      expect(result).toBeNull();
+    });
+  });
+
+  describe('getMyCurrentSalary', () => {
+    const actorUserId = new Types.ObjectId();
+    const mockSalary = {
+      _id: new Types.ObjectId(),
+      employeeId,
+      salaryAmount: 60000,
+      status: EmployeeSalaryStatus.ACTIVE,
+      effectiveFrom: new Date('2026-01-01'),
+      effectiveTo: null,
+    } as EmployeeSalaryLean;
+
+    it('resolves employee by userId and returns currently active salary assignment', async () => {
+      mockEmployeeModel.findOne.mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue({
+            ...activeEmployee,
+            userId: actorUserId,
+          }),
+        }),
+      });
+
+      (
+        mockEmployeeSalaryRepo.findCurrentByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce(mockSalary);
+
+      const result = await service.getMyCurrentSalary(actorUserId);
+
+      expect(mockEmployeeModel.findOne).toHaveBeenCalledWith({
+        userId: actorUserId,
+        deletedAt: null,
+      });
+      expect(result).toBe(mockSalary);
+    });
+
+    it('evaluates current salary with optional asOfDate', async () => {
+      mockEmployeeModel.findOne.mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue({
+            ...activeEmployee,
+            userId: actorUserId,
+          }),
+        }),
+      });
+
+      (
+        mockEmployeeSalaryRepo.findCurrentByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce(mockSalary);
+
+      const result = await service.getMyCurrentSalary(
+        actorUserId,
+        '2026-07-15',
+      );
+
+      expect(result).toBe(mockSalary);
+    });
+
+    it('returns null when employee has no active salary assignment', async () => {
+      mockEmployeeModel.findOne.mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue({
+            ...activeEmployee,
+            userId: actorUserId,
+          }),
+        }),
+      });
+
+      (
+        mockEmployeeSalaryRepo.findCurrentByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce(null);
+
+      const result = await service.getMyCurrentSalary(actorUserId);
+
+      expect(result).toBeNull();
+    });
+
+    it('returns null for PENDING_APPROVAL employee without salary assignment', async () => {
+      mockEmployeeModel.findOne.mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue({
+            ...activeEmployee,
+            userId: actorUserId,
+            employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+          }),
+        }),
+      });
+
+      (
+        mockEmployeeSalaryRepo.findCurrentByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce(null);
+
+      const result = await service.getMyCurrentSalary(actorUserId);
+
+      expect(result).toBeNull();
+    });
+
+    it.each([EmploymentStatus.RESIGNED, EmploymentStatus.TERMINATED])(
+      'returns salary assignment for separated employee in status %s',
+      async (status) => {
+        mockEmployeeModel.findOne.mockReturnValueOnce({
+          lean: jest.fn().mockReturnValue({
+            exec: jest.fn().mockResolvedValue({
+              ...activeEmployee,
+              userId: actorUserId,
+              employmentStatus: status,
+            }),
+          }),
+        });
+
+        (
+          mockEmployeeSalaryRepo.findCurrentByEmployeeId as jest.Mock
+        ).mockResolvedValueOnce(mockSalary);
+
+        const result = await service.getMyCurrentSalary(actorUserId);
+
+        expect(result).toBe(mockSalary);
+      },
+    );
+
+    it('throws 404 RESOURCE_NOT_FOUND when user has no linked employee profile', async () => {
+      mockEmployeeModel.findOne.mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue(null),
+        }),
+      });
+
+      await expect(
+        service.getMyCurrentSalary(actorUserId),
+      ).rejects.toMatchObject({
+        code: ErrorCode.RESOURCE_NOT_FOUND,
+        statusCode: HttpStatus.NOT_FOUND,
+        message: 'No linked employee profile found for user',
+      });
+    });
   });
 
   describe('getSalaryHistory', () => {
@@ -821,6 +1260,82 @@ describe('EmployeeSalariesService', () => {
         statusCode: HttpStatus.NOT_FOUND,
         code: ErrorCode.RESOURCE_NOT_FOUND,
       });
+    });
+
+    it('returns salary history for separated (RESIGNED / TERMINATED) employee', async () => {
+      mockEmployeeModel.findById.mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue({
+            ...activeEmployee,
+            employmentStatus: EmploymentStatus.TERMINATED,
+          }),
+        }),
+      });
+
+      const historyMock = {
+        data: [
+          {
+            _id: new Types.ObjectId(),
+            employeeId,
+            effectiveFrom: new Date('2026-01-01'),
+            salaryAmount: 60000,
+          },
+        ] as EmployeeSalaryLean[],
+        meta: {
+          total: 1,
+          page: 1,
+          limit: 10,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      };
+
+      (
+        mockEmployeeSalaryRepo.findPaginatedByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce(historyMock);
+
+      const result = await service.getSalaryHistory(employeeId, {
+        page: 1,
+        limit: 10,
+      });
+
+      expect(result).toEqual(historyMock);
+    });
+
+    it('returns empty history for PENDING_APPROVAL employee without salary assignment', async () => {
+      mockEmployeeModel.findById.mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue({
+            ...activeEmployee,
+            employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+          }),
+        }),
+      });
+
+      const emptyMock = {
+        data: [],
+        meta: {
+          total: 0,
+          page: 1,
+          limit: 10,
+          totalPages: 0,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      };
+
+      (
+        mockEmployeeSalaryRepo.findPaginatedByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce(emptyMock);
+
+      const result = await service.getSalaryHistory(employeeId, {
+        page: 1,
+        limit: 10,
+      });
+
+      expect(result.data).toHaveLength(0);
+      expect(result.meta.total).toBe(0);
     });
   });
 });

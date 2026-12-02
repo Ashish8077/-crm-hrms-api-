@@ -8,6 +8,17 @@ import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
 import { HttpStatus } from '@nestjs/common';
 import { SystemRole } from '../roles/constants/role.constant';
+import {
+  CRM_MODULES,
+  CRM_PERMISSION_KEYS,
+  HRMS_MODULES,
+} from '../permissions/constants/permission.constant';
+
+export interface UserModuleAccess {
+  hasCrmAccess: boolean;
+  hasHrmsAccess: boolean;
+  defaultRoute: '/crm' | '/hrms' | null;
+}
 
 @Injectable()
 export class AuthorizationService {
@@ -237,5 +248,132 @@ export class AuthorizationService {
         HttpStatus.FORBIDDEN,
       );
     }
+  }
+
+  /**
+   * Resolves a user's effective CRM and HRMS module access summary and default route
+   * based on active roles and active permissions.
+   *
+   * Business Rules:
+   * - CRM permissions grant CRM access.
+   * - HRMS permissions grant HRMS access.
+   * - Shared org permissions alone (departments, teams, users, etc.) grant neither CRM nor HRMS.
+   * - Super Admin receives both CRM and HRMS access.
+   * - defaultRoute:
+   *     CRM only  -> '/crm'
+   *     HRMS only -> '/hrms'
+   *     Both      -> null
+   *     Neither   -> null
+   */
+  async resolveUserModuleAccess(
+    roleIds: Types.ObjectId[],
+    session?: ClientSession,
+  ): Promise<UserModuleAccess> {
+    if (!roleIds || roleIds.length === 0) {
+      return {
+        hasCrmAccess: false,
+        hasHrmsAccess: false,
+        defaultRoute: null,
+      };
+    }
+
+    const uniqueRoleIds = Array.from(
+      new Set(roleIds.map((id) => id.toString())),
+    ).map((idStr) => new Types.ObjectId(idStr));
+
+    if (uniqueRoleIds.length === 0) {
+      return {
+        hasCrmAccess: false,
+        hasHrmsAccess: false,
+        defaultRoute: null,
+      };
+    }
+
+    // 1. Fetch user's active roles
+    const activeRoles = await this.roleRepository.findActiveByIds(
+      uniqueRoleIds,
+      session,
+    );
+
+    if (!activeRoles || activeRoles.length === 0) {
+      return {
+        hasCrmAccess: false,
+        hasHrmsAccess: false,
+        defaultRoute: null,
+      };
+    }
+
+    // 2. Super Admin receives full access to both suites
+    const isSuperAdmin = activeRoles.some(
+      (role) => role.key === (SystemRole.SUPER_ADMIN as string),
+    );
+    if (isSuperAdmin) {
+      return {
+        hasCrmAccess: true,
+        hasHrmsAccess: true,
+        defaultRoute: null,
+      };
+    }
+
+    // 3. Collect all permission IDs from active roles
+    const permissionIdStrings = new Set<string>();
+    for (const role of activeRoles) {
+      if (role.permissionIds && role.permissionIds.length > 0) {
+        for (const permId of role.permissionIds) {
+          permissionIdStrings.add(permId.toString());
+        }
+      }
+    }
+
+    if (permissionIdStrings.size === 0) {
+      return {
+        hasCrmAccess: false,
+        hasHrmsAccess: false,
+        defaultRoute: null,
+      };
+    }
+
+    // 4. Query only active permissions granted to these roles
+    const permissionObjectIds = Array.from(permissionIdStrings).map(
+      (idStr) => new Types.ObjectId(idStr),
+    );
+    const activePermissions = await this.permissionRepository.findActiveByIds(
+      permissionObjectIds,
+      session,
+    );
+
+    let hasCrmAccess = false;
+    let hasHrmsAccess = false;
+
+    for (const perm of activePermissions) {
+      if (
+        !hasCrmAccess &&
+        (CRM_MODULES.has(perm.module) || CRM_PERMISSION_KEYS.has(perm.key))
+      ) {
+        hasCrmAccess = true;
+      }
+      if (!hasHrmsAccess && HRMS_MODULES.has(perm.module)) {
+        hasHrmsAccess = true;
+      }
+      if (hasCrmAccess && hasHrmsAccess) {
+        break; // Early exit once both access flags are satisfied
+      }
+    }
+
+    // 5. Determine default route
+    let defaultRoute: '/crm' | '/hrms' | null = null;
+    if (hasCrmAccess && !hasHrmsAccess) {
+      defaultRoute = '/crm';
+    } else if (!hasCrmAccess && hasHrmsAccess) {
+      defaultRoute = '/hrms';
+    } else {
+      defaultRoute = null; // Both true or both false
+    }
+
+    return {
+      hasCrmAccess,
+      hasHrmsAccess,
+      defaultRoute,
+    };
   }
 }

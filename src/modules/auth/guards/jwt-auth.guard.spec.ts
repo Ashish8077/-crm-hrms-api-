@@ -216,4 +216,78 @@ describe('JwtAuthGuard', () => {
       statusCode: HttpStatus.UNAUTHORIZED,
     });
   });
+
+  describe('Authentication with Decoupled Employee Status', () => {
+    const setupValidTokenAndSession = () => {
+      reflector.getAllAndOverride.mockReturnValue(false);
+      const mockRequest = {
+        cookies: {
+          [ACCESS_TOKEN_COOKIE]: 'valid.token.here',
+        },
+      } as unknown as AuthenticatedRequest;
+      (context.switchToHttp().getRequest as jest.Mock).mockReturnValue(
+        mockRequest,
+      );
+      jwtService.verifyAsync.mockResolvedValue({
+        sub: mockUserId.toString(),
+        sid: mockSessionId.toString(),
+        type: 'access',
+      });
+      sessionRepository.findActiveSessionByIdAndUserId.mockResolvedValue({
+        _id: mockSessionId,
+        userId: mockUserId,
+      } as any);
+      return mockRequest;
+    };
+
+    it('TC-09: Active User authenticates successfully', async () => {
+      setupValidTokenAndSession();
+      userRepository.findById.mockResolvedValue({
+        _id: mockUserId,
+        status: UserStatus.ACTIVE,
+        roleIds: [mockRoleId],
+      } as any);
+
+      const result = await guard.canActivate(context);
+      expect(result).toBe(true);
+    });
+
+    it('TC-10: Inactive User authentication is rejected with 401', async () => {
+      setupValidTokenAndSession();
+      userRepository.findById.mockResolvedValue({
+        _id: mockUserId,
+        status: UserStatus.INACTIVE,
+        roleIds: [mockRoleId],
+      } as any);
+
+      await expect(guard.canActivate(context)).rejects.toMatchObject({
+        code: ErrorCode.UNAUTHORIZED,
+        statusCode: HttpStatus.UNAUTHORIZED,
+      });
+    });
+
+    it('TC-11: Valid token for active User passes guard regardless of linked employee status', async () => {
+      setupValidTokenAndSession();
+      userRepository.findById.mockResolvedValue({
+        _id: mockUserId,
+        status: UserStatus.ACTIVE,
+        roleIds: [mockRoleId],
+      } as any);
+
+      const result = await guard.canActivate(context);
+      expect(result).toBe(true);
+    });
+
+    it('TC-12: Non-employee User (active HR/Super Admin without linked Employee) continues to authenticate', async () => {
+      setupValidTokenAndSession();
+      userRepository.findById.mockResolvedValue({
+        _id: mockUserId,
+        status: UserStatus.ACTIVE,
+        roleIds: [mockRoleId],
+      } as any);
+
+      const result = await guard.canActivate(context);
+      expect(result).toBe(true);
+    });
+  });
 });

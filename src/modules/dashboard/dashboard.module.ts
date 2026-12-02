@@ -44,6 +44,18 @@ import { QuotaService } from './services/quota.service';
 import { ExportService } from './services/export.service';
 import { DashboardService } from './dashboard.service';
 import { DashboardController } from './dashboard.controller';
+import { EmployeeDashboardController } from './controllers/employee-dashboard.controller';
+import { EmployeeDashboardService } from './services/employee-dashboard.service';
+import { HrDashboardController } from './controllers/hr-dashboard.controller';
+import { HrDashboardService } from './services/hr-dashboard.service';
+import { EmployeesModule } from '../employees/employees.module';
+import { EmployeeSalariesModule } from '../employee-salaries/employee-salaries.module';
+import { AttendanceModule } from '../attendance/attendance.module';
+import { LeavesModule } from '../leaves/leaves.module';
+import { ExpensesModule } from '../expenses/expenses.module';
+import { PayslipsModule } from '../payslips/payslips.module';
+import { PayrollPeriodsModule } from '../payroll-periods/payroll-periods.module';
+import { AuthorizationModule } from '../authorization/authorization.module';
 
 @Module({
   imports: [
@@ -65,8 +77,20 @@ import { DashboardController } from './dashboard.controller';
       { name: Permission.name, schema: PermissionSchema },
     ]),
     RedisModule,
+    EmployeesModule,
+    EmployeeSalariesModule,
+    AttendanceModule,
+    LeavesModule,
+    ExpensesModule,
+    PayslipsModule,
+    PayrollPeriodsModule,
+    AuthorizationModule,
   ],
-  controllers: [DashboardController],
+  controllers: [
+    DashboardController,
+    EmployeeDashboardController,
+    HrDashboardController,
+  ],
   providers: [
     SalesQuotaRepository,
     DataScopeService,
@@ -80,12 +104,19 @@ import { DashboardController } from './dashboard.controller';
     QuotaService,
     ExportService,
     DashboardService,
+    EmployeeDashboardService,
+    HrDashboardService,
   ],
   exports: [
+
     DashboardService,
+
     DataScopeService,
     DashboardCacheService,
     ProductAnalyticsService,
+    ,
+    EmployeeDashboardService,
+    HrDashboardService,
   ],
 })
-export class DashboardModule {}
+export class DashboardModule { }

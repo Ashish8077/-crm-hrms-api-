@@ -35,6 +35,9 @@ const {
   IMPORT,
   MANAGE,
   OVERRIDE,
+  MANAGER_APPROVE,
+  HR_APPROVE,
+  REIMBURSE,
 } = PermissionAction;
 const M = PermissionModule;
 
@@ -117,7 +120,16 @@ const PERMISSION_CATALOG: Record<PermissionModule, PermissionAction[]> = {
   [M.LEAVE_CALENDAR]: [VIEW_OWN, VIEW_TEAM, VIEW_ORGANIZATION],
   [M.COMP_OFF]: [CLAIM, VIEW_OWN, VIEW_TEAM, VIEW, REVIEW],
   [M.PERFORMANCE]: [VIEW, CREATE, EDIT, APPROVE, EXPORT],
-  [M.EXPENSES]: [VIEW, CREATE, EDIT, DELETE, APPROVE, EXPORT],
+  [M.EXPENSES]: [
+    VIEW,
+    VIEW_OWN,
+    CREATE,
+    EDIT,
+    DELETE,
+    MANAGER_APPROVE,
+    HR_APPROVE,
+    REIMBURSE,
+  ],
   [M.TRAVEL]: [VIEW, CREATE, EDIT, DELETE, APPROVE, EXPORT],
 
   // ── Payroll / Tax ────────────────────────────────────────────────
@@ -126,7 +138,11 @@ const PERMISSION_CATALOG: Record<PermissionModule, PermissionAction[]> = {
   [M.SALARY_STRUCTURES]: [VIEW, CREATE, EDIT, DELETE],
   [M.EMPLOYEE_SALARIES]: [VIEW, ASSIGN],
   [M.PAYROLL]: [VIEW, CREATE, EDIT, APPROVE, EXPORT],
-  [M.PAYSLIPS]: [VIEW, CREATE, EXPORT],
+  [M.PAYROLL_SETTINGS]: [VIEW, EDIT],
+  [M.PAYROLL_CALCULATIONS]: [VIEW, CREATE],
+  [M.PAYSLIPS]: [VIEW, VIEW_OWN, CREATE, EXPORT],
+  [M.PAYROLL_HISTORY]: [VIEW, VIEW_OWN],
+  [M.PAYROLL_REPORTS]: [VIEW, EXPORT],
   [M.TAX]: [VIEW, CREATE, EDIT, APPROVE, EXPORT],
 
   // ── Recruitment / HR Operations ──────────────────────────────────
@@ -167,7 +183,7 @@ export const GRANULAR_LEAVE_PERMISSIONS: Array<{
 export class PermissionSeed {
   private readonly logger = new Logger(PermissionSeed.name);
 
-  constructor(private readonly permissionModel: Model<Permission>) {}
+  constructor(private readonly permissionModel: Model<Permission>) { }
 
   async run(): Promise<void> {
     this.logger.log('Seeding permissions...');
