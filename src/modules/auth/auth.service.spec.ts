@@ -120,6 +120,21 @@ describe('AuthService', () => {
         hasHrmsAccess: false,
         defaultRoute: '/crm',
       }),
+      resolveUserAuthContext: jest.fn().mockResolvedValue({
+        roles: [
+          {
+            id: '60d5ecb8b392d7001f3e9a5b',
+            key: 'sales-executive',
+            name: 'Sales Executive',
+          },
+        ],
+        permissions: ['leads.view'],
+        access: {
+          hasCrmAccess: true,
+          hasHrmsAccess: false,
+          defaultRoute: '/crm',
+        },
+      }),
     };
 
     dbSessionMock = {
@@ -130,9 +145,7 @@ describe('AuthService', () => {
       inTransaction: jest.fn().mockReturnValue(true),
       withTransaction: jest
         .fn()
-        .mockImplementation((cb: (s: unknown) => unknown) =>
-          cb(dbSessionMock),
-        ),
+        .mockImplementation((cb: (s: unknown) => unknown) => cb(dbSessionMock)),
     };
 
     const connectionMock = {
@@ -1202,12 +1215,17 @@ describe('AuthService', () => {
   });
 
   describe('me', () => {
-    it('should return user details and resolved access when user is active', async () => {
+    it('should return user details, roles, effective permissions, and resolved access when user is active', async () => {
+      const roleId = mockUser.roleIds[0].toString();
       userRepository.findById.mockResolvedValue(mockUser as any);
-      authorizationService.resolveUserModuleAccess.mockResolvedValue({
-        hasCrmAccess: true,
-        hasHrmsAccess: true,
-        defaultRoute: null,
+      authorizationService.resolveUserAuthContext.mockResolvedValue({
+        roles: [{ id: roleId, key: 'hr-manager', name: 'HR Manager' }],
+        permissions: ['employees.view', 'leads.view'],
+        access: {
+          hasCrmAccess: true,
+          hasHrmsAccess: true,
+          defaultRoute: null,
+        },
       });
 
       const result = await service.me(mockUser._id);
@@ -1216,9 +1234,8 @@ describe('AuthService', () => {
         id: mockUser._id.toString(),
         email: mockUser.email,
         status: mockUser.status,
-        roleIds: mockUser.roleIds.map((id) => id.toString()),
-        roles: [],
-        permissions: [],
+        roles: [{ id: roleId, key: 'hr-manager', name: 'HR Manager' }],
+        permissions: ['employees.view', 'leads.view'],
         access: {
           hasCrmAccess: true,
           hasHrmsAccess: true,
@@ -1226,7 +1243,7 @@ describe('AuthService', () => {
         },
       });
       expect(userRepository.findById).toHaveBeenCalledWith(mockUser._id);
-      expect(authorizationService.resolveUserModuleAccess).toHaveBeenCalledWith(
+      expect(authorizationService.resolveUserAuthContext).toHaveBeenCalledWith(
         mockUser.roleIds,
       );
     });

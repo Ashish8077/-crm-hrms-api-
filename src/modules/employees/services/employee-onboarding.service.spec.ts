@@ -226,6 +226,50 @@ describe('EmployeeOnboardingService', () => {
       );
     });
 
+    it('permits linked pending_approval employees to access ESS onboarding even when hasHrmsAccess is false', async () => {
+      authorizationService.resolveUserModuleAccess.mockResolvedValueOnce({
+        hasCrmAccess: true,
+        hasHrmsAccess: false,
+        defaultRoute: '/crm',
+      });
+      employeeRepo.findByUserId.mockResolvedValueOnce({
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+        onboardingStatus: OnboardingStatus.IN_PROGRESS,
+      } as any);
+      employeeDocumentRepo.findActiveByEmployeeId.mockResolvedValueOnce([]);
+
+      const details = await service.getMyOnboardingDetails(
+        mockUserId,
+        mockRoleIds,
+      );
+
+      expect(details.employeeId).toBe(mockEmployeeId.toString());
+      expect(details.onboardingStatus).toBe(OnboardingStatus.IN_PROGRESS);
+    });
+
+    it('still rejects linked non-pending employees lacking HRMS access with FORBIDDEN (403)', async () => {
+      authorizationService.resolveUserModuleAccess.mockResolvedValueOnce({
+        hasCrmAccess: true,
+        hasHrmsAccess: false,
+        defaultRoute: '/crm',
+      });
+      employeeRepo.findByUserId.mockResolvedValueOnce({
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      } as any);
+
+      await expect(
+        service.getMyOnboardingDetails(mockUserId, mockRoleIds),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'HRMS access required for employee onboarding',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
     it('rejects users without a linked employee record with NOT_FOUND (404)', async () => {
       employeeRepo.findByUserId.mockResolvedValueOnce(null);
 

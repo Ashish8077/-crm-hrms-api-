@@ -3,6 +3,8 @@ import { MongooseModule } from '@nestjs/mongoose';
 import { Permission, PermissionSchema } from './schemas/permission.schema';
 import { PermissionRepository } from './repositories/permission.repository';
 import { PermissionsController } from './permissions.controller';
+import { PermissionsService } from './permissions.service';
+import { PermissionsController } from './permissions.controller';
 
 @Module({
   imports: [
@@ -11,7 +13,8 @@ import { PermissionsController } from './permissions.controller';
     ]),
   ],
   controllers: [PermissionsController],
-  providers: [PermissionRepository],
-  exports: [PermissionRepository],
+  controllers: [PermissionsController],
+  providers: [PermissionRepository, PermissionsService],
+  exports: [PermissionRepository, PermissionsService],
 })
 export class PermissionsModule {}

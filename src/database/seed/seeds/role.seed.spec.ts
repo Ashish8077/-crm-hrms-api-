@@ -12,6 +12,9 @@ describe('RoleSeed — Single System Role Architecture', () => {
 
   const perm1Id = new Types.ObjectId();
   const perm2Id = new Types.ObjectId();
+  const leaveApplyPermId = new Types.ObjectId();
+  const leaveViewOwnPermId = new Types.ObjectId();
+  const employeesViewPermId = new Types.ObjectId();
 
   beforeEach(() => {
     mockPermissionModel = {
@@ -30,6 +33,14 @@ describe('RoleSeed — Single System Role Architecture', () => {
         lean: jest.fn().mockReturnValue({
           exec: jest.fn().mockResolvedValue([]),
         }),
+      }),
+      findOne: jest.fn().mockReturnValue({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue(null),
+        }),
+      }),
+      updateOne: jest.fn().mockReturnValue({
+        exec: jest.fn().mockResolvedValue({ acknowledged: true }),
       }),
       bulkWrite: jest.fn().mockResolvedValue({} as any),
     } as any;
@@ -98,5 +109,88 @@ describe('RoleSeed — Single System Role Architecture', () => {
     );
 
     expect(mockRoleModel.bulkWrite).not.toHaveBeenCalled();
+  });
+
+  it('provisions an active custom Employee default role with minimal ESS permissions on a fresh DB', async () => {
+    mockPermissionModel.find.mockReturnValue({
+      lean: jest.fn().mockReturnValue({
+        exec: jest.fn().mockResolvedValue([
+          { _id: perm1Id, key: 'users.view', isActive: true },
+          { _id: employeesViewPermId, key: 'employees.view', isActive: true },
+          {
+            _id: leaveApplyPermId,
+            key: 'leave_requests.apply',
+            isActive: true,
+          },
+          {
+            _id: leaveViewOwnPermId,
+            key: 'leave_requests.view_own',
+            isActive: true,
+          },
+        ]),
+      }),
+    } as any);
+
+    await roleSeed.run();
+
+    expect(mockRoleModel.updateOne).toHaveBeenCalledWith(
+      { key: SystemRole.EMPLOYEE },
+      {
+        $setOnInsert: expect.objectContaining({
+          name: 'Employee',
+          key: SystemRole.EMPLOYEE,
+          isSystemRole: false,
+          isDefault: true,
+          isActive: true,
+          permissionIds: [leaveApplyPermId, leaveViewOwnPermId],
+        }),
+      },
+      { upsert: true },
+    );
+  });
+
+  it('skips creating a duplicate default role when an active default role already exists', async () => {
+    mockRoleModel.findOne.mockReturnValue({
+      lean: jest.fn().mockReturnValue({
+        exec: jest.fn().mockResolvedValue({
+          _id: new Types.ObjectId(),
+          key: 'custom-staff',
+          isDefault: true,
+          isActive: true,
+        }),
+      }),
+    } as any);
+
+    await roleSeed.run();
+
+    expect(mockRoleModel.updateOne).not.toHaveBeenCalled();
+  });
+
+  it('marks an existing employee role as default without overwriting its custom permissions', async () => {
+    const existingEmployeeRoleId = new Types.ObjectId();
+    mockRoleModel.findOne
+      .mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue(null),
+        }),
+      } as any)
+      .mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue({
+            _id: existingEmployeeRoleId,
+            key: SystemRole.EMPLOYEE,
+            isSystemRole: false,
+            isDefault: false,
+            permissionIds: [leaveViewOwnPermId],
+          }),
+        }),
+      } as any);
+
+    await roleSeed.run();
+
+    expect(mockRoleModel.updateOne).toHaveBeenCalledWith(
+      { _id: existingEmployeeRoleId },
+      { $set: { isDefault: true, isActive: true } },
+    );
   });
 });

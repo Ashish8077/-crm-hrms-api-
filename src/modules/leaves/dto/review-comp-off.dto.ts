@@ -1,14 +1,11 @@
 import {
   IsIn,
   IsNotEmpty,
-  IsNumber,
   IsOptional,
   IsString,
-  Max,
   MaxLength,
-  Min,
 } from 'class-validator';
-import { Transform, Type } from 'class-transformer';
+import { Transform } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export class ReviewCompOffDto {
@@ -25,16 +22,22 @@ export class ReviewCompOffDto {
 
   @ApiPropertyOptional({
     description:
-      'Granted comp-off days credit (0.5 for half day, 1 for full day)',
-    default: 1,
-    example: 1,
+      'Granted comp-off days credit (0.5 for half day, 1 for full day). When omitted, preserves the claimed record earnedDays.',
+    enum: [0.5, 1],
+    example: 0.5,
   })
   @IsOptional()
-  @Type(() => Number)
-  @IsNumber()
-  @Min(0.5)
-  @Max(1)
-  earnedDays?: number = 1;
+  @Transform(({ value }: { value: unknown }) => {
+    if (value === undefined || value === null || value === '') {
+      return undefined;
+    }
+    const parsed = Number(value);
+    return Number.isNaN(parsed) ? value : parsed;
+  })
+  @IsIn([0.5, 1], {
+    message: 'earnedDays must be either 0.5 or 1',
+  })
+  earnedDays?: 0.5 | 1;
 
   @ApiPropertyOptional({
     description: 'Review remarks or rejection reason',

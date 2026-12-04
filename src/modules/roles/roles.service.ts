@@ -19,10 +19,14 @@ import { CreateRoleDto } from './dto/create-role.dto';
 import { UpdateRoleDto } from './dto/update-role.dto';
 import { UpdateRolePermissionsDto } from './dto/update-role-permissions.dto';
 import { UpdateRoleStatusDto } from './dto/update-role-status.dto';
-import { SystemRole } from './constants/role.constant';
+import {
+  isProtectedRolePermissionKey,
+  SystemRole,
+} from './constants/role.constant';
 import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
 import { RoleDocument } from './schemas/role.schema';
+import { RoleLean } from './types/role.repository.types';
 import { RoleMapper, RoleResponse } from './mappers/role.mapper';
 import { ClientMetadata } from '../../common/types/client-metadata.type';
 
@@ -39,6 +43,12 @@ type RoleChange = {
   to: unknown;
 };
 
+interface ActorAuthority {
+  isSuperAdmin: boolean;
+  actorRoleIds: Set<string>;
+  heldPermissionIds: Set<string>;
+}
+
 @Injectable()
 export class RolesService {
   constructor(
@@ -49,7 +59,7 @@ export class RolesService {
     @Optional()
     @Inject(forwardRef(() => AuthorizationService))
     private readonly authorizationService?: AuthorizationService,
-  ) { }
+  ) {}
 
   /**
    * Enforces RBAC Rule 7 & 8: Only Super Admin may delegate arbitrary permissions;
@@ -143,8 +153,13 @@ export class RolesService {
       new Set(dto.permissionIds.map((id) => id.toString())),
     ).map((id) => new Types.ObjectId(id));
 
-    await this.validatePermissions(uniquePermissionIds);
-    await this.assertActorCanDelegatePermissions(actorId, uniquePermissionIds);
+    const validatedPermissions =
+      await this.validatePermissions(uniquePermissionIds);
+    const actorAuthority = await this.resolveActorAuthority(
+      actorId,
+      clientMetadata.actorRoleIds,
+    );
+    this.assertCanDelegatePermissions(actorAuthority, validatedPermissions);
 
     const roleData = RoleMapper.toCreateRole(dto, uniquePermissionIds);
 
@@ -259,10 +274,12 @@ export class RolesService {
           );
         }
 
-        await this.assertActorCanManageTargetRole(
+        const actorAuthority = await this.resolveActorAuthority(
           actorId,
-          role.permissionIds || [],
+          clientMetadata.actorRoleIds,
+          session,
         );
+        await this.assertCanModifyTargetRole(actorAuthority, role, session);
 
         if (data.isDefault === true && !role.isActive) {
           throw new AppError(
@@ -383,6 +400,10 @@ export class RolesService {
 
     const uniqueTargetIds = this.parseUniqueObjectIds(rawInputIds);
     const { ipAddress, userAgent } = clientMetadata;
+    const actorAuthority = await this.resolveActorAuthority(
+      actorId,
+      clientMetadata.actorRoleIds,
+    );
     const maxAttempts = 5;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -409,6 +430,8 @@ export class RolesService {
               );
             }
 
+            await this.assertCanModifyTargetRole(actorAuthority, role, session);
+
             const existingIds = role.permissionIds ?? [];
             await this.assertActorCanManageTargetRole(actorId, existingIds);
 
@@ -416,21 +439,24 @@ export class RolesService {
               existingIds,
               uniqueTargetIds,
               hasAdd ? 'add' : 'remove',
+              actorAuthority,
             );
 
             if (!nextIds) {
               return role as unknown as RoleDocument;
             }
 
-            const existingSet = new Set(existingIds.map((pid) => pid.toString()));
+            const existingSet = new Set(
+              existingIds.map((pid) => pid.toString()),
+            );
             const nextSet = new Set(nextIds.map((pid) => pid.toString()));
             const addedPermissionIds = hasAdd
               ? nextIds.filter((pid) => !existingSet.has(pid.toString()))
               : undefined;
             const removedPermissionIds = !hasAdd
               ? existingIds
-                .filter((pid) => !nextSet.has(pid.toString()))
-                .map((pid) => pid.toString())
+                  .filter((pid) => !nextSet.has(pid.toString()))
+                  .map((pid) => pid.toString())
               : undefined;
 
             if (addedPermissionIds && addedPermissionIds.length > 0) {
@@ -483,10 +509,10 @@ export class RolesService {
                   },
                   ...(addedPermissionIds
                     ? {
-                      addedPermissionIds: addedPermissionIds.map((pid) =>
-                        pid.toString(),
-                      ),
-                    }
+                        addedPermissionIds: addedPermissionIds.map((pid) =>
+                          pid.toString(),
+                        ),
+                      }
                     : {}),
                   ...(removedPermissionIds ? { removedPermissionIds } : {}),
                 },
@@ -543,6 +569,12 @@ export class RolesService {
         HttpStatus.FORBIDDEN,
       );
     }
+
+    const actorAuthority = await this.resolveActorAuthority(
+      actorId,
+      clientMetadata.actorRoleIds,
+    );
+    await this.assertCanModifyTargetRole(actorAuthority, role);
 
     if (!data.isActive && role.isDefault) {
       throw new AppError(
@@ -638,6 +670,12 @@ export class RolesService {
       );
     }
 
+    const actorAuthority = await this.resolveActorAuthority(
+      actorId,
+      clientMetadata.actorRoleIds,
+    );
+    await this.assertCanModifyTargetRole(actorAuthority, role);
+
     if (role.isDefault) {
       throw new AppError(
         ErrorCode.VALIDATION_ERROR,
@@ -713,10 +751,12 @@ export class RolesService {
           );
         }
 
-        await this.assertActorCanManageTargetRole(
+        const actorAuthority = await this.resolveActorAuthority(
           actorId,
-          role.permissionIds || [],
+          clientMetadata.actorRoleIds,
+          session,
         );
+        await this.assertCanModifyTargetRole(actorAuthority, role, session);
 
         if (!role.isActive) {
           throw new AppError(
@@ -810,9 +850,11 @@ export class RolesService {
     currentPermissionIds: Types.ObjectId[],
     uniqueTargetIds: Types.ObjectId[],
     mode: 'add' | 'remove',
+    actorAuthority: ActorAuthority,
   ): Promise<Types.ObjectId[] | null> {
     if (mode === 'add') {
-      await this.validatePermissions(uniqueTargetIds);
+      const validated = await this.validatePermissions(uniqueTargetIds);
+      this.assertCanDelegatePermissions(actorAuthority, validated);
 
       const seen = new Set(currentPermissionIds.map((pid) => pid.toString()));
       const additions = uniqueTargetIds.filter(
@@ -852,5 +894,144 @@ export class RolesService {
     }
 
     return remaining;
+  }
+
+  private async resolveActorAuthority(
+    actorId: Types.ObjectId,
+    explicitRoleIds?: Types.ObjectId[],
+    session?: ClientSession,
+  ): Promise<ActorAuthority> {
+    let roleIds = explicitRoleIds;
+
+    if (!roleIds && this.connection) {
+      const userDoc = (await this.connection
+        .collection('users')
+        .findOne(
+          { _id: actorId, deletedAt: null },
+          { projection: { roleIds: 1, status: 1 }, session },
+        )) as { roleIds?: Types.ObjectId[]; status?: string } | null;
+
+      if (userDoc?.status && userDoc.status !== 'active') {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Actor account is inactive',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      roleIds = userDoc?.roleIds;
+    }
+
+    if (!roleIds?.length) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Actor has no active roles to authorize permission delegation',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const uniqueRoleIds = Array.from(
+      new Set(roleIds.map((r) => r.toString())),
+    ).map((idStr) => new Types.ObjectId(idStr));
+
+    const activeRoles = await this.roleRepository.findActiveByIds(
+      uniqueRoleIds,
+      session,
+    );
+
+    if (!activeRoles.length) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Actor has no active roles to authorize permission delegation',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const isSuperAdmin = activeRoles.some(
+      (r) => r.key === (SystemRole.SUPER_ADMIN as string),
+    );
+    const heldPermissionIds = new Set<string>();
+    const actorRoleIds = new Set<string>();
+
+    for (const r of activeRoles) {
+      actorRoleIds.add(r._id.toString());
+      for (const pid of r.permissionIds ?? []) {
+        heldPermissionIds.add(pid.toString());
+      }
+    }
+
+    return {
+      isSuperAdmin,
+      actorRoleIds,
+      heldPermissionIds,
+    };
+  }
+
+  private assertCanDelegatePermissions(
+    actorAuthority: ActorAuthority,
+    requestedPermissions: Array<{ _id: Types.ObjectId; key: string }>,
+  ): void {
+    if (actorAuthority.isSuperAdmin) {
+      return;
+    }
+
+    const protectedAttempt = requestedPermissions.find((p) =>
+      isProtectedRolePermissionKey(p.key),
+    );
+    if (protectedAttempt) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        `Protected governance permission '${protectedAttempt.key}' can only be assigned by Super Admin`,
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const undelegable = requestedPermissions.find(
+      (p) => !actorAuthority.heldPermissionIds.has(p._id.toString()),
+    );
+    if (undelegable) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        `Insufficient privilege: cannot grant permission '${undelegable.key}' that you do not hold`,
+        HttpStatus.FORBIDDEN,
+      );
+    }
+  }
+
+  private async assertCanModifyTargetRole(
+    actorAuthority: ActorAuthority,
+    targetRole: RoleLean,
+    session?: ClientSession,
+  ): Promise<void> {
+    if (actorAuthority.isSuperAdmin) {
+      return;
+    }
+
+    if (actorAuthority.actorRoleIds.has(targetRole._id.toString())) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Cannot modify permissions of a role currently assigned to your own account',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    if (!targetRole.permissionIds?.length) {
+      return;
+    }
+
+    const existingPerms = await this.permissionRepository.findByIds(
+      targetRole.permissionIds,
+      session,
+    );
+    const holdsProtected = existingPerms.find((p) =>
+      isProtectedRolePermissionKey(p.key),
+    );
+    if (holdsProtected) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        `Only Super Admin can modify roles holding protected permission '${holdsProtected.key}'`,
+        HttpStatus.FORBIDDEN,
+      );
+    }
   }
 }

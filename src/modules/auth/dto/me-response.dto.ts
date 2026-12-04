@@ -34,9 +34,16 @@ export class MeResponseDto {
   status!: UserStatus;
 
   @ApiProperty({
-    description: 'Array of associated role IDs',
+    description: 'Active roles assigned to the user',
+    type: [MeRoleDto],
+  })
+  roles!: MeRoleDto[];
+
+  @ApiProperty({
+    description:
+      'Effective active permission keys granted to the user (["*"] for Super Admin)',
     type: [String],
-    example: ['60d5ecb8b392d7001f3e9a5b'],
+    example: ['leads.view', 'deals.view'],
   })
   roleIds!: string[];
 

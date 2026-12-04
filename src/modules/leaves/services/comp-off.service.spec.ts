@@ -4,6 +4,8 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { Types } from 'mongoose';
 import { getConnectionToken } from '@nestjs/mongoose';
 import { CompOffService } from './comp-off.service';
+import { CompOffConfigurationRepository } from '../repositories/comp-off-configuration.repository';
+import type { CompOffConfigurationLean } from '../schemas/comp-off-configuration.schema';
 import {
   CompOffRepository,
   CompOffRecordLean,
@@ -34,6 +36,7 @@ import {
 } from '../repositories/holiday.repository';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { AuthorizationService } from '../../authorization/authorization.service';
+import { WeeklyOffService } from '../../work-schedules/services/weekly-off.service';
 import { PermissionKeys } from '../../permissions/constants/permission.constant';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
@@ -42,6 +45,7 @@ import {
   HolidayType,
   LeaveTransactionType,
 } from '../constants/leaves.constant';
+import { AuditAction } from '../../audit-logs/constants/audit-log.constant';
 import {
   EmploymentStatus,
   EmploymentType,
@@ -54,6 +58,7 @@ import {
 describe('CompOffService', () => {
   let service: CompOffService;
   let compOffRepo: jest.Mocked<CompOffRepository>;
+  let compOffConfigRepo: jest.Mocked<CompOffConfigurationRepository>;
   let leaveTypeRepo: jest.Mocked<LeaveTypeRepository>;
   let leaveBalanceRepo: jest.Mocked<LeaveBalanceRepository>;
   let leaveTransactionRepo: jest.Mocked<LeaveTransactionRepository>;
@@ -62,6 +67,7 @@ describe('CompOffService', () => {
   let holidayRepo: jest.Mocked<HolidayRepository>;
   let auditLogsService: jest.Mocked<AuditLogsService>;
   let authorizationService: jest.Mocked<AuthorizationService>;
+  let weeklyOffService: jest.Mocked<WeeklyOffService>;
 
   const mockSession = {
     withTransaction: jest
@@ -192,6 +198,7 @@ describe('CompOffService', () => {
             findById: jest.fn(),
             findByEmployeeAndAttendanceDate: jest.fn(),
             findAvailableCompOffs: jest.fn(),
+            findExpiredApprovedCompOffs: jest.fn().mockResolvedValue([]),
             findList: jest.fn(),
             updateStatus: jest.fn(),
             redeemCompOff: jest.fn(),
@@ -236,6 +243,7 @@ describe('CompOffService', () => {
           provide: HolidayRepository,
           useValue: {
             findByDateAndBranch: jest.fn().mockResolvedValue(null),
+            findApplicableHolidays: jest.fn().mockResolvedValue([]),
           },
         },
         {
@@ -251,14 +259,33 @@ describe('CompOffService', () => {
           },
         },
         {
+          provide: WeeklyOffService,
+          useValue: {
+            isWeeklyOff: jest.fn().mockImplementation((dateStr: string) => {
+              const [y, m, d] = dateStr.split('-').map(Number);
+              return Promise.resolve(
+                new Date(Date.UTC(y, m - 1, d)).getUTCDay() === 0,
+              );
+            }),
+          },
+        },
+        {
           provide: getConnectionToken(),
           useValue: mockConnection,
+        },
+        {
+          provide: CompOffConfigurationRepository,
+          useValue: {
+            findActive: jest.fn().mockResolvedValue(null),
+            upsertSingleton: jest.fn(),
+          },
         },
       ],
     }).compile();
 
     service = module.get<CompOffService>(CompOffService);
     compOffRepo = module.get(CompOffRepository);
+    compOffConfigRepo = module.get(CompOffConfigurationRepository);
     leaveTypeRepo = module.get(LeaveTypeRepository);
     leaveBalanceRepo = module.get(LeaveBalanceRepository);
     leaveTransactionRepo = module.get(LeaveTransactionRepository);
@@ -267,6 +294,7 @@ describe('CompOffService', () => {
     holidayRepo = module.get(HolidayRepository);
     auditLogsService = module.get(AuditLogsService);
     authorizationService = module.get(AuthorizationService);
+    weeklyOffService = module.get(WeeklyOffService);
   });
 
   afterEach(() => {
@@ -338,7 +366,7 @@ describe('CompOffService', () => {
         createdAt: new Date(),
         updatedAt: new Date(),
       };
-      holidayRepo.findByDateAndBranch.mockResolvedValue(mockHoliday);
+      holidayRepo.findApplicableHolidays.mockResolvedValue([mockHoliday]);
 
       compOffRepo.create.mockResolvedValue(mockCompOffRecord);
 
@@ -348,7 +376,8 @@ describe('CompOffService', () => {
       });
 
       expect(result).toBeDefined();
-      expect(holidayRepo.findByDateAndBranch).toHaveBeenCalledWith(
+      expect(holidayRepo.findApplicableHolidays).toHaveBeenCalledWith(
+        '2026-08-15',
         '2026-08-15',
         branchId,
       );
@@ -677,6 +706,629 @@ describe('CompOffService', () => {
       });
 
       expect(result.status).toBe(CompOffStatus.APPROVED);
+    });
+
+    it('should preserve persisted 0.5 earnedDays when review omits earnedDays', async () => {
+      const halfDayRecord: CompOffRecordLean = {
+        ...mockCompOffRecord,
+        overtimeMinutes: 120,
+        earnedDays: 0.5,
+      };
+      compOffRepo.findById.mockResolvedValue(halfDayRecord);
+      employeeRepo.findByUserId.mockResolvedValue(mockManager);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      leaveTypeRepo.findByCode.mockResolvedValue(mockCompOffType);
+      leaveBalanceRepo.upsertAllocation.mockResolvedValue({
+        availableBalance: 0,
+      } as unknown as LeaveBalanceLean);
+      leaveBalanceRepo.manualAdjust.mockResolvedValue({
+        availableBalance: 0.5,
+      } as unknown as LeaveBalanceLean);
+      compOffRepo.updateStatus.mockResolvedValue({
+        ...halfDayRecord,
+        status: CompOffStatus.APPROVED,
+      });
+
+      const result = await service.reviewCompOff(managerUserId, compOffId, {
+        status: 'APPROVED',
+        remarks: 'Approved omitting earnedDays',
+      });
+
+      expect(result.earnedDays).toBe(0.5);
+      expect(leaveBalanceRepo.manualAdjust).toHaveBeenCalledWith(
+        employeeId,
+        compOffLeaveTypeId,
+        2026,
+        'CREDIT',
+        0.5,
+        managerUserId,
+        false,
+        expect.anything(),
+      );
+    });
+
+    it('should preserve persisted 1 earnedDay when review omits earnedDays', async () => {
+      compOffRepo.findById.mockResolvedValue(mockCompOffRecord);
+      employeeRepo.findByUserId.mockResolvedValue(mockManager);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      leaveTypeRepo.findByCode.mockResolvedValue(mockCompOffType);
+      leaveBalanceRepo.upsertAllocation.mockResolvedValue({
+        availableBalance: 0,
+      } as unknown as LeaveBalanceLean);
+      leaveBalanceRepo.manualAdjust.mockResolvedValue({
+        availableBalance: 1,
+      } as unknown as LeaveBalanceLean);
+      compOffRepo.updateStatus.mockResolvedValue({
+        ...mockCompOffRecord,
+        status: CompOffStatus.APPROVED,
+      });
+
+      const result = await service.reviewCompOff(managerUserId, compOffId, {
+        status: 'APPROVED',
+      });
+
+      expect(result.earnedDays).toBe(1);
+      expect(leaveBalanceRepo.manualAdjust).toHaveBeenCalledWith(
+        employeeId,
+        compOffLeaveTypeId,
+        2026,
+        'CREDIT',
+        1,
+        managerUserId,
+        false,
+        expect.anything(),
+      );
+    });
+
+    it('should allow explicit 0.5 earnedDays override and reject repeated review', async () => {
+      compOffRepo.findById.mockResolvedValue(mockCompOffRecord);
+      employeeRepo.findByUserId.mockResolvedValue(mockManager);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      leaveTypeRepo.findByCode.mockResolvedValue(mockCompOffType);
+      leaveBalanceRepo.upsertAllocation.mockResolvedValue({
+        availableBalance: 0,
+      } as unknown as LeaveBalanceLean);
+      leaveBalanceRepo.manualAdjust.mockResolvedValue({
+        availableBalance: 0.5,
+      } as unknown as LeaveBalanceLean);
+      compOffRepo.updateStatus.mockResolvedValue({
+        ...mockCompOffRecord,
+        status: CompOffStatus.APPROVED,
+        earnedDays: 0.5,
+      });
+
+      await service.reviewCompOff(managerUserId, compOffId, {
+        status: 'APPROVED',
+        earnedDays: 0.5,
+      });
+
+      expect(leaveBalanceRepo.manualAdjust).toHaveBeenCalledWith(
+        employeeId,
+        compOffLeaveTypeId,
+        2026,
+        'CREDIT',
+        0.5,
+        managerUserId,
+        false,
+        expect.anything(),
+      );
+
+      // Repeated review must reject without duplicate balance credits
+      compOffRepo.findById.mockResolvedValue({
+        ...mockCompOffRecord,
+        status: CompOffStatus.APPROVED,
+      });
+      await expect(
+        service.reviewCompOff(managerUserId, compOffId, {
+          status: 'APPROVED',
+        }),
+      ).rejects.toThrow(AppError);
+      expect(leaveBalanceRepo.manualAdjust).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // ===========================================================================
+  // 3. CALCULATION & HOLIDAY EDGE CASES
+  // ===========================================================================
+
+  describe('claimCompOff - calculation and holiday edge cases', () => {
+    it.each([
+      [30, 0.5],
+      [120, 0.5],
+      [239, 0.5],
+      [240, 1],
+      [300, 1],
+    ])(
+      'normal working day with %i overtime minutes should earn %s comp-off day (not using totalWorkMinutes)',
+      async (overtimeMinutes, expectedEarnedDays) => {
+        employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+        compOffRepo.findByEmployeeAndAttendanceDate.mockResolvedValue(null);
+        weeklyOffService.isWeeklyOff.mockResolvedValue(false);
+        holidayRepo.findApplicableHolidays.mockResolvedValue([]);
+        attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+          status: AttendanceStatus.PRESENT,
+          overtimeMinutes,
+          totalWorkMinutes: 480 + overtimeMinutes, // always >= 480, must NOT inflate normal-day overtime
+        } as unknown as AttendanceLean);
+
+        compOffRepo.create.mockImplementation((payload) =>
+          Promise.resolve({
+            ...mockCompOffRecord,
+            ...payload,
+          } as CompOffRecordLean),
+        );
+
+        const created = await service.claimCompOff(actorUserId, {
+          attendanceDate: '2026-10-27',
+          reason: 'Normal day overtime work',
+        });
+
+        expect(created.overtimeMinutes).toBe(overtimeMinutes);
+        expect(created.earnedDays).toBe(expectedEarnedDays);
+      },
+    );
+
+    it.each([
+      [30, 0.5],
+      [120, 0.5],
+      [239, 0.5],
+      [240, 1],
+      [300, 1],
+    ])(
+      'weekly off with %i working minutes should earn %s comp-off day',
+      async (totalWorkMinutes, expectedEarnedDays) => {
+        employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+        compOffRepo.findByEmployeeAndAttendanceDate.mockResolvedValue(null);
+        weeklyOffService.isWeeklyOff.mockResolvedValue(true);
+        holidayRepo.findApplicableHolidays.mockResolvedValue([]);
+        attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+          status: AttendanceStatus.PRESENT,
+          overtimeMinutes: 0,
+          totalWorkMinutes,
+        } as unknown as AttendanceLean);
+
+        compOffRepo.create.mockImplementation((payload) =>
+          Promise.resolve({
+            ...mockCompOffRecord,
+            ...payload,
+          } as CompOffRecordLean),
+        );
+
+        const created = await service.claimCompOff(actorUserId, {
+          attendanceDate: '2026-10-25',
+          reason: 'Weekly off work',
+        });
+
+        expect(created.overtimeMinutes).toBe(totalWorkMinutes);
+        expect(created.earnedDays).toBe(expectedEarnedDays);
+      },
+    );
+
+    it('should reject zero work on a weekly off and missing attendance records', async () => {
+      employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+      compOffRepo.findByEmployeeAndAttendanceDate.mockResolvedValue(null);
+      weeklyOffService.isWeeklyOff.mockResolvedValue(true);
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+        status: AttendanceStatus.PRESENT,
+        overtimeMinutes: 0,
+        totalWorkMinutes: 0,
+      } as unknown as AttendanceLean);
+
+      await expect(
+        service.claimCompOff(actorUserId, {
+          attendanceDate: '2026-10-25',
+          reason: 'Zero working minutes on weekly off',
+        }),
+      ).rejects.toThrow(AppError);
+
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValue(null);
+      await expect(
+        service.claimCompOff(actorUserId, {
+          attendanceDate: '2026-10-26',
+          reason: 'Missing attendance date',
+        }),
+      ).rejects.toThrow(AppError);
+    });
+
+    it('should recognize organization-wide holidays for employees with a branch, employees without a branch, and multiple holiday records cleanly', async () => {
+      const orgHoliday: HolidayLean = {
+        _id: new Types.ObjectId(),
+        name: 'Republic Day',
+        date: '2026-01-26',
+        year: 2026,
+        type: HolidayType.PUBLIC,
+        branchId: null,
+        isActive: true,
+        deletedAt: null,
+        createdBy: actorUserId,
+        updatedBy: null,
+        deletedBy: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+      const branchHoliday: HolidayLean = {
+        ...orgHoliday,
+        _id: new Types.ObjectId(),
+        name: 'Branch Foundation Day',
+        branchId,
+      };
+
+      // 1. Employee WITH branch working on org-wide holiday (also multiple holiday docs on same date)
+      employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+      compOffRepo.findByEmployeeAndAttendanceDate.mockResolvedValue(null);
+      weeklyOffService.isWeeklyOff.mockResolvedValue(false);
+      holidayRepo.findApplicableHolidays.mockResolvedValue([
+        orgHoliday,
+        branchHoliday,
+      ]);
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+        status: AttendanceStatus.PRESENT,
+        overtimeMinutes: 0,
+        totalWorkMinutes: 180,
+      } as unknown as AttendanceLean);
+      compOffRepo.create.mockImplementation((payload) =>
+        Promise.resolve({
+          ...mockCompOffRecord,
+          ...payload,
+        } as CompOffRecordLean),
+      );
+
+      const branchRes = await service.claimCompOff(actorUserId, {
+        attendanceDate: '2026-01-26',
+        reason: 'Holiday support with branch',
+      });
+      expect(branchRes.earnedDays).toBe(0.5);
+      expect(compOffRepo.create).toHaveBeenCalledTimes(1);
+
+      // 2. Employee WITHOUT branch working on org-wide holiday
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockEmployee,
+        branchId: null as unknown as Types.ObjectId,
+      });
+      holidayRepo.findApplicableHolidays.mockResolvedValue([orgHoliday]);
+
+      const noBranchRes = await service.claimCompOff(actorUserId, {
+        attendanceDate: '2026-01-26',
+        reason: 'Holiday support without branch',
+      });
+      expect(noBranchRes.earnedDays).toBe(0.5);
+      expect(holidayRepo.findApplicableHolidays).toHaveBeenLastCalledWith(
+        '2026-01-26',
+        '2026-01-26',
+        null,
+      );
+
+      // 3. Inactive/deleted holiday yields [] -> rejected on normal workday without overtime
+      holidayRepo.findApplicableHolidays.mockResolvedValue([]);
+      await expect(
+        service.claimCompOff(actorUserId, {
+          attendanceDate: '2026-01-26',
+          reason: 'Inactive holiday claim attempt',
+        }),
+      ).rejects.toThrow(AppError);
+    });
+  });
+
+  // ===========================================================================
+  // 4. EXPIRY PROCESSING
+  // ===========================================================================
+
+  describe('expireApprovedCompOffs', () => {
+    it('should transition expired APPROVED record to EXPIRED cleanly without unsafe balance debits', async () => {
+      const expiredRecord: CompOffRecordLean = {
+        ...mockCompOffRecord,
+        status: CompOffStatus.APPROVED,
+        expiryDate: '2026-05-01',
+      };
+      compOffRepo.findExpiredApprovedCompOffs.mockResolvedValue([
+        expiredRecord,
+      ]);
+      compOffRepo.updateStatus.mockResolvedValue({
+        ...expiredRecord,
+        status: CompOffStatus.EXPIRED,
+      });
+
+      const summary = await service.expireApprovedCompOffs('2026-05-02');
+
+      expect(compOffRepo.findExpiredApprovedCompOffs).toHaveBeenCalledWith(
+        '2026-05-02',
+        500,
+      );
+      expect(summary).toEqual({
+        businessDate: '2026-05-02',
+        evaluatedCount: 1,
+        expiredCount: 1,
+        skippedCount: 0,
+        errorCount: 0,
+      });
+      expect(compOffRepo.updateStatus).toHaveBeenCalledWith(
+        expiredRecord._id,
+        CompOffStatus.APPROVED,
+        CompOffStatus.EXPIRED,
+        { updatedBy: null },
+        expect.anything(),
+      );
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: AuditAction.COMP_OFF_EXPIRED,
+          targetId: expiredRecord._id,
+        }),
+        expect.anything(),
+      );
+      expect(leaveBalanceRepo.manualAdjust).not.toHaveBeenCalled();
+      expect(leaveTransactionRepo.create).not.toHaveBeenCalled();
+    });
+
+    it('should leave non-expired and redeemed records untouched and avoid duplicate debits on repeat runs', async () => {
+      compOffRepo.findExpiredApprovedCompOffs.mockResolvedValue([]);
+
+      const first = await service.expireApprovedCompOffs('2026-05-02');
+      const second = await service.expireApprovedCompOffs('2026-05-02');
+
+      expect(first.expiredCount).toBe(0);
+      expect(second.expiredCount).toBe(0);
+      expect(compOffRepo.updateStatus).not.toHaveBeenCalled();
+      expect(leaveBalanceRepo.manualAdjust).not.toHaveBeenCalled();
+    });
+
+    it('should handle concurrent processing safely and allow safe retry after transaction failure', async () => {
+      const r1: CompOffRecordLean = {
+        ...mockCompOffRecord,
+        _id: new Types.ObjectId(),
+        status: CompOffStatus.APPROVED,
+        expiryDate: '2026-05-01',
+      };
+      const r2: CompOffRecordLean = {
+        ...mockCompOffRecord,
+        _id: new Types.ObjectId(),
+        status: CompOffStatus.APPROVED,
+        expiryDate: '2026-05-01',
+      };
+
+      // Concurrent worker already transitioned r1 (updateStatus -> null); r2 succeeds
+      compOffRepo.findExpiredApprovedCompOffs.mockResolvedValue([r1, r2]);
+      compOffRepo.updateStatus
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ ...r2, status: CompOffStatus.EXPIRED });
+
+      const concurrentRes = await service.expireApprovedCompOffs('2026-05-02');
+      expect(concurrentRes.expiredCount).toBe(1);
+      expect(concurrentRes.skippedCount).toBe(1);
+      expect(leaveBalanceRepo.manualAdjust).not.toHaveBeenCalled();
+
+      // Transaction failure on r1 -> errorCount = 1, while r2 still transitions cleanly; r1 can retry on next run
+      compOffRepo.findExpiredApprovedCompOffs.mockResolvedValue([r1, r2]);
+      mockSession.withTransaction.mockRejectedValueOnce(
+        new Error('Transient write conflict'),
+      );
+      compOffRepo.updateStatus.mockResolvedValueOnce({
+        ...r2,
+        status: CompOffStatus.EXPIRED,
+      });
+
+      const failedRun = await service.expireApprovedCompOffs('2026-05-02');
+      expect(failedRun.errorCount).toBe(1);
+      expect(failedRun.expiredCount).toBe(1);
+
+      compOffRepo.findExpiredApprovedCompOffs.mockResolvedValue([r1]);
+      compOffRepo.updateStatus.mockResolvedValueOnce({
+        ...r1,
+        status: CompOffStatus.EXPIRED,
+      });
+      const retryRun = await service.expireApprovedCompOffs('2026-05-02');
+      expect(retryRun.errorCount).toBe(0);
+      expect(retryRun.expiredCount).toBe(1);
+    });
+  });
+
+  describe('Comp-Off Configuration Management', () => {
+    const configDoc: CompOffConfigurationLean = {
+      _id: new Types.ObjectId(),
+      singletonKey: 'DEFAULT',
+      validityDays: 45,
+      minimumQualifyingMinutes: 120,
+      fullDayThresholdMinutes: 300,
+      createdBy: managerUserId,
+      updatedBy: managerUserId,
+      createdAt: new Date('2026-05-01T10:00:00.000Z'),
+      updatedAt: new Date('2026-05-02T12:00:00.000Z'),
+      __v: 1,
+    };
+
+    it('getConfiguration should return defaults without DB write when no config document exists', async () => {
+      compOffConfigRepo.findActive.mockResolvedValueOnce(null);
+      leaveTypeRepo.findByCode.mockResolvedValueOnce({
+        _id: compOffLeaveTypeId,
+        code: 'COMP_OFF',
+        allowHalfDay: true,
+      } as LeaveTypeLean);
+
+      const res = await service.getConfiguration();
+
+      expect(res).toEqual({
+        id: null,
+        validityDays: 90,
+        minimumQualifyingMinutes: 1,
+        fullDayThresholdMinutes: 240,
+        isDefault: true,
+        leaveTypeHalfDayEnabled: true,
+        leaveTypeExists: true,
+        updatedBy: null,
+        createdAt: null,
+        updatedAt: null,
+      });
+      expect(compOffConfigRepo.upsertSingleton).not.toHaveBeenCalled();
+    });
+
+    it('updateConfiguration should reject empty payload and invalid threshold combinations', async () => {
+      await expect(
+        service.updateConfiguration({}, managerUserId),
+      ).rejects.toThrow(AppError);
+
+      compOffConfigRepo.findActive.mockResolvedValueOnce(null);
+      await expect(
+        service.updateConfiguration(
+          {
+            minimumQualifyingMinutes: 300,
+            fullDayThresholdMinutes: 240,
+          },
+          managerUserId,
+        ),
+      ).rejects.toThrow(
+        'fullDayThresholdMinutes must be greater than or equal to minimumQualifyingMinutes',
+      );
+      expect(compOffConfigRepo.upsertSingleton).not.toHaveBeenCalled();
+
+      // Existing fullDayThresholdMinutes is 300; updating minimumQualifyingMinutes alone to 360 must also fail
+      compOffConfigRepo.findActive.mockResolvedValueOnce(configDoc);
+      await expect(
+        service.updateConfiguration(
+          { minimumQualifyingMinutes: 360 },
+          managerUserId,
+        ),
+      ).rejects.toThrow(AppError);
+      expect(compOffConfigRepo.upsertSingleton).not.toHaveBeenCalled();
+    });
+
+    it('updateConfiguration should upsert singleton and record audit log with previous and new values', async () => {
+      compOffConfigRepo.findActive.mockResolvedValueOnce(null);
+      compOffConfigRepo.upsertSingleton.mockResolvedValueOnce(configDoc);
+      leaveTypeRepo.findByCode.mockResolvedValueOnce({
+        _id: compOffLeaveTypeId,
+        code: 'COMP_OFF',
+        allowHalfDay: false,
+      } as LeaveTypeLean);
+
+      const updated = await service.updateConfiguration(
+        {
+          validityDays: 45,
+          minimumQualifyingMinutes: 120,
+          fullDayThresholdMinutes: 300,
+        },
+        managerUserId,
+        { ipAddress: '127.0.0.1', userAgent: 'Jest' },
+      );
+
+      expect(updated.id).toBe(configDoc._id.toString());
+      expect(updated.isDefault).toBe(false);
+      expect(updated.validityDays).toBe(45);
+      expect(updated.minimumQualifyingMinutes).toBe(120);
+      expect(updated.fullDayThresholdMinutes).toBe(300);
+      expect(updated.leaveTypeHalfDayEnabled).toBe(false);
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledTimes(1);
+      const loggedEvent = auditLogsService.createAuditLog.mock.calls[0][0];
+      expect(loggedEvent.actorId).toEqual(managerUserId);
+      expect(loggedEvent.action).toBe(AuditAction.COMP_OFF_CONFIG_UPDATED);
+      expect(loggedEvent.targetId).toEqual(configDoc._id);
+      expect(loggedEvent.details).toMatchObject({
+        previousValues: {
+          validityDays: 90,
+          minimumQualifyingMinutes: 1,
+          fullDayThresholdMinutes: 240,
+        },
+        newValues: {
+          validityDays: 45,
+          minimumQualifyingMinutes: 120,
+          fullDayThresholdMinutes: 300,
+        },
+      });
+    });
+
+    it('claimCompOff should enforce updated minimumQualifyingMinutes, fullDayThresholdMinutes, and validityDays', async () => {
+      const customConfig: CompOffConfigurationLean = {
+        ...configDoc,
+        validityDays: 30,
+        minimumQualifyingMinutes: 120,
+        fullDayThresholdMinutes: 300,
+      };
+      employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+      compOffRepo.findByEmployeeAndAttendanceDate.mockResolvedValue(null);
+      compOffConfigRepo.findActive.mockResolvedValue(customConfig);
+
+      // Normal working day (2026-10-26 Monday) with overtime = 100 < 120 min -> rejected
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValueOnce({
+        _id: new Types.ObjectId(),
+        employeeId,
+        attendanceDate: '2026-10-26',
+        status: AttendanceStatus.PRESENT,
+        workMode: WorkMode.OFFICE,
+        totalWorkMinutes: 580,
+        overtimeMinutes: 100,
+      } as unknown as AttendanceLean);
+
+      await expect(
+        service.claimCompOff(actorUserId, {
+          attendanceDate: '2026-10-26',
+          reason: 'Worked late on release checks',
+        }),
+      ).rejects.toThrow('requires at least 120 qualifying overtime minutes');
+
+      // Off-day (2026-10-25 Sunday) with 250 totalWorkMinutes (120 <= 250 < 300) -> 0.5 day, expiryDate = +30 days (2026-11-24)
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValueOnce({
+        _id: new Types.ObjectId(),
+        employeeId,
+        attendanceDate: '2026-10-25',
+        status: AttendanceStatus.PRESENT,
+        workMode: WorkMode.OFFICE,
+        totalWorkMinutes: 250,
+        overtimeMinutes: 0,
+      } as unknown as AttendanceLean);
+      compOffRepo.create.mockImplementationOnce((input) =>
+        Promise.resolve({
+          ...mockCompOffRecord,
+          ...(input as Partial<CompOffRecordLean>),
+          _id: new Types.ObjectId(),
+        }),
+      );
+
+      const halfDayClaim = await service.claimCompOff(actorUserId, {
+        attendanceDate: '2026-10-25',
+        reason: 'Sunday patch deployment support',
+      });
+
+      expect(halfDayClaim.earnedDays).toBe(0.5);
+      expect(halfDayClaim.expiryDate).toBe('2026-11-24');
+
+      // Existing approved claim retains its original earnedDays (0.5) & expiryDate even if config changes later
+      compOffRepo.findById.mockResolvedValueOnce({
+        ...mockCompOffRecord,
+        earnedDays: 0.5,
+        expiryDate: '2026-11-24',
+        status: CompOffStatus.PENDING,
+      });
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      authorizationService.hasPermission.mockResolvedValueOnce(true);
+      employeeRepo.findById.mockResolvedValueOnce(mockEmployee);
+      leaveTypeRepo.findByCode.mockResolvedValueOnce({
+        _id: compOffLeaveTypeId,
+        code: 'COMP_OFF',
+        name: 'Compensatory Off',
+        isActive: true,
+        allowHalfDay: true,
+      } as LeaveTypeLean);
+      leaveBalanceRepo.upsertAllocation.mockResolvedValueOnce({
+        _id: new Types.ObjectId(),
+        availableBalance: 0,
+      } as LeaveBalanceLean);
+      leaveBalanceRepo.manualAdjust.mockResolvedValueOnce({
+        _id: new Types.ObjectId(),
+        availableBalance: 0.5,
+      } as LeaveBalanceLean);
+      compOffRepo.updateStatus.mockImplementationOnce((_id, _from, _to, upd) =>
+        Promise.resolve({
+          ...mockCompOffRecord,
+          earnedDays:
+            typeof upd?.earnedDays === 'number' ? upd.earnedDays : 0.5,
+          expiryDate: '2026-11-24',
+          status: CompOffStatus.APPROVED,
+        }),
+      );
+
+      const reviewed = await service.reviewCompOff(managerUserId, compOffId, {
+        status: CompOffStatus.APPROVED,
+      });
+      expect(reviewed.earnedDays).toBe(0.5);
+      expect(reviewed.expiryDate).toBe('2026-11-24');
     });
   });
 });

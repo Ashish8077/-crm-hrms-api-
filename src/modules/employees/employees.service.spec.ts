@@ -39,6 +39,7 @@ import { InvitationEmailService } from './services/invitation-email.service';
 interface MockInvitationTokenRepository {
   create: jest.Mock;
   findActivePendingByEmployeeId: jest.Mock;
+  revokePendingTokens: jest.Mock;
   expireOldPendingTokens: jest.Mock;
   findByTokenHash: jest.Mock;
   findLatestByEmployeeId: jest.Mock;
@@ -228,6 +229,7 @@ describe('EmployeesService', () => {
     invitationTokenRepo = {
       create: jest.fn(),
       findActivePendingByEmployeeId: jest.fn().mockResolvedValue(null),
+      revokePendingTokens: jest.fn().mockResolvedValue(0),
       expireOldPendingTokens: jest.fn().mockResolvedValue(0),
       findByTokenHash: jest.fn().mockResolvedValue(null),
       findLatestByEmployeeId: jest.fn().mockResolvedValue(null),
@@ -1796,6 +1798,166 @@ describe('EmployeesService', () => {
       });
     });
 
+    describe('resendInvite', () => {
+      it('atomically revokes prior pending tokens, creates a fresh invitation token, and sends email', async () => {
+        const invitedEmployee = {
+          ...validEmployee,
+          onboardingStatus: OnboardingStatus.INVITED,
+        };
+        employeeRepo.findById.mockResolvedValue(invitedEmployee);
+        invitationTokenRepo.revokePendingTokens.mockResolvedValueOnce(1);
+        invitationTokenRepo.create.mockResolvedValue({
+          _id: new Types.ObjectId(),
+        });
+        employeeRepo.updateOnboardingStatusIfEligible.mockResolvedValue({
+          ...invitedEmployee,
+          onboardingStatus: OnboardingStatus.INVITED,
+        });
+        invitationEmailService.sendInvitationEmail.mockResolvedValueOnce(true);
+
+        const result = await service.resendInvite(
+          empId,
+          actorId,
+          clientMetadata,
+        );
+
+        expect(invitationTokenRepo.revokePendingTokens).toHaveBeenCalledWith(
+          empId,
+          mockSession,
+        );
+        expect(invitationTokenRepo.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            employeeId: empId,
+            email: validEmployee.workEmail,
+            status: InvitationTokenStatus.PENDING,
+          }),
+          mockSession,
+        );
+        expect(
+          invitationEmailService.sendInvitationEmail,
+        ).toHaveBeenCalledTimes(1);
+        expect(result.emailSent).toBe(true);
+        expect(result.onboardingStatus).toBe(OnboardingStatus.INVITED);
+      });
+
+      it('rejects resending invitation for already linked user', async () => {
+        employeeRepo.findById.mockResolvedValue({
+          ...validEmployee,
+          userId: new Types.ObjectId(),
+        });
+
+        await expect(
+          service.resendInvite(empId, actorId, clientMetadata),
+        ).rejects.toThrow('Employee is already linked to a user account');
+        expect(invitationTokenRepo.revokePendingTokens).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('revokeInvite', () => {
+      it('revokes pending invitation tokens, resets status to pending_invite, and records audit log', async () => {
+        const invitedEmployee = {
+          ...validEmployee,
+          onboardingStatus: OnboardingStatus.INVITED,
+        };
+        employeeRepo.findById.mockResolvedValue(invitedEmployee);
+        invitationTokenRepo.revokePendingTokens.mockResolvedValueOnce(1);
+        employeeRepo.updateOnboardingStatusIfEligible.mockResolvedValue({
+          ...invitedEmployee,
+          onboardingStatus: OnboardingStatus.PENDING_INVITE,
+        });
+
+        const result = await service.revokeInvite(
+          empId,
+          actorId,
+          clientMetadata,
+        );
+
+        expect(invitationTokenRepo.revokePendingTokens).toHaveBeenCalledWith(
+          empId,
+          mockSession,
+        );
+        expect(
+          employeeRepo.updateOnboardingStatusIfEligible,
+        ).toHaveBeenCalledWith(
+          empId,
+          OnboardingStatus.PENDING_INVITE,
+          actorId,
+          mockSession,
+        );
+        expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
+          expect.objectContaining({
+            action: AuditAction.EMPLOYEE_UPDATED,
+            targetId: empId,
+          }),
+          mockSession,
+        );
+        expect(result).toEqual({
+          employeeId: empId.toString(),
+          onboardingStatus: OnboardingStatus.PENDING_INVITE,
+          invitationStatus: InvitationTokenStatus.REVOKED,
+          message: 'Invitation revoked successfully.',
+        });
+      });
+
+      it('throws NOT_FOUND when employee has no pending token and is still pending_invite', async () => {
+        employeeRepo.findById.mockResolvedValue(validEmployee);
+        invitationTokenRepo.revokePendingTokens.mockResolvedValueOnce(0);
+
+        await expect(
+          service.revokeInvite(empId, actorId, clientMetadata),
+        ).rejects.toThrow('No pending invitation found for this employee');
+      });
+    });
+
+    describe('update workEmail invite recovery', () => {
+      it('revokes pending invitation tokens and resets onboardingStatus to pending_invite when workEmail changes', async () => {
+        const deptId = new Types.ObjectId();
+        const desigId = new Types.ObjectId();
+        const branchId = new Types.ObjectId();
+        const invitedEmployee = {
+          ...validEmployee,
+          departmentId: deptId,
+          designationId: desigId,
+          branchId,
+          teamId: null,
+          reportingManagerId: null,
+          employmentType: EmploymentType.FULL_TIME,
+          dateOfJoining: new Date('2025-01-01'),
+          onboardingStatus: OnboardingStatus.INVITED,
+        };
+        const updatedEmployee = {
+          ...invitedEmployee,
+          workEmail: 'new.email@mi6.gov.uk',
+          onboardingStatus: OnboardingStatus.PENDING_INVITE,
+        };
+        employeeRepo.findById.mockResolvedValueOnce(invitedEmployee);
+        employeeRepo.findByWorkEmail.mockResolvedValueOnce(null);
+        invitationTokenRepo.revokePendingTokens.mockResolvedValueOnce(1);
+        employeeRepo.updateById.mockResolvedValueOnce(updatedEmployee);
+
+        const updated = await service.update(
+          empId,
+          { workEmail: 'new.email@mi6.gov.uk' },
+          actorId,
+          clientMetadata,
+        );
+
+        expect(invitationTokenRepo.revokePendingTokens).toHaveBeenCalledWith(
+          empId,
+          mockSession,
+        );
+        expect(employeeRepo.updateById).toHaveBeenCalledWith(
+          empId,
+          expect.objectContaining({
+            workEmail: 'new.email@mi6.gov.uk',
+            onboardingStatus: OnboardingStatus.PENDING_INVITE,
+          }),
+          mockSession,
+        );
+        expect(updated.workEmail).toBe('new.email@mi6.gov.uk');
+      });
+    });
+
     describe('getOwnProfile', () => {
       const actorUserId = new Types.ObjectId();
       const empId = new Types.ObjectId();
@@ -2034,6 +2196,149 @@ describe('EmployeesService', () => {
         expect(
           (employeeRepo as any).getOnboardingOverviewSummary,
         ).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    describe('list date range validation', () => {
+      it('throws VALIDATION_ERROR when joiningDateFrom is later than joiningDateTo', async () => {
+        await expect(
+          service.list({
+            joiningDateFrom: '2026-06-01',
+            joiningDateTo: '2026-01-01',
+          }),
+        ).rejects.toMatchObject({
+          code: ErrorCode.VALIDATION_ERROR,
+          statusCode: HttpStatus.BAD_REQUEST,
+        });
+      });
+    });
+
+    describe('bank details management', () => {
+      it('getBankDetails returns masked accountNumber', async () => {
+        const empId = new Types.ObjectId();
+        employeeRepo.findById.mockResolvedValue({
+          _id: empId,
+          bankDetails: {
+            accountHolderName: 'John Doe',
+            bankName: 'HDFC Bank',
+            accountNumber: '123456789012',
+            ifscCode: 'HDFC0001234',
+            branchName: 'MG Road',
+          },
+          deletedAt: null,
+        } as any);
+
+        const res = await service.getBankDetails(empId);
+        expect(res).toEqual({
+          accountHolderName: 'John Doe',
+          bankName: 'HDFC Bank',
+          accountNumber: '********9012',
+          ifscCode: 'HDFC0001234',
+          branchName: 'MG Road',
+        });
+      });
+
+      it('updateBankDetails normalizes IFSC/strings, marks checklist, writes masked audit log, and returns masked accountNumber', async () => {
+        const empId = new Types.ObjectId();
+        const actorId = new Types.ObjectId();
+        employeeRepo.findById.mockResolvedValue({
+          _id: empId,
+          bankDetails: {
+            accountHolderName: 'Old Holder',
+            bankName: 'Old Bank',
+            accountNumber: '999988887777',
+            ifscCode: 'ICIC0000001',
+          },
+          deletedAt: null,
+        } as any);
+        employeeRepo.updateById.mockResolvedValue({
+          _id: empId,
+          bankDetails: {
+            accountHolderName: 'John Doe',
+            bankName: 'HDFC Bank',
+            accountNumber: '123456789012',
+            ifscCode: 'HDFC0001234',
+            branchName: 'Koramangala',
+          },
+          deletedAt: null,
+        } as any);
+
+        const res = await service.updateBankDetails(
+          empId,
+          {
+            accountHolderName: ' John Doe ',
+            accountNumber: ' 123456789012 ',
+            ifscCode: ' hdfc0001234 ',
+            bankName: ' HDFC Bank ',
+            branchName: ' Koramangala ',
+          },
+          actorId,
+          { ipAddress: '10.0.0.2', userAgent: 'Chrome' },
+        );
+
+        expect(employeeRepo.updateById).toHaveBeenCalledWith(
+          empId,
+          expect.objectContaining({
+            bankDetails: {
+              accountHolderName: 'John Doe',
+              accountNumber: '123456789012',
+              ifscCode: 'HDFC0001234',
+              bankName: 'HDFC Bank',
+              branchName: 'Koramangala',
+            },
+            'onboardingChecklist.bankDetailsSubmitted': true,
+            updatedBy: actorId,
+          }),
+          expect.anything(),
+        );
+        expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
+          expect.objectContaining({
+            actorId,
+            action: AuditAction.EMPLOYEE_UPDATED,
+            targetModel: AuditTargetModel.EMPLOYEE,
+            targetId: empId,
+          }),
+          expect.anything(),
+        );
+        const auditArg = auditLogsService.createAuditLog.mock.calls[0]?.[0] as {
+          details: Record<string, unknown>;
+        };
+        expect(auditArg.details).toEqual(
+          expect.objectContaining({
+            reason: 'ADMIN_BANK_DETAILS_UPDATED',
+            ifscCode: 'HDFC0001234',
+            maskedAccountNumber: '********9012',
+            previousMaskedAccountNumber: '********7777',
+          }),
+        );
+        expect(auditArg.details.accountNumber).toBeUndefined();
+        expect(res).toEqual({
+          accountHolderName: 'John Doe',
+          bankName: 'HDFC Bank',
+          ifscCode: 'HDFC0001234',
+          branchName: 'Koramangala',
+          accountNumber: '********9012',
+        });
+      });
+
+      it('updateBankDetails throws 404 when employee is not found', async () => {
+        employeeRepo.findById.mockResolvedValue(null);
+        await expect(
+          service.updateBankDetails(
+            new Types.ObjectId(),
+            {
+              accountHolderName: 'John Doe',
+              accountNumber: '123456789012',
+              ifscCode: 'HDFC0001234',
+              bankName: 'HDFC Bank',
+            },
+            new Types.ObjectId(),
+            { ipAddress: null, userAgent: null },
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.RESOURCE_NOT_FOUND,
+          statusCode: HttpStatus.NOT_FOUND,
+        });
       });
     });
   });

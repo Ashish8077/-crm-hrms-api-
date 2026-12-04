@@ -119,6 +119,7 @@ const PERMISSION_CATALOG: Record<PermissionModule, PermissionAction[]> = {
   ],
   [M.LEAVE_CALENDAR]: [VIEW_OWN, VIEW_TEAM, VIEW_ORGANIZATION],
   [M.COMP_OFF]: [CLAIM, VIEW_OWN, VIEW_TEAM, VIEW, REVIEW],
+  [M.COMP_OFF_CONFIG]: [VIEW, EDIT],
   [M.PERFORMANCE]: [VIEW, CREATE, EDIT, APPROVE, EXPORT],
   [M.EXPENSES]: [
     VIEW,
@@ -172,6 +173,7 @@ export const GRANULAR_LEAVE_PERMISSIONS: Array<{
   M.LEAVE_REQUESTS,
   M.LEAVE_CALENDAR,
   M.COMP_OFF,
+  M.COMP_OFF_CONFIG,
 ].flatMap((mod) =>
   PERMISSION_CATALOG[mod].map((action) => ({
     module: mod,

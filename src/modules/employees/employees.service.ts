@@ -47,8 +47,18 @@ import {
   OnboardingStatus,
   INVITATION_TOKEN_EXPIRY_DAYS,
 } from './constants/onboarding.constant';
-import { InviteEmployeeResponseDto } from './dto/invite-employee-response.dto';
+import {
+  InviteEmployeeResponseDto,
+  RevokeInviteResponseDto,
+} from './dto/invite-employee-response.dto';
 import { OwnEmployeeProfileResponseDto } from './dto/own-employee-profile-response.dto';
+import { SubmitBankDetailsDto } from './dto/submit-bank-details.dto';
+import { MaskedBankDetailsResponseDto } from './dto/onboarding-details-response.dto';
+import { maskAccountNumber } from '../../common/utils/masking.util';
+import {
+  normalizeBankDetailsInput,
+  toMaskedBankDetailsResponse,
+} from './utils/bank-details.util';
 
 @Injectable()
 export class EmployeesService {
@@ -341,7 +351,9 @@ export class EmployeesService {
     return EmployeeMapper.toResponse(employee);
   }
 
-  async getBankDetails(id: Types.ObjectId) {
+  async getBankDetails(
+    id: Types.ObjectId,
+  ): Promise<MaskedBankDetailsResponseDto | null> {
     const employee = await this.employeeRepository.findById(id);
     if (!employee) {
       throw new AppError(
@@ -350,12 +362,111 @@ export class EmployeesService {
         HttpStatus.NOT_FOUND,
       );
     }
-    return employee.bankDetails || null;
+    return toMaskedBankDetailsResponse(employee.bankDetails);
+  }
+
+  async updateBankDetails(
+    id: Types.ObjectId,
+    dto: SubmitBankDetailsDto,
+    actorId: Types.ObjectId,
+    metadata: ClientMetadata,
+  ): Promise<MaskedBankDetailsResponseDto> {
+    const employeeBefore = await this.employeeRepository.findById(id);
+    if (!employeeBefore) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Employee not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    const bankDetails = normalizeBankDetailsInput(dto);
+    const session = await this.connection.startSession();
+    let updatedMasked: MaskedBankDetailsResponseDto | null = null;
+
+    try {
+      await session.withTransaction(async (txSession: ClientSession) => {
+        const updatedEmployee = await this.employeeRepository.updateById(
+          id,
+          {
+            bankDetails,
+            'onboardingChecklist.bankDetailsSubmitted': true,
+            updatedBy: actorId,
+            updatedAt: new Date(),
+          },
+          txSession,
+        );
+
+        if (!updatedEmployee) {
+          throw new AppError(
+            ErrorCode.RESOURCE_NOT_FOUND,
+            'Employee not found',
+            HttpStatus.NOT_FOUND,
+          );
+        }
+
+        await this.auditLogsService.createAuditLog(
+          {
+            actorId,
+            action: AuditAction.EMPLOYEE_UPDATED,
+            targetModel: AuditTargetModel.EMPLOYEE,
+            targetId: updatedEmployee._id,
+            details: {
+              reason: 'ADMIN_BANK_DETAILS_UPDATED',
+              accountHolderName: bankDetails.accountHolderName,
+              bankName: bankDetails.bankName,
+              branchName: bankDetails.branchName ?? null,
+              ifscCode: bankDetails.ifscCode,
+              maskedAccountNumber: maskAccountNumber(bankDetails.accountNumber),
+              previousBankName: employeeBefore.bankDetails?.bankName ?? null,
+              previousMaskedAccountNumber: employeeBefore.bankDetails
+                ?.accountNumber
+                ? maskAccountNumber(employeeBefore.bankDetails.accountNumber)
+                : null,
+            },
+            ipAddress: metadata.ipAddress,
+            userAgent: metadata.userAgent,
+          },
+          txSession,
+        );
+
+        updatedMasked = toMaskedBankDetailsResponse(
+          updatedEmployee.bankDetails,
+        );
+      });
+    } finally {
+      await session.endSession();
+    }
+
+    if (!updatedMasked) {
+      throw new AppError(
+        ErrorCode.INTERNAL_SERVER_ERROR,
+        'Failed to update employee bank details',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    return updatedMasked;
   }
 
   async list(
     query: ListEmployeesQueryDto,
   ): Promise<PaginatedResult<EmployeeResponse>> {
+    if (query.joiningDateFrom && query.joiningDateTo) {
+      const from = new Date(query.joiningDateFrom);
+      const to = new Date(query.joiningDateTo);
+      if (
+        !Number.isNaN(from.getTime()) &&
+        !Number.isNaN(to.getTime()) &&
+        from.getTime() > to.getTime()
+      ) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'joiningDateFrom cannot be later than joiningDateTo',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+    }
     const result = await this.employeeRepository.findList(query);
     return {
       data: result.data.map((e) => EmployeeMapper.toResponse(e)),
@@ -442,11 +553,25 @@ export class EmployeesService {
 
     try {
       await session.withTransaction(async (session: ClientSession) => {
-        const updatePayload = {
+        const shouldInvalidatePendingInvites =
+          changedFields.workEmail !== undefined && !employeeBefore.userId;
+
+        if (shouldInvalidatePendingInvites) {
+          await this.invitationTokenRepository.revokePendingTokens(id, session);
+        }
+
+        const updatePayload: Record<string, unknown> = {
           ...changedFields,
           updatedBy: actorId,
           updatedAt: new Date(),
         };
+
+        if (
+          shouldInvalidatePendingInvites &&
+          employeeBefore.onboardingStatus === OnboardingStatus.INVITED
+        ) {
+          updatePayload.onboardingStatus = OnboardingStatus.PENDING_INVITE;
+        }
 
         const employeeAfter = await this.employeeRepository.updateById(
           id,
@@ -835,8 +960,6 @@ export class EmployeesService {
     employeeId: Types.ObjectId,
     query: GetEmployeeStatusHistoryQueryDto,
   ) {
-    console.log(employeeId);
-
     const employee = await this.employeeRepository.findById(employeeId);
     if (!employee) {
       throw new AppError(
@@ -1035,16 +1158,18 @@ export class EmployeesService {
   }
 
   /**
-   * Phase 3.1: Generates a secure invitation token, updates employee onboarding status,
-   * records an audit log atomically in MongoDB, and dispatches an invitation email.
+   * Validates pre-conditions for issuing or resending an onboarding invitation.
    */
-  async inviteEmployee(
-    id: Types.ObjectId,
-    actorId: Types.ObjectId,
-    metadata: ClientMetadata,
-  ): Promise<InviteEmployeeResponseDto> {
-    // 1. Fetch employee and verify existence & non-deletion
-    const employee = await this.employeeRepository.findById(id);
+  private assertEligibleForInvitation(
+    employee: {
+      deletedAt?: Date | null;
+      workEmail?: string | null;
+      userId?: Types.ObjectId | null;
+      employmentStatus: EmploymentStatus;
+      onboardingStatus?: OnboardingStatus;
+    } | null,
+    inTransaction = false,
+  ): asserts employee is NonNullable<typeof employee> & { workEmail: string } {
     if (!employee || employee.deletedAt) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
@@ -1053,7 +1178,6 @@ export class EmployeesService {
       );
     }
 
-    // 2. Validate work email
     if (!employee.workEmail || !employee.workEmail.trim()) {
       throw new AppError(
         ErrorCode.VALIDATION_ERROR,
@@ -1062,7 +1186,6 @@ export class EmployeesService {
       );
     }
 
-    // 3. Verify employee is not already linked to a user account
     if (employee.userId) {
       throw new AppError(
         ErrorCode.RESOURCE_ALREADY_EXISTS,
@@ -1071,19 +1194,19 @@ export class EmployeesService {
       );
     }
 
-    // 4. Verify employee is not offboarded (RESIGNED or TERMINATED)
     if (
       employee.employmentStatus === EmploymentStatus.RESIGNED ||
       employee.employmentStatus === EmploymentStatus.TERMINATED
     ) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
-        'Cannot invite an employee whose employment status is RESIGNED or TERMINATED',
+        inTransaction
+          ? 'Cannot send invitation to an offboarded employee'
+          : 'Cannot invite an employee whose employment status is RESIGNED or TERMINATED',
         HttpStatus.FORBIDDEN,
       );
     }
 
-    // 5. Verify onboarding status is eligible for initial invitation
     if (
       employee.onboardingStatus === OnboardingStatus.IN_PROGRESS ||
       employee.onboardingStatus === OnboardingStatus.COMPLETED
@@ -1094,16 +1217,185 @@ export class EmployeesService {
         HttpStatus.BAD_REQUEST,
       );
     }
+  }
 
-    // 6. Check for active pending invitation (expiresAt > now)
-    const existingActiveToken =
-      await this.invitationTokenRepository.findActivePendingByEmployeeId(id);
-    if (existingActiveToken) {
+  /**
+   * Phase 3.1: Generates a secure invitation token, updates employee onboarding status,
+   * records an audit log atomically in MongoDB, and dispatches an invitation email.
+   */
+  async inviteEmployee(
+    id: Types.ObjectId,
+    actorId: Types.ObjectId,
+    metadata: ClientMetadata,
+  ): Promise<InviteEmployeeResponseDto> {
+    return this.issueInvitation(id, actorId, metadata, {
+      allowReplaceActive: false,
+    });
+  }
+
+  /**
+   * Atomically revokes any existing pending invitation token and issues a fresh
+   * onboarding invitation token and email for the employee.
+   */
+  async resendInvite(
+    id: Types.ObjectId,
+    actorId: Types.ObjectId,
+    metadata: ClientMetadata,
+  ): Promise<InviteEmployeeResponseDto> {
+    return this.issueInvitation(id, actorId, metadata, {
+      allowReplaceActive: true,
+    });
+  }
+
+  /**
+   * Revokes any pending invitation token for an unlinked employee and reverts
+   * onboarding status back to `pending_invite` inside an atomic transaction.
+   */
+  async revokeInvite(
+    id: Types.ObjectId,
+    actorId: Types.ObjectId,
+    metadata: ClientMetadata,
+  ): Promise<RevokeInviteResponseDto> {
+    const employee = await this.employeeRepository.findById(id);
+    if (!employee || employee.deletedAt) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Employee not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    if (employee.userId) {
       throw new AppError(
         ErrorCode.RESOURCE_ALREADY_EXISTS,
-        'An active invitation already exists for this employee',
+        'Employee is already linked to a user account',
         HttpStatus.CONFLICT,
       );
+    }
+
+    if (
+      employee.onboardingStatus === OnboardingStatus.IN_PROGRESS ||
+      employee.onboardingStatus === OnboardingStatus.COMPLETED
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Cannot revoke invitation: employee onboarding is already '${employee.onboardingStatus}'`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const session = await this.connection.startSession();
+    try {
+      await session.withTransaction(async (s: ClientSession) => {
+        const currentEmployee = await this.employeeRepository.findById(id, s);
+        if (!currentEmployee || currentEmployee.deletedAt) {
+          throw new AppError(
+            ErrorCode.RESOURCE_NOT_FOUND,
+            'Employee not found',
+            HttpStatus.NOT_FOUND,
+          );
+        }
+
+        if (currentEmployee.userId) {
+          throw new AppError(
+            ErrorCode.RESOURCE_ALREADY_EXISTS,
+            'Employee is already linked to a user account',
+            HttpStatus.CONFLICT,
+          );
+        }
+
+        if (
+          currentEmployee.onboardingStatus === OnboardingStatus.IN_PROGRESS ||
+          currentEmployee.onboardingStatus === OnboardingStatus.COMPLETED
+        ) {
+          throw new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            `Cannot revoke invitation: employee onboarding is already '${currentEmployee.onboardingStatus}'`,
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+
+        const revokedCount =
+          await this.invitationTokenRepository.revokePendingTokens(id, s);
+        await this.invitationTokenRepository.expireOldPendingTokens(id, s);
+
+        if (
+          revokedCount === 0 &&
+          currentEmployee.onboardingStatus !== OnboardingStatus.INVITED
+        ) {
+          throw new AppError(
+            ErrorCode.RESOURCE_NOT_FOUND,
+            'No pending invitation found for this employee',
+            HttpStatus.NOT_FOUND,
+          );
+        }
+
+        const updatedEmployee =
+          await this.employeeRepository.updateOnboardingStatusIfEligible(
+            id,
+            OnboardingStatus.PENDING_INVITE,
+            actorId,
+            s,
+          );
+        if (!updatedEmployee) {
+          throw new AppError(
+            ErrorCode.RESOURCE_ALREADY_EXISTS,
+            'Employee onboarding status or employment state was concurrently modified',
+            HttpStatus.CONFLICT,
+          );
+        }
+
+        await this.auditLogsService.createAuditLog(
+          {
+            action: AuditAction.EMPLOYEE_UPDATED,
+            targetModel: AuditTargetModel.EMPLOYEE,
+            targetId: id,
+            actorId,
+            details: {
+              event: 'invitation_revoked',
+              revokedTokenCount: revokedCount,
+              previousOnboardingStatus: currentEmployee.onboardingStatus,
+              newOnboardingStatus: OnboardingStatus.PENDING_INVITE,
+            },
+            ipAddress: metadata.ipAddress,
+            userAgent: metadata.userAgent,
+          },
+          s,
+        );
+      });
+    } finally {
+      await session.endSession();
+    }
+
+    return {
+      employeeId: id.toString(),
+      onboardingStatus: OnboardingStatus.PENDING_INVITE,
+      invitationStatus: InvitationTokenStatus.REVOKED,
+      message: 'Invitation revoked successfully.',
+    };
+  }
+
+  private async issueInvitation(
+    id: Types.ObjectId,
+    actorId: Types.ObjectId,
+    metadata: ClientMetadata,
+    options: { allowReplaceActive: boolean },
+  ): Promise<InviteEmployeeResponseDto> {
+    // 1-5. Fetch employee and validate eligibility
+    const employee = await this.employeeRepository.findById(id);
+    this.assertEligibleForInvitation(employee, false);
+
+    // 6. Check for active pending invitation (expiresAt > now) unless resending
+    if (!options.allowReplaceActive) {
+      const existingActiveToken =
+        await this.invitationTokenRepository.findActivePendingByEmployeeId(id);
+      if (existingActiveToken) {
+        throw new AppError(
+          ErrorCode.RESOURCE_ALREADY_EXISTS,
+          'An active invitation already exists for this employee',
+          HttpStatus.CONFLICT,
+        );
+      }
     }
 
     // 7. Secure token generation (in-memory only; never logged or returned)
@@ -1123,55 +1415,23 @@ export class EmployeesService {
         await session.withTransaction(async (s: ClientSession) => {
           // Guard against race conditions inside the transaction
           const currentEmployee = await this.employeeRepository.findById(id, s);
-          if (!currentEmployee || currentEmployee.deletedAt) {
-            throw new AppError(
-              ErrorCode.RESOURCE_NOT_FOUND,
-              'Employee not found',
-              HttpStatus.NOT_FOUND,
-            );
-          }
+          this.assertEligibleForInvitation(currentEmployee, true);
 
-          if (currentEmployee.userId) {
-            throw new AppError(
-              ErrorCode.RESOURCE_ALREADY_EXISTS,
-              'Employee is already linked to a user account',
-              HttpStatus.CONFLICT,
-            );
-          }
-
-          if (
-            currentEmployee.employmentStatus === EmploymentStatus.RESIGNED ||
-            currentEmployee.employmentStatus === EmploymentStatus.TERMINATED
-          ) {
-            throw new AppError(
-              ErrorCode.FORBIDDEN,
-              'Cannot send invitation to an offboarded employee',
-              HttpStatus.FORBIDDEN,
-            );
-          }
-
-          if (
-            currentEmployee.onboardingStatus === OnboardingStatus.IN_PROGRESS ||
-            currentEmployee.onboardingStatus === OnboardingStatus.COMPLETED
-          ) {
-            throw new AppError(
-              ErrorCode.VALIDATION_ERROR,
-              `Cannot send invitation: employee onboarding is already '${currentEmployee.onboardingStatus}'`,
-              HttpStatus.BAD_REQUEST,
-            );
-          }
-
-          const activeTokenInSession =
-            await this.invitationTokenRepository.findActivePendingByEmployeeId(
-              id,
-              s,
-            );
-          if (activeTokenInSession) {
-            throw new AppError(
-              ErrorCode.RESOURCE_ALREADY_EXISTS,
-              'An active invitation already exists for this employee',
-              HttpStatus.CONFLICT,
-            );
+          if (options.allowReplaceActive) {
+            await this.invitationTokenRepository.revokePendingTokens(id, s);
+          } else {
+            const activeTokenInSession =
+              await this.invitationTokenRepository.findActivePendingByEmployeeId(
+                id,
+                s,
+              );
+            if (activeTokenInSession) {
+              throw new AppError(
+                ErrorCode.RESOURCE_ALREADY_EXISTS,
+                'An active invitation already exists for this employee',
+                HttpStatus.CONFLICT,
+              );
+            }
           }
 
           // Expire any past-due pending invitations for this employee
@@ -1217,6 +1477,7 @@ export class EmployeesService {
                 email,
                 invitationTokenId: savedToken._id.toString(),
                 expiresAt,
+                ...(options.allowReplaceActive ? { resend: true } : {}),
               },
               ipAddress: metadata.ipAddress,
               userAgent: metadata.userAgent,

@@ -1,8 +1,11 @@
 /* eslint-disable @typescript-eslint/unbound-method, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-argument */
 import { Test, TestingModule } from '@nestjs/testing';
+import { Reflector } from '@nestjs/core';
 import { Types } from 'mongoose';
 import { ShiftController } from './shift.controller';
 import { ShiftService } from './services/shift.service';
+import { REQUIRE_PERMISSIONS_KEY } from '../../common/decorators/require-permissions.decorator';
+import { PermissionKeys } from '../permissions/constants/permission.constant';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 
 describe('ShiftController', () => {
@@ -144,6 +147,48 @@ describe('ShiftController', () => {
         success: true,
         message: 'Shift successfully unassigned from employee',
       });
+    });
+  });
+
+  describe('RBAC permissions metadata', () => {
+    it('requires ATTENDANCE_EDIT for shift mutations and ATTENDANCE_VIEW for reads (never ESS ATTENDANCE_CREATE)', () => {
+      const reflector = new Reflector();
+      expect(
+        reflector.get<string[]>(
+          REQUIRE_PERMISSIONS_KEY,
+          ShiftController.prototype.createShift,
+        ),
+      ).toEqual([PermissionKeys.ATTENDANCE_EDIT]);
+      expect(
+        reflector.get<string[]>(
+          REQUIRE_PERMISSIONS_KEY,
+          ShiftController.prototype.updateShift,
+        ),
+      ).toEqual([PermissionKeys.ATTENDANCE_EDIT]);
+      expect(
+        reflector.get<string[]>(
+          REQUIRE_PERMISSIONS_KEY,
+          ShiftController.prototype.deleteShift,
+        ),
+      ).toEqual([PermissionKeys.ATTENDANCE_EDIT]);
+      expect(
+        reflector.get<string[]>(
+          REQUIRE_PERMISSIONS_KEY,
+          ShiftController.prototype.assignShift,
+        ),
+      ).toEqual([PermissionKeys.ATTENDANCE_EDIT]);
+      expect(
+        reflector.get<string[]>(
+          REQUIRE_PERMISSIONS_KEY,
+          ShiftController.prototype.listShifts,
+        ),
+      ).toEqual([PermissionKeys.ATTENDANCE_VIEW]);
+      expect(
+        reflector.get<string[]>(
+          REQUIRE_PERMISSIONS_KEY,
+          ShiftController.prototype.getShiftById,
+        ),
+      ).toEqual([PermissionKeys.ATTENDANCE_VIEW]);
     });
   });
 });

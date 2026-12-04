@@ -80,6 +80,7 @@ export enum PermissionModule {
   LEAVE_REQUESTS = 'leave_requests',
   LEAVE_CALENDAR = 'leave_calendar',
   COMP_OFF = 'comp_off',
+  COMP_OFF_CONFIG = 'comp_off.config',
   PERFORMANCE = 'performance',
   EXPENSES = 'expenses',
   TRAVEL = 'travel',
@@ -154,6 +155,7 @@ export const HRMS_MODULES: ReadonlySet<string> = new Set<string>([
   PermissionModule.LEAVE_REQUESTS,
   PermissionModule.LEAVE_CALENDAR,
   PermissionModule.COMP_OFF,
+  PermissionModule.COMP_OFF_CONFIG,
   PermissionModule.PERFORMANCE,
   PermissionModule.EXPENSES,
   PermissionModule.TRAVEL,
@@ -221,6 +223,10 @@ export const PermissionKeys = {
   ROLES_DELETE: PermissionKey.of(
     PermissionModule.ROLES,
     PermissionAction.DELETE,
+  ),
+  PERMISSIONS_VIEW: PermissionKey.of(
+    PermissionModule.PERMISSIONS,
+    PermissionAction.VIEW,
   ),
 
   // Employees
@@ -443,6 +449,14 @@ export const PermissionKeys = {
   COMP_OFF_REVIEW: PermissionKey.of(
     PermissionModule.COMP_OFF,
     PermissionAction.REVIEW,
+  ),
+  COMP_OFF_CONFIG_VIEW: PermissionKey.of(
+    PermissionModule.COMP_OFF_CONFIG,
+    PermissionAction.VIEW,
+  ),
+  COMP_OFF_CONFIG_EDIT: PermissionKey.of(
+    PermissionModule.COMP_OFF_CONFIG,
+    PermissionAction.EDIT,
   ),
 
   EMPLOYEES_ASSIGN: PermissionKey.of(

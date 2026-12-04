@@ -3,6 +3,7 @@ import { Model, Types, AnyBulkWriteOperation } from 'mongoose';
 import { Role } from '../../../modules/roles/schemas/role.schema';
 import { Permission } from '../../../modules/permissions/schemas/permission.schema';
 import { SystemRole } from '../../../modules/roles/constants/role.constant';
+import { PermissionKeys } from '../../../modules/permissions/constants/permission.constant';
 
 interface SystemRoleDefinition {
   key: SystemRole;
@@ -10,6 +11,24 @@ interface SystemRoleDefinition {
   description: string;
   permissionKeys: string[] | 'ALL';
 }
+
+const DEFAULT_EMPLOYEE_PERMISSION_KEYS: readonly string[] = [
+  PermissionKeys.ATTENDANCE_CREATE,
+  PermissionKeys.LEAVE_TYPES_VIEW,
+  PermissionKeys.HOLIDAYS_VIEW,
+  PermissionKeys.LEAVE_BALANCES_VIEW_OWN,
+  PermissionKeys.LEAVE_BALANCES_VIEW_OWN_TRANSACTIONS,
+  PermissionKeys.LEAVE_REQUESTS_APPLY,
+  PermissionKeys.LEAVE_REQUESTS_VIEW_OWN,
+  PermissionKeys.LEAVE_REQUESTS_CANCEL_OWN,
+  PermissionKeys.LEAVE_CALENDAR_VIEW_OWN,
+  PermissionKeys.COMP_OFF_CLAIM,
+  PermissionKeys.COMP_OFF_VIEW_OWN,
+  PermissionKeys.EXPENSES_VIEW_OWN,
+  PermissionKeys.EXPENSES_CREATE,
+  PermissionKeys.PAYSLIPS_VIEW_OWN,
+  PermissionKeys.PAYROLL_HISTORY_VIEW_OWN,
+];
 
 const SYSTEM_ROLES: SystemRoleDefinition[] = [
   {
@@ -330,8 +349,72 @@ export class RoleSeed {
       await this.roleModel.bulkWrite(salesOps);
     }
 
+    // 5. Provision default active Employee role when none is configured yet
+    await this.ensureDefaultEmployeeRole(permissionMap);
+
     this.logger.log(
       `Roles seeded successfully. System roles processed: ${SYSTEM_ROLES.length}, Baseline sales roles checked: ${salesOps.length}`,
+    );
+  }
+
+  private async ensureDefaultEmployeeRole(
+    permissionMap: Map<string, Types.ObjectId>,
+  ): Promise<void> {
+    const existingDefault = await this.roleModel
+      .findOne({ isDefault: true })
+      .lean()
+      .exec();
+
+    if (existingDefault) {
+      this.logger.log(
+        `Default role '${existingDefault.key}' already exists. Skipping default employee provisioning.`,
+      );
+      return;
+    }
+
+    const existingEmployeeRole = await this.roleModel
+      .findOne({ key: SystemRole.EMPLOYEE })
+      .lean()
+      .exec();
+
+    if (existingEmployeeRole) {
+      await this.roleModel
+        .updateOne(
+          { _id: existingEmployeeRole._id },
+          { $set: { isDefault: true, isActive: true } },
+        )
+        .exec();
+      this.logger.log(
+        `Marked existing '${SystemRole.EMPLOYEE}' role as active default without modifying custom permissions.`,
+      );
+      return;
+    }
+
+    const defaultPermissionIds = DEFAULT_EMPLOYEE_PERMISSION_KEYS.map((key) =>
+      permissionMap.get(key),
+    ).filter((id): id is Types.ObjectId => Boolean(id));
+
+    await this.roleModel
+      .updateOne(
+        { key: SystemRole.EMPLOYEE },
+        {
+          $setOnInsert: {
+            name: 'Employee',
+            key: SystemRole.EMPLOYEE,
+            description:
+              'Default self-service employee role for invited and onboarded staff',
+            permissionIds: defaultPermissionIds,
+            isSystemRole: false,
+            isDefault: true,
+            isActive: true,
+          },
+        },
+        { upsert: true },
+      )
+      .exec();
+
+    this.logger.log(
+      `Provisioned default active '${SystemRole.EMPLOYEE}' role with ${defaultPermissionIds.length} self-service permissions.`,
     );
   }
 }

@@ -90,6 +90,8 @@ describe('Leaves Module Granular RBAC Integration Test Suite (29 Leaves APIs + C
     PermissionKeys.LEAVE_BALANCES_ADJUST,
     PermissionKeys.LEAVE_BALANCES_CARRY_FORWARD,
     PermissionKeys.LEAVE_CALENDAR_VIEW_ORGANIZATION,
+    PermissionKeys.COMP_OFF_CONFIG_VIEW,
+    PermissionKeys.COMP_OFF_CONFIG_EDIT,
   ]);
 
   const createMockContext = (token: string): ExecutionContext => {
@@ -470,6 +472,42 @@ describe('Leaves Module Granular RBAC Integration Test Suite (29 Leaves APIs + C
       getAllAndOverrideSpy.mockReturnValue([PermissionKeys.LEAVE_TYPES_CREATE]);
       const canActivate = await permissionsGuard.canActivate(ctx);
       expect(canActivate).toBe(true);
+    });
+
+    it('HR / Admin MUST be permitted to view and edit Comp-Off config while Employee and Manager are rejected', async () => {
+      const hrCtx = createMockContext(hrAdminToken);
+      getAllAndOverrideSpy.mockReturnValue(false);
+      await jwtAuthGuard.canActivate(hrCtx);
+
+      getAllAndOverrideSpy.mockReturnValue([
+        PermissionKeys.COMP_OFF_CONFIG_VIEW,
+      ]);
+      await expect(permissionsGuard.canActivate(hrCtx)).resolves.toBe(true);
+
+      getAllAndOverrideSpy.mockReturnValue([
+        PermissionKeys.COMP_OFF_CONFIG_EDIT,
+      ]);
+      await expect(permissionsGuard.canActivate(hrCtx)).resolves.toBe(true);
+
+      const empCtx = createMockContext(employeeToken);
+      getAllAndOverrideSpy.mockReturnValue(false);
+      await jwtAuthGuard.canActivate(empCtx);
+      getAllAndOverrideSpy.mockReturnValue([
+        PermissionKeys.COMP_OFF_CONFIG_VIEW,
+      ]);
+      await expect(permissionsGuard.canActivate(empCtx)).rejects.toThrow(
+        AppError,
+      );
+
+      const mgrCtx = createMockContext(managerToken);
+      getAllAndOverrideSpy.mockReturnValue(false);
+      await jwtAuthGuard.canActivate(mgrCtx);
+      getAllAndOverrideSpy.mockReturnValue([
+        PermissionKeys.COMP_OFF_CONFIG_EDIT,
+      ]);
+      await expect(permissionsGuard.canActivate(mgrCtx)).rejects.toThrow(
+        AppError,
+      );
     });
   });
 });

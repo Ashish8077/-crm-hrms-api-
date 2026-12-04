@@ -67,6 +67,29 @@ export class InvitationTokenRepository implements OnModuleInit {
   }
 
   /**
+   * Revokes any pending invitation tokens for an employee.
+   */
+  async revokePendingTokens(
+    employeeId: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<number> {
+    const query = this.invitationTokenModel.updateMany(
+      {
+        employeeId,
+        status: InvitationTokenStatus.PENDING,
+      },
+      {
+        $set: { status: InvitationTokenStatus.REVOKED },
+      },
+    );
+    if (session) {
+      query.session(session);
+    }
+    const result = await query.exec();
+    return result.modifiedCount;
+  }
+
+  /**
    * Updates any expired pending tokens for the employee to EXPIRED status.
    */
   async expireOldPendingTokens(

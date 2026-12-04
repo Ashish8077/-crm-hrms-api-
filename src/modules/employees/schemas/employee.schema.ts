@@ -256,3 +256,27 @@ EmployeeSchema.index(
   { onboardingStatus: 1, deletedAt: 1 },
   { name: 'ix_employees_onboarding_status_deleted' },
 );
+
+// Directory default sorting (alphabetical name + _id tiebreaker) for active/non-deleted records
+EmployeeSchema.index(
+  { deletedAt: 1, firstName: 1, lastName: 1, _id: 1 },
+  { name: 'ix_employees_active_name_sort' },
+);
+
+// Date of Joining filtering and sorting for 2,000-employee directory queries
+EmployeeSchema.index(
+  { deletedAt: 1, dateOfJoining: -1, _id: -1 },
+  { name: 'ix_employees_active_doj_sort' },
+);
+
+// Employment type & status combination filtering
+EmployeeSchema.index(
+  { deletedAt: 1, employmentType: 1, employmentStatus: 1 },
+  { name: 'ix_employees_type_status_deleted' },
+);
+
+// Created-date directory sorting
+EmployeeSchema.index(
+  { deletedAt: 1, createdAt: -1, _id: -1 },
+  { name: 'ix_employees_active_created_sort' },
+);

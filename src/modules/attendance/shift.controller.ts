@@ -42,7 +42,7 @@ export class ShiftController {
   @Post()
   @ApiOperation({ summary: 'Create a new shift' })
   @ApiCreatedResponse({ description: 'Shift created successfully.' })
-  @RequirePermissions(PermissionKeys.ATTENDANCE_CREATE)
+  @RequirePermissions(PermissionKeys.ATTENDANCE_EDIT)
   async createShift(
     @Body() dto: CreateShiftDto,
     @Req() request: AuthenticatedRequest,

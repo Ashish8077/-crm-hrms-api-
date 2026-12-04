@@ -42,3 +42,28 @@ export class InviteEmployeeResponseDto {
   @ApiProperty({ description: 'Status description message' })
   message!: string;
 }
+
+export class RevokeInviteResponseDto {
+  @ApiProperty({
+    description: 'Employee ID',
+    example: '60d0fe4f5311236168a109ca',
+  })
+  employeeId!: string;
+
+  @ApiProperty({
+    description: 'Updated onboarding status of the employee',
+    enum: OnboardingStatus,
+    example: OnboardingStatus.PENDING_INVITE,
+  })
+  onboardingStatus!: OnboardingStatus;
+
+  @ApiProperty({
+    description: 'Resulting invitation token status',
+    enum: InvitationTokenStatus,
+    example: InvitationTokenStatus.REVOKED,
+  })
+  invitationStatus!: InvitationTokenStatus;
+
+  @ApiProperty({ description: 'Status description message' })
+  message!: string;
+}

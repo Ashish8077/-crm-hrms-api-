@@ -36,9 +36,25 @@ import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import { LeaveCalculationUtil } from '../utils/leave-calculation.util';
+import { AttendanceCalculationUtil } from '../../attendance/utils/attendance-calculation.util';
 import { ClaimCompOffDto } from '../dto/claim-comp-off.dto';
 import { ReviewCompOffDto } from '../dto/review-comp-off.dto';
 import { ListCompOffQueryDto } from '../dto/list-comp-off-query.dto';
+import { UpdateCompOffConfigDto } from '../dto/update-comp-off-config.dto';
+import { CompOffConfigurationRepository } from '../repositories/comp-off-configuration.repository';
+
+export interface CompOffConfigurationResponse {
+  id: string | null;
+  validityDays: number;
+  minimumQualifyingMinutes: number;
+  fullDayThresholdMinutes: number;
+  isDefault: boolean;
+  leaveTypeHalfDayEnabled: boolean;
+  leaveTypeExists: boolean;
+  updatedBy: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
 
 export interface ClientMetadata {
   ipAddress: string | null;
@@ -61,7 +77,165 @@ export class CompOffService {
     private readonly authorizationService: AuthorizationService,
     @InjectConnection() private readonly connection: Connection,
     @Optional() private readonly weeklyOffService?: WeeklyOffService,
+    @Optional()
+    private readonly compOffConfigRepo?: CompOffConfigurationRepository,
   ) {}
+
+  private getDefaultConfigurationValues() {
+    return {
+      validityDays: LEAVES_CONSTANTS.DEFAULT_COMP_OFF_VALIDITY_DAYS,
+      minimumQualifyingMinutes:
+        LEAVES_CONSTANTS.DEFAULT_COMP_OFF_MIN_QUALIFYING_MINUTES,
+      fullDayThresholdMinutes:
+        LEAVES_CONSTANTS.DEFAULT_COMP_OFF_FULL_DAY_THRESHOLD_MINUTES,
+    };
+  }
+
+  private async getEffectiveConfigurationValues(session?: ClientSession) {
+    const defaults = this.getDefaultConfigurationValues();
+    if (!this.compOffConfigRepo) {
+      return defaults;
+    }
+    const existing = await this.compOffConfigRepo.findActive(session);
+    if (!existing) {
+      return defaults;
+    }
+    return {
+      validityDays: existing.validityDays,
+      minimumQualifyingMinutes: existing.minimumQualifyingMinutes,
+      fullDayThresholdMinutes: existing.fullDayThresholdMinutes,
+    };
+  }
+
+  /**
+   * Returns active singleton Comp-Off configuration (or default rules if uninitialized, without writing on GET).
+   */
+  async getConfiguration(): Promise<CompOffConfigurationResponse> {
+    const [existing, compOffType] = await Promise.all([
+      this.compOffConfigRepo ? this.compOffConfigRepo.findActive() : null,
+      this.leaveTypeRepo.findByCode('COMP_OFF'),
+    ]);
+
+    const defaults = this.getDefaultConfigurationValues();
+
+    return {
+      id: existing ? existing._id.toString() : null,
+      validityDays: existing?.validityDays ?? defaults.validityDays,
+      minimumQualifyingMinutes:
+        existing?.minimumQualifyingMinutes ?? defaults.minimumQualifyingMinutes,
+      fullDayThresholdMinutes:
+        existing?.fullDayThresholdMinutes ?? defaults.fullDayThresholdMinutes,
+      isDefault: !existing,
+      leaveTypeHalfDayEnabled: compOffType ? compOffType.allowHalfDay : true,
+      leaveTypeExists: Boolean(compOffType),
+      updatedBy: existing?.updatedBy ? existing.updatedBy.toString() : null,
+      createdAt: existing?.createdAt ? existing.createdAt.toISOString() : null,
+      updatedAt: existing?.updatedAt ? existing.updatedAt.toISOString() : null,
+    };
+  }
+
+  /**
+   * Updates singleton Comp-Off policy settings cleanly inside a transaction with full audit trail.
+   */
+  async updateConfiguration(
+    dto: UpdateCompOffConfigDto,
+    actorId: Types.ObjectId,
+    metadata?: ClientMetadata,
+  ): Promise<CompOffConfigurationResponse> {
+    if (
+      dto.validityDays === undefined &&
+      dto.minimumQualifyingMinutes === undefined &&
+      dto.fullDayThresholdMinutes === undefined
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'At least one Comp-Off configuration field must be provided',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (!this.compOffConfigRepo) {
+      throw new AppError(
+        ErrorCode.INTERNAL_SERVER_ERROR,
+        'CompOffConfigurationRepository is not initialized',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    const session = await this.connection.startSession();
+    let updatedDoc!: Awaited<
+      ReturnType<CompOffConfigurationRepository['upsertSingleton']>
+    >;
+
+    try {
+      await session.withTransaction(async (s: ClientSession) => {
+        const previousValues = await this.getEffectiveConfigurationValues(s);
+
+        const nextValidityDays =
+          dto.validityDays ?? previousValues.validityDays;
+        const nextMinMinutes =
+          dto.minimumQualifyingMinutes ??
+          previousValues.minimumQualifyingMinutes;
+        const nextFullThreshold =
+          dto.fullDayThresholdMinutes ?? previousValues.fullDayThresholdMinutes;
+
+        if (nextFullThreshold < nextMinMinutes) {
+          throw new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            'fullDayThresholdMinutes must be greater than or equal to minimumQualifyingMinutes',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+
+        updatedDoc = await this.compOffConfigRepo!.upsertSingleton(
+          {
+            validityDays: nextValidityDays,
+            minimumQualifyingMinutes: nextMinMinutes,
+            fullDayThresholdMinutes: nextFullThreshold,
+            updatedBy: actorId,
+          },
+          s,
+        );
+
+        await this.auditLogsService.createAuditLog(
+          {
+            actorId,
+            action: AuditAction.COMP_OFF_CONFIG_UPDATED,
+            targetId: updatedDoc._id,
+            targetModel: AuditTargetModel.COMP_OFF_CONFIGURATION,
+            ipAddress: metadata?.ipAddress ?? null,
+            userAgent: metadata?.userAgent ?? null,
+            details: {
+              previousValues,
+              newValues: {
+                validityDays: updatedDoc.validityDays,
+                minimumQualifyingMinutes: updatedDoc.minimumQualifyingMinutes,
+                fullDayThresholdMinutes: updatedDoc.fullDayThresholdMinutes,
+              },
+              timestamp: updatedDoc.updatedAt.toISOString(),
+            },
+          },
+          s,
+        );
+      });
+    } finally {
+      await session.endSession();
+    }
+
+    const compOffType = await this.leaveTypeRepo.findByCode('COMP_OFF');
+    return {
+      id: updatedDoc._id.toString(),
+      validityDays: updatedDoc.validityDays,
+      minimumQualifyingMinutes: updatedDoc.minimumQualifyingMinutes,
+      fullDayThresholdMinutes: updatedDoc.fullDayThresholdMinutes,
+      isDefault: false,
+      leaveTypeHalfDayEnabled: compOffType ? compOffType.allowHalfDay : true,
+      leaveTypeExists: Boolean(compOffType),
+      updatedBy: updatedDoc.updatedBy ? updatedDoc.updatedBy.toString() : null,
+      createdAt: updatedDoc.createdAt.toISOString(),
+      updatedAt: updatedDoc.updatedAt.toISOString(),
+    };
+  }
 
   /**
    * Helper: Resolves authenticated User ID to Employee profile.
@@ -144,13 +318,20 @@ export class CompOffService {
     const overtimeMinutes = attendance.overtimeMinutes || 0;
     const workingMinutes = attendance.totalWorkMinutes || 0;
 
-    // Check if the claimed date was a public or company holiday
-    const holiday = employee.branchId
-      ? await this.holidayRepo.findByDateAndBranch(
-          dto.attendanceDate,
-          employee.branchId,
+    // Check active, non-deleted holiday matching either employee branch or organization-wide (branchId: null)
+    const applicableHolidays = await this.holidayRepo.findApplicableHolidays(
+      dto.attendanceDate,
+      dto.attendanceDate,
+      employee.branchId ?? null,
+    );
+    const branchHoliday = employee.branchId
+      ? applicableHolidays.find(
+          (h) =>
+            h.branchId &&
+            h.branchId.toString() === employee.branchId.toString(),
         )
-      : null;
+      : undefined;
+    const holiday = branchHoliday ?? applicableHolidays[0] ?? null;
 
     // Check if configured weekly off (dynamic branch schedule or fallback to Sunday)
     const isWeeklyOff = this.weeklyOffService
@@ -160,29 +341,48 @@ export class CompOffService {
         )
       : LeaveCalculationUtil.isWeekend(dto.attendanceDate, [0]);
 
-    const isHolidayOrWeekendWork =
-      (Boolean(holiday) || isWeeklyOff) && workingMinutes > 0;
-    const hasOvertime = overtimeMinutes > 0;
+    const config = await this.getEffectiveConfigurationValues();
 
-    if (!isHolidayOrWeekendWork && !hasOvertime) {
-      throw new AppError(
-        ErrorCode.VALIDATION_ERROR,
-        `Date ${dto.attendanceDate} does not qualify for compensatory off (no overtime logged and not a weekend/holiday)`,
-        HttpStatus.BAD_REQUEST,
-      );
+    const isOffDay = Boolean(holiday) || isWeeklyOff;
+    let qualifyingMinutes = 0;
+
+    if (isOffDay) {
+      if (workingMinutes < config.minimumQualifyingMinutes) {
+        const detail =
+          workingMinutes <= 0
+            ? 'no working minutes logged on weekly off/holiday'
+            : `requires at least ${config.minimumQualifyingMinutes} qualifying working minutes on weekly off/holiday`;
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          `Date ${dto.attendanceDate} does not qualify for compensatory off (${detail})`,
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      qualifyingMinutes = workingMinutes;
+    } else {
+      if (overtimeMinutes < config.minimumQualifyingMinutes) {
+        const detail =
+          overtimeMinutes <= 0
+            ? 'no overtime logged and not a weekend/holiday'
+            : `requires at least ${config.minimumQualifyingMinutes} qualifying overtime minutes`;
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          `Date ${dto.attendanceDate} does not qualify for compensatory off (${detail})`,
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      qualifyingMinutes = overtimeMinutes;
     }
 
-    // Calculate earned compensatory days:
-    // Full day (1.0) if worked >= 4 hours (240 mins), otherwise half day (0.5)
-    const qualifyingMinutes = Math.max(overtimeMinutes, workingMinutes);
-    const earnedDays = qualifyingMinutes >= 240 ? 1 : 0.5;
+    // Calculate earned compensatory days from configured threshold:
+    // Full day (1.0) if qualifying minutes >= fullDayThresholdMinutes, otherwise half day (0.5)
+    const earnedDays =
+      qualifyingMinutes >= config.fullDayThresholdMinutes ? 1 : 0.5;
 
-    // Expiry date calculation: attendanceDate + 90 days (UTC)
+    // Expiry date calculation: attendanceDate + configured validityDays (UTC)
     const [year, month, day] = dto.attendanceDate.split('-').map(Number);
     const expDate = new Date(Date.UTC(year, month - 1, day));
-    expDate.setUTCDate(
-      expDate.getUTCDate() + LEAVES_CONSTANTS.DEFAULT_COMP_OFF_VALIDITY_DAYS,
-    );
+    expDate.setUTCDate(expDate.getUTCDate() + config.validityDays);
     const expiryDateStr = `${expDate.getUTCFullYear()}-${String(
       expDate.getUTCMonth() + 1,
     ).padStart(2, '0')}-${String(expDate.getUTCDate()).padStart(2, '0')}`;
@@ -608,5 +808,99 @@ export class CompOffService {
     }
 
     return compOff;
+  }
+
+  /**
+   * Scheduled expiry transition for approved comp-off records whose expiryDate < currentBusinessDate.
+   *
+   * Ledger limitation: CompOffRecord currently tracks binary APPROVED/REDEEMED state without per-record
+   * remainingDays/consumedDays, and LeaveRequest reservations/redemptions do not link partial amounts
+   * back to individual CompOffRecord lots. Therefore this method transitions status atomically inside a
+   * MongoDB transaction without guessing an unsafe pool debit on LeaveBalance.
+   */
+  async expireApprovedCompOffs(asOfDate?: string): Promise<{
+    businessDate: string;
+    evaluatedCount: number;
+    expiredCount: number;
+    skippedCount: number;
+    errorCount: number;
+  }> {
+    const businessDate =
+      asOfDate || AttendanceCalculationUtil.getAttendanceDateString(new Date());
+
+    const candidates = await this.compOffRepo.findExpiredApprovedCompOffs(
+      businessDate,
+      500,
+    );
+
+    let expiredCount = 0;
+    let skippedCount = 0;
+    let errorCount = 0;
+
+    for (const candidate of candidates) {
+      const session = await this.connection.startSession();
+      try {
+        let transitioned = false;
+
+        await session.withTransaction(async (s: ClientSession) => {
+          const updated = await this.compOffRepo.updateStatus(
+            candidate._id,
+            CompOffStatus.APPROVED,
+            CompOffStatus.EXPIRED,
+            { updatedBy: null },
+            s,
+          );
+
+          if (!updated) {
+            return;
+          }
+
+          await this.auditLogsService.createAuditLog(
+            {
+              actorId: null,
+              action: AuditAction.COMP_OFF_EXPIRED,
+              targetId: candidate._id,
+              targetModel: AuditTargetModel.COMP_OFF_RECORD,
+              ipAddress: null,
+              userAgent: 'SystemScheduler/CompOffExpiry',
+              details: {
+                employeeId: candidate.employeeId.toString(),
+                attendanceDate: candidate.attendanceDate,
+                expiryDate: candidate.expiryDate,
+                earnedDays: candidate.earnedDays,
+                businessDate,
+                balanceReconciliationSkipped: true,
+                reason:
+                  'Pool leave balance lacks per-record remainingDays allocation tracking; safe automatic balance debit requires lot-level CompOffRecord tracking.',
+              },
+            },
+            s,
+          );
+
+          transitioned = true;
+        });
+
+        if (transitioned) {
+          expiredCount += 1;
+        } else {
+          skippedCount += 1;
+        }
+      } catch (err: unknown) {
+        errorCount += 1;
+        this.logger.error(
+          `Failed to expire comp-off record ${candidate._id.toString()}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      } finally {
+        await session.endSession();
+      }
+    }
+
+    return {
+      businessDate,
+      evaluatedCount: candidates.length,
+      expiredCount,
+      skippedCount,
+      errorCount,
+    };
   }
 }

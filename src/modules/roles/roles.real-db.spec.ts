@@ -310,6 +310,13 @@ describe('RolesModule — Real MongoDB Safe Add/Remove Permissions & Concurrency
     const admin = await createActor('ADMIN', [
       rolesEditPerm._id,
       rolesViewPerm._id,
+      attPerm1._id,
+      attPerm2._id,
+      leavePerm._id,
+      empPerm._id,
+      salaryPerm._id,
+      expPerm1._id,
+      expPerm2._id,
     ]);
     adminCookie = admin.cookie;
 

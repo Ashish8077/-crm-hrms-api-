@@ -39,6 +39,7 @@ describe('RolesService — Role Management & Superadmin Protection', () => {
   const clientMetadata = {
     ipAddress: '127.0.0.1',
     userAgent: 'JestTestAgent',
+    actorRoleIds: [superAdminRoleId],
   };
 
   beforeEach(async () => {
@@ -55,7 +56,16 @@ describe('RolesService — Role Management & Superadmin Protection', () => {
       updateStatus: jest.fn(),
       findAll: jest.fn(),
       findPaginated: jest.fn(),
-      findActiveByIds: jest.fn(),
+      findActiveByIds: jest.fn().mockResolvedValue([
+        {
+          _id: superAdminRoleId,
+          key: SystemRole.SUPER_ADMIN,
+          name: 'Super Admin',
+          isSystemRole: true,
+          isActive: true,
+          permissionIds: [],
+        },
+      ]),
       deleteById: jest.fn().mockResolvedValue(true),
       findDefaultEmployeeRole: jest.fn(),
       clearDefault: jest.fn().mockResolvedValue(undefined),
@@ -1312,67 +1322,227 @@ describe('RolesService — Role Management & Superadmin Protection', () => {
     });
   });
 
-  describe('7. Privilege Escalation & Delegation Governance', () => {
-    it('MUST block non-SuperAdmin from granting permissions they do not personally hold', async () => {
-      authorizationService.getActorAuthority.mockResolvedValue({
-        isSuperAdmin: false,
-        heldPermissionIds: new Set([perm1Id.toString()]),
-      });
+  describe('7. Security: Anti-Escalation, Protected Permissions & Delegation Authority', () => {
+    const hrAdminRoleId = new Types.ObjectId();
+    const targetCustomRoleId = new Types.ObjectId();
+    const heldEmpPermId = new Types.ObjectId();
+    const heldLeavePermId = new Types.ObjectId();
+    const unheldSalaryPermId = new Types.ObjectId();
+    const protectedUsersAssignPermId = new Types.ObjectId();
 
-      const createDto: CreateRoleDto = {
-        name: 'Escalated Sales Role',
-        key: 'escalated-sales',
-        permissionIds: [perm1Id, perm2Id], // perm2Id not held by actor
-      };
+    const hrAdminMeta = {
+      ipAddress: '127.0.0.1',
+      userAgent: 'JestTestAgent',
+      actorRoleIds: [hrAdminRoleId],
+    };
 
-      roleRepository.findByKey.mockResolvedValue(null);
-      permissionRepository.findActiveByIds.mockResolvedValue([
-        { _id: perm1Id, key: 'leads.view', isActive: true } as any,
-        { _id: perm2Id, key: 'roles.edit', isActive: true } as any,
+    beforeEach(() => {
+      roleRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: hrAdminRoleId,
+          key: 'hr_manager_custom',
+          name: 'HR Manager Custom',
+          isSystemRole: false,
+          isActive: true,
+          permissionIds: [heldEmpPermId, heldLeavePermId],
+        } as any,
       ]);
-
-      await expect(
-        service.create(createDto, actorId, clientMetadata),
-      ).rejects.toMatchObject({
-        code: ErrorCode.FORBIDDEN,
-        statusCode: HttpStatus.FORBIDDEN,
-      });
-
-      expect(roleRepository.createCustomRole).not.toHaveBeenCalled();
     });
 
-    it('MUST block non-SuperAdmin from adding unheld permissions via updatePermissions', async () => {
-      authorizationService.getActorAuthority.mockResolvedValue({
-        isSuperAdmin: false,
-        heldPermissionIds: new Set([perm1Id.toString()]),
-      });
-
-      roleRepository.findById.mockResolvedValue({
-        _id: customRoleId,
-        key: 'sales-rep',
-        name: 'Sales Rep',
-        isSystemRole: false,
-        isActive: true,
-        permissionIds: [perm1Id],
-      } as any);
-
+    it('rejects assigning protected governance permissions (roles.*, users.*, permissions.*, audit_logs.*) for non-Super Admin actors', async () => {
+      roleRepository.findByKey.mockResolvedValue(null);
       permissionRepository.findActiveByIds.mockResolvedValue([
-        { _id: perm2Id, key: 'roles.edit', isActive: true } as any,
+        {
+          _id: protectedUsersAssignPermId,
+          key: 'users.assign',
+          isActive: true,
+        } as any,
       ]);
 
       await expect(
-        service.updatePermissions(
-          customRoleId,
-          { addPermissionIds: [perm2Id] },
+        service.create(
+          {
+            name: 'Escalated HR',
+            key: 'escalated-hr',
+            permissionIds: [protectedUsersAssignPermId],
+          },
           actorId,
-          clientMetadata,
+          hrAdminMeta,
         ),
       ).rejects.toMatchObject({
         code: ErrorCode.FORBIDDEN,
         statusCode: HttpStatus.FORBIDDEN,
       });
 
+      // Also reject adding protected permission to an existing custom role
+      roleRepository.findById.mockResolvedValue({
+        _id: targetCustomRoleId,
+        key: 'staff_role',
+        name: 'Staff Role',
+        isSystemRole: false,
+        isActive: true,
+        permissionIds: [heldEmpPermId],
+      } as any);
+      permissionRepository.findByIds.mockResolvedValueOnce([
+        { _id: heldEmpPermId, key: 'employees.view', isActive: true } as any,
+      ]);
+      permissionRepository.findActiveByIds.mockResolvedValueOnce([
+        {
+          _id: protectedUsersAssignPermId,
+          key: 'users.assign',
+          isActive: true,
+        } as any,
+      ]);
+
+      await expect(
+        service.updatePermissions(
+          targetCustomRoleId,
+          { addPermissionIds: [protectedUsersAssignPermId] },
+          actorId,
+          hrAdminMeta,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+    });
+
+    it('rejects privilege escalation when non-Super Admin tries to grant permissions they do not hold', async () => {
+      roleRepository.findById.mockResolvedValue({
+        _id: targetCustomRoleId,
+        key: 'staff_role',
+        name: 'Staff Role',
+        isSystemRole: false,
+        isActive: true,
+        permissionIds: [heldEmpPermId],
+      } as any);
+      permissionRepository.findByIds.mockResolvedValueOnce([
+        { _id: heldEmpPermId, key: 'employees.view', isActive: true } as any,
+      ]);
+      permissionRepository.findActiveByIds.mockResolvedValueOnce([
+        {
+          _id: unheldSalaryPermId,
+          key: 'salary.approve',
+          isActive: true,
+        } as any,
+      ]);
+
+      await expect(
+        service.updatePermissions(
+          targetCustomRoleId,
+          { addPermissionIds: [unheldSalaryPermId] },
+          actorId,
+          hrAdminMeta,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
       expect(roleRepository.updateCustomRole).not.toHaveBeenCalled();
+    });
+
+    it('rejects non-Super Admin modifying their own role or a role holding protected permissions', async () => {
+      // Modifying own role
+      roleRepository.findById.mockResolvedValueOnce({
+        _id: hrAdminRoleId,
+        key: 'hr_manager_custom',
+        name: 'HR Manager Custom',
+        isSystemRole: false,
+        isActive: true,
+        permissionIds: [heldEmpPermId],
+      } as any);
+
+      await expect(
+        service.updatePermissions(
+          hrAdminRoleId,
+          { addPermissionIds: [heldLeavePermId] },
+          actorId,
+          hrAdminMeta,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      // Modifying a target role that already holds a protected governance permission
+      roleRepository.findById.mockResolvedValueOnce({
+        _id: targetCustomRoleId,
+        key: 'ops_admin',
+        name: 'Ops Admin',
+        isSystemRole: false,
+        isActive: true,
+        permissionIds: [protectedUsersAssignPermId],
+      } as any);
+      permissionRepository.findByIds.mockResolvedValueOnce([
+        {
+          _id: protectedUsersAssignPermId,
+          key: 'users.assign',
+          isActive: true,
+        } as any,
+      ]);
+
+      await expect(
+        service.updatePermissions(
+          targetCustomRoleId,
+          { addPermissionIds: [heldLeavePermId] },
+          actorId,
+          hrAdminMeta,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+    });
+
+    it('allows non-Super Admin to delegate operational permissions they hold and audits the update', async () => {
+      roleRepository.findById.mockResolvedValue({
+        _id: targetCustomRoleId,
+        key: 'staff_role',
+        name: 'Staff Role',
+        isSystemRole: false,
+        isActive: true,
+        permissionIds: [heldEmpPermId],
+      } as any);
+      permissionRepository.findByIds.mockResolvedValueOnce([
+        { _id: heldEmpPermId, key: 'employees.view', isActive: true } as any,
+      ]);
+      permissionRepository.findActiveByIds.mockResolvedValueOnce([
+        {
+          _id: heldLeavePermId,
+          key: 'leave_requests.apply',
+          isActive: true,
+        } as any,
+      ]);
+      roleRepository.updateCustomRole.mockResolvedValueOnce({
+        _id: targetCustomRoleId,
+        key: 'staff_role',
+        name: 'Staff Role',
+        isSystemRole: false,
+        isActive: true,
+        permissionIds: [heldEmpPermId, heldLeavePermId],
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      } as any);
+
+      const updated = await service.updatePermissions(
+        targetCustomRoleId,
+        { addPermissionIds: [heldLeavePermId] },
+        actorId,
+        hrAdminMeta,
+      );
+
+      expect(updated.permissionIds).toEqual([
+        heldEmpPermId.toString(),
+        heldLeavePermId.toString(),
+      ]);
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actorId,
+          action: AuditAction.ROLE_UPDATED,
+          targetId: targetCustomRoleId,
+        }),
+        mockSession,
+      );
     });
   });
 });

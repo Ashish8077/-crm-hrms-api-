@@ -99,6 +99,27 @@ export class CompOffRepository implements OnModuleInit {
     return query.lean<CompOffRecordLean[]>().exec();
   }
 
+  /**
+   * Finds approved comp-off records whose expiryDate is strictly before currentDate.
+   */
+  async findExpiredApprovedCompOffs(
+    currentDate: string,
+    limit: number = 500,
+    session?: ClientSession,
+  ): Promise<CompOffRecordLean[]> {
+    const query = this.compOffModel
+      .find({
+        status: CompOffStatus.APPROVED,
+        expiryDate: { $lt: currentDate },
+        deletedAt: null,
+      })
+      .sort({ expiryDate: 1 })
+      .limit(limit);
+
+    if (session) query.session(session);
+    return query.lean<CompOffRecordLean[]>().exec();
+  }
+
   async findList(
     filter: Record<string, unknown> = {},
     page: number = 1,
