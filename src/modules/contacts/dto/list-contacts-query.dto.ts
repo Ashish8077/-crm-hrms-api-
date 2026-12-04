@@ -1,14 +1,25 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { IsOptional, IsString, IsEnum, IsMongoId, IsIn } from 'class-validator';
+import {
+  IsOptional,
+  IsString,
+  IsEnum,
+  IsMongoId,
+  IsIn,
+  IsBoolean,
+} from 'class-validator';
+import { Transform } from 'class-transformer';
 import { PaginationQueryDto } from '../../../common/pagination/dto/pagination-query.dto';
 import { ContactStatus } from '../constants/contact-status.constant';
 import { DecisionRole } from '../constants/decision-role.constant';
 
 export const CONTACT_SORTABLE_FIELDS = [
   'createdAt',
+  'updatedAt',
   'firstName',
   'lastName',
   'email',
+  'jobTitle',
+  'decisionRole',
   'status',
 ] as const;
 
@@ -44,6 +55,36 @@ export class ListContactsQueryDto extends PaginationQueryDto {
   @IsString()
   @IsOptional()
   tag?: string;
+
+  @ApiPropertyOptional({
+    description: 'Filter contacts that have no linked company',
+  })
+  @Transform(({ value }: { value: unknown }) =>
+    value === 'true' || value === true ? true : undefined,
+  )
+  @IsBoolean()
+  @IsOptional()
+  unlinkedOnly?: boolean;
+
+  @ApiPropertyOptional({
+    description: 'Filter contacts that currently have no assigned owner',
+  })
+  @Transform(({ value }: { value: unknown }) =>
+    value === 'true' || value === true ? true : undefined,
+  )
+  @IsBoolean()
+  @IsOptional()
+  unassignedOnly?: boolean;
+
+  @ApiPropertyOptional({
+    description: 'Filter primary contacts only',
+  })
+  @Transform(({ value }: { value: unknown }) =>
+    value === 'true' ? true : value === 'false' ? false : value,
+  )
+  @IsBoolean()
+  @IsOptional()
+  isPrimaryContact?: boolean;
 
   @ApiPropertyOptional({
     description: 'Sort field',

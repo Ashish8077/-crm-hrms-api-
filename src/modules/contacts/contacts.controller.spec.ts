@@ -1,9 +1,15 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { Types } from 'mongoose';
+import type { Response } from 'express';
 import { ContactsController } from './contacts.controller';
 import { ContactsService } from './contacts.service';
 import { ContactStatus } from './constants/contact-status.constant';
 import { DecisionRole } from './constants/decision-role.constant';
+import {
+  REQUIRE_PERMISSIONS_KEY,
+  REQUIRE_ANY_PERMISSION_KEY,
+} from '../../common/decorators/require-permissions.decorator';
+import { PermissionKeys } from '../permissions/constants/permission.constant';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 
 describe('ContactsController', () => {
@@ -12,11 +18,16 @@ describe('ContactsController', () => {
   const mockContactsService = {
     create: jest.fn(),
     list: jest.fn(),
+    getById: jest.fn(),
     findById: jest.fn(),
     update: jest.fn(),
     linkCompany: jest.fn(),
     unlinkCompany: jest.fn(),
     assignOwner: jest.fn(),
+    getAssignableOwners: jest.fn(),
+    getRelatedSummary: jest.fn(),
+    getAuditHistory: jest.fn(),
+    exportContacts: jest.fn(),
     softDelete: jest.fn(),
     checkDuplicate: jest.fn(),
     addNote: jest.fn(),
@@ -33,9 +44,11 @@ describe('ContactsController', () => {
 
   const actorId = new Types.ObjectId();
   const contactId = new Types.ObjectId();
+  const roleId = new Types.ObjectId();
+  const sessionId = new Types.ObjectId();
 
   const mockReq: AuthenticatedRequest = {
-    user: { userId: actorId },
+    user: { userId: actorId, roleIds: [roleId], sessionId },
     ip: '127.0.0.1',
     headers: { 'user-agent': 'test-agent' },
   } as unknown as AuthenticatedRequest;
@@ -85,7 +98,7 @@ describe('ContactsController', () => {
 
     const res = await controller.create(dto, mockReq);
     expect(res).toEqual({ success: true, data: mockContactResponse });
-    expect(mockContactsService.create).toHaveBeenCalledWith(dto, actorId, {
+    expect(mockContactsService.create).toHaveBeenCalledWith(dto, mockReq.user, {
       ipAddress: '127.0.0.1',
       userAgent: 'test-agent',
     });
@@ -105,12 +118,16 @@ describe('ContactsController', () => {
     };
     mockContactsService.list.mockResolvedValue(listResult);
 
-    const res = await controller.list({ page: 1, limit: 20 });
+    const res = await controller.list({ page: 1, limit: 20 }, mockReq);
     expect(res).toEqual({
       success: true,
       data: [mockContactResponse],
       meta: listResult.meta,
     });
+    expect(mockContactsService.list).toHaveBeenCalledWith(
+      { page: 1, limit: 20 },
+      mockReq.user,
+    );
   });
 
   it('POST /contacts/:id/link-company -> link contact to company', async () => {
@@ -132,7 +149,7 @@ describe('ContactsController', () => {
     expect(mockContactsService.linkCompany).toHaveBeenCalledWith(
       contactId,
       dto,
-      actorId,
+      mockReq.user,
       { ipAddress: '127.0.0.1', userAgent: 'test-agent' },
     );
   });
@@ -145,5 +162,130 @@ describe('ContactsController', () => {
       success: true,
       message: 'Contact successfully deleted',
     });
+    expect(mockContactsService.softDelete).toHaveBeenCalledWith(
+      contactId,
+      mockReq.user,
+      { ipAddress: '127.0.0.1', userAgent: 'test-agent' },
+    );
+  });
+
+  it('GET /contacts/assignable-owners -> returns scoped assignable owners', async () => {
+    const owners = [
+      { userId: actorId.toString(), name: 'Sales Rep', email: 'rep@test.com' },
+    ];
+    mockContactsService.getAssignableOwners.mockResolvedValue(owners);
+
+    const res = await controller.getAssignableOwners(mockReq);
+    expect(res).toEqual({ success: true, data: owners });
+    expect(mockContactsService.getAssignableOwners).toHaveBeenCalledWith(
+      mockReq.user,
+    );
+    const targetFn = Object.getOwnPropertyDescriptor(
+      ContactsController.prototype,
+      'getAssignableOwners',
+    )?.value as object;
+    const anyPerms = Reflect.getMetadata(
+      REQUIRE_ANY_PERMISSION_KEY,
+      targetFn,
+    ) as string[] | undefined;
+    expect(anyPerms).toEqual(
+      expect.arrayContaining([
+        PermissionKeys.CONTACTS_VIEW,
+        PermissionKeys.CONTACTS_CREATE,
+        PermissionKeys.CONTACTS_ASSIGN,
+      ]),
+    );
+  });
+
+  it('GET /contacts/export -> supports JSON and CSV export with contacts.export permission', async () => {
+    const rows = [mockContactResponse];
+    mockContactsService.exportContacts.mockResolvedValue(rows);
+    const mockRes = { json: jest.fn() } as unknown as Response;
+
+    await controller.export({ format: 'json' }, mockReq, mockRes);
+    expect(mockContactsService.exportContacts).toHaveBeenCalledWith(
+      { format: 'json' },
+      mockReq.user,
+      { ipAddress: '127.0.0.1', userAgent: 'test-agent' },
+    );
+    expect(mockRes.json).toHaveBeenCalledWith({ success: true, data: rows });
+
+    await controller.export({ format: 'csv' }, mockReq, mockRes);
+    expect(mockContactsService.exportContacts).toHaveBeenCalledWith(
+      { format: 'csv' },
+      mockReq.user,
+      { ipAddress: '127.0.0.1', userAgent: 'test-agent' },
+      mockRes,
+    );
+
+    const exportFn = Object.getOwnPropertyDescriptor(
+      ContactsController.prototype,
+      'export',
+    )?.value as object;
+    const exportPerms = Reflect.getMetadata(
+      REQUIRE_PERMISSIONS_KEY,
+      exportFn,
+    ) as string[] | undefined;
+    expect(exportPerms).toEqual([PermissionKeys.CONTACTS_EXPORT]);
+  });
+
+  it('PATCH /contacts/:id/owner -> requires contacts.assign permission (Bug 4)', async () => {
+    const ownerId = new Types.ObjectId().toString();
+    mockContactsService.assignOwner.mockResolvedValue({
+      ...mockContactResponse,
+      ownerId,
+    });
+
+    const assignFn = Object.getOwnPropertyDescriptor(
+      ContactsController.prototype,
+      'assignOwner',
+    )?.value as object;
+    const assignPerms = Reflect.getMetadata(
+      REQUIRE_PERMISSIONS_KEY,
+      assignFn,
+    ) as string[] | undefined;
+    expect(assignPerms).toEqual([PermissionKeys.CONTACTS_ASSIGN]);
+
+    const res = await controller.assignOwner(
+      contactId,
+      { ownerId, reason: 'Account handoff' },
+      mockReq,
+    );
+    expect(res.success).toBe(true);
+    expect(mockContactsService.assignOwner).toHaveBeenCalledWith(
+      contactId,
+      { ownerId, reason: 'Account handoff' },
+      mockReq.user,
+      { ipAddress: '127.0.0.1', userAgent: 'test-agent' },
+    );
+  });
+
+  it('GET /contacts/:id/related and /:id/audit-history -> delegate with user scope and RBAC metadata', async () => {
+    mockContactsService.getRelatedSummary.mockResolvedValue({ deals: [] });
+    mockContactsService.getAuditHistory.mockResolvedValue({ logs: [] });
+
+    const relatedRes = await controller.getRelated(contactId, mockReq);
+    expect(relatedRes).toEqual({ success: true, data: { deals: [] } });
+    expect(mockContactsService.getRelatedSummary).toHaveBeenCalledWith(
+      contactId,
+      mockReq.user,
+    );
+
+    const auditRes = await controller.getAuditHistory(contactId, mockReq);
+    expect(auditRes).toEqual({ success: true, data: { logs: [] } });
+    expect(mockContactsService.getAuditHistory).toHaveBeenCalledWith(
+      contactId,
+      mockReq.user,
+    );
+    const auditFn = Object.getOwnPropertyDescriptor(
+      ContactsController.prototype,
+      'getAuditHistory',
+    )?.value as object;
+    const auditPerms = Reflect.getMetadata(REQUIRE_PERMISSIONS_KEY, auditFn) as
+      string[] | undefined;
+    expect(auditPerms).toEqual([
+      PermissionKeys.CONTACTS_VIEW,
+      PermissionKeys.AUDIT_LOGS_VIEW,
+    ]);
   });
 });

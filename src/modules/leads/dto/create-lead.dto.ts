@@ -1,20 +1,26 @@
 import {
   IsArray,
+  IsDate,
   IsEmail,
   IsEnum,
   IsInt,
   IsMongoId,
   IsNotEmpty,
+  IsNumber,
   IsOptional,
   IsString,
   Max,
   Min,
+  ValidateNested,
 } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { TrimString } from '../../../common/decorators/trim-string.decorator';
 import { LeadSource } from '../constants/lead-source.constant';
 import { LeadStatus } from '../constants/lead-status.constant';
+import { LeadPriority } from '../constants/lead.constant';
+import { CompanyIndustry } from '../../companies/constants/company-industry.constant';
+import { AddressDto } from '../../companies/dto/create-company.dto';
 
 export class CreateLeadDto {
   @ApiProperty({ description: 'Lead first name', example: 'John' })
@@ -60,6 +66,23 @@ export class CreateLeadDto {
   jobTitle?: string;
 
   @ApiPropertyOptional({
+    description: 'Industry vertical',
+    enum: CompanyIndustry,
+  })
+  @IsOptional()
+  @IsEnum(CompanyIndustry)
+  industry?: CompanyIndustry;
+
+  @ApiPropertyOptional({
+    description: 'Alternate phone number',
+    example: '+919876501234',
+  })
+  @IsOptional()
+  @IsString()
+  @TrimString()
+  alternatePhone?: string;
+
+  @ApiPropertyOptional({
     description: 'Lead acquisition source',
     enum: LeadSource,
     default: LeadSource.OTHER,
@@ -76,6 +99,53 @@ export class CreateLeadDto {
   @IsOptional()
   @IsEnum(LeadStatus)
   status?: LeadStatus;
+
+  @ApiPropertyOptional({
+    description: 'Lead priority',
+    enum: LeadPriority,
+    default: LeadPriority.MEDIUM,
+  })
+  @IsOptional()
+  @IsEnum(LeadPriority)
+  priority?: LeadPriority;
+
+  @ApiPropertyOptional({
+    description: 'Estimated deal/lead value',
+    minimum: 0,
+    example: 50000,
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  estimatedValue?: number;
+
+  @ApiPropertyOptional({
+    description: 'Address details',
+    type: AddressDto,
+  })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => AddressDto)
+  address?: AddressDto;
+
+  @ApiPropertyOptional({
+    description: 'Next follow-up scheduled date',
+    example: '2026-12-01T10:00:00.000Z',
+  })
+  @IsOptional()
+  @Type(() => Date)
+  @IsDate()
+  nextFollowUpDate?: Date;
+
+  @ApiPropertyOptional({
+    description: 'Lead description or initial requirement notes',
+    example: 'Interested in enterprise HR + CRM suite for 150 seats.',
+  })
+  @IsOptional()
+  @IsString()
+  @TrimString()
+  description?: string;
 
   @ApiPropertyOptional({
     description: 'Lead score (0 to 100)',

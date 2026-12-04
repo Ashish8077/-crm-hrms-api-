@@ -1,7 +1,8 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types, PipelineStage } from 'mongoose';
 import { SalesQuotaRepository } from '../repositories/sales-quota.repository';
+import { DashboardCacheService } from './dashboard-cache.service';
 import { Deal, DealDocumentType } from '../../deals/schemas/deal.schema';
 import { DealStatus } from '../../deals/constants/deal-status.constant';
 import { DEFAULT_CURRENCY } from '../../deals/constants/deal.constant';
@@ -23,11 +24,13 @@ export class QuotaService {
     private readonly userModel: Model<UserDocument>,
     @InjectModel(Employee.name)
     private readonly employeeModel: Model<EmployeeDocument>,
+    @Optional()
+    private readonly dashboardCacheService?: DashboardCacheService,
   ) {}
 
   async setQuota(actorId: Types.ObjectId, dto: SetQuotaDto) {
     const targetUserId = new Types.ObjectId(dto.userId);
-    return this.quotaRepository.upsertQuota(
+    const saved = await this.quotaRepository.upsertQuota(
       targetUserId,
       dto.year,
       dto.month ?? null,
@@ -35,6 +38,8 @@ export class QuotaService {
       dto.quotaAmount,
       actorId,
     );
+    await this.dashboardCacheService?.bumpDealsEpoch();
+    return saved;
   }
 
   async getQuotaComparison(

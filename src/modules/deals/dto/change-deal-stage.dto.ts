@@ -4,6 +4,7 @@ import {
   IsNotEmpty,
   IsNumber,
   IsOptional,
+  IsString,
   Max,
   Min,
 } from 'class-validator';
@@ -27,4 +28,16 @@ export class ChangeDealStageDto {
   @Min(0)
   @Max(99)
   probability?: number;
+
+  @ApiPropertyOptional({
+    example: 'Completed discovery and technical fit validation',
+  })
+  @IsString()
+  @IsOptional()
+  reason?: string;
+
+  @ApiPropertyOptional({ example: 'Share formal proposal deck by Friday' })
+  @IsString()
+  @IsOptional()
+  nextStep?: string;
 }

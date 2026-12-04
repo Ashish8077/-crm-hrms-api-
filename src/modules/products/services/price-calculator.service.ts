@@ -378,8 +378,8 @@ export class PriceCalculatorService {
       // 3. Compute Indian GST split
       const gst = this.computeGstSplit(
         netLineTotal,
-        prod.taxRate || 18,
-        prod.isTaxInclusive || false,
+        prod.taxRate ?? 18,
+        prod.isTaxInclusive ?? false,
         sellerState,
         buyerState,
       );

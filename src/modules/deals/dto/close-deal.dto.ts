@@ -32,4 +32,9 @@ export class CloseDealDto {
   @IsString()
   @IsOptional()
   lostCompetitor?: string;
+
+  @ApiPropertyOptional({ example: 'PRICE_BUDGET' })
+  @IsString()
+  @IsOptional()
+  lossReasonCategory?: string;
 }

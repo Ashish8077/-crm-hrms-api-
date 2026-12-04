@@ -1,10 +1,32 @@
 import { Types } from 'mongoose';
 
-export type ScopeLevel = 'SELF' | 'TEAM' | 'ORGANIZATION';
+/**
+ * SELF   — only the caller's own records
+ * TEAM   — caller + direct/indirect reporting subordinates (BFS maxDepth:3)
+ * SALES_DEPARTMENT — all records within the sales department hierarchy (Sales Head)
+ * ORGANIZATION — all active users (Super Admin, Admin, Finance, HR)
+ */
+export type ScopeLevel = 'SELF' | 'TEAM' | 'SALES_DEPARTMENT' | 'ORGANIZATION';
 
 export interface DataScope {
   scopeLevel: ScopeLevel;
+  /**
+   * Resolved list of userId values whose records the caller may access.
+   * CRITICAL: an empty array must NEVER result in unrestricted access.
+   * Service layer must treat [] as "access nothing" (zero results).
+   */
   ownerIds: Types.ObjectId[];
   callerUserId: Types.ObjectId;
+  /**
+   * Whether the caller may read financial/payroll data.
+   * HR roles have this set to false for sales-financial data.
+   * Sales roles have this set to false for HR-payroll data.
+   */
   canViewFinancial: boolean;
+  /**
+   * Sales Head and above may access HR-side employee reporting info
+   * only when this flag is true (set by Super Admin via RBAC).
+   * Default: false for all non-HR, non-Admin roles.
+   */
+  canAccessHRData?: boolean;
 }

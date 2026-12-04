@@ -28,6 +28,7 @@ import { TimeUtil } from '../../common/utils/time.util.js';
 import { EmployeeRepository } from '../employees/repositories/employee.repository.js';
 import { InvitationTokenRepository } from '../employees/repositories/invitation-token.repository.js';
 import { RoleRepository } from '../roles/repositories/role.repository.js';
+import { SystemRole } from '../roles/constants/role.constant.js';
 import { AuthorizationService } from '../authorization/authorization.service.js';
 import { InvitationTokenStatus } from '../employees/constants/onboarding.constant.js';
 import { EmploymentStatus } from '../employees/constants/employee.constant.js';

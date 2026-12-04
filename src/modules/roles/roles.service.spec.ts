@@ -8,6 +8,7 @@ import { RolesService } from './roles.service';
 import { RoleRepository } from './repositories/role.repository';
 import { PermissionRepository } from '../permissions/repositories/permission.repository';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
+import { AuthorizationService } from '../authorization/authorization.service';
 import { AuditAction } from '../audit-logs/constants/audit-log.constant';
 import { SystemRole } from './constants/role.constant';
 import { AppError } from '../../common/errors/app-error';
@@ -24,6 +25,7 @@ describe('RolesService — Role Management & Superadmin Protection', () => {
   let roleRepository: jest.Mocked<RoleRepository>;
   let permissionRepository: jest.Mocked<PermissionRepository>;
   let auditLogsService: jest.Mocked<AuditLogsService>;
+  let authorizationService: jest.Mocked<AuthorizationService>;
   let connection: jest.Mocked<Connection>;
   let mockUsersCollection: { findOne: jest.Mock };
   let mockSession: ClientSession;
@@ -80,6 +82,13 @@ describe('RolesService — Role Management & Superadmin Protection', () => {
       createAuditLog: jest.fn().mockResolvedValue({} as any),
     } as unknown as jest.Mocked<AuditLogsService>;
 
+    authorizationService = {
+      getActorAuthority: jest.fn().mockResolvedValue({
+        isSuperAdmin: true,
+        heldPermissionIds: new Set<string>(),
+      }),
+    } as unknown as jest.Mocked<AuthorizationService>;
+
     connection = {
       transaction: jest
         .fn()
@@ -96,6 +105,7 @@ describe('RolesService — Role Management & Superadmin Protection', () => {
         { provide: RoleRepository, useValue: roleRepository },
         { provide: PermissionRepository, useValue: permissionRepository },
         { provide: AuditLogsService, useValue: auditLogsService },
+        { provide: AuthorizationService, useValue: authorizationService },
         { provide: getConnectionToken(), useValue: connection },
       ],
     }).compile();

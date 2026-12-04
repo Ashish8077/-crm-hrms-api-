@@ -1,14 +1,24 @@
-import { HttpStatus, Injectable, Logger } from '@nestjs/common';
+import { HttpStatus, Injectable, Logger, Optional } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { ClientSession, Connection, Types } from 'mongoose';
+import type { Response } from 'express';
 import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
 import { PaginatedResult } from '../../common/pagination/types/pagination.types';
+import { buildCsvDocument } from '../../common/utils/csv-export.util';
+import { DataScopeService } from '../dashboard/services/data-scope.service';
+import { DataScope } from '../dashboard/types/data-scope.types';
 import {
   CrmActivityLean,
   CrmActivityRepository,
 } from '../../common/repositories/crm-activity.repository';
-import { ActivityEntityType } from '../../common/schemas/crm-activity.schema';
+import {
+  ActivityEntityType,
+  ActivityType,
+  CallStatus,
+  FollowUpStatus,
+  MeetingStatus,
+} from '../../common/schemas/crm-activity.schema';
 import {
   AuditAction,
   AuditTargetModel,
@@ -52,6 +62,7 @@ export class ActivitiesService {
     private readonly employeeRepository: EmployeeRepository,
     private readonly auditLogsService: AuditLogsService,
     @InjectConnection() private readonly connection: Connection,
+    @Optional() private readonly dataScopeService?: DataScopeService,
   ) {}
 
   private async isUserAdmin(userId: Types.ObjectId): Promise<boolean> {
@@ -81,6 +92,17 @@ export class ActivitiesService {
   private async buildAccessFilter(
     user: AuthenticatedUser,
   ): Promise<Record<string, unknown>> {
+    if (this.dataScopeService) {
+      const scope = await this.dataScopeService.resolveCallerDataScope(user);
+      if (scope.ownerIds.length === 0) {
+        return { performedBy: { $in: [] } };
+      }
+      if (scope.scopeLevel === 'ORGANIZATION') {
+        return {};
+      }
+      return { performedBy: { $in: scope.ownerIds } };
+    }
+
     const isAdmin = await this.isUserAdmin(user.userId);
     if (isAdmin) {
       return {};
@@ -92,6 +114,31 @@ export class ActivitiesService {
     activity: CrmActivityLean,
     user: AuthenticatedUser,
   ): Promise<void> {
+    if (this.dataScopeService) {
+      const scope = await this.dataScopeService.resolveCallerDataScope(user);
+      if (scope.ownerIds.length === 0) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'You do not have access to this activity record',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+      if (scope.scopeLevel === 'ORGANIZATION') {
+        return;
+      }
+      if (
+        activity.performedBy &&
+        scope.ownerIds.some((id) => id.equals(activity.performedBy))
+      ) {
+        return;
+      }
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'You do not have access to this activity record',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
     const isAdmin = await this.isUserAdmin(user.userId);
     if (isAdmin) return;
 
@@ -106,42 +153,117 @@ export class ActivitiesService {
     );
   }
 
+  private combineClauses(
+    ...clauses: Array<Record<string, unknown> | undefined>
+  ): Record<string, unknown> {
+    const valid = clauses.filter((c): c is Record<string, unknown> =>
+      Boolean(c && Object.keys(c).length > 0),
+    );
+    if (valid.length === 0) return {};
+    if (valid.length === 1) return valid[0];
+    return { $and: valid };
+  }
+
+  private async normalizeCallerContext(
+    actorOrCaller: AuthenticatedUser | Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<{ actorId: Types.ObjectId; caller: AuthenticatedUser }> {
+    if (
+      actorOrCaller instanceof Types.ObjectId ||
+      typeof actorOrCaller === 'string'
+    ) {
+      const actorId = new Types.ObjectId(actorOrCaller);
+      const userDoc = await this.userRepository.findById(actorId, session);
+      return {
+        actorId,
+        caller: {
+          userId: actorId,
+          sessionId: actorId,
+          roleIds: userDoc?.roleIds ?? [],
+        },
+      };
+    }
+
+    const actorId = new Types.ObjectId(actorOrCaller.userId);
+    if (!actorOrCaller.roleIds || actorOrCaller.roleIds.length === 0) {
+      const userDoc = await this.userRepository.findById(actorId, session);
+      return {
+        actorId,
+        caller: {
+          ...actorOrCaller,
+          userId: actorId,
+          roleIds: userDoc?.roleIds ?? [],
+        },
+      };
+    }
+    return {
+      actorId,
+      caller: { ...actorOrCaller, userId: actorId },
+    };
+  }
+
+  private async resolveScopeContext(
+    user: AuthenticatedUser,
+  ): Promise<{ scope: DataScope } | null> {
+    if (!this.dataScopeService) return null;
+    const scope = await this.dataScopeService.resolveCallerDataScope(user);
+    return { scope };
+  }
+
+  private isEntityWithinScope(
+    entity: {
+      ownerId?: Types.ObjectId | string | null;
+      assignedTo?: Types.ObjectId | string | null;
+      createdBy?: Types.ObjectId | string | null;
+    },
+    scope: DataScope,
+  ): boolean {
+    if (scope.scopeLevel === 'ORGANIZATION') return true;
+    if (scope.ownerIds.length === 0) return false;
+
+    const primaryOwner =
+      entity.ownerId?.toString() ?? entity.assignedTo?.toString() ?? null;
+    if (primaryOwner) {
+      return scope.ownerIds.some((id) => id.toString() === primaryOwner);
+    }
+    const creator = entity.createdBy ? entity.createdBy.toString() : null;
+    if (creator) {
+      return scope.ownerIds.some((id) => id.toString() === creator);
+    }
+    return true;
+  }
+
   private async validateParentEntity(
     entityType: ActivityEntityType,
     entityId: Types.ObjectId,
     session?: ClientSession,
+    scope?: DataScope,
   ): Promise<void> {
-    let exists = false;
+    let entityRecord: {
+      ownerId?: Types.ObjectId | string | null;
+      assignedTo?: Types.ObjectId | string | null;
+      createdBy?: Types.ObjectId | string | null;
+    } | null = null;
+
     switch (entityType) {
       case ActivityEntityType.LEAD: {
-        const lead = await this.leadRepository.findById(entityId, session);
-        exists = !!lead;
+        entityRecord = await this.leadRepository.findById(entityId, session);
         break;
       }
       case ActivityEntityType.CONTACT: {
-        const contact = await this.contactRepository.findById(
-          entityId,
-          session,
-        );
-        exists = !!contact;
+        entityRecord = await this.contactRepository.findById(entityId, session);
         break;
       }
       case ActivityEntityType.COMPANY: {
-        const company = await this.companyRepository.findById(
-          entityId,
-          session,
-        );
-        exists = !!company;
+        entityRecord = await this.companyRepository.findById(entityId, session);
         break;
       }
       case ActivityEntityType.DEAL: {
-        const deal = await this.dealRepository.findById(entityId, session);
-        exists = !!deal;
+        entityRecord = await this.dealRepository.findById(entityId, session);
         break;
       }
       case ActivityEntityType.TASK: {
-        const task = await this.taskRepository.findById(entityId, session);
-        exists = !!task;
+        entityRecord = await this.taskRepository.findById(entityId, session);
         break;
       }
       default:
@@ -152,25 +274,43 @@ export class ActivitiesService {
         );
     }
 
-    if (!exists) {
+    if (!entityRecord) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
         `Target CRM ${entityType} entity not found`,
         HttpStatus.NOT_FOUND,
       );
     }
+
+    if (scope && !this.isEntityWithinScope(entityRecord, scope)) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        `Target CRM ${entityType} entity is outside your authorized data scope`,
+        HttpStatus.FORBIDDEN,
+      );
+    }
   }
 
   async logActivity(
     dto: LogActivityDto,
-    actorId: Types.ObjectId,
+    actorOrCaller: AuthenticatedUser | Types.ObjectId | string,
   ): Promise<ActivityResponse> {
+    const { actorId, caller } =
+      await this.normalizeCallerContext(actorOrCaller);
+    const scopeCtx = await this.resolveScopeContext(caller);
     const entityId = new Types.ObjectId(dto.entityId);
-    await this.validateParentEntity(dto.entityType, entityId);
+
+    await this.validateParentEntity(
+      dto.entityType,
+      entityId,
+      undefined,
+      scopeCtx?.scope,
+    );
 
     const activityDate = dto.activityDate
       ? new Date(dto.activityDate)
       : new Date();
+    const performerEmp = await this.employeeRepository.findByUserId(actorId);
 
     const activityData = {
       entityType: dto.entityType,
@@ -182,9 +322,49 @@ export class ActivitiesService {
       durationMinutes: dto.durationMinutes ?? 0,
       outcome: dto.outcome ?? null,
       performedBy: actorId,
+      teamId: performerEmp?.teamId ?? null,
+      callDirection: dto.callDirection ?? null,
+      callStatus: dto.callStatus ?? null,
+      phoneNumber: dto.phoneNumber?.trim() ?? null,
+      meetingType: dto.meetingType ?? null,
+      meetingStatus: dto.meetingStatus ?? null,
+      scheduledStartAt: dto.scheduledStartAt
+        ? new Date(dto.scheduledStartAt)
+        : null,
+      scheduledEndAt: dto.scheduledEndAt ? new Date(dto.scheduledEndAt) : null,
+      actualStartAt: dto.actualStartAt ? new Date(dto.actualStartAt) : null,
+      actualEndAt: dto.actualEndAt ? new Date(dto.actualEndAt) : null,
+      timezone: dto.timezone?.trim() ?? null,
+      location: dto.location?.trim() ?? null,
+      meetingLink: dto.meetingLink?.trim() ?? null,
+      organizerId: dto.organizerId
+        ? new Types.ObjectId(dto.organizerId)
+        : actorId,
+      internalAttendeeIds: (dto.internalAttendeeIds ?? []).map(
+        (id) => new Types.ObjectId(id),
+      ),
+      externalAttendees: (dto.externalAttendees ?? []).map((ext) => ({
+        name: ext.name.trim(),
+        email: ext.email?.trim() ?? null,
+        company: ext.company?.trim() ?? null,
+      })),
+      agenda: dto.agenda?.trim() ?? null,
+      meetingNotes: dto.meetingNotes?.trim() ?? null,
+      followUpDate: dto.followUpDate ? new Date(dto.followUpDate) : null,
+      followUpReason: dto.followUpReason?.trim() ?? null,
+      followUpStatus: dto.followUpDate
+        ? (dto.followUpStatus ?? FollowUpStatus.PENDING)
+        : (dto.followUpStatus ?? null),
     };
 
     const created = await this.crmActivityRepository.create(activityData);
+
+    if (
+      dto.entityType === ActivityEntityType.DEAL &&
+      typeof this.dealRepository.touchLastActivity === 'function'
+    ) {
+      await this.dealRepository.touchLastActivity(entityId, activityDate);
+    }
 
     await this.auditLogsService.createAuditLog({
       actorId,
@@ -204,32 +384,105 @@ export class ActivitiesService {
     return ActivityMapper.toResponse(created);
   }
 
-  async findAll(
+  private buildActivityQueryClauses(
     queryDto: ListActivitiesQueryDto,
-    user: AuthenticatedUser,
-  ): Promise<PaginatedResult<ActivityResponse>> {
-    const accessFilter = await this.buildAccessFilter(user);
-    const filter: Record<string, unknown> = { ...accessFilter };
-
-    if (queryDto.entityType) filter.entityType = queryDto.entityType;
-    if (queryDto.entityId)
-      filter.entityId = new Types.ObjectId(queryDto.entityId);
-    if (queryDto.type) filter.type = queryDto.type;
-    if (queryDto.outcome) filter.outcome = queryDto.outcome;
-    if (queryDto.performedBy)
-      filter.performedBy = new Types.ObjectId(queryDto.performedBy);
+  ): Record<string, unknown>[] {
+    const clauses: Record<string, unknown>[] = [];
+    if (queryDto.entityType) clauses.push({ entityType: queryDto.entityType });
+    if (queryDto.entityId) {
+      clauses.push({ entityId: new Types.ObjectId(queryDto.entityId) });
+    }
+    if (queryDto.type) clauses.push({ type: queryDto.type });
+    if (queryDto.outcome) clauses.push({ outcome: queryDto.outcome });
+    if (queryDto.performedBy) {
+      clauses.push({ performedBy: new Types.ObjectId(queryDto.performedBy) });
+    }
+    if (queryDto.callDirection) {
+      clauses.push({ callDirection: queryDto.callDirection });
+    }
+    if (queryDto.callStatus) clauses.push({ callStatus: queryDto.callStatus });
+    if (queryDto.meetingType) {
+      clauses.push({ meetingType: queryDto.meetingType });
+    }
+    if (queryDto.meetingStatus) {
+      clauses.push({ meetingStatus: queryDto.meetingStatus });
+    }
+    if (queryDto.followUpStatus) {
+      clauses.push({ followUpStatus: queryDto.followUpStatus });
+    }
 
     if (queryDto.dateFrom || queryDto.dateTo) {
       const dateFilter: Record<string, Date> = {};
       if (queryDto.dateFrom) dateFilter.$gte = new Date(queryDto.dateFrom);
       if (queryDto.dateTo) dateFilter.$lte = new Date(queryDto.dateTo);
-      filter.activityDate = dateFilter;
+      clauses.push({ activityDate: dateFilter });
+    }
+
+    if (queryDto.queue) {
+      const now = new Date();
+      switch (queryDto.queue) {
+        case 'UPCOMING':
+          clauses.push({
+            $or: [
+              { scheduledStartAt: { $gte: now } },
+              { activityDate: { $gte: now } },
+              {
+                followUpDate: { $gte: now },
+                followUpStatus: FollowUpStatus.PENDING,
+              },
+            ],
+          });
+          break;
+        case 'COMPLETED':
+          clauses.push({
+            $or: [
+              { callStatus: CallStatus.COMPLETED },
+              { meetingStatus: MeetingStatus.COMPLETED },
+              { followUpStatus: FollowUpStatus.COMPLETED },
+              { outcome: { $ne: null } },
+            ],
+          });
+          break;
+        case 'OVERDUE':
+          clauses.push({
+            followUpDate: { $lt: now },
+            followUpStatus: {
+              $in: [FollowUpStatus.PENDING, FollowUpStatus.MISSED],
+            },
+          });
+          break;
+        case 'FOLLOW_UPS':
+          clauses.push({ followUpDate: { $ne: null } });
+          break;
+        case 'MISSED_CALLS':
+          clauses.push({
+            type: ActivityType.CALL,
+            callStatus: CallStatus.MISSED,
+          });
+          break;
+        default:
+          break;
+      }
     }
 
     if (queryDto.search) {
-      const regex = { $regex: queryDto.search.trim(), $options: 'i' };
-      filter.$or = [{ subject: regex }, { description: regex }];
+      const escaped = queryDto.search
+        .trim()
+        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = { $regex: escaped, $options: 'i' };
+      clauses.push({ $or: [{ subject: regex }, { description: regex }] });
     }
+
+    return clauses;
+  }
+
+  async findAll(
+    queryDto: ListActivitiesQueryDto,
+    user: AuthenticatedUser,
+  ): Promise<PaginatedResult<ActivityResponse>> {
+    const accessFilter = await this.buildAccessFilter(user);
+    const queryClauses = this.buildActivityQueryClauses(queryDto);
+    const filter = this.combineClauses(accessFilter, ...queryClauses);
 
     const result = await this.crmActivityRepository.findAll(
       filter,
@@ -279,11 +532,23 @@ export class ActivitiesService {
     }
 
     const accessFilter = await this.buildAccessFilter(user);
-    const filter: Record<string, unknown> = { ...accessFilter };
-
+    const extraClauses: Record<string, unknown>[] = [];
     if (queryDto.performedBy) {
-      filter.performedBy = new Types.ObjectId(queryDto.performedBy);
+      extraClauses.push({
+        performedBy: new Types.ObjectId(queryDto.performedBy),
+      });
     }
+    if (queryDto.type) {
+      extraClauses.push({ type: queryDto.type });
+    }
+    if (queryDto.meetingStatus) {
+      extraClauses.push({ meetingStatus: queryDto.meetingStatus });
+    }
+    if (queryDto.callStatus) {
+      extraClauses.push({ callStatus: queryDto.callStatus });
+    }
+
+    const filter = this.combineClauses(accessFilter, ...extraClauses);
 
     const activities = await this.crmActivityRepository.findCalendar(
       filter,
@@ -362,6 +627,59 @@ export class ActivitiesService {
     if (dto.durationMinutes !== undefined)
       updatePayload.durationMinutes = dto.durationMinutes;
     if (dto.outcome !== undefined) updatePayload.outcome = dto.outcome;
+    if (dto.callDirection !== undefined)
+      updatePayload.callDirection = dto.callDirection;
+    if (dto.callStatus !== undefined) updatePayload.callStatus = dto.callStatus;
+    if (dto.phoneNumber !== undefined)
+      updatePayload.phoneNumber = dto.phoneNumber?.trim() ?? null;
+    if (dto.meetingType !== undefined)
+      updatePayload.meetingType = dto.meetingType;
+    if (dto.meetingStatus !== undefined)
+      updatePayload.meetingStatus = dto.meetingStatus;
+    if (dto.scheduledStartAt !== undefined)
+      updatePayload.scheduledStartAt = dto.scheduledStartAt
+        ? new Date(dto.scheduledStartAt)
+        : null;
+    if (dto.scheduledEndAt !== undefined)
+      updatePayload.scheduledEndAt = dto.scheduledEndAt
+        ? new Date(dto.scheduledEndAt)
+        : null;
+    if (dto.actualStartAt !== undefined)
+      updatePayload.actualStartAt = dto.actualStartAt
+        ? new Date(dto.actualStartAt)
+        : null;
+    if (dto.actualEndAt !== undefined)
+      updatePayload.actualEndAt = dto.actualEndAt
+        ? new Date(dto.actualEndAt)
+        : null;
+    if (dto.timezone !== undefined)
+      updatePayload.timezone = dto.timezone?.trim() ?? null;
+    if (dto.location !== undefined)
+      updatePayload.location = dto.location?.trim() ?? null;
+    if (dto.meetingLink !== undefined)
+      updatePayload.meetingLink = dto.meetingLink?.trim() ?? null;
+    if (dto.internalAttendeeIds !== undefined)
+      updatePayload.internalAttendeeIds = dto.internalAttendeeIds.map(
+        (uid) => new Types.ObjectId(uid),
+      );
+    if (dto.externalAttendees !== undefined)
+      updatePayload.externalAttendees = dto.externalAttendees.map((ext) => ({
+        name: ext.name.trim(),
+        email: ext.email?.trim() ?? null,
+        company: ext.company?.trim() ?? null,
+      }));
+    if (dto.agenda !== undefined)
+      updatePayload.agenda = dto.agenda?.trim() ?? null;
+    if (dto.meetingNotes !== undefined)
+      updatePayload.meetingNotes = dto.meetingNotes?.trim() ?? null;
+    if (dto.followUpDate !== undefined)
+      updatePayload.followUpDate = dto.followUpDate
+        ? new Date(dto.followUpDate)
+        : null;
+    if (dto.followUpReason !== undefined)
+      updatePayload.followUpReason = dto.followUpReason?.trim() ?? null;
+    if (dto.followUpStatus !== undefined)
+      updatePayload.followUpStatus = dto.followUpStatus;
 
     const updated = await this.crmActivityRepository.updateById(
       activityId,
@@ -428,6 +746,17 @@ export class ActivitiesService {
         const updatePayload: Record<string, unknown> = {
           outcome: dto.outcome,
         };
+        if (dto.callStatus) updatePayload.callStatus = dto.callStatus;
+        if (dto.meetingStatus) updatePayload.meetingStatus = dto.meetingStatus;
+        if (dto.meetingNotes)
+          updatePayload.meetingNotes = dto.meetingNotes.trim();
+        if (dto.followUpDate)
+          updatePayload.followUpDate = new Date(dto.followUpDate);
+        if (dto.followUpReason)
+          updatePayload.followUpReason = dto.followUpReason.trim();
+        if (dto.followUpStatus)
+          updatePayload.followUpStatus = dto.followUpStatus;
+
         if (dto.notes) {
           const prevDesc = activity.description
             ? `${activity.description}\n\n`
@@ -467,6 +796,8 @@ export class ActivitiesService {
               ? `Follow-up from activity "${activity.subject}": ${dto.notes.trim()}`
               : `Follow-up spawned from activity "${activity.subject}"`,
             dueDate: dto.followUpDueDate,
+            dueTime: dto.followUpDueTime,
+            taskType: dto.followUpTaskType,
             assignedTo: targetAssigneeId,
             priority: dto.followUpPriority,
             relatedToType,
@@ -476,11 +807,17 @@ export class ActivitiesService {
           session,
         );
 
+        await this.crmActivityRepository.updateById(
+          activityId,
+          { spawnedTaskId: new Types.ObjectId(followUpTask.id) },
+          session,
+        );
+
         await session.commitTransaction();
 
         await this.auditLogsService.createAuditLog({
           actorId: user.userId,
-          action: AuditAction.ACTIVITY_UPDATED,
+          action: AuditAction.ACTIVITY_OUTCOME_RECORDED,
           targetModel: AuditTargetModel.CRM_ACTIVITY,
           targetId: activityId,
           details: {
@@ -505,6 +842,15 @@ export class ActivitiesService {
       const updatePayload: Record<string, unknown> = {
         outcome: dto.outcome,
       };
+      if (dto.callStatus) updatePayload.callStatus = dto.callStatus;
+      if (dto.meetingStatus) updatePayload.meetingStatus = dto.meetingStatus;
+      if (dto.meetingNotes)
+        updatePayload.meetingNotes = dto.meetingNotes.trim();
+      if (dto.followUpDate)
+        updatePayload.followUpDate = new Date(dto.followUpDate);
+      if (dto.followUpReason)
+        updatePayload.followUpReason = dto.followUpReason.trim();
+      if (dto.followUpStatus) updatePayload.followUpStatus = dto.followUpStatus;
       if (dto.notes) {
         const prevDesc = activity.description
           ? `${activity.description}\n\n`
@@ -519,7 +865,7 @@ export class ActivitiesService {
 
       await this.auditLogsService.createAuditLog({
         actorId: user.userId,
-        action: AuditAction.ACTIVITY_UPDATED,
+        action: AuditAction.ACTIVITY_OUTCOME_RECORDED,
         targetModel: AuditTargetModel.CRM_ACTIVITY,
         targetId: activityId,
         details: { outcome: dto.outcome },
@@ -577,5 +923,187 @@ export class ActivitiesService {
     });
 
     return { success: true };
+  }
+
+  async checkMeetingConflicts(
+    startAtStr: string,
+    endAtStr: string,
+    user: AuthenticatedUser,
+    excludeActivityId?: string,
+    targetUserId?: string,
+  ): Promise<{ hasConflict: boolean; conflicts: ActivityResponse[] }> {
+    const startAt = new Date(startAtStr);
+    const endAt = new Date(endAtStr);
+    if (
+      isNaN(startAt.getTime()) ||
+      isNaN(endAt.getTime()) ||
+      startAt >= endAt
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Valid startAt and endAt (startAt < endAt) are required',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const scopeCtx = await this.resolveScopeContext(user);
+    let checkUserId = user.userId;
+    if (targetUserId && Types.ObjectId.isValid(targetUserId)) {
+      const candidate = new Types.ObjectId(targetUserId);
+      if (
+        scopeCtx &&
+        scopeCtx.scope.scopeLevel !== 'ORGANIZATION' &&
+        !scopeCtx.scope.ownerIds.some((id) => id.equals(candidate))
+      ) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Cannot inspect meeting availability outside your authorized scope',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+      checkUserId = candidate;
+    }
+
+    const excludeId =
+      excludeActivityId && Types.ObjectId.isValid(excludeActivityId)
+        ? new Types.ObjectId(excludeActivityId)
+        : undefined;
+
+    const conflicts = await this.crmActivityRepository.findMeetingConflicts(
+      checkUserId,
+      startAt,
+      endAt,
+      excludeId,
+    );
+
+    return {
+      hasConflict: conflicts.length > 0,
+      conflicts: ActivityMapper.toResponseList(conflicts),
+    };
+  }
+
+  async findFollowUps(user: AuthenticatedUser): Promise<ActivityResponse[]> {
+    const accessFilter = await this.buildAccessFilter(user);
+    const rows = await this.crmActivityRepository.findPendingFollowUps(
+      accessFilter,
+      200,
+    );
+    return ActivityMapper.toResponseList(rows);
+  }
+
+  async findUnifiedEntityTimeline(
+    entityType: ActivityEntityType,
+    entityId: string,
+    queryDto: ListActivitiesQueryDto,
+    user: AuthenticatedUser,
+  ): Promise<PaginatedResult<ActivityResponse>> {
+    if (!Types.ObjectId.isValid(entityId)) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Invalid entity ID format',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    const targetId = new Types.ObjectId(entityId);
+    const scopeCtx = await this.resolveScopeContext(user);
+    await this.validateParentEntity(
+      entityType,
+      targetId,
+      undefined,
+      scopeCtx?.scope,
+    );
+
+    const accessFilter = await this.buildAccessFilter(user);
+    const extraClauses = this.buildActivityQueryClauses({
+      ...queryDto,
+      entityType,
+      entityId,
+    });
+    const filter = this.combineClauses(accessFilter, ...extraClauses);
+
+    const result = await this.crmActivityRepository.findAll(
+      filter,
+      queryDto,
+      queryDto.sortField ?? 'activityDate',
+      queryDto.sortOrder ?? 'desc',
+    );
+
+    return {
+      data: ActivityMapper.toResponseList(result.data),
+      meta: result.meta,
+    };
+  }
+
+  async exportActivitiesCsv(
+    queryDto: ListActivitiesQueryDto,
+    user: AuthenticatedUser,
+    res: Response,
+  ): Promise<void> {
+    const accessFilter = await this.buildAccessFilter(user);
+    const queryClauses = this.buildActivityQueryClauses(queryDto);
+    const filter = this.combineClauses(accessFilter, ...queryClauses);
+
+    const rowsRaw = await this.crmActivityRepository.findAllForExport(
+      filter,
+      2000,
+    );
+    const mapped = ActivityMapper.toResponseList(rowsRaw);
+
+    const headers = [
+      { key: 'id', label: 'Activity ID' },
+      { key: 'type', label: 'Type' },
+      { key: 'entityType', label: 'Entity Type' },
+      { key: 'entityId', label: 'Entity ID' },
+      { key: 'subject', label: 'Subject' },
+      { key: 'outcome', label: 'Outcome' },
+      { key: 'performer', label: 'Performed By' },
+      { key: 'activityDate', label: 'Activity Date' },
+      { key: 'durationMinutes', label: 'Duration (Min)' },
+      { key: 'callDirection', label: 'Call Direction' },
+      { key: 'callStatus', label: 'Call Status' },
+      { key: 'meetingType', label: 'Meeting Type' },
+      { key: 'meetingStatus', label: 'Meeting Status' },
+      { key: 'followUpDate', label: 'Follow-up Date' },
+      { key: 'followUpStatus', label: 'Follow-up Status' },
+    ];
+
+    const rows = mapped.map((a) => ({
+      id: a.id,
+      type: a.type,
+      entityType: a.entityType,
+      entityId: a.entityId,
+      subject: a.subject,
+      outcome: a.outcome ?? '',
+      performer: a.performer?.email ?? a.performedBy,
+      activityDate: a.activityDate
+        ? new Date(a.activityDate).toISOString()
+        : '',
+      durationMinutes: a.durationMinutes,
+      callDirection: a.callDirection ?? '',
+      callStatus: a.callStatus ?? '',
+      meetingType: a.meetingType ?? '',
+      meetingStatus: a.meetingStatus ?? '',
+      followUpDate: a.followUpDate
+        ? new Date(a.followUpDate).toISOString()
+        : '',
+      followUpStatus: a.followUpStatus ?? '',
+    }));
+
+    await this.auditLogsService.createAuditLog({
+      actorId: user.userId,
+      action: AuditAction.ACTIVITY_EXPORTED,
+      targetModel: AuditTargetModel.CRM_ACTIVITY,
+      targetId: user.userId,
+      details: { count: rows.length },
+      ipAddress: null,
+      userAgent: null,
+    });
+
+    const csv = buildCsvDocument(headers, rows);
+    const filename = `crm-activities-export-${new Date().toISOString().slice(0, 10)}.csv`;
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('X-Row-Count', rows.length.toString());
+    res.send(csv);
   }
 }

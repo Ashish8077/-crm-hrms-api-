@@ -1,10 +1,16 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsDateString,
+  IsEnum,
   IsMongoId,
   IsNotEmpty,
   IsOptional,
 } from 'class-validator';
+import {
+  ActivityType,
+  CallStatus,
+  MeetingStatus,
+} from '../../../common/schemas/crm-activity.schema';
 
 export class ActivityCalendarQueryDto {
   @ApiProperty({
@@ -30,4 +36,19 @@ export class ActivityCalendarQueryDto {
   @IsMongoId()
   @IsOptional()
   performedBy?: string;
+
+  @ApiPropertyOptional({ enum: ActivityType })
+  @IsEnum(ActivityType)
+  @IsOptional()
+  type?: ActivityType;
+
+  @ApiPropertyOptional({ enum: MeetingStatus })
+  @IsEnum(MeetingStatus)
+  @IsOptional()
+  meetingStatus?: MeetingStatus;
+
+  @ApiPropertyOptional({ enum: CallStatus })
+  @IsEnum(CallStatus)
+  @IsOptional()
+  callStatus?: CallStatus;
 }

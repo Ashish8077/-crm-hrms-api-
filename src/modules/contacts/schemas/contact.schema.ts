@@ -183,3 +183,19 @@ ContactSchema.index(
   { tags: 1, deletedAt: 1 },
   { name: 'idx_contacts_tags_deleted' },
 );
+ContactSchema.index(
+  { ownerId: 1, deletedAt: 1 },
+  { name: 'idx_contacts_owner_deleted' },
+);
+ContactSchema.index(
+  { ownerId: 1, decisionRole: 1, deletedAt: 1 },
+  { name: 'idx_contacts_owner_decision_role_deleted' },
+);
+ContactSchema.index(
+  { leadId: 1, deletedAt: 1 },
+  { name: 'idx_contacts_lead_deleted' },
+);
+ContactSchema.index(
+  { createdBy: 1, ownerId: 1, deletedAt: 1 },
+  { name: 'idx_contacts_created_owner_deleted' },
+);

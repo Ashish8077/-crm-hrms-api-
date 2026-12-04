@@ -1,4 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
 import {
   IsString,
   IsNotEmpty,
@@ -7,9 +8,18 @@ import {
   IsMongoId,
   IsDateString,
   IsArray,
+  IsInt,
+  Min,
+  Max,
+  ValidateNested,
 } from 'class-validator';
 import { TaskPriority } from '../constants/task-priority.constant';
+import { TaskType } from '../constants/task.constant';
 import { TaskRelatedEntityType } from '../schemas/task.schema';
+import {
+  ChecklistItemInputDto,
+  TaskRecurrenceDto,
+} from './task-enterprise.dto';
 
 export class CreateTaskDto {
   @ApiProperty({ example: 'Follow up on Q4 Proposal' })
@@ -70,4 +80,71 @@ export class CreateTaskDto {
   @IsString({ each: true })
   @IsOptional()
   tags?: string[];
+
+  @ApiPropertyOptional({ enum: TaskType, default: TaskType.GENERAL })
+  @IsEnum(TaskType)
+  @IsOptional()
+  taskType?: TaskType;
+
+  @ApiPropertyOptional({ example: '14:30' })
+  @IsString()
+  @IsOptional()
+  dueTime?: string;
+
+  @ApiPropertyOptional({ example: 30, minimum: 0 })
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(1440)
+  @IsOptional()
+  estimatedDurationMinutes?: number;
+
+  @ApiPropertyOptional({ example: 15, minimum: 0 })
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(10080)
+  @IsOptional()
+  reminderOffsetMinutes?: number;
+
+  @ApiPropertyOptional({ example: ['IN_APP'] })
+  @IsArray()
+  @IsString({ each: true })
+  @IsOptional()
+  reminderChannels?: string[];
+
+  @ApiPropertyOptional({ type: [ChecklistItemInputDto] })
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => ChecklistItemInputDto)
+  @IsOptional()
+  checklist?: ChecklistItemInputDto[];
+
+  @ApiPropertyOptional({ type: [String] })
+  @IsArray()
+  @IsMongoId({ each: true })
+  @IsOptional()
+  followerIds?: string[];
+
+  @ApiPropertyOptional({ example: '507f1f77bcf86cd799439015' })
+  @IsMongoId()
+  @IsOptional()
+  parentTaskId?: string;
+
+  @ApiPropertyOptional({ type: [String] })
+  @IsArray()
+  @IsMongoId({ each: true })
+  @IsOptional()
+  dependsOnTaskIds?: string[];
+
+  @ApiPropertyOptional({ type: TaskRecurrenceDto })
+  @ValidateNested()
+  @Type(() => TaskRecurrenceDto)
+  @IsOptional()
+  recurrence?: TaskRecurrenceDto;
+
+  @ApiPropertyOptional({ example: '507f1f77bcf86cd799439016' })
+  @IsMongoId()
+  @IsOptional()
+  templateId?: string;
 }

@@ -202,3 +202,27 @@ CompanySchema.index(
   { industry: 1, type: 1, deletedAt: 1 },
   { name: 'idx_companies_industry_type' },
 );
+CompanySchema.index(
+  { ownerId: 1, deletedAt: 1 },
+  { name: 'idx_companies_owner_deleted' },
+);
+CompanySchema.index(
+  { ownerId: 1, type: 1, deletedAt: 1 },
+  { name: 'idx_companies_owner_type_deleted' },
+);
+CompanySchema.index(
+  { ownerId: 1, tier: 1, deletedAt: 1 },
+  { name: 'idx_companies_owner_tier_deleted' },
+);
+CompanySchema.index(
+  { type: 1, status: 1, deletedAt: 1 },
+  { name: 'idx_companies_type_status_deleted' },
+);
+CompanySchema.index(
+  { tags: 1, deletedAt: 1 },
+  { name: 'idx_companies_tags_deleted' },
+);
+CompanySchema.index(
+  { createdBy: 1, ownerId: 1, deletedAt: 1 },
+  { name: 'idx_companies_created_owner_deleted' },
+);

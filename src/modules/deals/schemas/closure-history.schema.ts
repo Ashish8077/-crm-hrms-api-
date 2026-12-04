@@ -34,6 +34,9 @@ export class ClosureHistory {
   @Prop({ type: String, trim: true, default: null })
   lostCompetitor?: string | null;
 
+  @Prop({ type: Types.ObjectId, ref: 'Quotation', default: null })
+  closingQuotationId?: Types.ObjectId | null;
+
   // Reopening metadata — NULLABLE upon closure; populated ONLY upon reopen
   @Prop({ type: Date, default: null })
   reopenedAt?: Date | null;

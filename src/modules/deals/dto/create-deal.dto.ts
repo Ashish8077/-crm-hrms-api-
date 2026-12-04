@@ -8,9 +8,11 @@ import {
   Min,
   Max,
   IsArray,
+  IsBoolean,
   IsMongoId,
   ValidateNested,
   IsDateString,
+  MaxLength,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { DealStage } from '../constants/deal-stage.constant';
@@ -18,9 +20,16 @@ import {
   DEFAULT_CURRENCY,
   DEFAULT_PIPELINE,
   DealPriority,
+  DealSource,
+  ForecastCategory,
 } from '../constants/deal.constant';
 
 export class DealProductDto {
+  @ApiPropertyOptional({ example: '507f1f77bcf86cd799439020' })
+  @IsMongoId()
+  @IsOptional()
+  productId?: string;
+
   @ApiProperty({ example: 'Enterprise CRM License' })
   @IsString()
   @IsNotEmpty()
@@ -136,4 +145,33 @@ export class CreateDealDto {
   @IsEnum(DealPriority)
   @IsOptional()
   priority?: DealPriority;
+
+  @ApiPropertyOptional({
+    example: 'Schedule technical security architecture review',
+  })
+  @IsString()
+  @IsOptional()
+  @MaxLength(500)
+  nextStep?: string;
+
+  @ApiPropertyOptional({ enum: ForecastCategory })
+  @IsEnum(ForecastCategory)
+  @IsOptional()
+  forecastCategory?: ForecastCategory;
+
+  @ApiPropertyOptional({ enum: DealSource, default: DealSource.OTHER })
+  @IsString()
+  @IsOptional()
+  source?: string;
+
+  @ApiPropertyOptional({ example: 'Competitor X' })
+  @IsString()
+  @IsOptional()
+  @MaxLength(200)
+  competitor?: string;
+
+  @ApiPropertyOptional({ default: false })
+  @IsBoolean()
+  @IsOptional()
+  strategicAccount?: boolean;
 }

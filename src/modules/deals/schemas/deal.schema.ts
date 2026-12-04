@@ -5,11 +5,19 @@ import { DealStatus } from '../constants/deal-status.constant';
 import {
   DEFAULT_CURRENCY,
   DEFAULT_PIPELINE,
+  DealApprovalStatus,
   DealPriority,
+  DealRiskLevel,
+  ForecastCategory,
 } from '../constants/deal.constant';
 import { DealProduct, DealProductSchema } from './deal-product.schema';
 import { DealNote, DealNoteSchema } from './deal-note.schema';
 import { ClosureHistory, ClosureHistorySchema } from './closure-history.schema';
+import { DealDocument, DealDocumentSchema } from './deal-document.schema';
+import {
+  DealStageHistory,
+  DealStageHistorySchema,
+} from './deal-stage-history.schema';
 
 export type DealDocumentType = HydratedDocument<Deal>;
 
@@ -103,6 +111,75 @@ export class Deal {
   })
   priority!: DealPriority;
 
+  // Enterprise Lifecycle, Forecast & Intelligence Fields (Purely Additive)
+  @Prop({ type: String, trim: true, default: null })
+  nextStep?: string | null;
+
+  @Prop({
+    type: String,
+    enum: Object.values(ForecastCategory),
+    default: ForecastCategory.PIPELINE,
+    index: true,
+  })
+  forecastCategory!: ForecastCategory;
+
+  @Prop({ type: Date, default: null, index: true })
+  lastActivityAt?: Date | null;
+
+  @Prop({ type: Date, default: null, index: true })
+  lastStageChangedAt?: Date | null;
+
+  @Prop({ type: String, trim: true, default: null })
+  source?: string | null;
+
+  @Prop({ type: String, trim: true, default: null })
+  lossReasonCategory?: string | null;
+
+  @Prop({ type: String, trim: true, default: null })
+  competitor?: string | null;
+
+  @Prop({
+    type: String,
+    enum: Object.values(DealApprovalStatus),
+    default: DealApprovalStatus.NOT_REQUIRED,
+    index: true,
+  })
+  approvalStatus!: DealApprovalStatus;
+
+  @Prop({ type: Types.ObjectId, ref: 'User', default: null })
+  approvedBy?: Types.ObjectId | null;
+
+  @Prop({ type: Date, default: null })
+  approvedAt?: Date | null;
+
+  @Prop({ type: String, trim: true, default: null })
+  approvalNote?: string | null;
+
+  @Prop({ type: Types.ObjectId, ref: 'Quotation', default: null, index: true })
+  closingQuotationId?: Types.ObjectId | null;
+
+  @Prop({ type: Boolean, default: false, index: true })
+  strategicAccount!: boolean;
+
+  @Prop({
+    type: String,
+    enum: [...Object.values(DealRiskLevel), null],
+    default: null,
+  })
+  riskLevel?: DealRiskLevel | null;
+
+  @Prop({ type: [String], default: [] })
+  riskReasons!: string[];
+
+  @Prop({ type: Number, default: null, min: 0 })
+  salesCycleDays?: number | null;
+
+  @Prop({ type: [DealStageHistorySchema], default: [] })
+  stageHistory!: DealStageHistory[];
+
+  @Prop({ type: [DealDocumentSchema], default: [] })
+  documents!: DealDocument[];
+
   @Prop({ type: Date, default: null, index: true })
   deletedAt!: Date | null;
 
@@ -130,6 +207,11 @@ DealSchema.index(
 DealSchema.index(
   { ownerId: 1, status: 1, deletedAt: 1 },
   { name: 'idx_deals_owner_status' },
+);
+
+DealSchema.index(
+  { ownerId: 1, forecastCategory: 1, deletedAt: 1 },
+  { name: 'idx_deals_owner_forecast' },
 );
 
 DealSchema.index(

@@ -6,7 +6,11 @@ import { RolesModule } from '../roles/roles.module';
 import { PermissionsModule } from '../permissions/permissions.module';
 
 @Module({
-  imports: [forwardRef(() => UsersModule), RolesModule, PermissionsModule],
+  imports: [
+    forwardRef(() => UsersModule),
+    forwardRef(() => RolesModule),
+    PermissionsModule,
+  ],
   providers: [AuthorizationService, PermissionsGuard],
   exports: [AuthorizationService, PermissionsGuard],
 })

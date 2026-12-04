@@ -192,4 +192,17 @@ export class UserRepository {
 
     return query.lean().exec();
   }
+
+  async findByRoleIds(roleIds: Types.ObjectId[]): Promise<UserLean[]> {
+    if (roleIds.length === 0) return [];
+    return this.userModel
+      .find({
+        deletedAt: null,
+        status: UserStatus.ACTIVE,
+        roleIds: { $in: roleIds },
+      })
+      .select('_id email roleIds status')
+      .lean<UserLean[]>()
+      .exec();
+  }
 }

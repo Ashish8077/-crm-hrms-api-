@@ -121,6 +121,16 @@ export class UsersService {
 
         await this.userRepository.updateRoles(userId, uniqueIds, session);
 
+        const roleKeyMap = new Map(
+          activeRoles.map((r) => [r._id.toString(), r.key]),
+        );
+        const addedRoleIds = newRoleIdsStr.filter(
+          (id) => !oldRoleIdsStr.includes(id),
+        );
+        const removedRoleIds = oldRoleIdsStr.filter(
+          (id) => !newRoleIdsStr.includes(id),
+        );
+
         await this.auditLogsService.createAuditLog(
           {
             actorId,
@@ -130,7 +140,11 @@ export class UsersService {
             details: {
               oldRoleIds: oldRoleIdsStr,
               newRoleIds: newRoleIdsStr,
-            } satisfies UserRoleAssignmentAuditDetails,
+              newRoleKeys: newRoleIdsStr.map((id) => roleKeyMap.get(id) ?? id),
+              addedRoleIds,
+              removedRoleIds,
+            } satisfies UserRoleAssignmentAuditDetails &
+              Record<string, unknown>,
             ipAddress,
             userAgent,
           },

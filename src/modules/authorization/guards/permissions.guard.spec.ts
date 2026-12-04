@@ -20,6 +20,7 @@ describe('PermissionsGuard', () => {
     authorizationService = {
       hasPermissions: jest.fn(),
       hasPermission: jest.fn(),
+      hasAnyPermission: jest.fn(),
     } as unknown as jest.Mocked<AuthorizationService>;
 
     guard = new PermissionsGuard(reflector, authorizationService);
@@ -143,6 +144,58 @@ describe('PermissionsGuard', () => {
       [roleId],
       ['roles.view', 'roles.edit'],
     );
+  });
+
+  it('should allow RequireAnyPermission when user holds at least one candidate permission', async () => {
+    const roleId = new Types.ObjectId();
+    const decoratedHandler = () => undefined;
+    Reflect.defineMetadata(
+      'require_any_permission',
+      ['reports.view', 'sales.reports.view'],
+      decoratedHandler,
+    );
+    reflector.getAllAndOverride.mockReturnValueOnce(undefined);
+    context.getHandler.mockReturnValue(decoratedHandler);
+    (context.switchToHttp().getRequest as jest.Mock).mockReturnValue({
+      user: {
+        userId: new Types.ObjectId(),
+        sessionId: new Types.ObjectId(),
+        roleIds: [roleId],
+      },
+    });
+    authorizationService.hasAnyPermission.mockResolvedValue(true);
+
+    const result = await guard.canActivate(context);
+    expect(result).toBe(true);
+    expect(authorizationService.hasAnyPermission).toHaveBeenCalledWith(
+      [roleId],
+      ['reports.view', 'sales.reports.view'],
+    );
+  });
+
+  it('should throw FORBIDDEN for RequireAnyPermission if user holds none of the candidate permissions', async () => {
+    const roleId = new Types.ObjectId();
+    const decoratedHandler = () => undefined;
+    Reflect.defineMetadata(
+      'require_any_permission',
+      ['reports.view', 'sales.reports.view'],
+      decoratedHandler,
+    );
+    reflector.getAllAndOverride.mockReturnValueOnce(undefined);
+    context.getHandler.mockReturnValue(decoratedHandler);
+    (context.switchToHttp().getRequest as jest.Mock).mockReturnValue({
+      user: {
+        userId: new Types.ObjectId(),
+        sessionId: new Types.ObjectId(),
+        roleIds: [roleId],
+      },
+    });
+    authorizationService.hasAnyPermission.mockResolvedValue(false);
+
+    await expect(guard.canActivate(context)).rejects.toMatchObject({
+      code: ErrorCode.FORBIDDEN,
+      statusCode: HttpStatus.FORBIDDEN,
+    });
   });
 
   it('should propagate authorization service errors', async () => {

@@ -738,6 +738,30 @@ export class EmployeesController {
       new Types.ObjectId(dto.userId),
       request.user.userId,
       { ipAddress, userAgent },
+      Boolean(dto.reassign),
+    );
+    return { success: true, data: employee };
+  }
+
+  @Post(':id/unlink-user')
+  @ApiOperation({ summary: 'Unlink user from an employee' })
+  @ApiParam({ name: 'id', description: 'Employee ID', type: String })
+  @ApiOkResponse({
+    description: 'User unlinked from employee successfully.',
+  })
+  @RequirePermissions(
+    PermissionKey.of(PermissionModule.EMPLOYEES, PermissionAction.ASSIGN),
+  )
+  async unlinkUser(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const employee = await this.employeesService.unlinkUser(
+      id,
+      request.user.userId,
+      { ipAddress, userAgent },
     );
     return { success: true, data: employee };
   }

@@ -43,14 +43,15 @@ export interface CompanyResponse {
   phone?: string | null;
   additionalPhones?: Array<{ label: string; value: string }>;
   additionalEmails?: Array<{ label: string; value: string }>;
-  address?: Record<string, any>;
-  billingAddress?: Record<string, any>;
-  shippingAddress?: Record<string, any>;
-  socialLinks?: Record<string, any>;
+  address?: Record<string, unknown>;
+  billingAddress?: Record<string, unknown>;
+  shippingAddress?: Record<string, unknown>;
+  socialLinks?: Record<string, unknown>;
   annualRevenue: number;
   currency: string;
   employeeCount?: number | null;
   employeeCountRange?: string | null;
+  size?: string | null;
   ownerId?: string | null;
   owner?: { id: string; email?: string } | null;
   parentCompanyId?: string | null;
@@ -80,6 +81,7 @@ export interface CompanyResponse {
     uploadedBy: string;
     uploadedAt: Date;
   }>;
+  createdBy?: string | null;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -99,12 +101,12 @@ export class CompanyMapper {
     const shipping = dto.shippingAddress ?? dto.address ?? {};
 
     let empCount: number | null = null;
-    let empRange = dto.employeeCountRange
-      ? dto.employeeCountRange.trim()
-      : null;
+    const rawRange = dto.employeeCountRange ?? dto.size;
+    let empRange = rawRange ? rawRange.trim() : null;
     if (dto.employeeCount !== undefined && dto.employeeCount !== null) {
-      const parsed = Number(dto.employeeCount);
-      if (!isNaN(parsed)) {
+      const rawCountStr = String(dto.employeeCount).trim();
+      const parsed = Number(rawCountStr);
+      if (rawCountStr !== '' && !isNaN(parsed)) {
         empCount = parsed;
         if (!empRange) {
           if (parsed <= 10) empRange = '1-10';
@@ -114,6 +116,8 @@ export class CompanyMapper {
           else if (parsed <= 1000) empRange = '501-1000';
           else empRange = '1000+';
         }
+      } else if (!empRange && rawCountStr) {
+        empRange = rawCountStr;
       }
     }
 
@@ -158,8 +162,8 @@ export class CompanyMapper {
   static toUpdateData(
     dto: UpdateCompanyDto,
     actorId: Types.ObjectId,
-  ): Record<string, any> {
-    const data: Record<string, any> = {
+  ): Record<string, unknown> {
+    const data: Record<string, unknown> = {
       updatedBy: actorId,
     };
 
@@ -206,13 +210,20 @@ export class CompanyMapper {
     if (dto.currency !== undefined)
       data.currency = dto.currency ? dto.currency.trim().toUpperCase() : 'USD';
     if (dto.employeeCount !== undefined) {
-      const parsed = Number(dto.employeeCount);
-      data.employeeCount = isNaN(parsed) ? null : parsed;
+      const rawCountStr = String(dto.employeeCount).trim();
+      const parsed = Number(rawCountStr);
+      if (rawCountStr !== '' && !isNaN(parsed)) {
+        data.employeeCount = parsed;
+      } else {
+        data.employeeCount = null;
+        if (dto.employeeCountRange === undefined && dto.size === undefined) {
+          data.employeeCountRange = rawCountStr || null;
+        }
+      }
     }
-    if (dto.employeeCountRange !== undefined) {
-      data.employeeCountRange = dto.employeeCountRange
-        ? dto.employeeCountRange.trim()
-        : null;
+    if (dto.employeeCountRange !== undefined || dto.size !== undefined) {
+      const rawRange = dto.employeeCountRange ?? dto.size;
+      data.employeeCountRange = rawRange ? rawRange.trim() : null;
     }
     if (dto.ownerId !== undefined) {
       data.ownerId = dto.ownerId ? new Types.ObjectId(dto.ownerId) : null;
@@ -258,14 +269,18 @@ export class CompanyMapper {
       phone: company.phone ?? null,
       additionalPhones: company.additionalPhones || [],
       additionalEmails: company.additionalEmails || [],
-      address: company.address || {},
-      billingAddress: company.billingAddress || {},
-      shippingAddress: company.shippingAddress || {},
-      socialLinks: company.socialLinks || {},
+      address: (company.address || {}) as Record<string, unknown>,
+      billingAddress: (company.billingAddress || {}) as Record<string, unknown>,
+      shippingAddress: (company.shippingAddress || {}) as Record<
+        string,
+        unknown
+      >,
+      socialLinks: (company.socialLinks || {}) as Record<string, unknown>,
       annualRevenue: company.annualRevenue ?? 0,
       currency: company.currency || 'USD',
       employeeCount: company.employeeCount ?? null,
       employeeCountRange: company.employeeCountRange ?? null,
+      size: company.employeeCountRange ?? null,
       ownerId: company.ownerId ? company.ownerId.toString() : null,
       owner: owner
         ? {
@@ -308,6 +323,7 @@ export class CompanyMapper {
         uploadedBy: d.uploadedBy.toString(),
         uploadedAt: d.uploadedAt || new Date(),
       })),
+      createdBy: company.createdBy ? company.createdBy.toString() : null,
       createdAt: company.createdAt,
       updatedAt: company.updatedAt,
     };
