@@ -1,6 +1,7 @@
 import { IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { TrimString } from '../../../common/decorators/trim-string.decorator.js';
+import { IsIanaTimezone } from '../../../common/validation/decorators/is-iana-timezone.decorator';
 
 export class CreateBranchDto {
   @ApiProperty({
@@ -31,5 +32,6 @@ export class CreateBranchDto {
   @TrimString()
   @IsString()
   @MaxLength(50)
+  @IsIanaTimezone()
   timezone?: string;
 }

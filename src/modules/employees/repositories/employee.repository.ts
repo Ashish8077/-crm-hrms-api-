@@ -140,7 +140,15 @@ export class EmployeeRepository {
       departmentId,
       teamId,
       branchId,
+      designationId,
+      reportingManagerId,
+      employmentType,
       employmentStatus,
+      onboardingStatus,
+      joiningDateFrom,
+      joiningDateTo,
+      sortBy = 'firstName',
+      sortOrder = 'asc',
     } = queryDto;
 
     const query: Record<string, any> = {
@@ -148,14 +156,29 @@ export class EmployeeRepository {
     };
 
     if (search) {
-      const cleanSearch = escapeRegExp(search.trim());
-      const searchRegex = { $regex: cleanSearch, $options: 'i' };
-      query.$or = [
-        { firstName: searchRegex },
-        { lastName: searchRegex },
-        { workEmail: searchRegex },
-        { employeeCode: searchRegex },
-      ];
+      const trimmed = search.trim();
+      if (trimmed) {
+        const cleanSearch = escapeRegExp(trimmed);
+        const searchRegex = { $regex: cleanSearch, $options: 'i' };
+        const orClauses: Record<string, unknown>[] = [
+          { firstName: searchRegex },
+          { lastName: searchRegex },
+          { workEmail: searchRegex },
+          { employeeCode: searchRegex },
+        ];
+        const tokens = trimmed.split(/\s+/).filter(Boolean);
+        if (tokens.length > 1) {
+          orClauses.push({
+            $and: tokens.slice(0, 4).map((token) => {
+              const tokenRegex = { $regex: escapeRegExp(token), $options: 'i' };
+              return {
+                $or: [{ firstName: tokenRegex }, { lastName: tokenRegex }],
+              };
+            }),
+          });
+        }
+        query.$or = orClauses;
+      }
     }
 
     if (departmentId) {
@@ -170,18 +193,63 @@ export class EmployeeRepository {
       query.branchId = new Types.ObjectId(branchId);
     }
 
+    if (designationId) {
+      query.designationId = new Types.ObjectId(designationId);
+    }
+
+    if (reportingManagerId) {
+      query.reportingManagerId = new Types.ObjectId(reportingManagerId);
+    }
+
+    if (employmentType) {
+      query.employmentType = employmentType;
+    }
+
     if (employmentStatus) {
       query.employmentStatus = employmentStatus;
     }
 
-    if (queryDto.onboardingStatus) {
-      query.onboardingStatus = queryDto.onboardingStatus;
+    if (onboardingStatus) {
+      query.onboardingStatus = onboardingStatus;
     }
+
+    if (joiningDateFrom || joiningDateTo) {
+      const dateRange: Record<string, Date> = {};
+      if (joiningDateFrom) {
+        const fromDate = new Date(joiningDateFrom);
+        if (!Number.isNaN(fromDate.getTime())) {
+          dateRange.$gte = fromDate;
+        }
+      }
+      if (joiningDateTo) {
+        const toDate = new Date(joiningDateTo);
+        if (!Number.isNaN(toDate.getTime())) {
+          if (/^\d{4}-\d{2}-\d{2}$/.test(joiningDateTo.trim())) {
+            toDate.setUTCHours(23, 59, 59, 999);
+          }
+          dateRange.$lte = toDate;
+        }
+      }
+      if (Object.keys(dateRange).length > 0) {
+        query.dateOfJoining = dateRange;
+      }
+    }
+
+    const sortDir: 1 | -1 = sortOrder === 'desc' ? -1 : 1;
+    const sortSpec: Record<string, 1 | -1> =
+      sortBy === 'firstName'
+        ? { firstName: sortDir, lastName: sortDir, _id: sortDir }
+        : sortBy === 'employeeCode'
+          ? { employeeCode: sortDir, _id: sortDir }
+          : sortBy === 'dateOfJoining'
+            ? { dateOfJoining: sortDir, _id: sortDir }
+            : { createdAt: sortDir, _id: sortDir };
 
     const [data, total] = await Promise.all([
       this.employeeModel
         .find(query)
-        .sort({ firstName: 1, lastName: 1 })
+        .select('-bankDetails')
+        .sort(sortSpec)
         .skip((page - 1) * limit)
         .limit(limit)
         .lean()

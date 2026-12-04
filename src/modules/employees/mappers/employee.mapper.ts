@@ -28,6 +28,7 @@ export interface EmployeeResponse {
   branchId: string;
   teamId: string | null;
   reportingManagerId: string | null;
+  shiftId: string | null;
   employmentType: string;
   employmentStatus: string;
   emergencyContact?: EmergencyContactResponse | null;
@@ -68,6 +69,7 @@ export class EmployeeMapper {
       branchId: employee.branchId.toString(),
       teamId: employee.teamId?.toString() ?? null,
       reportingManagerId: employee.reportingManagerId?.toString() ?? null,
+      shiftId: employee.shiftId?.toString() ?? null,
       employmentType: employee.employmentType,
       employmentStatus: employee.employmentStatus,
       emergencyContact: employee.emergencyContact ?? null,

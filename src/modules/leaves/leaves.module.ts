@@ -18,6 +18,10 @@ import {
   CompOffRecord,
   CompOffRecordSchema,
 } from './schemas/comp-off-record.schema';
+import {
+  CompOffConfiguration,
+  CompOffConfigurationSchema,
+} from './schemas/comp-off-configuration.schema';
 
 import { LeaveTypeRepository } from './repositories/leave-type.repository';
 import { HolidayRepository } from './repositories/holiday.repository';
@@ -25,9 +29,11 @@ import { LeaveBalanceRepository } from './repositories/leave-balance.repository'
 import { LeaveRequestRepository } from './repositories/leave-request.repository';
 import { LeaveTransactionRepository } from './repositories/leave-transaction.repository';
 import { CompOffRepository } from './repositories/comp-off-record.repository';
+import { CompOffConfigurationRepository } from './repositories/comp-off-configuration.repository';
 
 import { LeavesService } from './services/leaves.service';
 import { CompOffService } from './services/comp-off.service';
+import { CompOffExpiryScheduler } from './schedulers/comp-off-expiry.scheduler';
 
 import { LeavesController } from './leaves.controller';
 import { CompOffController } from './comp-off.controller';
@@ -48,6 +54,7 @@ import { AuthorizationModule } from '../authorization/authorization.module';
       { name: LeaveRequest.name, schema: LeaveRequestSchema },
       { name: LeaveTransaction.name, schema: LeaveTransactionSchema },
       { name: CompOffRecord.name, schema: CompOffRecordSchema },
+      { name: CompOffConfiguration.name, schema: CompOffConfigurationSchema },
     ]),
     EmployeesModule,
     BranchesModule,
@@ -64,12 +71,16 @@ import { AuthorizationModule } from '../authorization/authorization.module';
     LeaveRequestRepository,
     LeaveTransactionRepository,
     CompOffRepository,
+    CompOffConfigurationRepository,
     LeavesService,
     CompOffService,
+    CompOffExpiryScheduler,
   ],
   exports: [
     LeavesService,
     CompOffService,
+    CompOffConfigurationRepository,
+    CompOffExpiryScheduler,
     LeaveTypeRepository,
     HolidayRepository,
     LeaveBalanceRepository,

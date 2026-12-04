@@ -2,10 +2,13 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getConnectionToken } from '@nestjs/mongoose';
 import { Types } from 'mongoose';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 import { BranchesService } from './branches.service';
 import { BranchRepository } from './repositories/branch.repository';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { Branch } from './schemas/branch.schema';
+import { CreateBranchDto } from './dto/create-branch.dto';
 import { ErrorCode } from '../../common/errors/error-codes';
 import { ClientMetadata } from '../../common/types/client-metadata.type';
 
@@ -234,6 +237,114 @@ describe('BranchesService', () => {
       expect(result.isActive).toBe(true);
       expect(branchRepository.updateStatus).not.toHaveBeenCalled();
       expect(auditLogsService.createAuditLog).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('timezone persistence, response mapping, and DTO validation', () => {
+    const branchId = new Types.ObjectId();
+
+    it('should persist custom timezone on create and return it in response', async () => {
+      branchRepository.findByName.mockResolvedValue(null);
+      branchRepository.create.mockResolvedValue({
+        _id: branchId,
+        name: 'Austin Office',
+        timezone: 'America/Chicago',
+        isActive: true,
+      } as unknown as Branch & { _id: Types.ObjectId });
+
+      const result = await service.create(
+        { name: 'Austin Office', timezone: 'America/Chicago' },
+        actorId,
+        clientMetadata,
+      );
+
+      expect(branchRepository.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: 'Austin Office',
+          timezone: 'America/Chicago',
+        }),
+        mockSession,
+      );
+      expect(result.timezone).toBe('America/Chicago');
+    });
+
+    it('should default response timezone to Asia/Kolkata when stored document omits timezone', async () => {
+      branchRepository.findByName.mockResolvedValue(null);
+      branchRepository.create.mockResolvedValue({
+        _id: branchId,
+        name: 'Legacy Branch',
+        isActive: true,
+      } as unknown as Branch & { _id: Types.ObjectId });
+
+      const result = await service.create(
+        { name: 'Legacy Branch' },
+        actorId,
+        clientMetadata,
+      );
+
+      expect(result.timezone).toBe('Asia/Kolkata');
+    });
+
+    it('should update timezone, include it in response, and record timezone change in audit log', async () => {
+      const existingBranch = {
+        _id: branchId,
+        name: 'London Hub',
+        timezone: 'Asia/Kolkata',
+        isActive: true,
+      };
+      const updatedBranch = {
+        ...existingBranch,
+        timezone: 'Europe/London',
+      };
+
+      branchRepository.findById.mockResolvedValue(
+        existingBranch as unknown as Branch & { _id: Types.ObjectId },
+      );
+      branchRepository.updateById.mockResolvedValue(
+        updatedBranch as unknown as Branch & { _id: Types.ObjectId },
+      );
+
+      const result = await service.update(
+        branchId,
+        { timezone: 'Europe/London' },
+        actorId,
+        clientMetadata,
+      );
+
+      expect(branchRepository.updateById).toHaveBeenCalledWith(
+        branchId,
+        expect.objectContaining({ timezone: 'Europe/London' }),
+        mockSession,
+      );
+      expect(result.timezone).toBe('Europe/London');
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          details: {
+            changes: {
+              timezone: { from: 'Asia/Kolkata', to: 'Europe/London' },
+            },
+          },
+        }),
+        mockSession,
+      );
+    });
+
+    it('should validate IANA timezone strings cleanly in CreateBranchDto', async () => {
+      const validDto = plainToInstance(CreateBranchDto, {
+        name: 'Singapore Office',
+        timezone: '  Asia/Singapore  ',
+      });
+      const validErrors = await validate(validDto);
+      expect(validErrors).toHaveLength(0);
+      expect(validDto.timezone).toBe('Asia/Singapore');
+
+      const invalidDto = plainToInstance(CreateBranchDto, {
+        name: 'Invalid Branch',
+        timezone: 'Mars/Olympus',
+      });
+      const invalidErrors = await validate(invalidDto);
+      expect(invalidErrors.length).toBeGreaterThan(0);
+      expect(invalidErrors[0].property).toBe('timezone');
     });
   });
 });

@@ -25,6 +25,7 @@ import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 import { ClaimCompOffDto } from './dto/claim-comp-off.dto';
 import { ReviewCompOffDto } from './dto/review-comp-off.dto';
 import { ListCompOffQueryDto } from './dto/list-comp-off-query.dto';
+import { UpdateCompOffConfigDto } from './dto/update-comp-off-config.dto';
 import { CompOffMapper } from './mappers/comp-off.mapper';
 
 @ApiTags('Compensatory Off')
@@ -96,6 +97,33 @@ export class CompOffController {
       data: CompOffMapper.toResponseList(result.data),
       meta: result.meta,
     };
+  }
+
+  @Get('config')
+  @ApiOperation({ summary: 'Get active Comp-Off policy configuration' })
+  @ApiOkResponse({ description: 'Comp-Off configuration retrieved.' })
+  @RequirePermissions(PermissionKeys.COMP_OFF_CONFIG_VIEW)
+  async getConfig() {
+    const data = await this.compOffService.getConfiguration();
+    return { success: true, data };
+  }
+
+  @Patch('config')
+  @ApiOperation({ summary: 'Update Comp-Off policy configuration' })
+  @ApiOkResponse({ description: 'Comp-Off configuration updated.' })
+  @RequirePermissions(PermissionKeys.COMP_OFF_CONFIG_EDIT)
+  async updateConfig(
+    @Body() dto: UpdateCompOffConfigDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const data = await this.compOffService.updateConfiguration(
+      dto,
+      request.user.userId,
+      { ipAddress, userAgent },
+    );
+    return { success: true, data };
   }
 
   @Get(':id')

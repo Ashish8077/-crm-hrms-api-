@@ -37,7 +37,11 @@ describe('EmployeesController', () => {
     delete: jest.fn(),
     linkUser: jest.fn(),
     inviteEmployee: jest.fn(),
+    resendInvite: jest.fn(),
+    revokeInvite: jest.fn(),
     getOwnProfile: jest.fn(),
+    getBankDetails: jest.fn(),
+    updateBankDetails: jest.fn(),
   };
 
   const mockEmployeeDocumentsService = {
@@ -145,6 +149,90 @@ describe('EmployeesController', () => {
         success: true,
         data: mockServiceResult,
         message: 'Invitation created and email sent successfully.',
+      });
+    });
+  });
+
+  describe('POST /employees/:id/invite/resend & DELETE /employees/:id/invite', () => {
+    it('enforces employees.assign permission on resendInvite and revokeInvite handlers', () => {
+      const expectedPermission = PermissionKey.of(
+        PermissionModule.EMPLOYEES,
+        PermissionAction.ASSIGN,
+      );
+
+      for (const methodName of ['resendInvite', 'revokeInvite'] as const) {
+        const handler = Object.getOwnPropertyDescriptor(
+          EmployeesController.prototype,
+          methodName,
+        )?.value as (...args: unknown[]) => unknown;
+        const requiredPermissions = reflector.get<string[]>(
+          REQUIRE_PERMISSIONS_KEY,
+          handler,
+        );
+        expect(requiredPermissions).toContain(expectedPermission);
+      }
+    });
+
+    it('delegates resendInvite to employeesService.resendInvite', async () => {
+      const empId = new Types.ObjectId();
+      const userId = new Types.ObjectId();
+      const mockRequest = {
+        ip: '192.168.1.100',
+        headers: { 'user-agent': 'Chrome/TestAgent' },
+        user: { userId },
+      } as unknown as AuthenticatedRequest;
+      const mockServiceResult = {
+        employeeId: empId.toString(),
+        email: 'emp@example.com',
+        onboardingStatus: OnboardingStatus.INVITED,
+        invitationStatus: InvitationTokenStatus.PENDING,
+        expiresAt: new Date(),
+        emailSent: true,
+        message: 'Invitation created and email sent successfully.',
+      };
+      mockEmployeesService.resendInvite.mockResolvedValue(mockServiceResult);
+
+      const response = await controller.resendInvite(empId, mockRequest);
+
+      expect(mockEmployeesService.resendInvite).toHaveBeenCalledWith(
+        empId,
+        userId,
+        { ipAddress: '192.168.1.100', userAgent: 'Chrome/TestAgent' },
+      );
+      expect(response).toEqual({
+        success: true,
+        data: mockServiceResult,
+        message: 'Invitation created and email sent successfully.',
+      });
+    });
+
+    it('delegates revokeInvite to employeesService.revokeInvite', async () => {
+      const empId = new Types.ObjectId();
+      const userId = new Types.ObjectId();
+      const mockRequest = {
+        ip: '192.168.1.100',
+        headers: { 'user-agent': 'Chrome/TestAgent' },
+        user: { userId },
+      } as unknown as AuthenticatedRequest;
+      const mockServiceResult = {
+        employeeId: empId.toString(),
+        onboardingStatus: OnboardingStatus.PENDING_INVITE,
+        invitationStatus: InvitationTokenStatus.REVOKED,
+        message: 'Invitation revoked successfully.',
+      };
+      mockEmployeesService.revokeInvite.mockResolvedValue(mockServiceResult);
+
+      const response = await controller.revokeInvite(empId, mockRequest);
+
+      expect(mockEmployeesService.revokeInvite).toHaveBeenCalledWith(
+        empId,
+        userId,
+        { ipAddress: '192.168.1.100', userAgent: 'Chrome/TestAgent' },
+      );
+      expect(response).toEqual({
+        success: true,
+        data: mockServiceResult,
+        message: 'Invitation revoked successfully.',
       });
     });
   });
@@ -622,6 +710,62 @@ describe('EmployeesController', () => {
         handler,
       );
       expect(permissions).toBeUndefined();
+    });
+  });
+
+  describe('GET / PATCH /employees/:id/bank-details', () => {
+    it('requires employees.view on GET :id/bank-details and employees.edit on PATCH :id/bank-details', () => {
+      const getHandler = Object.getOwnPropertyDescriptor(
+        EmployeesController.prototype,
+        'getBankDetails',
+      )?.value as (...args: unknown[]) => unknown;
+      const patchHandler = Object.getOwnPropertyDescriptor(
+        EmployeesController.prototype,
+        'updateBankDetails',
+      )?.value as (...args: unknown[]) => unknown;
+
+      expect(
+        reflector.get<string[]>(REQUIRE_PERMISSIONS_KEY, getHandler),
+      ).toContain('employees.view');
+      expect(
+        reflector.get<string[]>(REQUIRE_PERMISSIONS_KEY, patchHandler),
+      ).toContain('employees.edit');
+    });
+
+    it('PATCH /employees/:id/bank-details delegates to employeesService.updateBankDetails with client metadata', async () => {
+      const empId = new Types.ObjectId();
+      const actorId = new Types.ObjectId();
+      const dto = {
+        accountHolderName: 'John Doe',
+        accountNumber: '123456789012',
+        ifscCode: 'hdfc0001234',
+        bankName: 'HDFC Bank',
+        branchName: 'Koramangala',
+      };
+      const masked = {
+        accountHolderName: 'John Doe',
+        accountNumber: '********9012',
+        ifscCode: 'HDFC0001234',
+        bankName: 'HDFC Bank',
+        branchName: 'Koramangala',
+      };
+      mockEmployeesService.updateBankDetails.mockResolvedValue(masked);
+
+      const req = {
+        user: { userId: actorId },
+        ip: '10.10.1.5',
+        headers: { 'user-agent': 'HR-Portal' },
+      } as unknown as AuthenticatedRequest;
+
+      const result = await controller.updateBankDetails(empId, dto, req);
+
+      expect(mockEmployeesService.updateBankDetails).toHaveBeenCalledWith(
+        empId,
+        dto,
+        actorId,
+        { ipAddress: '10.10.1.5', userAgent: 'HR-Portal' },
+      );
+      expect(result).toEqual({ success: true, data: masked });
     });
   });
 });

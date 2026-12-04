@@ -3,10 +3,13 @@ import { UpdateBranchDto } from '../dto/update-branch.dto';
 import { Branch } from '../schemas/branch.schema';
 import { Types } from 'mongoose';
 
+export const DEFAULT_BRANCH_TIMEZONE = 'Asia/Kolkata';
+
 export interface BranchResponse {
   id: string;
   name: string;
   address?: string;
+  timezone: string;
   isActive: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -23,6 +26,7 @@ export class BranchMapper {
     return {
       name: dto.name,
       address: dto.address,
+      ...(dto.timezone ? { timezone: dto.timezone } : {}),
     };
   }
 
@@ -30,6 +34,9 @@ export class BranchMapper {
     return {
       ...(dto.name !== undefined && { name: dto.name }),
       ...(dto.address !== undefined && { address: dto.address }),
+      ...(dto.timezone !== undefined && {
+        timezone: dto.timezone || DEFAULT_BRANCH_TIMEZONE,
+      }),
     };
   }
 
@@ -48,6 +55,12 @@ export class BranchMapper {
             to: after.address,
           },
         }),
+        ...(before.timezone !== after.timezone && {
+          timezone: {
+            from: before.timezone,
+            to: after.timezone,
+          },
+        }),
       },
     };
   }
@@ -57,6 +70,7 @@ export class BranchMapper {
       id: branch._id.toString(),
       name: branch.name,
       address: branch.address,
+      timezone: branch.timezone || DEFAULT_BRANCH_TIMEZONE,
       isActive: branch.isActive,
       createdAt: branch.createdAt,
       updatedAt: branch.updatedAt,

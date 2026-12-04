@@ -20,6 +20,18 @@ export interface UserModuleAccess {
   defaultRoute: '/crm' | '/hrms' | null;
 }
 
+export interface UserRoleSummary {
+  id: string;
+  key: string;
+  name: string;
+}
+
+export interface UserAuthContext {
+  roles: UserRoleSummary[];
+  permissions: string[];
+  access: UserModuleAccess;
+}
+
 @Injectable()
 export class AuthorizationService {
   private readonly logger = new Logger(AuthorizationService.name);
@@ -180,12 +192,26 @@ export class AuthorizationService {
     roleIds: Types.ObjectId[],
     session?: ClientSession,
   ): Promise<UserModuleAccess> {
+    const { access } = await this.resolveUserAuthContext(roleIds, session);
+    return access;
+  }
+
+  /**
+   * Resolves a user's active role summaries, effective permission keys, and
+   * CRM/HRMS module access summary in a single pass with zero extra queries.
+   */
+  async resolveUserAuthContext(
+    roleIds: Types.ObjectId[],
+    session?: ClientSession,
+  ): Promise<UserAuthContext> {
+    const emptyAccess: UserModuleAccess = {
+      hasCrmAccess: false,
+      hasHrmsAccess: false,
+      defaultRoute: null,
+    };
+
     if (!roleIds || roleIds.length === 0) {
-      return {
-        hasCrmAccess: false,
-        hasHrmsAccess: false,
-        defaultRoute: null,
-      };
+      return { roles: [], permissions: [], access: emptyAccess };
     }
 
     const uniqueRoleIds = Array.from(
@@ -193,11 +219,7 @@ export class AuthorizationService {
     ).map((idStr) => new Types.ObjectId(idStr));
 
     if (uniqueRoleIds.length === 0) {
-      return {
-        hasCrmAccess: false,
-        hasHrmsAccess: false,
-        defaultRoute: null,
-      };
+      return { roles: [], permissions: [], access: emptyAccess };
     }
 
     // 1. Fetch user's active roles
@@ -207,22 +229,28 @@ export class AuthorizationService {
     );
 
     if (!activeRoles || activeRoles.length === 0) {
-      return {
-        hasCrmAccess: false,
-        hasHrmsAccess: false,
-        defaultRoute: null,
-      };
+      return { roles: [], permissions: [], access: emptyAccess };
     }
 
-    // 2. Super Admin receives full access to both suites
+    const roles: UserRoleSummary[] = activeRoles.map((role) => ({
+      id: role._id.toString(),
+      key: role.key,
+      name: role.name,
+    }));
+
+    // 2. Super Admin receives full access to both suites and wildcard permissions
     const isSuperAdmin = activeRoles.some(
       (role) => role.key === (SystemRole.SUPER_ADMIN as string),
     );
     if (isSuperAdmin) {
       return {
-        hasCrmAccess: true,
-        hasHrmsAccess: true,
-        defaultRoute: null,
+        roles,
+        permissions: ['*'],
+        access: {
+          hasCrmAccess: true,
+          hasHrmsAccess: true,
+          defaultRoute: null,
+        },
       };
     }
 
@@ -237,11 +265,7 @@ export class AuthorizationService {
     }
 
     if (permissionIdStrings.size === 0) {
-      return {
-        hasCrmAccess: false,
-        hasHrmsAccess: false,
-        defaultRoute: null,
-      };
+      return { roles, permissions: [], access: emptyAccess };
     }
 
     // 4. Query only active permissions granted to these roles
@@ -255,8 +279,12 @@ export class AuthorizationService {
 
     let hasCrmAccess = false;
     let hasHrmsAccess = false;
+    const permissionKeys = new Set<string>();
 
     for (const perm of activePermissions) {
+      if (perm.key) {
+        permissionKeys.add(perm.key);
+      }
       if (
         !hasCrmAccess &&
         (CRM_MODULES.has(perm.module) || CRM_PERMISSION_KEYS.has(perm.key))
@@ -266,9 +294,6 @@ export class AuthorizationService {
       if (!hasHrmsAccess && HRMS_MODULES.has(perm.module)) {
         hasHrmsAccess = true;
       }
-      if (hasCrmAccess && hasHrmsAccess) {
-        break; // Early exit once both access flags are satisfied
-      }
     }
 
     // 5. Determine default route
@@ -277,14 +302,16 @@ export class AuthorizationService {
       defaultRoute = '/crm';
     } else if (!hasCrmAccess && hasHrmsAccess) {
       defaultRoute = '/hrms';
-    } else {
-      defaultRoute = null; // Both true or both false
     }
 
     return {
-      hasCrmAccess,
-      hasHrmsAccess,
-      defaultRoute,
+      roles,
+      permissions: Array.from(permissionKeys),
+      access: {
+        hasCrmAccess,
+        hasHrmsAccess,
+        defaultRoute,
+      },
     };
   }
 }

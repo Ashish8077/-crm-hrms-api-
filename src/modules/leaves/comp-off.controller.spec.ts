@@ -75,6 +75,30 @@ describe('CompOffController', () => {
               ...mockRecord,
               status: CompOffStatus.APPROVED,
             }),
+            getConfiguration: jest.fn().mockResolvedValue({
+              id: null,
+              validityDays: 90,
+              minimumQualifyingMinutes: 1,
+              fullDayThresholdMinutes: 240,
+              isDefault: true,
+              leaveTypeHalfDayEnabled: true,
+              leaveTypeExists: true,
+              updatedBy: null,
+              createdAt: null,
+              updatedAt: null,
+            }),
+            updateConfiguration: jest.fn().mockResolvedValue({
+              id: new Types.ObjectId().toString(),
+              validityDays: 60,
+              minimumQualifyingMinutes: 120,
+              fullDayThresholdMinutes: 300,
+              isDefault: false,
+              leaveTypeHalfDayEnabled: true,
+              leaveTypeExists: true,
+              updatedBy: userId.toString(),
+              createdAt: '2026-05-01T00:00:00.000Z',
+              updatedAt: '2026-05-02T00:00:00.000Z',
+            }),
           },
         },
       ],
@@ -157,6 +181,39 @@ describe('CompOffController', () => {
       userId,
       mockRecord._id,
       expect.objectContaining({ status: CompOffStatus.APPROVED }),
+      expect.anything(),
+    );
+  });
+
+  it('should get comp-off configuration', async () => {
+    const result = await controller.getConfig();
+
+    expect(result.success).toBe(true);
+    expect(result.data.validityDays).toBe(90);
+    expect(result.data.isDefault).toBe(true);
+    expect(compOffService.getConfiguration).toHaveBeenCalled();
+  });
+
+  it('should update comp-off configuration', async () => {
+    const result = await controller.updateConfig(
+      {
+        validityDays: 60,
+        minimumQualifyingMinutes: 120,
+        fullDayThresholdMinutes: 300,
+      },
+      mockRequest,
+    );
+
+    expect(result.success).toBe(true);
+    expect(result.data.validityDays).toBe(60);
+    expect(result.data.isDefault).toBe(false);
+    expect(compOffService.updateConfiguration).toHaveBeenCalledWith(
+      expect.objectContaining({
+        validityDays: 60,
+        minimumQualifyingMinutes: 120,
+        fullDayThresholdMinutes: 300,
+      }),
+      userId,
       expect.anything(),
     );
   });

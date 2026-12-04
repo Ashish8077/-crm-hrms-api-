@@ -41,7 +41,10 @@ import { UpdateEmployeeDto } from './dto/update-employee.dto';
 import { UpdateEmploymentStatusDto } from './dto/update-employment-status.dto';
 import { ListEmployeesQueryDto } from './dto/list-employees-query.dto';
 import { LinkEmployeeDto } from './dto/link-employee.dto';
-import { InviteEmployeeResponseDto } from './dto/invite-employee-response.dto';
+import {
+  InviteEmployeeResponseDto,
+  RevokeInviteResponseDto,
+} from './dto/invite-employee-response.dto';
 import { GetEmployeeStatusHistoryQueryDto } from './dto/get-employee-status-history-query.dto';
 import { CompleteEmployeeProfileDto } from './dto/complete-employee-profile.dto';
 import { SubmitBankDetailsDto } from './dto/submit-bank-details.dto';
@@ -479,14 +482,43 @@ export class EmployeesController {
   }
 
   @Get(':id/bank-details')
-  @ApiOperation({ summary: 'Get employee bank details' })
+  @ApiOperation({
+    summary: 'Get employee bank details (masked account number)',
+  })
   @ApiParam({ name: 'id', description: 'Employee ID', type: String })
-  @ApiOkResponse({ description: 'The employee bank details.' })
+  @ApiOkResponse({
+    description: 'The employee bank details (account number masked).',
+  })
   @RequirePermissions(
     PermissionKey.of(PermissionModule.EMPLOYEES, PermissionAction.VIEW), // Could be a more restricted permission in the future
   )
   async getBankDetails(@Param('id', ParseObjectIdPipe) id: Types.ObjectId) {
     const bankDetails = await this.employeesService.getBankDetails(id);
+    return { success: true, data: bankDetails };
+  }
+
+  @Patch(':id/bank-details')
+  @ApiOperation({ summary: 'Update employee bank details' })
+  @ApiParam({ name: 'id', description: 'Employee ID', type: String })
+  @ApiOkResponse({
+    description: 'Employee bank details updated (account number masked).',
+  })
+  @RequirePermissions(
+    PermissionKey.of(PermissionModule.EMPLOYEES, PermissionAction.EDIT),
+  )
+  async updateBankDetails(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Body() dto: SubmitBankDetailsDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const bankDetails = await this.employeesService.updateBankDetails(
+      id,
+      dto,
+      request.user.userId,
+      { ipAddress, userAgent },
+    );
     return { success: true, data: bankDetails };
   }
 
@@ -727,6 +759,68 @@ export class EmployeesController {
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
     const result = await this.employeesService.inviteEmployee(
+      id,
+      request.user.userId,
+      { ipAddress, userAgent },
+    );
+    return {
+      success: true,
+      data: result,
+      message: result.message,
+    };
+  }
+
+  @Post(':id/invite/resend')
+  @ApiOperation({
+    summary:
+      'Revoke any existing pending invitation and dispatch a fresh onboarding invitation',
+  })
+  @ApiParam({ name: 'id', description: 'Employee ID', type: String })
+  @ApiCreatedResponse({
+    description: 'Invitation resent and dispatched successfully.',
+    type: InviteEmployeeResponseDto,
+  })
+  @RequirePermissions(
+    PermissionKey.of(PermissionModule.EMPLOYEES, PermissionAction.ASSIGN),
+  )
+  async resendInvite(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const result = await this.employeesService.resendInvite(
+      id,
+      request.user.userId,
+      { ipAddress, userAgent },
+    );
+    return {
+      success: true,
+      data: result,
+      message: result.message,
+    };
+  }
+
+  @Delete(':id/invite')
+  @ApiOperation({
+    summary:
+      'Revoke pending onboarding invitation and reset onboarding status to pending_invite',
+  })
+  @ApiParam({ name: 'id', description: 'Employee ID', type: String })
+  @ApiOkResponse({
+    description: 'Invitation revoked successfully.',
+    type: RevokeInviteResponseDto,
+  })
+  @RequirePermissions(
+    PermissionKey.of(PermissionModule.EMPLOYEES, PermissionAction.ASSIGN),
+  )
+  async revokeInvite(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const result = await this.employeesService.revokeInvite(
       id,
       request.user.userId,
       { ipAddress, userAgent },

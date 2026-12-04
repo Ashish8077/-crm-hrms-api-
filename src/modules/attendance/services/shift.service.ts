@@ -13,6 +13,7 @@ import { UpdateShiftDto } from '../dto/update-shift.dto';
 import { AssignShiftDto } from '../dto/assign-shift.dto';
 import { ShiftMapper, ShiftResponse } from '../mappers/shift.mapper';
 import { ATTENDANCE_CONSTANTS } from '../constants/attendance.constant';
+import { ActiveEmploymentStatuses } from '../../employees/constants/employee.constant';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
 import { ClientMetadata } from '../../../common/types/client-metadata.type';
@@ -33,6 +34,27 @@ export class ShiftService {
     private readonly auditLogsService: AuditLogsService,
     @InjectConnection() private readonly connection: Connection,
   ) {}
+
+  private isMongoDuplicateKeyError(error: unknown): boolean {
+    if (typeof error !== 'object' || error === null) {
+      return false;
+    }
+    const err = error as Record<string, unknown>;
+    if (err.code === 11000) return true;
+    if (typeof err.message === 'string' && err.message.includes('E11000')) {
+      return true;
+    }
+    if (err.cause && typeof err.cause === 'object') {
+      const cause = err.cause as Record<string, unknown>;
+      if (
+        cause.code === 11000 ||
+        (typeof cause.message === 'string' && cause.message.includes('E11000'))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   private parseTimeToMinutes(time: string): number {
     const [hours, minutes] = time.split(':').map(Number);
@@ -205,6 +227,11 @@ export class ShiftService {
           session,
         );
       });
+    } catch (error: unknown) {
+      if (this.isMongoDuplicateKeyError(error)) {
+        this.throwDuplicateKeyAppError(error, dto.code);
+      }
+      throw error;
     } finally {
       await session.endSession();
     }
@@ -345,6 +372,11 @@ export class ShiftService {
           s,
         );
       });
+    } catch (error: unknown) {
+      if (this.isMongoDuplicateKeyError(error)) {
+        this.throwDuplicateKeyAppError(error, dto.code ?? existing.code);
+      }
+      throw error;
     } finally {
       await session.endSession();
     }
@@ -432,6 +464,18 @@ export class ShiftService {
         ErrorCode.RESOURCE_NOT_FOUND,
         'Employee not found',
         HttpStatus.NOT_FOUND,
+      );
+    }
+
+    if (
+      shiftId &&
+      employee.employmentStatus &&
+      !ActiveEmploymentStatuses.includes(employee.employmentStatus)
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Cannot assign shift to employee with employment status '${employee.employmentStatus}'. Only active, probation, or notice-period employees can be assigned a shift.`,
+        HttpStatus.BAD_REQUEST,
       );
     }
 
@@ -534,6 +578,40 @@ export class ShiftService {
       ErrorCode.VALIDATION_ERROR,
       'No applicable shift found for employee attendance. Please assign a shift or configure an active company default shift.',
       HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+
+  private extractErrorMessage(error: unknown): string {
+    if (error instanceof Error) {
+      return error.message;
+    }
+    if (typeof error === 'string') {
+      return error;
+    }
+    if (
+      typeof error === 'object' &&
+      error !== null &&
+      'message' in error &&
+      typeof (error as { message?: unknown }).message === 'string'
+    ) {
+      return (error as { message: string }).message;
+    }
+    return '';
+  }
+
+  private throwDuplicateKeyAppError(error: unknown, code: string): never {
+    const msg = this.extractErrorMessage(error);
+    if (msg.includes('isDefault') || msg.includes('single_default')) {
+      throw new AppError(
+        ErrorCode.CONCURRENT_MODIFICATION,
+        'Another concurrent update already modified the organization default shift. Please retry.',
+        HttpStatus.CONFLICT,
+      );
+    }
+    throw new AppError(
+      ErrorCode.RESOURCE_ALREADY_EXISTS,
+      `Shift with code '${code}' already exists`,
+      HttpStatus.CONFLICT,
     );
   }
 }

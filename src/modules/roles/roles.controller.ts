@@ -53,6 +53,7 @@ export class RolesController {
     return this.rolesService.create(createRoleDto, request.user.userId, {
       ipAddress,
       userAgent,
+      actorRoleIds: request.user.roleIds,
     });
   }
 
@@ -91,6 +92,7 @@ export class RolesController {
     return this.rolesService.updatePermissions(id, dto, request.user.userId, {
       ipAddress,
       userAgent,
+      actorRoleIds: request.user.roleIds,
     });
   }
 
@@ -110,7 +112,7 @@ export class RolesController {
       id,
       updateRoleStatusDto,
       request.user.userId,
-      { ipAddress, userAgent },
+      { ipAddress, userAgent, actorRoleIds: request.user.roleIds },
     );
   }
 
@@ -132,6 +134,7 @@ export class RolesController {
     return this.rolesService.setDefaultRole(id, request.user.userId, {
       ipAddress,
       userAgent,
+      actorRoleIds: request.user.roleIds,
     });
   }
 
@@ -152,6 +155,7 @@ export class RolesController {
     return this.rolesService.update(id, updateRoleDto, request.user.userId, {
       ipAddress,
       userAgent,
+      actorRoleIds: request.user.roleIds,
     });
   }
 
@@ -170,6 +174,7 @@ export class RolesController {
     return this.rolesService.delete(id, request.user.userId, {
       ipAddress,
       userAgent,
+      actorRoleIds: request.user.roleIds,
     });
   }
 }

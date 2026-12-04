@@ -5,6 +5,7 @@ import { Employee } from '../schemas/employee.schema';
 import {
   ActiveEmploymentStatuses,
   EmploymentStatus,
+  EmploymentType,
 } from '../constants/employee.constant';
 import {
   InvitationTokenStatus,
@@ -577,6 +578,77 @@ describe('EmployeeRepository - updateOnboardingStatusIfEligible', () => {
         completed: 0,
         pendingInvite: 0,
       });
+    });
+  });
+
+  describe('findList (search, filters, sorting & bank projection)', () => {
+    it('excludes bankDetails, builds multi-token name search, combined filters, date range, and deterministic _id sort tiebreaker', async () => {
+      const deptId = new Types.ObjectId();
+      const teamId = new Types.ObjectId();
+      const branchId = new Types.ObjectId();
+      const desigId = new Types.ObjectId();
+      const managerId = new Types.ObjectId();
+
+      const mockQuery = {
+        select: jest.fn().mockReturnThis(),
+        sort: jest.fn().mockReturnThis(),
+        skip: jest.fn().mockReturnThis(),
+        limit: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue([]),
+      };
+      (mockEmployeeModel.find as jest.Mock).mockReturnValue(mockQuery);
+      (mockEmployeeModel as any).countDocuments = jest.fn().mockReturnValue({
+        exec: jest.fn().mockResolvedValue(0),
+      });
+
+      await repository.findList({
+        page: 2,
+        limit: 50,
+        search: 'Aarav Sharma',
+        departmentId: deptId.toString(),
+        teamId: teamId.toString(),
+        branchId: branchId.toString(),
+        designationId: desigId.toString(),
+        reportingManagerId: managerId.toString(),
+        employmentType: EmploymentType.FULL_TIME,
+        employmentStatus: EmploymentStatus.ACTIVE,
+        onboardingStatus: OnboardingStatus.COMPLETED,
+        joiningDateFrom: '2025-01-01',
+        joiningDateTo: '2025-12-31',
+        sortBy: 'dateOfJoining',
+        sortOrder: 'desc',
+      });
+
+      const findCalls = (mockEmployeeModel.find as jest.Mock).mock
+        .calls as Array<[Record<string, unknown>]>;
+      const findFilter = findCalls[0][0];
+      expect(findFilter.deletedAt).toBeNull();
+      expect(findFilter.departmentId).toEqual(deptId);
+      expect(findFilter.teamId).toEqual(teamId);
+      expect(findFilter.branchId).toEqual(branchId);
+      expect(findFilter.designationId).toEqual(desigId);
+      expect(findFilter.reportingManagerId).toEqual(managerId);
+      expect(findFilter.employmentType).toBe(EmploymentType.FULL_TIME);
+      expect(findFilter.employmentStatus).toBe(EmploymentStatus.ACTIVE);
+      expect(findFilter.onboardingStatus).toBe(OnboardingStatus.COMPLETED);
+      const dateFilter = findFilter.dateOfJoining as {
+        $gte: Date;
+        $lte: Date;
+      };
+      expect(dateFilter.$gte).toEqual(new Date('2025-01-01'));
+      expect(dateFilter.$lte.toISOString()).toBe('2025-12-31T23:59:59.999Z');
+      const orClauses = findFilter.$or as Array<Record<string, unknown>>;
+      expect(Array.isArray(orClauses)).toBe(true);
+      expect(orClauses.some((clause) => Boolean(clause.$and))).toBe(true);
+
+      expect(mockQuery.select).toHaveBeenCalledWith('-bankDetails');
+      expect(mockQuery.sort).toHaveBeenCalledWith({
+        dateOfJoining: -1,
+        _id: -1,
+      });
+      expect(mockQuery.skip).toHaveBeenCalledWith(50);
+      expect(mockQuery.limit).toHaveBeenCalledWith(50);
     });
   });
 });

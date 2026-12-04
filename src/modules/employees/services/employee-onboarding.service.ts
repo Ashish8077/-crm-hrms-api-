@@ -36,6 +36,10 @@ import {
   getTrustedExtension,
 } from '../../../common/utils/file-signature.util';
 import { maskAccountNumber } from '../../../common/utils/masking.util';
+import {
+  normalizeBankDetailsInput,
+  toMaskedBankDetailsResponse,
+} from '../utils/bank-details.util';
 import { CompleteEmployeeProfileDto } from '../dto/complete-employee-profile.dto';
 import { SubmitBankDetailsDto } from '../dto/submit-bank-details.dto';
 import { UploadOnboardingDocumentDto } from '../dto/upload-onboarding-document.dto';
@@ -70,37 +74,26 @@ export class EmployeeOnboardingService {
   ) {}
 
   /**
-   * Asserts that the authenticated user has HRMS access and resolves their linked employee record.
-   * Validates that the employee exists, is not soft-deleted, and is not offboarded (RESIGNED/TERMINATED).
+   * Resolves the authenticated user's linked employee record and enforces self-service onboarding access.
+   * Permits employees with HRMS module access OR linked employees in `pending_approval` status
+   * (who must complete mandatory ESS onboarding before HR activates operational HRMS access).
+   * Rejects soft-deleted/unlinked users, CRM-only users without pending onboarding, and offboarded employees.
    */
   async validateSelfServiceAccess(
     userId: Types.ObjectId,
     roleIds: Types.ObjectId[],
   ): Promise<EmployeeLean> {
-    const access =
-      await this.authorizationService.resolveUserModuleAccess(roleIds);
+    const [access, employee] = await Promise.all([
+      this.authorizationService.resolveUserModuleAccess(roleIds),
+      this.employeeRepository.findByUserId(userId),
+    ]);
 
-    if (!access.hasHrmsAccess) {
-      throw new AppError(
-        ErrorCode.FORBIDDEN,
-        'HRMS access required for employee onboarding',
-        HttpStatus.FORBIDDEN,
-      );
-    }
-
-    const employee = await this.employeeRepository.findByUserId(userId);
-
-    if (!employee || employee.deletedAt) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'No linked employee record found for authenticated user',
-        HttpStatus.NOT_FOUND,
-      );
-    }
+    const linkedEmployee = employee && !employee.deletedAt ? employee : null;
 
     if (
-      employee.employmentStatus === EmploymentStatus.RESIGNED ||
-      employee.employmentStatus === EmploymentStatus.TERMINATED
+      linkedEmployee &&
+      (linkedEmployee.employmentStatus === EmploymentStatus.RESIGNED ||
+        linkedEmployee.employmentStatus === EmploymentStatus.TERMINATED)
     ) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
@@ -109,7 +102,26 @@ export class EmployeeOnboardingService {
       );
     }
 
-    return employee;
+    const canAccessPendingOnboarding =
+      linkedEmployee?.employmentStatus === EmploymentStatus.PENDING_APPROVAL;
+
+    if (!access.hasHrmsAccess && !canAccessPendingOnboarding) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'HRMS access required for employee onboarding',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    if (!linkedEmployee) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'No linked employee record found for authenticated user',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    return linkedEmployee;
   }
 
   /**
@@ -181,17 +193,7 @@ export class EmployeeOnboardingService {
     };
 
     const bankDetails: MaskedBankDetailsResponseDto | null =
-      employee.bankDetails
-        ? {
-            accountHolderName: employee.bankDetails.accountHolderName,
-            bankName: employee.bankDetails.bankName,
-            ifscCode: employee.bankDetails.ifscCode,
-            branchName: employee.bankDetails.branchName,
-            accountNumber: maskAccountNumber(
-              employee.bankDetails.accountNumber,
-            ),
-          }
-        : null;
+      toMaskedBankDetailsResponse(employee.bankDetails);
 
     const formattedDocs: OnboardingDocumentMetadataResponseDto[] =
       documents.map((doc) => ({
@@ -389,13 +391,7 @@ export class EmployeeOnboardingService {
   ): Promise<OnboardingDetailsResponseDto> {
     const employee = await this.validateSelfServiceAccess(userId, roleIds);
 
-    const bankDetails = {
-      accountHolderName: dto.accountHolderName.trim(),
-      accountNumber: dto.accountNumber.trim(),
-      ifscCode: dto.ifscCode.trim().toUpperCase(),
-      bankName: dto.bankName.trim(),
-      branchName: dto.branchName?.trim() || undefined,
-    };
+    const bankDetails = normalizeBankDetailsInput(dto);
 
     const currentChecklist = employee.onboardingChecklist ?? {};
     const updatedChecklist = {

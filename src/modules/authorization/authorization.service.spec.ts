@@ -618,4 +618,142 @@ describe('AuthorizationService', () => {
       });
     });
   });
+
+  describe('resolveUserAuthContext', () => {
+    it('should return wildcard permissions and active role summaries for Super Admin without querying permissions', async () => {
+      const superAdminRoleId = new Types.ObjectId();
+      roleRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: superAdminRoleId,
+          key: SystemRole.SUPER_ADMIN,
+          name: 'Super Admin',
+          permissionIds: [],
+        } as any,
+      ]);
+
+      const result = await service.resolveUserAuthContext([superAdminRoleId]);
+
+      expect(result).toEqual({
+        roles: [
+          {
+            id: superAdminRoleId.toString(),
+            key: SystemRole.SUPER_ADMIN,
+            name: 'Super Admin',
+          },
+        ],
+        permissions: ['*'],
+        access: {
+          hasCrmAccess: true,
+          hasHrmsAccess: true,
+          defaultRoute: null,
+        },
+      });
+      expect(permissionRepository.findActiveByIds).not.toHaveBeenCalled();
+    });
+
+    it('should return minimal role summaries, effective permission keys, and module access for mixed CRM + HRMS users', async () => {
+      const role1Id = new Types.ObjectId();
+      const role2Id = new Types.ObjectId();
+      const permCrmId = new Types.ObjectId();
+      const permHrmsId = new Types.ObjectId();
+
+      roleRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: role1Id,
+          key: 'sales-executive',
+          name: 'Sales Executive',
+          permissionIds: [permCrmId],
+        } as any,
+        {
+          _id: role2Id,
+          key: 'employee',
+          name: 'Employee',
+          permissionIds: [permHrmsId],
+        } as any,
+      ]);
+
+      permissionRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: permCrmId,
+          module: 'leads',
+          key: 'leads.view',
+          isActive: true,
+        } as any,
+        {
+          _id: permHrmsId,
+          module: 'attendance',
+          key: 'attendance.create',
+          isActive: true,
+        } as any,
+      ]);
+
+      const result = await service.resolveUserAuthContext([role1Id, role2Id]);
+
+      expect(result).toEqual({
+        roles: [
+          {
+            id: role1Id.toString(),
+            key: 'sales-executive',
+            name: 'Sales Executive',
+          },
+          {
+            id: role2Id.toString(),
+            key: 'employee',
+            name: 'Employee',
+          },
+        ],
+        permissions: ['leads.view', 'attendance.create'],
+        access: {
+          hasCrmAccess: true,
+          hasHrmsAccess: true,
+          defaultRoute: null,
+        },
+      });
+    });
+
+    it('should exclude inactive roles and inactive permissions from resolved context', async () => {
+      const activeRoleId = new Types.ObjectId();
+      const activePermId = new Types.ObjectId();
+      const inactivePermId = new Types.ObjectId();
+
+      roleRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: activeRoleId,
+          key: 'hr-manager',
+          name: 'HR Manager',
+          permissionIds: [activePermId, inactivePermId],
+        } as any,
+      ]);
+
+      permissionRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: activePermId,
+          module: 'employees',
+          key: 'employees.view',
+          isActive: true,
+        } as any,
+      ]);
+
+      const result = await service.resolveUserAuthContext([
+        activeRoleId,
+        new Types.ObjectId(),
+      ]);
+
+      expect(result).toEqual({
+        roles: [
+          {
+            id: activeRoleId.toString(),
+            key: 'hr-manager',
+            name: 'HR Manager',
+          },
+        ],
+        permissions: ['employees.view'],
+        access: {
+          hasCrmAccess: false,
+          hasHrmsAccess: true,
+          defaultRoute: '/hrms',
+        },
+      });
+    });
+  });
 });

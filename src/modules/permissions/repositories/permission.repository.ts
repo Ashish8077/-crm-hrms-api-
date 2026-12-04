@@ -83,4 +83,29 @@ export class PermissionRepository {
   async findAllActive(): Promise<(Permission & { _id: Types.ObjectId })[]> {
     return this.permissionModel.find({ isActive: true }).lean().exec();
   }
+
+  /**
+   * Find paginated permissions sorted deterministically by module and key.
+   */
+  async findPaginated(
+    skip: number,
+    limit: number,
+    filter: Record<string, unknown> = { isActive: true },
+  ): Promise<{
+    permissions: (Permission & { _id: Types.ObjectId })[];
+    total: number;
+  }> {
+    const [permissions, total] = await Promise.all([
+      this.permissionModel
+        .find(filter)
+        .sort({ module: 1, key: 1 })
+        .skip(skip)
+        .limit(limit)
+        .lean()
+        .exec(),
+      this.permissionModel.countDocuments(filter).exec(),
+    ]);
+
+    return { permissions, total };
+  }
 }

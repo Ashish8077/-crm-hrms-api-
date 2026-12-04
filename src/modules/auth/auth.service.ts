@@ -417,15 +417,17 @@ export class AuthService {
       );
     }
 
-    const access = await this.authorizationService.resolveUserModuleAccess(
-      user.roleIds ?? [],
-    );
+    const { roles, permissions, access } =
+      await this.authorizationService.resolveUserAuthContext(
+        user.roleIds ?? [],
+      );
 
     return {
       id: (user as UserDocument)._id.toString(),
       email: user.email,
       status: user.status,
-      roleIds: (user.roleIds ?? []).map((id) => id.toString()),
+      roles,
+      permissions,
       access,
     };
   }

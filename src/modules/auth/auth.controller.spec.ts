@@ -57,7 +57,14 @@ describe('AuthController', () => {
     id: '507f1f77bcf86cd799439011',
     email: 'employee@test.com',
     status: UserStatus.ACTIVE,
-    roleIds: ['60d5ecb8b392d7001f3e9a5b'],
+    roles: [
+      {
+        id: '60d5ecb8b392d7001f3e9a5b',
+        key: 'sales-executive',
+        name: 'Sales Executive',
+      },
+    ],
+    permissions: ['leads.view'],
     access: {
       hasCrmAccess: true,
       hasHrmsAccess: false,

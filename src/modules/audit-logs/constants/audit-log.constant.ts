@@ -108,6 +108,7 @@ export enum AuditAction {
   COMP_OFF_REJECTED = 'COMP_OFF_REJECTED',
   COMP_OFF_REDEEMED = 'COMP_OFF_REDEEMED',
   COMP_OFF_EXPIRED = 'COMP_OFF_EXPIRED',
+  COMP_OFF_CONFIG_UPDATED = 'COMP_OFF_CONFIG_UPDATED',
   // Deal Actions
   DEAL_CREATED = 'DEAL_CREATED',
   DEAL_UPDATED = 'DEAL_UPDATED',
@@ -235,6 +236,7 @@ export enum AuditTargetModel {
   LEAVE_REQUEST = 'LeaveRequest',
   LEAVE_TRANSACTION = 'LeaveTransaction',
   COMP_OFF_RECORD = 'CompOffRecord',
+  COMP_OFF_CONFIGURATION = 'CompOffConfiguration',
   CRM_ACTIVITY = 'CrmActivity',
   DEAL = 'Deal',
   TASK = 'Task',
