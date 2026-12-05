@@ -3,13 +3,22 @@ import { UserStatus } from '../../users/constants/user-status.constant.js';
 import { UserAccessDto } from './user-access.dto.js';
 
 export class RoleSummaryDto {
-  @ApiProperty({ example: '60d5ecb8b392d7001f3e9a5b' })
+  @ApiProperty({
+    description: 'Role ID',
+    example: '60d5ecb8b392d7001f3e9a5b',
+  })
   id!: string;
 
-  @ApiProperty({ example: 'hr-manager' })
+  @ApiProperty({
+    description: 'Role key',
+    example: 'hr-manager',
+  })
   key!: string;
 
-  @ApiProperty({ example: 'HR Manager' })
+  @ApiProperty({
+    description: 'Role display name',
+    example: 'HR Manager',
+  })
   name!: string;
 }
 
@@ -34,10 +43,17 @@ export class MeResponseDto {
   status!: UserStatus;
 
   @ApiProperty({
-    description: 'Active roles assigned to the user',
-    type: [MeRoleDto],
+    description: 'Array of associated role IDs',
+    type: [String],
+    example: ['60d5ecb8b392d7001f3e9a5b'],
   })
-  roles!: MeRoleDto[];
+  roleIds!: string[];
+
+  @ApiProperty({
+    description: 'Resolved active roles assigned to the user',
+    type: [RoleSummaryDto],
+  })
+  roles!: RoleSummaryDto[];
 
   @ApiProperty({
     description:
@@ -45,22 +61,7 @@ export class MeResponseDto {
     type: [String],
     example: ['leads.view', 'deals.view'],
   })
-  roleIds!: string[];
-
-  @ApiProperty({
-    description: 'Resolved active roles with name and key',
-    type: [RoleSummaryDto],
-    required: false,
-  })
-  roles?: RoleSummaryDto[];
-
-  @ApiProperty({
-    description: 'Array of granted permission keys',
-    type: [String],
-    required: false,
-    example: ['employees.view', 'attendance.view'],
-  })
-  permissions?: string[];
+  permissions!: string[];
 
   @ApiProperty({
     description: 'User module access summary for frontend routing',

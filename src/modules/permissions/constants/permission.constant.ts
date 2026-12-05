@@ -519,10 +519,6 @@ export const PermissionKeys = {
   ),
 
   // Audit & Permissions Governance
-  PERMISSIONS_VIEW: PermissionKey.of(
-    PermissionModule.PERMISSIONS,
-    PermissionAction.VIEW,
-  ),
   AUDIT_LOGS_VIEW: PermissionKey.of(
     PermissionModule.AUDIT_LOGS,
     PermissionAction.VIEW,

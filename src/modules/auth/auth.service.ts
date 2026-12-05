@@ -28,7 +28,6 @@ import { TimeUtil } from '../../common/utils/time.util.js';
 import { EmployeeRepository } from '../employees/repositories/employee.repository.js';
 import { InvitationTokenRepository } from '../employees/repositories/invitation-token.repository.js';
 import { RoleRepository } from '../roles/repositories/role.repository.js';
-import { SystemRole } from '../roles/constants/role.constant.js';
 import { AuthorizationService } from '../authorization/authorization.service.js';
 import { InvitationTokenStatus } from '../employees/constants/onboarding.constant.js';
 import { EmploymentStatus } from '../employees/constants/employee.constant.js';
@@ -418,6 +417,7 @@ export class AuthService {
       );
     }
 
+    const roleIds = (user.roleIds ?? []).map((roleId) => roleId.toString());
     const { roles, permissions, access } =
       await this.authorizationService.resolveUserAuthContext(
         user.roleIds ?? [],
@@ -427,6 +427,7 @@ export class AuthService {
       id: (user as UserDocument)._id.toString(),
       email: user.email,
       status: user.status,
+      roleIds,
       roles,
       permissions,
       access,

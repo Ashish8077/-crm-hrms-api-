@@ -4,7 +4,6 @@ import { Permission, PermissionSchema } from './schemas/permission.schema';
 import { PermissionRepository } from './repositories/permission.repository';
 import { PermissionsController } from './permissions.controller';
 import { PermissionsService } from './permissions.service';
-import { PermissionsController } from './permissions.controller';
 
 @Module({
   imports: [
@@ -12,7 +11,6 @@ import { PermissionsController } from './permissions.controller';
       { name: Permission.name, schema: PermissionSchema },
     ]),
   ],
-  controllers: [PermissionsController],
   controllers: [PermissionsController],
   providers: [PermissionRepository, PermissionsService],
   exports: [PermissionRepository, PermissionsService],

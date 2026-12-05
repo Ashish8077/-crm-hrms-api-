@@ -1234,6 +1234,7 @@ describe('AuthService', () => {
         id: mockUser._id.toString(),
         email: mockUser.email,
         status: mockUser.status,
+        roleIds: [roleId],
         roles: [{ id: roleId, key: 'hr-manager', name: 'HR Manager' }],
         permissions: ['employees.view', 'leads.view'],
         access: {
@@ -1248,39 +1249,22 @@ describe('AuthService', () => {
       );
     });
 
-    it('should resolve active roles, permissions, and module access when connection.db is available', async () => {
-      const permId = new Types.ObjectId();
-      const roleDocs = [
-        {
-          _id: mockUserRoleId,
-          key: 'sales-executive',
-          name: 'Sales Executive',
-          permissionIds: [permId],
-        },
-      ];
-      const permDocs = [{ key: 'leads.view' }];
-
-      const mockRolesCollection = {
-        find: jest.fn().mockReturnValue({
-          toArray: jest.fn().mockResolvedValue(roleDocs),
-        }),
-      };
-      const mockPermsCollection = {
-        find: jest.fn().mockReturnValue({
-          toArray: jest.fn().mockResolvedValue(permDocs),
-        }),
-      };
-      (service as unknown as { connection: { db?: unknown } }).connection.db = {
-        collection: jest.fn((name: string) =>
-          name === 'roles' ? mockRolesCollection : mockPermsCollection,
-        ),
-      };
-
+    it('should resolve active roles, permissions, and module access via authorizationService.resolveUserAuthContext', async () => {
       userRepository.findById.mockResolvedValue(mockUser as any);
-      authorizationService.resolveUserModuleAccess.mockResolvedValue({
-        hasCrmAccess: true,
-        hasHrmsAccess: false,
-        defaultRoute: '/crm',
+      authorizationService.resolveUserAuthContext.mockResolvedValue({
+        roles: [
+          {
+            id: mockUserRoleId.toString(),
+            key: 'sales-executive',
+            name: 'Sales Executive',
+          },
+        ],
+        permissions: ['leads.view'],
+        access: {
+          hasCrmAccess: true,
+          hasHrmsAccess: false,
+          defaultRoute: '/crm',
+        },
       });
 
       const result = await service.me(mockUser._id);
