@@ -5,6 +5,10 @@ import { Types } from 'mongoose';
 import { PermissionsGuard } from './permissions.guard';
 import { AuthorizationService } from '../authorization.service';
 import { ErrorCode } from '../../../common/errors/error-codes';
+import {
+  RequireAnyPermission,
+  RequirePermissions,
+} from '../../../common/decorators/require-permissions.decorator';
 
 describe('PermissionsGuard', () => {
   let guard: PermissionsGuard;
@@ -258,6 +262,98 @@ describe('PermissionsGuard', () => {
         code: ErrorCode.FORBIDDEN,
         statusCode: HttpStatus.FORBIDDEN,
         message: 'Insufficient permission. Required: onboarding.approve',
+      });
+    });
+  });
+
+  describe('@RequireAnyPermission 1st / 2nd / missing permission matrix with real Reflector', () => {
+    class SampleController {
+      @RequireAnyPermission('attendance.view', 'attendance.create')
+      essAttendance() {
+        return true;
+      }
+
+      @RequirePermissions('attendance.edit')
+      manualAttendance() {
+        return true;
+      }
+    }
+
+    const createRealCtx = (
+      handler: (...args: unknown[]) => unknown,
+      roleIds: Types.ObjectId[],
+    ): ExecutionContext =>
+      ({
+        getHandler: () => handler,
+        getClass: () => SampleController,
+        switchToHttp: () => ({
+          getRequest: () => ({
+            user: {
+              userId: new Types.ObjectId(),
+              sessionId: new Types.ObjectId(),
+              roleIds,
+            },
+          }),
+        }),
+      }) as unknown as ExecutionContext;
+
+    it('allows @RequireAnyPermission with first or second matching permission and rejects when neither matches', async () => {
+      const realGuard = new PermissionsGuard(
+        new Reflector(),
+        authorizationService,
+      );
+      const role1 = new Types.ObjectId();
+      const role2 = new Types.ObjectId();
+      const roleNone = new Types.ObjectId();
+
+      authorizationService.hasAnyPermission.mockImplementation(
+        (roles, perms) => {
+          if (roles.includes(role1)) {
+            return Promise.resolve(perms.includes('attendance.view'));
+          }
+          if (roles.includes(role2)) {
+            return Promise.resolve(perms.includes('attendance.create'));
+          }
+          return Promise.resolve(false);
+        },
+      );
+
+      await expect(
+        realGuard.canActivate(
+          createRealCtx(SampleController.prototype.essAttendance, [role1]),
+        ),
+      ).resolves.toBe(true);
+
+      await expect(
+        realGuard.canActivate(
+          createRealCtx(SampleController.prototype.essAttendance, [role2]),
+        ),
+      ).resolves.toBe(true);
+
+      await expect(
+        realGuard.canActivate(
+          createRealCtx(SampleController.prototype.essAttendance, [roleNone]),
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      authorizationService.hasPermissions.mockImplementation((roles) =>
+        Promise.resolve(roles.includes(role1)),
+      );
+      await expect(
+        realGuard.canActivate(
+          createRealCtx(SampleController.prototype.manualAttendance, [role1]),
+        ),
+      ).resolves.toBe(true);
+      await expect(
+        realGuard.canActivate(
+          createRealCtx(SampleController.prototype.manualAttendance, [role2]),
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
       });
     });
   });

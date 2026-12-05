@@ -433,6 +433,27 @@ export class EmployeeRepository {
   }
 
   /**
+   * Returns all non-deleted employee IDs belonging to a department.
+   */
+  async findIdsByDepartment(
+    departmentId: Types.ObjectId | string,
+  ): Promise<Types.ObjectId[]> {
+    const targetDeptId =
+      typeof departmentId === 'string'
+        ? new Types.ObjectId(departmentId)
+        : departmentId;
+    const rows = await this.employeeModel
+      .find({
+        departmentId: targetDeptId,
+        deletedAt: null,
+      })
+      .select('_id')
+      .lean<Array<{ _id: Types.ObjectId }>>()
+      .exec();
+    return rows.map((row) => row._id);
+  }
+
+  /**
    * Finds all employees eligible for attendance absence finalization.
    * Includes active employees (ACTIVE, PROBATION, NOTICE_PERIOD) as well as recently
    * separated employees whose tenure overlaps the evaluation date window.

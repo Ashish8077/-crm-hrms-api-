@@ -21,7 +21,10 @@ import {
 import { Types } from 'mongoose';
 import { ParseObjectIdPipe } from '@nestjs/mongoose';
 import { LeavesService } from './services/leaves.service';
-import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
+import {
+  RequireAnyPermission,
+  RequirePermissions,
+} from '../../common/decorators/require-permissions.decorator';
 import { PermissionKeys } from '../permissions/constants/permission.constant';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 
@@ -540,7 +543,11 @@ export class LeavesController {
   @Get('requests')
   @ApiOperation({ summary: 'List leave requests (Manager/HR scoping)' })
   @ApiOkResponse({ description: 'Paginated leave requests.' })
-  @RequirePermissions(PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM)
+  @RequireAnyPermission(
+    PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
+    PermissionKeys.LEAVE_REQUESTS_VIEW,
+    PermissionKeys.LEAVES_VIEW,
+  )
   async listRequests(
     @Query() query: ListLeaveRequestsQueryDto,
     @Req() request: AuthenticatedRequest,
@@ -565,7 +572,11 @@ export class LeavesController {
     example: '6650b2f8a123456789abcdef',
   })
   @ApiOkResponse({ description: 'Leave request details.' })
-  @RequirePermissions(PermissionKeys.LEAVE_REQUESTS_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.LEAVE_REQUESTS_VIEW_OWN,
+    PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
+    PermissionKeys.LEAVE_REQUESTS_VIEW,
+  )
   async getRequestById(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Req() request: AuthenticatedRequest,

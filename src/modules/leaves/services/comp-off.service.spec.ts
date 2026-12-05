@@ -1331,4 +1331,239 @@ describe('CompOffService', () => {
       expect(reviewed.expiryDate).toBe('2026-11-24');
     });
   });
+
+  describe('getCompOffById ownership and access control', () => {
+    it('allows employee owner to view their own comp-off claim without broad view permissions', async () => {
+      compOffRepo.findById.mockResolvedValueOnce(mockCompOffRecord);
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockEmployee);
+      employeeRepo.findById.mockResolvedValueOnce(mockEmployee);
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      const res = await service.getCompOffById(actorUserId, compOffId);
+
+      expect(res._id).toEqual(compOffId);
+      expect(res.employeeId).toEqual(employeeId);
+    });
+
+    it('allows direct reporting manager to view subordinate comp-off claim', async () => {
+      compOffRepo.findById.mockResolvedValueOnce(mockCompOffRecord);
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      employeeRepo.findById.mockResolvedValueOnce(mockEmployee);
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      const res = await service.getCompOffById(managerUserId, compOffId);
+
+      expect(res._id).toEqual(compOffId);
+    });
+
+    it('throws 403 Forbidden when an unrelated employee without view permission accesses another employee claim', async () => {
+      const otherUserId = new Types.ObjectId();
+      const otherEmployee = {
+        ...mockEmployee,
+        _id: new Types.ObjectId(),
+        userId: otherUserId,
+        reportingManagerId: null,
+      };
+      compOffRepo.findById.mockResolvedValueOnce(mockCompOffRecord);
+      employeeRepo.findByUserId.mockResolvedValueOnce(otherEmployee);
+      employeeRepo.findById.mockResolvedValueOnce(mockEmployee);
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.getCompOffById(otherUserId, compOffId),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permissions to view this comp-off record',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('allows HR/admin with COMP_OFF_VIEW permission to inspect comp-off claim', async () => {
+      const hrUserId = new Types.ObjectId();
+      compOffRepo.findById.mockResolvedValueOnce(mockCompOffRecord);
+      employeeRepo.findByUserId.mockResolvedValueOnce(null);
+      employeeRepo.findById.mockResolvedValueOnce(mockEmployee);
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.COMP_OFF_VIEW),
+      );
+
+      const res = await service.getCompOffById(hrUserId, compOffId);
+
+      expect(res._id).toEqual(compOffId);
+    });
+
+    it('throws 403 Forbidden when an unrelated manager with only COMP_OFF_VIEW_TEAM inspects another employee claim', async () => {
+      const otherManagerUserId = new Types.ObjectId();
+      const otherManagerEmp = {
+        ...mockManager,
+        _id: new Types.ObjectId(),
+        userId: otherManagerUserId,
+      };
+      compOffRepo.findById.mockResolvedValueOnce(mockCompOffRecord);
+      employeeRepo.findByUserId.mockResolvedValueOnce(otherManagerEmp);
+      employeeRepo.findById.mockResolvedValueOnce(mockEmployee);
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.COMP_OFF_VIEW_TEAM),
+      );
+
+      await expect(
+        service.getCompOffById(otherManagerUserId, compOffId),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permissions to view this comp-off record',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('throws 404 when comp-off record does not exist', async () => {
+      compOffRepo.findById.mockResolvedValueOnce(null);
+
+      await expect(
+        service.getCompOffById(actorUserId, compOffId),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.RESOURCE_NOT_FOUND,
+          'Comp-off record not found',
+          HttpStatus.NOT_FOUND,
+        ),
+      );
+    });
+  });
+
+  describe('listCompOff team vs organization scoping', () => {
+    const unrelatedEmpId = new Types.ObjectId();
+    const unrelatedManagerId = new Types.ObjectId();
+
+    it('restricts manager with ONLY COMP_OFF_VIEW_TEAM to self + direct reports and matching pagination total', async () => {
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.COMP_OFF_VIEW_TEAM),
+      );
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      employeeRepo.findByReportingManager.mockResolvedValueOnce([mockEmployee]);
+      compOffRepo.findList.mockResolvedValueOnce({
+        data: [mockCompOffRecord],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 1,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const res = await service.listCompOff(managerUserId, {
+        page: 1,
+        limit: 20,
+      });
+
+      expect(compOffRepo.findList).toHaveBeenCalledWith(
+        expect.objectContaining({
+          employeeId: { $in: [managerEmployeeId, employeeId] },
+        }),
+        1,
+        20,
+        { createdAt: -1 },
+      );
+      expect(res.data).toHaveLength(1);
+      expect(res.meta.total).toBe(1);
+    });
+
+    it('blocks manager with ONLY COMP_OFF_VIEW_TEAM from querying unrelated employeeId while allowing direct reports', async () => {
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.COMP_OFF_VIEW_TEAM),
+      );
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      employeeRepo.findById.mockResolvedValueOnce({
+        ...mockEmployee,
+        _id: unrelatedEmpId,
+        reportingManagerId: unrelatedManagerId,
+      });
+
+      await expect(
+        service.listCompOff(managerUserId, {
+          employeeId: unrelatedEmpId.toString(),
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permissions to view comp-off records for this employee',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+      expect(compOffRepo.findList).not.toHaveBeenCalled();
+
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      employeeRepo.findById.mockResolvedValueOnce(mockEmployee);
+      compOffRepo.findList.mockResolvedValueOnce({
+        data: [mockCompOffRecord],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 1,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const directRes = await service.listCompOff(managerUserId, {
+        employeeId: employeeId.toString(),
+      });
+      expect(directRes.data).toHaveLength(1);
+    });
+
+    it('restricts employee without team/org view to own claims and allows org user with COMP_OFF_VIEW or LEAVES_VIEW', async () => {
+      authorizationService.hasPermission.mockResolvedValue(false);
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockEmployee);
+      employeeRepo.findByReportingManager.mockResolvedValueOnce([]);
+      compOffRepo.findList.mockResolvedValueOnce({
+        data: [mockCompOffRecord],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 1,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const ownRes = await service.listCompOff(actorUserId, {});
+      expect(compOffRepo.findList).toHaveBeenCalledWith(
+        expect.objectContaining({ employeeId: { $in: [employeeId] } }),
+        1,
+        20,
+        { createdAt: -1 },
+      );
+      expect(ownRes.meta.total).toBe(1);
+
+      const hrUserId = new Types.ObjectId();
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.COMP_OFF_VIEW),
+      );
+      employeeRepo.findByUserId.mockResolvedValueOnce(null);
+      compOffRepo.findList.mockResolvedValueOnce({
+        data: [mockCompOffRecord],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 1,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const hrRes = await service.listCompOff(hrUserId, { page: 1, limit: 20 });
+      expect(compOffRepo.findList).toHaveBeenLastCalledWith({}, 1, 20, {
+        createdAt: -1,
+      });
+      expect(hrRes.meta.total).toBe(1);
+    });
+  });
 });

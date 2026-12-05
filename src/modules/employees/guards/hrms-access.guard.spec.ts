@@ -11,6 +11,12 @@ import {
 } from '../constants/employee.constant';
 import { ErrorCode } from '../../../common/errors/error-codes';
 import { AppError } from '../../../common/errors/app-error';
+import {
+  REQUIRE_ANY_PERMISSION_KEY,
+  REQUIRE_PERMISSIONS_KEY,
+  RequireAnyPermission,
+  RequirePermissions,
+} from '../../../common/decorators/require-permissions.decorator';
 
 describe('HrmsAccessGuard', () => {
   let guard: HrmsAccessGuard;
@@ -337,6 +343,186 @@ describe('HrmsAccessGuard', () => {
           HttpStatus.FORBIDDEN,
         ),
       );
+    });
+  });
+
+  describe('Enforcing @RequireAnyPermission Metadata Inspection', () => {
+    it('blocks pending-approval, resigned, and terminated employees on routes decorated only with @RequireAnyPermission', async () => {
+      reflector.getAllAndOverride.mockImplementation((key: string) =>
+        key === REQUIRE_ANY_PERMISSION_KEY
+          ? ['attendance.view', 'attendance.create']
+          : key === REQUIRE_PERMISSIONS_KEY
+            ? undefined
+            : undefined,
+      );
+
+      for (const status of [
+        EmploymentStatus.PENDING_APPROVAL,
+        EmploymentStatus.RESIGNED,
+        EmploymentStatus.TERMINATED,
+      ]) {
+        employeeRepo.findByUserId.mockResolvedValueOnce({
+          ...baseEmployee,
+          employmentStatus: status,
+        } as any);
+
+        await expect(guard.canActivate(context)).rejects.toThrow(
+          new AppError(
+            ErrorCode.FORBIDDEN,
+            `Operational HRMS access is not permitted for employees with employment status '${status}'. Only active employees can access HRMS operations.`,
+            HttpStatus.FORBIDDEN,
+          ),
+        );
+      }
+    });
+
+    it('allows active employee and pure CRM @RequireAnyPermission routes appropriately', async () => {
+      reflector.getAllAndOverride.mockImplementation((key: string) =>
+        key === REQUIRE_ANY_PERMISSION_KEY
+          ? ['comp_off.view_own', 'comp_off.view']
+          : undefined,
+      );
+      employeeRepo.findByUserId.mockResolvedValueOnce({
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      } as any);
+
+      await expect(guard.canActivate(context)).resolves.toBe(true);
+
+      reflector.getAllAndOverride.mockImplementation((key: string) =>
+        key === REQUIRE_ANY_PERMISSION_KEY
+          ? ['leads.view', 'sales.reports.view']
+          : undefined,
+      );
+      await expect(guard.canActivate(context)).resolves.toBe(true);
+    });
+  });
+
+  describe('Real Reflector & Lifecycle Integration Matrix', () => {
+    class TestSecuredController {
+      @RequirePermissions('attendance.view')
+      strictAttendance() {
+        return true;
+      }
+
+      @RequireAnyPermission('attendance.view', 'attendance.create')
+      anyAttendance() {
+        return true;
+      }
+
+      @RequireAnyPermission('leads.view', 'deals.view')
+      crmRoute() {
+        return true;
+      }
+
+      @RequirePermissions()
+      emptyPermissions() {
+        return true;
+      }
+
+      publicUnannotated() {
+        return true;
+      }
+    }
+
+    const createRealGuardContext = (
+      handler: (...args: unknown[]) => unknown,
+    ): ExecutionContext =>
+      ({
+        getHandler: () => handler,
+        getClass: () => TestSecuredController,
+        switchToHttp: () => ({
+          getRequest: () => ({
+            user: { userId: mockUserId, roleIds: [new Types.ObjectId()] },
+          }),
+        }),
+      }) as unknown as ExecutionContext;
+
+    it('rejects malformed or explicitly empty authorization metadata while preserving unannotated routes', async () => {
+      const realReflector = new Reflector();
+      const realGuard = new HrmsAccessGuard(realReflector, employeeRepo);
+
+      await expect(
+        realGuard.canActivate(
+          createRealGuardContext(
+            TestSecuredController.prototype.emptyPermissions,
+          ),
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      const malformedHandler = () => undefined;
+      Reflect.defineMetadata(
+        REQUIRE_PERMISSIONS_KEY,
+        'attendance.view',
+        malformedHandler,
+      );
+      await expect(
+        realGuard.canActivate(createRealGuardContext(malformedHandler)),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      await expect(
+        realGuard.canActivate(
+          createRealGuardContext(
+            TestSecuredController.prototype.publicUnannotated,
+          ),
+        ),
+      ).resolves.toBe(true);
+    });
+
+    it('enforces @RequirePermissions and @RequireAnyPermission across active, blocked lifecycle states, CRM-only, and Super Admin (no employee record)', async () => {
+      const realReflector = new Reflector();
+      const realGuard = new HrmsAccessGuard(realReflector, employeeRepo);
+
+      for (const handler of [
+        TestSecuredController.prototype.strictAttendance,
+        TestSecuredController.prototype.anyAttendance,
+      ]) {
+        employeeRepo.findByUserId.mockResolvedValueOnce({
+          ...baseEmployee,
+          employmentStatus: EmploymentStatus.ACTIVE,
+        } as any);
+        await expect(
+          realGuard.canActivate(createRealGuardContext(handler)),
+        ).resolves.toBe(true);
+
+        for (const blockedStatus of [
+          EmploymentStatus.PENDING_APPROVAL,
+          EmploymentStatus.RESIGNED,
+          EmploymentStatus.TERMINATED,
+        ]) {
+          employeeRepo.findByUserId.mockResolvedValueOnce({
+            ...baseEmployee,
+            employmentStatus: blockedStatus,
+          } as any);
+          await expect(
+            realGuard.canActivate(createRealGuardContext(handler)),
+          ).rejects.toMatchObject({
+            code: ErrorCode.FORBIDDEN,
+            statusCode: HttpStatus.FORBIDDEN,
+          });
+        }
+
+        // Super Admin / non-employee HR account
+        employeeRepo.findByUserId.mockResolvedValueOnce(null);
+        await expect(
+          realGuard.canActivate(createRealGuardContext(handler)),
+        ).resolves.toBe(true);
+      }
+
+      // CRM-only route bypasses employee lifecycle check without querying DB
+      employeeRepo.findByUserId.mockClear();
+      await expect(
+        realGuard.canActivate(
+          createRealGuardContext(TestSecuredController.prototype.crmRoute),
+        ),
+      ).resolves.toBe(true);
+      expect(employeeRepo.findByUserId).not.toHaveBeenCalled();
     });
   });
 });

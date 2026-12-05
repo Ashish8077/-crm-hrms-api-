@@ -294,6 +294,7 @@ describe('Attendance GET Endpoints Integration Suite (/today, /summary, /reports
     employeeRepo = {
       findByUserId: jest.fn(),
       findById: jest.fn(),
+      findIdsByDepartment: jest.fn(),
     } as unknown as jest.Mocked<EmployeeRepository>;
 
     branchRepo = {
@@ -596,11 +597,16 @@ describe('Attendance GET Endpoints Integration Suite (/today, /summary, /reports
           PermissionKeys.ATTENDANCE_VIEW,
         ]);
         authorizationService.hasPermissions.mockResolvedValue(true);
+        authorizationService.hasPermission.mockResolvedValue(true);
 
         const ctx = createMockContext({}, mockRequestManager.user);
         const canActivate = await permissionsGuard.canActivate(ctx);
         expect(canActivate).toBe(true);
 
+        employeeRepo.findIdsByDepartment.mockResolvedValue([
+          employeeAId,
+          employeeBId,
+        ]);
         attendanceRepo.findList.mockResolvedValue({
           data: [],
           meta: {
@@ -614,15 +620,23 @@ describe('Attendance GET Endpoints Integration Suite (/today, /summary, /reports
         });
 
         const deptId = new Types.ObjectId().toString();
-        const result = await controller.listReports({
-          page: 1,
-          limit: 20,
-          departmentId: deptId,
-        });
+        const result = await controller.listReports(
+          {
+            page: 1,
+            limit: 20,
+            departmentId: deptId,
+          },
+          mockRequestManager,
+        );
 
         expect(result.success).toBe(true);
+        expect(employeeRepo.findIdsByDepartment).toHaveBeenCalledWith(
+          new Types.ObjectId(deptId),
+        );
         expect(attendanceRepo.findList).toHaveBeenCalledWith(
-          expect.objectContaining({}),
+          expect.objectContaining({
+            employeeId: { $in: [employeeAId, employeeBId] },
+          }),
           1,
           20,
         );
@@ -941,6 +955,7 @@ describe('Attendance GET Endpoints Integration Suite (/today, /summary, /reports
       });
 
       it('should return 200 OK with empty array when page index exceeds total dataset pages (page=999)', async () => {
+        authorizationService.hasPermission.mockResolvedValue(true);
         attendanceRepo.findList.mockResolvedValue({
           data: [],
           meta: {
@@ -953,7 +968,10 @@ describe('Attendance GET Endpoints Integration Suite (/today, /summary, /reports
           },
         });
 
-        const result = await controller.listReports({ page: 999, limit: 20 });
+        const result = await controller.listReports(
+          { page: 999, limit: 20 },
+          mockRequestManager,
+        );
 
         expect(result.success).toBe(true);
         expect(result.data).toEqual([]);

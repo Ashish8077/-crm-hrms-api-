@@ -5,6 +5,7 @@ import { JwtService } from '@nestjs/jwt';
 import { Types } from 'mongoose';
 
 import { LeavesController } from './leaves.controller';
+import { CompOffController } from './comp-off.controller';
 import { LeavesService } from './services/leaves.service';
 import { AuthorizationService } from '../authorization/authorization.service';
 import { SessionRepository } from '../auth/repositories/session.repository';
@@ -15,6 +16,7 @@ import { PermissionsGuard } from '../authorization/guards/permissions.guard';
 import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
 import { PermissionKeys } from '../permissions/constants/permission.constant';
+import { REQUIRE_ANY_PERMISSION_KEY } from '../../common/decorators/require-permissions.decorator';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 
 describe('Leaves Module Granular RBAC Integration Test Suite (29 Leaves APIs + Comp-Off)', () => {
@@ -217,6 +219,25 @@ describe('Leaves Module Granular RBAC Integration Test Suite (29 Leaves APIs + C
           }
           return Promise.resolve(perms.every((p) => grantedSet.has(p)));
         }),
+      hasAnyPermission: jest
+        .fn()
+        .mockImplementation((roleIds: Types.ObjectId[], perms: string[]) => {
+          let grantedSet: Set<string>;
+          if (roleIds.some((r) => r.toString() === employeeRoleId.toString())) {
+            grantedSet = employeePermissions;
+          } else if (
+            roleIds.some((r) => r.toString() === managerRoleId.toString())
+          ) {
+            grantedSet = managerPermissions;
+          } else if (
+            roleIds.some((r) => r.toString() === hrAdminRoleId.toString())
+          ) {
+            grantedSet = hrAdminPermissions;
+          } else {
+            return Promise.resolve(false);
+          }
+          return Promise.resolve(perms.some((p) => grantedSet.has(p)));
+        }),
       hasPermission: jest
         .fn()
         .mockImplementation((actorIdOrRoles: unknown, perm: string) => {
@@ -392,6 +413,59 @@ describe('Leaves Module Granular RBAC Integration Test Suite (29 Leaves APIs + C
       ]);
       const canActivate = await permissionsGuard.canActivate(ctx);
       expect(canActivate).toBe(true);
+    });
+
+    it('Employee MUST pass PermissionsGuard on getRequestById via leave_requests.view_own while CompOff getCompOffById requires @RequireAnyPermission', async () => {
+      const getRequestByIdHandler = Object.getOwnPropertyDescriptor(
+        LeavesController.prototype,
+        'getRequestById',
+      )?.value as (...args: unknown[]) => unknown;
+      const requestDetailAny = Reflect.getMetadata(
+        REQUIRE_ANY_PERMISSION_KEY,
+        getRequestByIdHandler,
+      ) as string[];
+      expect(requestDetailAny).toEqual([
+        PermissionKeys.LEAVE_REQUESTS_VIEW_OWN,
+        PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
+        PermissionKeys.LEAVE_REQUESTS_VIEW,
+      ]);
+
+      const ctx = createMockContext(employeeToken);
+      getAllAndOverrideSpy.mockReturnValue(false);
+      await jwtAuthGuard.canActivate(ctx);
+
+      // Reflect.getMetadata on real handler mock context checks REQUIRE_ANY_PERMISSION_KEY
+      const handlerCtx = {
+        ...ctx,
+        getHandler: () => getRequestByIdHandler,
+      } as unknown as ExecutionContext;
+      getAllAndOverrideSpy.mockReturnValue(undefined);
+      const canActivate = await permissionsGuard.canActivate(handlerCtx);
+      expect(canActivate).toBe(true);
+
+      const getCompOffByIdHandler = Object.getOwnPropertyDescriptor(
+        CompOffController.prototype,
+        'getCompOffById',
+      )?.value as (...args: unknown[]) => unknown;
+      const compOffDetailAny = Reflect.getMetadata(
+        REQUIRE_ANY_PERMISSION_KEY,
+        getCompOffByIdHandler,
+      ) as string[];
+      expect(compOffDetailAny).toEqual([
+        PermissionKeys.COMP_OFF_VIEW_OWN,
+        PermissionKeys.COMP_OFF_VIEW_TEAM,
+        PermissionKeys.COMP_OFF_VIEW,
+        PermissionKeys.LEAVES_VIEW,
+      ]);
+
+      const compOffHandlerCtx = {
+        ...ctx,
+        getHandler: () => getCompOffByIdHandler,
+      } as unknown as ExecutionContext;
+      getAllAndOverrideSpy.mockReturnValue(undefined);
+      const compOffAllowed =
+        await permissionsGuard.canActivate(compOffHandlerCtx);
+      expect(compOffAllowed).toBe(true);
     });
   });
 

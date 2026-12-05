@@ -1585,14 +1585,14 @@ export class LeavesService {
     }
 
     const currentEmployee = await this.employeeRepo.findByUserId(actorId);
-    const hasViewPermission =
-      (await this.authorizationService.hasPermission(
-        actorId,
-        PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
-      )) ||
+    const hasOrgViewPermission =
       (await this.authorizationService.hasPermission(
         actorId,
         PermissionKeys.LEAVE_REQUESTS_VIEW,
+      )) ||
+      (await this.authorizationService.hasPermission(
+        actorId,
+        PermissionKeys.LEAVES_VIEW,
       ));
 
     const filter: Record<string, unknown> = {};
@@ -1608,7 +1608,7 @@ export class LeavesService {
         targetEmployee.reportingManagerId.toString() ===
           currentEmployee._id.toString();
 
-      if (!isSelf && !isReportingManager && !hasViewPermission) {
+      if (!isSelf && !isReportingManager && !hasOrgViewPermission) {
         throw new AppError(
           ErrorCode.FORBIDDEN,
           'Insufficient permissions to view leave requests for this employee',
@@ -1618,10 +1618,10 @@ export class LeavesService {
 
       filter.employeeId = targetEmpId;
     } else {
-      if (hasViewPermission) {
-        // HR can view all requests
+      if (hasOrgViewPermission) {
+        // HR with organization-wide view permission can view all requests
       } else if (currentEmployee) {
-        // Manager can see direct reports + self
+        // Team manager (or scoped caller) can only see direct reports + self
         const directReports = await this.employeeRepo.findByReportingManager(
           currentEmployee._id,
         );
@@ -1675,17 +1675,17 @@ export class LeavesService {
 
     const targetEmployee = await this.employeeRepo.findById(request.employeeId);
 
-    const hasViewPermission =
+    const hasOrgViewPermission =
       (await this.authorizationService.hasPermission(
         actorId,
         PermissionKeys.LEAVE_REQUESTS_VIEW,
       )) ||
       (await this.authorizationService.hasPermission(
         actorId,
-        PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
+        PermissionKeys.LEAVES_VIEW,
       ));
 
-    let isAuthorized = hasViewPermission;
+    let isAuthorized = hasOrgViewPermission;
 
     if (!isAuthorized) {
       const currentEmployee = await this.employeeRepo.findByUserId(actorId);

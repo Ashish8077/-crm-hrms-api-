@@ -78,6 +78,7 @@ import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
 import { ClientMetadata } from '../../../common/types/client-metadata.type';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
+import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
 import { AuthorizationService } from '../../authorization/authorization.service';
 import { PermissionKeys } from '../../permissions/constants/permission.constant';
 
@@ -824,15 +825,10 @@ export class AttendanceService {
     dto: AdminManualAttendanceDto,
     metadata: ClientMetadata,
   ): Promise<AttendanceResponse> {
-    const hasAdminPermission =
-      (await this.authorizationService.hasPermission(
-        actorId,
-        PermissionKeys.ATTENDANCE_CREATE,
-      )) ||
-      (await this.authorizationService.hasPermission(
-        actorId,
-        PermissionKeys.ATTENDANCE_EDIT,
-      ));
+    const hasAdminPermission = await this.authorizationService.hasPermission(
+      actorId,
+      PermissionKeys.ATTENDANCE_EDIT,
+    );
 
     if (!hasAdminPermission) {
       throw new AppError(
@@ -2105,18 +2101,61 @@ export class AttendanceService {
     actorId: Types.ObjectId,
     query: ListRegularizationQueryDto,
   ): Promise<PaginatedResult<AttendanceRegularizationResponse>> {
-    const currentEmployee = await this.getEmployeeForUser(actorId);
+    const currentEmployee = await this.employeeRepository.findByUserId(actorId);
     const hasApprovePermission = await this.authorizationService.hasPermission(
       actorId,
       PermissionKeys.ATTENDANCE_APPROVE,
     );
+    const hasViewPermission = await this.authorizationService.hasPermission(
+      actorId,
+      PermissionKeys.ATTENDANCE_VIEW,
+    );
+    const hasBroadAccess = hasApprovePermission || hasViewPermission;
 
     const filter: Record<string, unknown> = {};
 
     if (query.employeeId) {
-      filter.employeeId = new Types.ObjectId(query.employeeId);
-    } else if (!hasApprovePermission) {
-      // Regular employees can only see their own requests by default
+      const targetEmployeeId = new Types.ObjectId(query.employeeId);
+      const isSelf =
+        currentEmployee?._id.toString() === targetEmployeeId.toString();
+
+      if (!isSelf && !hasBroadAccess) {
+        const targetEmployee =
+          await this.employeeRepository.findById(targetEmployeeId);
+        if (!targetEmployee) {
+          throw new AppError(
+            ErrorCode.RESOURCE_NOT_FOUND,
+            'Target employee not found',
+            HttpStatus.NOT_FOUND,
+          );
+        }
+
+        const isReportingManager = Boolean(
+          currentEmployee &&
+          targetEmployee.reportingManagerId &&
+          targetEmployee.reportingManagerId.toString() ===
+            currentEmployee._id.toString(),
+        );
+
+        if (!isReportingManager) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Insufficient permission to view employee regularization requests',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+      }
+
+      filter.employeeId = targetEmployeeId;
+    } else if (!hasBroadAccess) {
+      if (!currentEmployee) {
+        throw new AppError(
+          ErrorCode.RESOURCE_NOT_FOUND,
+          'Employee profile not found for authenticated user',
+          HttpStatus.NOT_FOUND,
+        );
+      }
+      // Regular employees can only see their own requests
       filter.employeeId = currentEmployee._id;
     }
 
@@ -2632,13 +2671,56 @@ export class AttendanceService {
 
   /**
    * Reports and general attendance listing.
+   * Requires broad `attendance.view` permission and enforces `departmentId` filtering via employee lookup.
    */
   async listReports(
+    actorId: Types.ObjectId,
     query: ListAttendanceQueryDto,
   ): Promise<PaginatedResult<AttendanceResponse>> {
+    const hasOrgViewPermission = await this.authorizationService.hasPermission(
+      actorId,
+      PermissionKeys.ATTENDANCE_VIEW,
+    );
+    if (!hasOrgViewPermission) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Insufficient permissions to view attendance reports',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const page = query.page || 1;
+    const limit = query.limit || 20;
     const filter: Record<string, unknown> = {};
 
-    if (query.employeeId) {
+    if (query.departmentId) {
+      const deptEmployeeIds = await this.employeeRepository.findIdsByDepartment(
+        new Types.ObjectId(query.departmentId),
+      );
+
+      if (deptEmployeeIds.length === 0) {
+        return {
+          data: [],
+          meta: buildPaginationMeta(0, page, limit),
+        };
+      }
+
+      if (query.employeeId) {
+        const targetIdStr = new Types.ObjectId(query.employeeId).toString();
+        const belongsToDept = deptEmployeeIds.some(
+          (id) => id.toString() === targetIdStr,
+        );
+        if (!belongsToDept) {
+          return {
+            data: [],
+            meta: buildPaginationMeta(0, page, limit),
+          };
+        }
+        filter.employeeId = new Types.ObjectId(query.employeeId);
+      } else {
+        filter.employeeId = { $in: deptEmployeeIds };
+      }
+    } else if (query.employeeId) {
       filter.employeeId = new Types.ObjectId(query.employeeId);
     }
 
@@ -2668,8 +2750,8 @@ export class AttendanceService {
 
     const result = await this.attendanceRepository.findList(
       filter,
-      query.page || 1,
-      query.limit || 20,
+      page,
+      limit,
     );
 
     return {

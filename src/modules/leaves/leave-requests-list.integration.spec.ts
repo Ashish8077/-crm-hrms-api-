@@ -1523,6 +1523,39 @@ describe('List Leave Requests API Production Integration Suite (GET /api/v1/leav
       });
     });
 
+    it('should STILL restrict manager to self + direct reports even when service hasPermission returns true for LEAVE_REQUESTS_VIEW_TEAM', async () => {
+      mockAuthorizationService.hasPermission.mockImplementation(
+        (actorId: Types.ObjectId | Types.ObjectId[], perm: string) => {
+          if (Array.isArray(actorId)) return Promise.resolve(false);
+          if (
+            actorId.toString() === managerUserId.toString() &&
+            perm === PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM
+          ) {
+            return Promise.resolve(true);
+          }
+          return Promise.resolve(false);
+        },
+      );
+
+      const response = await executeListRequestsApi({}, managerToken);
+
+      expect(response.data).toHaveLength(3);
+      expect(response.meta.total).toBe(3);
+      expect(response.data.map((r) => r.employeeId)).not.toContain(
+        unrelatedEmpId.toString(),
+      );
+
+      await expect(
+        executeListRequestsApi(
+          { employeeId: unrelatedEmpId.toString() },
+          managerToken,
+        ),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.FORBIDDEN,
+        code: ErrorCode.FORBIDDEN,
+      });
+    });
+
     it('should forbid non-HR user with no employee document from listing requests', async () => {
       // User with valid session and token, but no employee document in employeeRepo
       const noEmpUserId = new Types.ObjectId();

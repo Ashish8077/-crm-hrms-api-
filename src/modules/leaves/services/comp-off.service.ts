@@ -690,11 +690,7 @@ export class CompOffService {
     query: ListCompOffQueryDto,
   ): Promise<PaginatedResult<CompOffRecordLean>> {
     const currentEmployee = await this.employeeRepo.findByUserId(actorId);
-    const hasViewPermission =
-      (await this.authorizationService.hasPermission(
-        actorId,
-        PermissionKeys.COMP_OFF_VIEW_TEAM,
-      )) ||
+    const hasOrgViewPermission =
       (await this.authorizationService.hasPermission(
         actorId,
         PermissionKeys.COMP_OFF_VIEW,
@@ -718,7 +714,7 @@ export class CompOffService {
         targetEmployee.reportingManagerId.toString() ===
           currentEmployee._id.toString();
 
-      if (!isSelf && !isReportingManager && !hasViewPermission) {
+      if (!isSelf && !isReportingManager && !hasOrgViewPermission) {
         throw new AppError(
           ErrorCode.FORBIDDEN,
           'Insufficient permissions to view comp-off records for this employee',
@@ -728,10 +724,10 @@ export class CompOffService {
 
       filter.employeeId = targetEmpId;
     } else {
-      if (hasViewPermission) {
-        // HR with LEAVES_VIEW can see all records
+      if (hasOrgViewPermission) {
+        // HR with organization-wide permission can see all records
       } else if (currentEmployee) {
-        // Manager can see direct reports + self
+        // Team manager can see direct reports + self only
         const directReports = await this.employeeRepo.findByReportingManager(
           currentEmployee._id,
         );
@@ -785,11 +781,7 @@ export class CompOffService {
       targetEmployee.reportingManagerId.toString() ===
         currentEmployee._id.toString();
 
-    const hasViewPermission =
-      (await this.authorizationService.hasPermission(
-        actorId,
-        PermissionKeys.COMP_OFF_VIEW_TEAM,
-      )) ||
+    const hasOrgViewPermission =
       (await this.authorizationService.hasPermission(
         actorId,
         PermissionKeys.COMP_OFF_VIEW,
@@ -799,7 +791,7 @@ export class CompOffService {
         PermissionKeys.LEAVES_VIEW,
       ));
 
-    if (!isSelf && !isReportingManager && !hasViewPermission) {
+    if (!isSelf && !isReportingManager && !hasOrgViewPermission) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
         'Insufficient permissions to view this comp-off record',

@@ -19,7 +19,10 @@ import {
 import { Types } from 'mongoose';
 import { ParseObjectIdPipe } from '@nestjs/mongoose';
 import { CompOffService } from './services/comp-off.service';
-import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
+import {
+  RequireAnyPermission,
+  RequirePermissions,
+} from '../../common/decorators/require-permissions.decorator';
 import { PermissionKeys } from '../permissions/constants/permission.constant';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 import { ClaimCompOffDto } from './dto/claim-comp-off.dto';
@@ -83,7 +86,11 @@ export class CompOffController {
     summary: 'List comp-off records (Scoping: HR or Manager direct reports)',
   })
   @ApiOkResponse({ description: 'Paginated comp-off records.' })
-  @RequirePermissions(PermissionKeys.COMP_OFF_VIEW_TEAM)
+  @RequireAnyPermission(
+    PermissionKeys.COMP_OFF_VIEW_TEAM,
+    PermissionKeys.COMP_OFF_VIEW,
+    PermissionKeys.LEAVES_VIEW,
+  )
   async listCompOff(
     @Query() query: ListCompOffQueryDto,
     @Req() request: AuthenticatedRequest,
@@ -135,7 +142,12 @@ export class CompOffController {
     example: '6650b2f8a123456789abcdef',
   })
   @ApiOkResponse({ description: 'Comp-off details.' })
-  @RequirePermissions(PermissionKeys.COMP_OFF_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.COMP_OFF_VIEW_OWN,
+    PermissionKeys.COMP_OFF_VIEW_TEAM,
+    PermissionKeys.COMP_OFF_VIEW,
+    PermissionKeys.LEAVES_VIEW,
+  )
   async getCompOffById(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Req() request: AuthenticatedRequest,

@@ -24,6 +24,7 @@ import { ShiftService } from './shift.service';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { AuditAction } from '../../audit-logs/constants/audit-log.constant';
 import { AuthorizationService } from '../../authorization/authorization.service';
+import { PermissionKeys } from '../../permissions/constants/permission.constant';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
 import {
@@ -2393,6 +2394,28 @@ describe('AttendanceService', () => {
       );
       expect(attendanceRepo.create).toHaveBeenCalled();
       expect(result.status).toBe(AttendanceStatus.CHECKED_IN);
+    });
+
+    it('should reject manual attendance if caller only has ATTENDANCE_CREATE without ATTENDANCE_EDIT (standard employee)', async () => {
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.ATTENDANCE_CREATE),
+      );
+
+      await expect(
+        service.recordManualAttendance(
+          actorUserId,
+          {
+            employeeId: new Types.ObjectId().toString(),
+            attendanceDate: '2026-10-23',
+            checkInTime: '2026-10-23T03:30:00.000Z',
+          },
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+      expect(attendanceRepo.create).not.toHaveBeenCalled();
     });
 
     it('should reject manual attendance if caller lacks admin permission', async () => {
@@ -7416,6 +7439,175 @@ describe('AttendanceService', () => {
       expect(sameCalDiffHours.currentlyCheckedIn).toBe(1);
       expect(sameCalDiffHours.onLeave).toBe(0);
       expect(sameCalDiffHours.notCheckedIn).toBe(1);
+    });
+  });
+
+  describe('listRegularizations Ownership & IDOR Prevention', () => {
+    const otherEmployeeId = new Types.ObjectId();
+
+    it('restricts regular employee to their own regularization records when employeeId is omitted', async () => {
+      employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+      authorizationService.hasPermission.mockResolvedValue(false);
+      regularizationRepo.findList.mockResolvedValue({
+        data: [],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 0,
+          totalPages: 0,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      await service.listRegularizations(actorUserId, {});
+
+      expect(regularizationRepo.findList).toHaveBeenCalledWith(
+        expect.objectContaining({ employeeId: mockEmployee._id }),
+        1,
+        20,
+      );
+    });
+
+    it('rejects horizontal IDOR with 403 Forbidden when an employee requests another employee regularizations', async () => {
+      employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+      authorizationService.hasPermission.mockResolvedValue(false);
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        _id: otherEmployeeId,
+        reportingManagerId: null,
+      });
+
+      await expect(
+        service.listRegularizations(actorUserId, {
+          employeeId: otherEmployeeId.toString(),
+        }),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+      expect(regularizationRepo.findList).not.toHaveBeenCalled();
+    });
+
+    it('allows reporting manager to filter direct report regularizations and HR/Approver to filter all', async () => {
+      const directReportId = new Types.ObjectId();
+      const mgrEmp = {
+        ...mockEmployee,
+        _id: managerEmployeeId,
+        userId: managerUserId,
+      };
+      employeeRepo.findByUserId.mockResolvedValue(mgrEmp);
+      authorizationService.hasPermission.mockResolvedValue(false);
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        _id: directReportId,
+        reportingManagerId: managerEmployeeId,
+      });
+      regularizationRepo.findList.mockResolvedValue({
+        data: [],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 0,
+          totalPages: 0,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      await service.listRegularizations(managerUserId, {
+        employeeId: directReportId.toString(),
+      });
+      expect(regularizationRepo.findList).toHaveBeenCalledWith(
+        expect.objectContaining({ employeeId: directReportId }),
+        1,
+        20,
+      );
+    });
+  });
+
+  describe('listReports authorization and department filtering', () => {
+    it('rejects caller lacking ATTENDANCE_VIEW permission', async () => {
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.listReports(actorUserId, { page: 1, limit: 20 }),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+      expect(attendanceRepo.findList).not.toHaveBeenCalled();
+    });
+
+    it('applies departmentId filter by resolving department employee IDs and intersecting optional employeeId', async () => {
+      const deptId = new Types.ObjectId();
+      const deptEmp1 = new Types.ObjectId();
+      const deptEmp2 = new Types.ObjectId();
+      const outsideEmp = new Types.ObjectId();
+
+      authorizationService.hasPermission.mockResolvedValue(true);
+      employeeRepo.findIdsByDepartment = jest
+        .fn()
+        .mockResolvedValue([deptEmp1, deptEmp2]);
+      attendanceRepo.findList.mockResolvedValue({
+        data: [],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 0,
+          totalPages: 0,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      await service.listReports(managerUserId, {
+        page: 1,
+        limit: 20,
+        departmentId: deptId.toString(),
+      });
+
+      expect(employeeRepo.findIdsByDepartment).toHaveBeenCalledWith(deptId);
+      expect(attendanceRepo.findList).toHaveBeenCalledWith(
+        expect.objectContaining({ employeeId: { $in: [deptEmp1, deptEmp2] } }),
+        1,
+        20,
+      );
+
+      attendanceRepo.findList.mockClear();
+      const emptyCross = await service.listReports(managerUserId, {
+        page: 1,
+        limit: 20,
+        departmentId: deptId.toString(),
+        employeeId: outsideEmp.toString(),
+      });
+      expect(emptyCross.data).toEqual([]);
+      expect(emptyCross.meta.total).toBe(0);
+      expect(attendanceRepo.findList).not.toHaveBeenCalled();
+    });
+
+    it('allows organization-wide ATTENDANCE_VIEW caller to retrieve unfiltered reports', async () => {
+      authorizationService.hasPermission.mockResolvedValue(true);
+      attendanceRepo.findList.mockResolvedValue({
+        data: [mockAttendance],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 1,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const res = await service.listReports(managerUserId, {
+        page: 1,
+        limit: 20,
+      });
+
+      expect(res.data).toHaveLength(1);
+      expect(res.meta.total).toBe(1);
+      expect(attendanceRepo.findList).toHaveBeenCalledWith({}, 1, 20);
     });
   });
 });

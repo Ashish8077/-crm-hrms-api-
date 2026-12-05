@@ -21,7 +21,10 @@ import {
 import { Types } from 'mongoose';
 import { ParseObjectIdPipe } from '@nestjs/mongoose';
 import { AttendanceService } from './services/attendance.service';
-import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
+import {
+  RequireAnyPermission,
+  RequirePermissions,
+} from '../../common/decorators/require-permissions.decorator';
 import { PermissionKeys } from '../permissions/constants/permission.constant';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 import { CheckInDto } from './dto/check-in.dto';
@@ -74,7 +77,7 @@ export class AttendanceController {
   @ApiCreatedResponse({
     description: 'Manual attendance recorded successfully.',
   })
-  @RequirePermissions(PermissionKeys.ATTENDANCE_CREATE)
+  @RequirePermissions(PermissionKeys.ATTENDANCE_EDIT)
   async recordManualAttendance(
     @Body() dto: AdminManualAttendanceDto,
     @Req() request: AuthenticatedRequest,
@@ -150,7 +153,10 @@ export class AttendanceController {
     summary: 'Get current day attendance status for authenticated employee',
   })
   @ApiOkResponse({ description: 'Today attendance state.' })
-  @RequirePermissions(PermissionKeys.ATTENDANCE_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.ATTENDANCE_VIEW,
+    PermissionKeys.ATTENDANCE_CREATE,
+  )
   async getTodayStatus(@Req() request: AuthenticatedRequest) {
     const result = await this.attendanceService.getTodayStatus(
       request.user.userId,
@@ -163,7 +169,10 @@ export class AttendanceController {
   @Get('calendar')
   @ApiOperation({ summary: 'Get attendance calendar records for date range' })
   @ApiOkResponse({ description: 'Calendar attendance list.' })
-  @RequirePermissions(PermissionKeys.ATTENDANCE_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.ATTENDANCE_VIEW,
+    PermissionKeys.ATTENDANCE_CREATE,
+  )
   async getCalendar(
     @Query() query: AttendanceCalendarQueryDto,
     @Req() request: AuthenticatedRequest,
@@ -178,7 +187,10 @@ export class AttendanceController {
   @Get('summary')
   @ApiOperation({ summary: 'Get monthly attendance summary and statistics' })
   @ApiOkResponse({ description: 'Monthly summary statistics.' })
-  @RequirePermissions(PermissionKeys.ATTENDANCE_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.ATTENDANCE_VIEW,
+    PermissionKeys.ATTENDANCE_CREATE,
+  )
   async getSummary(
     @Query() query: AttendanceSummaryQueryDto,
     @Req() request: AuthenticatedRequest,
@@ -196,8 +208,14 @@ export class AttendanceController {
   })
   @ApiOkResponse({ description: 'Paginated attendance report list.' })
   @RequirePermissions(PermissionKeys.ATTENDANCE_VIEW)
-  async listReports(@Query() query: ListAttendanceQueryDto) {
-    const result = await this.attendanceService.listReports(query);
+  async listReports(
+    @Query() query: ListAttendanceQueryDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const result = await this.attendanceService.listReports(
+      request.user.userId,
+      query,
+    );
     return { success: true, data: result.data, meta: result.meta };
   }
 
@@ -224,7 +242,10 @@ export class AttendanceController {
   @Get('regularizations')
   @ApiOperation({ summary: 'List attendance regularization requests' })
   @ApiOkResponse({ description: 'Paginated regularization requests.' })
-  @RequirePermissions(PermissionKeys.ATTENDANCE_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.ATTENDANCE_VIEW,
+    PermissionKeys.ATTENDANCE_CREATE,
+  )
   async listRegularizations(
     @Query() query: ListRegularizationQueryDto,
     @Req() request: AuthenticatedRequest,

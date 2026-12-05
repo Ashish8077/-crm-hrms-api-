@@ -4,6 +4,11 @@ import { Types } from 'mongoose';
 import { AttendanceController } from './attendance.controller';
 import { AttendanceService } from './services/attendance.service';
 import {
+  REQUIRE_ANY_PERMISSION_KEY,
+  REQUIRE_PERMISSIONS_KEY,
+} from '../../common/decorators/require-permissions.decorator';
+import { PermissionKeys } from '../permissions/constants/permission.constant';
+import {
   AttendanceSource,
   AttendanceStatus,
   BreakType,
@@ -309,6 +314,52 @@ describe('AttendanceController', () => {
           mockRequest,
         ),
       ).rejects.toThrow('Invalid target status');
+    });
+  });
+
+  describe('ESS vs HR permission metadata', () => {
+    it('allows attendance.create OR attendance.view for own status, calendar, summary, and regularizations while keeping reports restricted to attendance.view', () => {
+      for (const method of [
+        AttendanceController.prototype.getTodayStatus,
+        AttendanceController.prototype.getCalendar,
+        AttendanceController.prototype.getSummary,
+        AttendanceController.prototype.listRegularizations,
+      ]) {
+        const anyPerms = Reflect.getMetadata(
+          REQUIRE_ANY_PERMISSION_KEY,
+          method,
+        ) as string[];
+        expect(anyPerms).toEqual([
+          PermissionKeys.ATTENDANCE_VIEW,
+          PermissionKeys.ATTENDANCE_CREATE,
+        ]);
+      }
+
+      const reportPerms = Reflect.getMetadata(
+        REQUIRE_PERMISSIONS_KEY,
+        AttendanceController.prototype.listReports,
+      ) as string[];
+      expect(reportPerms).toEqual([PermissionKeys.ATTENDANCE_VIEW]);
+
+      const manualPerms = Reflect.getMetadata(
+        REQUIRE_PERMISSIONS_KEY,
+        AttendanceController.prototype.recordManualAttendance,
+      ) as string[];
+      expect(manualPerms).toEqual([PermissionKeys.ATTENDANCE_EDIT]);
+    });
+
+    it('listReports delegates authenticated userId and query to attendanceService', async () => {
+      (attendanceService.listReports as jest.Mock).mockResolvedValue({
+        data: [],
+        meta: { total: 0, page: 1, limit: 20, totalPages: 0 },
+      });
+
+      await controller.listReports({ page: 1, limit: 20 }, mockRequest);
+
+      expect(attendanceService.listReports).toHaveBeenCalledWith(
+        userId,
+        expect.objectContaining({ page: 1, limit: 20 }),
+      );
     });
   });
 });

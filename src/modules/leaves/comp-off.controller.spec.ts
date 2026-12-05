@@ -6,6 +6,11 @@ import { CompOffService } from './services/comp-off.service';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 import { CompOffStatus } from './constants/leaves.constant';
 import { CompOffRecordLean } from './repositories/comp-off-record.repository';
+import {
+  REQUIRE_ANY_PERMISSION_KEY,
+  REQUIRE_PERMISSIONS_KEY,
+} from '../../common/decorators/require-permissions.decorator';
+import { PermissionKeys } from '../permissions/constants/permission.constant';
 
 describe('CompOffController', () => {
   let controller: CompOffController;
@@ -163,6 +168,41 @@ describe('CompOffController', () => {
       userId,
       mockRecord._id,
     );
+  });
+
+  it('allows self/team/admin detail access via @RequireAnyPermission on getCompOffById', () => {
+    const anyPerms = Reflect.getMetadata(
+      REQUIRE_ANY_PERMISSION_KEY,
+      CompOffController.prototype.getCompOffById,
+    ) as string[];
+    const strictPerms = Reflect.getMetadata(
+      REQUIRE_PERMISSIONS_KEY,
+      CompOffController.prototype.getCompOffById,
+    ) as string[] | undefined;
+
+    expect(anyPerms).toEqual([
+      PermissionKeys.COMP_OFF_VIEW_OWN,
+      PermissionKeys.COMP_OFF_VIEW_TEAM,
+      PermissionKeys.COMP_OFF_VIEW,
+      PermissionKeys.LEAVES_VIEW,
+    ]);
+    expect(strictPerms).toBeUndefined();
+
+    const listAnyPerms = Reflect.getMetadata(
+      REQUIRE_ANY_PERMISSION_KEY,
+      CompOffController.prototype.listCompOff,
+    ) as string[];
+    const listStrictPerms = Reflect.getMetadata(
+      REQUIRE_PERMISSIONS_KEY,
+      CompOffController.prototype.listCompOff,
+    ) as string[] | undefined;
+
+    expect(listAnyPerms).toEqual([
+      PermissionKeys.COMP_OFF_VIEW_TEAM,
+      PermissionKeys.COMP_OFF_VIEW,
+      PermissionKeys.LEAVES_VIEW,
+    ]);
+    expect(listStrictPerms).toBeUndefined();
   });
 
   it('should review comp-off claim (approve)', async () => {

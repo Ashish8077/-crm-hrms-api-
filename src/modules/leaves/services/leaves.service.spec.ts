@@ -40,6 +40,7 @@ import { ShiftService } from '../../attendance/services/shift.service';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { AuditAction } from '../../audit-logs/constants/audit-log.constant';
 import { AuthorizationService } from '../../authorization/authorization.service';
+import { PermissionKeys } from '../../permissions/constants/permission.constant';
 import { WeeklyOffService } from '../../work-schedules/services/weekly-off.service';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
@@ -7840,6 +7841,272 @@ describe('LeavesService', () => {
           HttpStatus.FORBIDDEN,
         ),
       );
+    });
+  });
+
+  describe('getRequestById ownership and access control', () => {
+    const ownerUserId = new Types.ObjectId();
+    const ownerEmployeeId = new Types.ObjectId();
+    const otherUserId = new Types.ObjectId();
+    const otherEmployeeId = new Types.ObjectId();
+    const requestId = new Types.ObjectId();
+    const targetRequest = {
+      _id: requestId,
+      employeeId: ownerEmployeeId,
+      leaveTypeId: new Types.ObjectId(),
+      leaveYear: 2026,
+      startDate: '2026-04-10',
+      endDate: '2026-04-11',
+      totalDays: 2,
+      halfDay: false,
+      halfDayType: null,
+      reason: 'Personal work',
+      status: LeaveRequestStatus.PENDING,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    it('allows the request owner to view their own request without broad view permissions', async () => {
+      leaveRequestRepo.findById.mockResolvedValue(targetRequest as never);
+      employeeRepo.findById.mockResolvedValue({
+        _id: ownerEmployeeId,
+        userId: ownerUserId,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      } as never);
+      authorizationService.hasPermission.mockResolvedValue(false);
+      employeeRepo.findByUserId.mockResolvedValue({
+        _id: ownerEmployeeId,
+        userId: ownerUserId,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      } as never);
+
+      const res = await service.getRequestById(ownerUserId, requestId);
+
+      expect(res._id).toEqual(requestId);
+    });
+
+    it('throws 403 Forbidden when an unrelated employee without view permissions inspects someone else request', async () => {
+      leaveRequestRepo.findById.mockResolvedValue(targetRequest as never);
+      employeeRepo.findById.mockResolvedValue({
+        _id: ownerEmployeeId,
+        userId: ownerUserId,
+        reportingManagerId: new Types.ObjectId(),
+        employmentStatus: EmploymentStatus.ACTIVE,
+      } as never);
+      authorizationService.hasPermission.mockResolvedValue(false);
+      employeeRepo.findByUserId.mockResolvedValue({
+        _id: otherEmployeeId,
+        userId: otherUserId,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      } as never);
+
+      await expect(
+        service.getRequestById(otherUserId, requestId),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permission to view this leave request',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('throws 404 when the leave request does not exist', async () => {
+      leaveRequestRepo.findById.mockResolvedValue(null);
+
+      await expect(
+        service.getRequestById(ownerUserId, requestId),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.RESOURCE_NOT_FOUND,
+          'Leave request not found',
+          HttpStatus.NOT_FOUND,
+        ),
+      );
+    });
+  });
+
+  describe('listRequests & getRequestById team vs organization scoping', () => {
+    const teamMgrUserId = new Types.ObjectId();
+    const teamMgrEmpId = new Types.ObjectId();
+    const directReportId = new Types.ObjectId();
+    const unrelatedEmpId = new Types.ObjectId();
+    const hrUserId = new Types.ObjectId();
+    const leaveTypeId = new Types.ObjectId();
+
+    const makeReq = (empId: Types.ObjectId, id = new Types.ObjectId()) => ({
+      _id: id,
+      employeeId: empId,
+      leaveTypeId,
+      leaveYear: 2026,
+      startDate: '2026-05-10',
+      endDate: '2026-05-11',
+      totalDays: 2,
+      halfDay: false,
+      halfDayType: null,
+      reason: 'Leave test',
+      status: LeaveRequestStatus.PENDING,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    it('restricts manager with ONLY LEAVE_REQUESTS_VIEW_TEAM to self + direct reports and matching pagination total', async () => {
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM),
+      );
+      employeeRepo.findByUserId.mockResolvedValue({
+        _id: teamMgrEmpId,
+        userId: teamMgrUserId,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      } as never);
+      employeeRepo.findByReportingManager.mockResolvedValue([
+        {
+          _id: directReportId,
+          reportingManagerId: teamMgrEmpId,
+          employmentStatus: EmploymentStatus.ACTIVE,
+        } as never,
+      ]);
+      const scopedRows = [makeReq(teamMgrEmpId), makeReq(directReportId)];
+      leaveRequestRepo.findList.mockResolvedValue({
+        data: scopedRows as never,
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 2,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const res = await service.listRequests(teamMgrUserId, {
+        page: 1,
+        limit: 20,
+      });
+
+      expect(leaveRequestRepo.findList).toHaveBeenCalledWith(
+        expect.objectContaining({
+          employeeId: { $in: [teamMgrEmpId, directReportId] },
+        }),
+        1,
+        20,
+        { createdAt: -1 },
+      );
+      expect(res.data).toHaveLength(2);
+      expect(res.meta.total).toBe(2);
+    });
+
+    it('blocks manager with ONLY LEAVE_REQUESTS_VIEW_TEAM from querying unrelated employeeId or inspecting unrelated request detail', async () => {
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM),
+      );
+      employeeRepo.findByUserId.mockResolvedValue({
+        _id: teamMgrEmpId,
+        userId: teamMgrUserId,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      } as never);
+      employeeRepo.findById.mockResolvedValue({
+        _id: unrelatedEmpId,
+        reportingManagerId: new Types.ObjectId(),
+        employmentStatus: EmploymentStatus.ACTIVE,
+      } as never);
+
+      await expect(
+        service.listRequests(teamMgrUserId, {
+          employeeId: unrelatedEmpId.toString(),
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permissions to view leave requests for this employee',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+      expect(leaveRequestRepo.findList).not.toHaveBeenCalled();
+
+      const unrelatedReq = makeReq(unrelatedEmpId);
+      leaveRequestRepo.findById.mockResolvedValue(unrelatedReq as never);
+
+      await expect(
+        service.getRequestById(teamMgrUserId, unrelatedReq._id),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permission to view this leave request',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('restricts employee without team/org permissions to self and blocks other employeeId queries', async () => {
+      authorizationService.hasPermission.mockResolvedValue(false);
+      employeeRepo.findByUserId.mockResolvedValue({
+        _id: directReportId,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      } as never);
+      employeeRepo.findByReportingManager.mockResolvedValue([]);
+      leaveRequestRepo.findList.mockResolvedValue({
+        data: [makeReq(directReportId)] as never,
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 1,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const ownRes = await service.listRequests(new Types.ObjectId(), {
+        page: 1,
+        limit: 20,
+      });
+      expect(leaveRequestRepo.findList).toHaveBeenCalledWith(
+        expect.objectContaining({ employeeId: { $in: [directReportId] } }),
+        1,
+        20,
+        { createdAt: -1 },
+      );
+      expect(ownRes.meta.total).toBe(1);
+
+      employeeRepo.findById.mockResolvedValue({
+        _id: unrelatedEmpId,
+        reportingManagerId: null,
+      } as never);
+      await expect(
+        service.listRequests(new Types.ObjectId(), {
+          employeeId: unrelatedEmpId.toString(),
+        }),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+    });
+
+    it('allows HR/org caller with LEAVE_REQUESTS_VIEW or LEAVES_VIEW to list organization-wide requests', async () => {
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.LEAVE_REQUESTS_VIEW),
+      );
+      employeeRepo.findByUserId.mockResolvedValue(null);
+      leaveRequestRepo.findList.mockResolvedValue({
+        data: [makeReq(directReportId), makeReq(unrelatedEmpId)] as never,
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 2,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const res = await service.listRequests(hrUserId, { page: 1, limit: 20 });
+
+      expect(leaveRequestRepo.findList).toHaveBeenCalledWith({}, 1, 20, {
+        createdAt: -1,
+      });
+      expect(res.data).toHaveLength(2);
+      expect(res.meta.total).toBe(2);
     });
   });
 });
