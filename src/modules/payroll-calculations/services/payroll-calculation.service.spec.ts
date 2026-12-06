@@ -14,6 +14,7 @@ import { PayrollRecordRepository } from '../repositories/payroll-record.reposito
 import { PayrollProcessingFailureRepository } from '../repositories/payroll-processing-failure.repository';
 import { PayrollPeriodRepository } from '../../payroll-periods/repositories/payroll-period.repository';
 import { EmployeeSalaryRepository } from '../../employee-salaries/repositories/employee-salary.repository';
+import { EmployeeSalaryLean } from '../../employee-salaries/schemas/employee-salary.schema';
 import { SalaryStructureRepository } from '../../salary-structures/repositories/salary-structure.repository';
 import { SalaryStructureCalculationService } from '../../salary-structures/services/salary-structure-calculation.service';
 import { PayrollSettingsRepository } from '../../payroll-configuration/repositories/payroll-settings.repository';
@@ -2208,7 +2209,7 @@ describe('PayrollCalculationService (Employee Payroll Calculation Engine)', () =
   describe('Immutable Salary Snapshot Resolution (P0-3)', () => {
     const makeFullSnapshotAssignment = (
       overrides: Record<string, unknown> = {},
-    ) =>
+    ): EmployeeSalaryLean =>
       makeAssignment({
         salarySnapshot: {
           salaryBasis: SalaryStructureBasis.CTC,
@@ -2312,7 +2313,7 @@ describe('PayrollCalculationService (Employee Payroll Calculation Engine)', () =
           ],
         },
         ...overrides,
-      });
+      }) as unknown as EmployeeSalaryLean;
 
     it('calculates strictly from immutable salarySnapshot even after SalaryStructure & SalaryComponent masters are edited or deactivated', async () => {
       employeeSalaryRepo.findAllByEmployeeId.mockResolvedValue([

@@ -17,6 +17,7 @@ import {
   PayrollCalculationRuleRepository,
   UpsertPayrollCalculationRuleInput,
 } from './repositories/payroll-calculation-rule.repository';
+import { PayrollSettingsRepository } from './repositories/payroll-settings.repository';
 import { PermissionsGuard } from '../authorization/guards/permissions.guard';
 import { AuthorizationService } from '../authorization/authorization.service';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
@@ -249,6 +250,10 @@ describe('Payroll Calculation Rules Integration & Validation Suite', () => {
     createAuditLog: jest.fn().mockResolvedValue(undefined),
   };
 
+  const mockPayrollSettingsRepository = {
+    findActive: jest.fn().mockResolvedValue(null),
+  };
+
   const mockSalaryComponentModel = {
     find: jest.fn().mockReturnValue({
       select: jest.fn().mockReturnValue({
@@ -335,6 +340,10 @@ describe('Payroll Calculation Rules Integration & Validation Suite', () => {
           useValue: mockAuditLogsService,
         },
         {
+          provide: PayrollSettingsRepository,
+          useValue: mockPayrollSettingsRepository,
+        },
+        {
           provide: AuthorizationService,
           useValue: mockAuthorizationService,
         },
@@ -363,6 +372,7 @@ describe('Payroll Calculation Rules Integration & Validation Suite', () => {
   beforeEach(() => {
     repository.clear();
     jest.clearAllMocks();
+    mockPayrollSettingsRepository.findActive.mockResolvedValue(null);
     activeUserRole = 'SUPER_ADMIN';
   });
 
@@ -923,6 +933,68 @@ describe('Payroll Calculation Rules Integration & Validation Suite', () => {
         code: ErrorCode.UNAUTHORIZED,
         statusCode: HttpStatus.UNAUTHORIZED,
       });
+    });
+  });
+
+  // ══════════════════════════════════════════════════════════════════════════════
+  // GROUP 7: WORKING_DAYS Proration Cross-Configuration Validation
+  // ══════════════════════════════════════════════════════════════════════════════
+  describe('Group 7: WORKING_DAYS Proration Configuration Validation', () => {
+    it('7.1 Rejects enabling WORKING_DAYS when fixedWorkingDaysPerMonth is missing, zero, or out of range', async () => {
+      const dto = await validateBody(UpdateCalculationRulesDto, {
+        prorationPolicy: PayrollProrationPolicy.WORKING_DAYS,
+      });
+
+      mockPayrollSettingsRepository.findActive.mockResolvedValueOnce({
+        fixedWorkingDaysPerMonth: null,
+      });
+      await controller.updateCalculationRules(dto, mockRequest).then(
+        () => {
+          throw new Error('Expected WORKING_DAYS without settings to fail');
+        },
+        (err: unknown) => {
+          expect(err).toMatchObject({
+            statusCode: HttpStatus.BAD_REQUEST,
+            code: ErrorCode.VALIDATION_ERROR,
+          });
+          expect((err as Error).message).toContain('fixedWorkingDaysPerMonth');
+        },
+      );
+
+      mockPayrollSettingsRepository.findActive.mockResolvedValueOnce({
+        fixedWorkingDaysPerMonth: 0,
+      });
+      await expect(
+        controller.updateCalculationRules(dto, mockRequest),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.BAD_REQUEST,
+        code: ErrorCode.VALIDATION_ERROR,
+      });
+
+      mockPayrollSettingsRepository.findActive.mockResolvedValueOnce({
+        fixedWorkingDaysPerMonth: 32,
+      });
+      await expect(
+        controller.updateCalculationRules(dto, mockRequest),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.BAD_REQUEST,
+        code: ErrorCode.VALIDATION_ERROR,
+      });
+    });
+
+    it('7.2 Allows enabling WORKING_DAYS when valid integer fixedWorkingDaysPerMonth (1-31) is configured', async () => {
+      mockPayrollSettingsRepository.findActive.mockResolvedValueOnce({
+        fixedWorkingDaysPerMonth: 22,
+      });
+      const dto = await validateBody(UpdateCalculationRulesDto, {
+        prorationPolicy: PayrollProrationPolicy.WORKING_DAYS,
+      });
+
+      const res = await controller.updateCalculationRules(dto, mockRequest);
+      expect(res.success).toBe(true);
+      expect(res.data.prorationPolicy).toBe(
+        PayrollProrationPolicy.WORKING_DAYS,
+      );
     });
   });
 });

@@ -598,11 +598,18 @@ describe('Leave Balance Allocation API Integration Suite (POST /api/v1/leaves/ba
       expect(stored?.carriedForwardDays).toBe(4);
       expect(stored?.availableBalance).toBe(18);
 
-      // Verify immutable ALLOCATION transaction was recorded
-      expect(leaveTransactionsStore).toHaveLength(1);
-      const tx = leaveTransactionsStore[0];
+      // Verify immutable CARRY_FORWARD + ALLOCATION transactions were recorded
+      expect(leaveTransactionsStore).toHaveLength(2);
+      const cfTx = leaveTransactionsStore[0];
+      expect(cfTx.transactionType).toBe(LeaveTransactionType.CARRY_FORWARD);
+      expect(cfTx.days).toBe(4);
+      expect(cfTx.previousAvailable).toBe(0);
+      expect(cfTx.newAvailable).toBe(4);
+
+      const tx = leaveTransactionsStore[1];
       expect(tx.transactionType).toBe(LeaveTransactionType.ALLOCATION);
       expect(tx.days).toBe(14);
+      expect(tx.previousAvailable).toBe(4);
       expect(tx.newAvailable).toBe(18);
       expect(tx.employeeId.toString()).toBe(employee._id.toString());
       expect(tx.leaveTypeId.toString()).toBe(leaveType._id.toString());
@@ -776,12 +783,12 @@ describe('Leave Balance Allocation API Integration Suite (POST /api/v1/leaves/ba
       expect(response.data[0].availableBalance).toBe(20);
     });
 
-    it('should accept any carriedForwardDays when maxCarryForwardDays is 0 (unlimited carry-forward)', async () => {
+    it('should reject carriedForwardDays > 0 when maxCarryForwardDays is 0 (0 means 0 carry-forward allowed)', async () => {
       const employee = createActiveEmployee();
       const leaveType = createLeaveType({
         annualAllocation: 15,
         isCarryForwardEnabled: true,
-        maxCarryForwardDays: 0, // 0 = unlimited
+        maxCarryForwardDays: 0, // 0 means 0 carry-forward allowed
       });
 
       const payload = {
@@ -792,11 +799,31 @@ describe('Leave Balance Allocation API Integration Suite (POST /api/v1/leaves/ba
         carriedForwardDays: 45,
       };
 
-      const response = await executeAllocateApi(payload);
+      await expect(executeAllocateApi(payload)).rejects.toMatchObject({
+        statusCode: HttpStatus.BAD_REQUEST,
+        code: ErrorCode.VALIDATION_ERROR,
+      });
+    });
+
+    it('should allow pro-rata allocation when isProRata is true and days <= annualAllocation', async () => {
+      const employee = createActiveEmployee();
+      const leaveType = createLeaveType({
+        annualAllocation: 12,
+        isCarryForwardEnabled: false,
+      });
+
+      const response = await executeAllocateApi({
+        employeeId: employee._id.toString(),
+        leaveTypeId: leaveType._id.toString(),
+        year: 2026,
+        days: 6,
+        isProRata: true,
+        remarks: 'Mid-year joiner pro-rata allocation',
+      });
 
       expect(response.success).toBe(true);
-      expect(response.data[0].carriedForwardDays).toBe(45);
-      expect(response.data[0].availableBalance).toBe(60);
+      expect(response.data[0].allocatedDays).toBe(6);
+      expect(response.data[0].availableBalance).toBe(6);
     });
   });
 

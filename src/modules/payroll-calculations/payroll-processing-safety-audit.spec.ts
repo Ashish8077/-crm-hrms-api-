@@ -98,7 +98,7 @@ import {
 import { computePayrollInputFingerprint } from './utils/payroll-input-fingerprint.util';
 
 class InMemoryPayrollRecordRepo {
-  private readonly store = new Map<string, PayrollRecordLean>();
+  readonly store = new Map<string, PayrollRecordLean>();
   public createCalls = 0;
   public recalcCalls = 0;
 

@@ -17,6 +17,7 @@ export class CompOffExpiryScheduler {
   constructor(private readonly compOffService: CompOffService) {}
 
   @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT, {
+    name: 'comp-off-expiry',
     timeZone: ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
   })
   async handleDailyCompOffExpiry(): Promise<void> {

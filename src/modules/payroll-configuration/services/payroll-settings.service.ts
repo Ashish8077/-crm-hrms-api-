@@ -1,6 +1,7 @@
-import { HttpStatus, Injectable } from '@nestjs/common';
+import { HttpStatus, Injectable, Optional } from '@nestjs/common';
 import { Types } from 'mongoose';
 import { PayrollSettingsRepository } from '../repositories/payroll-settings.repository';
+import { PayrollCalculationRuleRepository } from '../repositories/payroll-calculation-rule.repository';
 import { UpdatePayrollSettingsDto } from '../dto/update-payroll-settings.dto';
 import {
   PayrollConfigurationMapper,
@@ -9,6 +10,7 @@ import {
 import {
   PAYROLL_CONFIGURATION_DEFAULTS,
   PAYROLL_CURRENCY_PRECISION_MAP,
+  PayrollProrationPolicy,
   WorkingDaysPolicy,
 } from '../constants/payroll-configuration.constant';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
@@ -25,6 +27,8 @@ export class PayrollSettingsService {
   constructor(
     private readonly settingsRepository: PayrollSettingsRepository,
     private readonly auditLogsService: AuditLogsService,
+    @Optional()
+    private readonly ruleRepository?: PayrollCalculationRuleRepository,
   ) {}
 
   async getSettings(): Promise<PayrollSettingsResponse> {
@@ -68,10 +72,15 @@ export class PayrollSettingsService {
     if (effectivePolicy === WorkingDaysPolicy.FIXED_WORKING_DAYS) {
       const resolvedDays =
         dto.fixedWorkingDaysPerMonth ?? existing?.fixedWorkingDaysPerMonth;
-      if (!resolvedDays || resolvedDays < 1 || resolvedDays > 31) {
+      if (
+        typeof resolvedDays !== 'number' ||
+        !Number.isInteger(resolvedDays) ||
+        resolvedDays < 1 ||
+        resolvedDays > 31
+      ) {
         throw new AppError(
           ErrorCode.VALIDATION_ERROR,
-          'fixedWorkingDaysPerMonth (1-31) is required when workingDaysPolicy is FIXED_WORKING_DAYS.',
+          'fixedWorkingDaysPerMonth (integer 1-31) is required when workingDaysPolicy is FIXED_WORKING_DAYS.',
           HttpStatus.BAD_REQUEST,
         );
       }
@@ -89,6 +98,28 @@ export class PayrollSettingsService {
       }
       if (dto.workingDaysPolicy !== undefined) {
         effectiveFixedWorkingDays = null;
+      }
+
+      if (this.ruleRepository) {
+        const activeRules = await this.ruleRepository.findActive();
+        const resultingFixedDays =
+          effectiveFixedWorkingDays === undefined
+            ? (existing?.fixedWorkingDaysPerMonth ?? null)
+            : effectiveFixedWorkingDays;
+        if (
+          activeRules?.prorationPolicy ===
+            PayrollProrationPolicy.WORKING_DAYS &&
+          (typeof resultingFixedDays !== 'number' ||
+            !Number.isInteger(resultingFixedDays) ||
+            resultingFixedDays < 1 ||
+            resultingFixedDays > 31)
+        ) {
+          throw new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            'Cannot clear fixedWorkingDaysPerMonth or switch away from FIXED_WORKING_DAYS while payroll calculation rules use prorationPolicy WORKING_DAYS.',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
       }
     }
 

@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { ATTENDANCE_CONSTANTS } from '../constants/attendance.constant';
 import { AttendanceFinalizationService } from '../services/attendance-finalization.service';
 
 /**
@@ -30,7 +31,10 @@ export class AttendanceFinalizationScheduler {
    * Runs daily at 08:00 AM after all overnight and standard shifts
    * from the previous cycle have concluded their shift end and grace period.
    */
-  @Cron(CronExpression.EVERY_DAY_AT_8AM)
+  @Cron(CronExpression.EVERY_DAY_AT_8AM, {
+    name: 'attendance-daily-finalization',
+    timeZone: ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
+  })
   async handleDailyAbsenceFinalization(): Promise<void> {
     try {
       this.logger.log('Starting daily attendance absence finalization run...');

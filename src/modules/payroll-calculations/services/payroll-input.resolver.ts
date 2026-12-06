@@ -788,21 +788,32 @@ export class PayrollInputResolver {
       paidLeaveDays === 0 &&
       totalLopDays >= eligibleWorkingDays;
 
-    if (isFullPeriodLop) {
-      return 0;
-    }
-
-    if (
-      configuration.prorationPolicy === PayrollProrationPolicy.WORKING_DAYS &&
-      configuration.fixedWorkingDaysPerMonth &&
-      configuration.fixedWorkingDaysPerMonth > 0
-    ) {
+    if (configuration.prorationPolicy === PayrollProrationPolicy.WORKING_DAYS) {
       const fixedMonthlyWorkingDays = configuration.fixedWorkingDaysPerMonth;
+      if (
+        typeof fixedMonthlyWorkingDays !== 'number' ||
+        !Number.isInteger(fixedMonthlyWorkingDays) ||
+        fixedMonthlyWorkingDays < 1 ||
+        fixedMonthlyWorkingDays > 31
+      ) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Payroll prorationPolicy WORKING_DAYS requires a valid integer fixedWorkingDaysPerMonth (1-31) in payroll settings.',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      if (isFullPeriodLop) {
+        return 0;
+      }
       const workingBase =
         tenureCalendarDays === calendarDays
           ? fixedMonthlyWorkingDays
           : Math.min(eligibleWorkingDays, fixedMonthlyWorkingDays);
       return roundPayrollDays(Math.max(0, workingBase - totalLopDays));
+    }
+
+    if (isFullPeriodLop) {
+      return 0;
     }
 
     if (
@@ -925,7 +936,7 @@ export class PayrollInputResolver {
       if (overlappingPartial.length > 0) {
         throw new AppError(
           ErrorCode.VALIDATION_ERROR,
-          `Salary assignment does not cover the employee's active tenure (${effectiveTenureStart.toISOString().slice(0, 10)} to ${effectiveTenureEnd.toISOString().slice(0, 10)}) in payroll period '${period.periodCode}'. Mid-period salary revisions or partial coverage are not supported.`,
+          `Salary assignment does not cover the employee's active tenure (${effectiveTenureStart.toISOString().slice(0, 10)} to ${effectiveTenureEnd.toISOString().slice(0, 10)}) in payroll period '${period.periodCode}'. Salary revisions must align with the payroll cycle boundary and initial assignments must cover from joining date; mid-period salary revisions or partial coverage are not supported.`,
           HttpStatus.BAD_REQUEST,
         );
       }

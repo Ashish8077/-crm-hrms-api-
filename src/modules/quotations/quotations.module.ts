@@ -1,6 +1,5 @@
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
-import { ScheduleModule } from '@nestjs/schedule';
 import { Quotation, QuotationSchema } from './schemas/quotation.schema';
 import {
   QuotationSequence,
@@ -45,7 +44,6 @@ import { DashboardModule } from '../dashboard/dashboard.module';
       { name: EmailOutbox.name, schema: EmailOutboxSchema },
       { name: QuotationActivityLog.name, schema: QuotationActivityLogSchema },
     ]),
-    ScheduleModule.forRoot(),
     ProductsModule,
     DealsModule,
     RolesModule,

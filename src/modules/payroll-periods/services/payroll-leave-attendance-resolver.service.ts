@@ -624,13 +624,23 @@ export class PayrollLeaveAttendanceResolverService {
       const attBucket = validAttendanceByDate.get(dStr);
       const verifiedStatus = verifiedStatusByDate.get(dStr);
 
+      const isUnworkedHalfDayLeavePlaceholder =
+        verifiedStatus === AttendanceStatus.HALF_DAY &&
+        Boolean(attBucket?.leaveRequestId) &&
+        attBucket?.regularizationId === null &&
+        !attBucket?.checkInTime &&
+        (attBucket?.totalWorkMinutes ?? 0) <= 0;
+
       if (
         verifiedStatus === AttendanceStatus.PRESENT ||
         verifiedStatus === AttendanceStatus.LATE ||
         verifiedStatus === AttendanceStatus.REGULARIZED
       ) {
         presentDays++;
-      } else if (verifiedStatus === AttendanceStatus.HALF_DAY) {
+      } else if (
+        verifiedStatus === AttendanceStatus.HALF_DAY &&
+        !isUnworkedHalfDayLeavePlaceholder
+      ) {
         halfDays++;
       } else if (verifiedStatus === AttendanceStatus.INCOMPLETE) {
         incompleteDays++;
@@ -691,10 +701,24 @@ export class PayrollLeaveAttendanceResolverService {
           leaveAttendanceMismatchDates.add(dStr);
         }
       } else if (verifiedStatus === AttendanceStatus.HALF_DAY) {
-        // HALF_DAY attendance covers 0.5 worked day:
-        // - If paired with 0.5 approved leave (uncoveredWorkingSlot = 0.5), 0.5 worked + 0.5 leave = 0 extra LOP!
-        // - If no leave covers the other half (uncoveredWorkingSlot = 1.0), 0.5 half-day deduction!
-        if (uncoveredWorkingSlot > 0.5) {
+        if (isUnworkedHalfDayLeavePlaceholder) {
+          // Pre-created half-day leave record with zero work and no check-in:
+          // employee never punched in or regularized for the uncovered half -> LOP on evaluatable working days.
+          if (dStr <= branchTodayStr && uncoveredWorkingSlot > 0) {
+            attendanceAbsenceDays = roundPayrollDays(
+              attendanceAbsenceDays + uncoveredWorkingSlot,
+            );
+            attendanceAbsenceLopDays = roundPayrollDays(
+              attendanceAbsenceLopDays + uncoveredWorkingSlot,
+            );
+            halfDayDeductions = roundPayrollDays(
+              halfDayDeductions + uncoveredWorkingSlot,
+            );
+          }
+        } else if (uncoveredWorkingSlot > 0.5) {
+          // HALF_DAY attendance covers 0.5 worked day:
+          // - If paired with 0.5 approved leave (uncoveredWorkingSlot = 0.5), 0.5 worked + 0.5 leave = 0 extra LOP!
+          // - If no leave covers the other half (uncoveredWorkingSlot = 1.0), 0.5 half-day deduction!
           const halfLop = roundPayrollDays(uncoveredWorkingSlot - 0.5);
           attendanceAbsenceDays = roundPayrollDays(
             attendanceAbsenceDays + halfLop,

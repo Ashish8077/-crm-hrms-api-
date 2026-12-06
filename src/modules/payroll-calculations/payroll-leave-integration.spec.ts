@@ -266,6 +266,9 @@ describe('Payroll Leave & Attendance LOP Integration (Step 4.2 Comprehensive Sui
       empId?: Types.ObjectId;
       regularizationId?: Types.ObjectId | null;
       recordCount?: number;
+      leaveRequestId?: Types.ObjectId | null;
+      checkInTime?: Date | null;
+      totalWorkMinutes?: number;
     } = {},
   ) => {
     attendanceBuckets.push({
@@ -278,11 +281,13 @@ describe('Payroll Leave & Attendance LOP Integration (Step 4.2 Comprehensive Sui
       lateMinutes: 0,
       isEarlyDeparture: false,
       earlyDepartureMinutes: 0,
-      totalWorkMinutes: status === AttendanceStatus.ABSENT ? 0 : 480,
+      totalWorkMinutes:
+        opts.totalWorkMinutes ?? (status === AttendanceStatus.ABSENT ? 0 : 480),
       totalBreakMinutes: 0,
       overtimeMinutes: 0,
       regularizationId: opts.regularizationId ?? null,
-      leaveRequestId: null,
+      leaveRequestId: opts.leaveRequestId ?? null,
+      checkInTime: opts.checkInTime ?? null,
     });
   };
 
@@ -739,6 +744,47 @@ describe('Payroll Leave & Attendance LOP Integration (Step 4.2 Comprehensive Sui
     expect(res.snapshot.totalLopDays).toBe(1);
     expect(res.snapshot.payableDays).toBe(29);
     expect(res.snapshot.grossEarnings).toBe('29000.00');
+  });
+
+  it('closes the half-day no-show loophole when pre-created HALF_DAY leave record has checkInTime: null and totalWorkMinutes: 0', async () => {
+    // Employee has an approved 0.5d Paid Leave on Apr 01; syncLeaveAttendance pre-created HALF_DAY record.
+    // Employee never showed up (checkInTime: null, totalWorkMinutes: 0).
+    // Must NOT earn 0.5 worked halfDays and MUST deduct 0.5 LOP for the uncovered working half!
+    const halfLeave = addLeave({
+      startDate: '2026-04-01',
+      endDate: '2026-04-01',
+      isPaid: true,
+      isHalfDay: true,
+    });
+    addAttendance('2026-04-01', AttendanceStatus.HALF_DAY, {
+      leaveRequestId: halfLeave._id,
+      checkInTime: null,
+      totalWorkMinutes: 0,
+    });
+
+    // Also test Apr 02 where employee DID check in and work 240 mins -> valid HALF_DAY worked -> 0 LOP
+    const halfWorkedLeave = addLeave({
+      startDate: '2026-04-02',
+      endDate: '2026-04-02',
+      isPaid: true,
+      isHalfDay: true,
+    });
+    addAttendance('2026-04-02', AttendanceStatus.HALF_DAY, {
+      leaveRequestId: halfWorkedLeave._id,
+      checkInTime: new Date('2026-04-02T09:00:00.000Z'),
+      totalWorkMinutes: 240,
+    });
+
+    const res = await calculationService.preview({
+      payrollPeriodId: periodId.toString(),
+      employeeId: employeeId.toString(),
+    });
+
+    expect(res.snapshot.paidLeaveDays).toBe(1); // 0.5 + 0.5
+    expect(res.snapshot.halfDays).toBe(1); // ONLY Apr 02 counted as worked HALF_DAY (never Apr 01)
+    expect(res.snapshot.halfDayDeductions).toBe(0.5);
+    expect(res.snapshot.totalLopDays).toBe(0.5);
+    expect(res.snapshot.payableDays).toBe(29.5);
   });
 
   it('never double-deducts when ABSENT attendance coincides with approved Unpaid Leave or Paid Leave on the same date', async () => {
@@ -1437,6 +1483,34 @@ describe('Payroll Leave & Attendance LOP Integration (Step 4.2 Comprehensive Sui
       expect(febJoiner.snapshot.tenureCalendarDays).toBe(14);
       expect(febJoiner.snapshot.payableDays).toBe(14);
       expect(febJoiner.snapshot.grossEarnings).toBe('15000.00');
+    });
+
+    it('rejects runtime calculation under WORKING_DAYS when fixedWorkingDaysPerMonth is missing or invalid instead of falling back', async () => {
+      rulesDoc = {
+        ...rulesDoc,
+        prorationPolicy: PayrollProrationPolicy.WORKING_DAYS,
+      };
+      settingsDoc = {
+        ...settingsDoc,
+        fixedWorkingDaysPerMonth: null,
+      };
+
+      await calculationService
+        .preview({
+          payrollPeriodId: periodId.toString(),
+          employeeId: employeeId.toString(),
+        })
+        .then(
+          () => {
+            throw new Error('Expected invalid WORKING_DAYS preview to fail');
+          },
+          (err: unknown) => {
+            expect(err).toMatchObject({ statusCode: 400 });
+            expect((err as Error).message).toContain(
+              'fixedWorkingDaysPerMonth',
+            );
+          },
+        );
     });
   });
 });

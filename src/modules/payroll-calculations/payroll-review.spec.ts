@@ -1144,9 +1144,46 @@ describe('Step 6 — Payroll Review & Approval Integration Suite', () => {
     });
   });
 
+  const seedCompleteWeekdayAttendance = (
+    empIds: Types.ObjectId[],
+    startStr: string,
+    endStr: string,
+    opts?: { incompleteOnDate?: string },
+  ) => {
+    const cursor = new Date(`${startStr}T00:00:00.000Z`);
+    const end = new Date(`${endStr}T00:00:00.000Z`);
+    while (cursor.getTime() <= end.getTime()) {
+      const dStr = cursor.toISOString().slice(0, 10);
+      const status =
+        opts?.incompleteOnDate === dStr
+          ? AttendanceStatus.INCOMPLETE
+          : AttendanceStatus.PRESENT;
+      for (const empId of empIds) {
+        attendanceBuckets.push({
+          employeeId: empId,
+          attendanceDate: dStr,
+          recordCount: 1,
+          status,
+          statuses: [status],
+          isLate: false,
+          lateMinutes: 0,
+          isEarlyDeparture: false,
+          earlyDepartureMinutes: 0,
+          totalWorkMinutes: status === AttendanceStatus.PRESENT ? 480 : 0,
+          totalBreakMinutes: 0,
+          overtimeMinutes: 0,
+          regularizationId: null,
+          leaveRequestId: null,
+        });
+      }
+      cursor.setUTCDate(cursor.getUTCDate() + 1);
+    }
+  };
+
   const seedCompletedPeriodWithTwoEmployees = async () => {
     const emp1Id = addEmployee('EMP001', { departmentId: deptAId });
     const emp2Id = addEmployee('EMP002', { departmentId: deptBId });
+    seedCompleteWeekdayAttendance([emp1Id, emp2Id], '2026-04-01', '2026-04-30');
     await processingController.processPeriod(periodId, {}, makeReq());
     await periodsService.updateStatus(
       periodId,
@@ -1268,7 +1305,7 @@ describe('Step 6 — Payroll Review & Approval Integration Suite', () => {
   });
 
   it('blocks approval when failures, missing records, stale records, or unresolved anomalies exist', async () => {
-    const { emp1Id } = await seedCompletedPeriodWithTwoEmployees();
+    const { emp1Id, emp2Id } = await seedCompletedPeriodWithTwoEmployees();
 
     // 1. Unresolved failure blocks approval
     const failKey = `${periodId.toHexString()}:${emp1Id.toHexString()}`;
@@ -1332,7 +1369,8 @@ describe('Step 6 — Payroll Review & Approval Integration Suite', () => {
     ).rejects.toMatchObject({ statusCode: HttpStatus.CONFLICT });
     leaves.length = 0;
 
-    // 5. Reviewable anomaly requires acknowledgment + reason, and passes once acknowledged
+    // 5. Missing attendance (UNFINALIZED_MISSING_DAYS) hard-blocks approval EVEN WITH acknowledgeAnomalies=true;
+    // once missing days are finalized, reviewable anomalies (INCOMPLETE_ATTENDANCE_RECORD) require ack + reason
     const altPeriodId = new Types.ObjectId();
     periodStore.set(altPeriodId.toHexString(), {
       _id: altPeriodId,
@@ -1352,9 +1390,26 @@ describe('Step 6 — Payroll Review & Approval Integration Suite', () => {
       updatedAt: new Date(),
       __v: 0,
     });
-    // Seed partial attendance on a weekday so employee has UNFINALIZED_MISSING_DAYS (reviewable warning)
+    // Seed only 1 day so remaining May weekdays trigger UNFINALIZED_MISSING_DAYS
+    const partialBucketsStart = attendanceBuckets.length;
     attendanceBuckets.push({
       employeeId: emp1Id,
+      attendanceDate: '2026-05-04',
+      recordCount: 1,
+      status: AttendanceStatus.PRESENT,
+      statuses: [AttendanceStatus.PRESENT],
+      isLate: false,
+      lateMinutes: 0,
+      isEarlyDeparture: false,
+      earlyDepartureMinutes: 0,
+      totalWorkMinutes: 480,
+      totalBreakMinutes: 0,
+      overtimeMinutes: 0,
+      regularizationId: null,
+      leaveRequestId: null,
+    });
+    attendanceBuckets.push({
+      employeeId: emp2Id,
       attendanceDate: '2026-05-04',
       recordCount: 1,
       status: AttendanceStatus.PRESENT,
@@ -1376,6 +1431,70 @@ describe('Step 6 — Payroll Review & Approval Integration Suite', () => {
       actorId,
       [roleId],
     );
+
+    const missingReview = await reviewController.getReviewSummary(altPeriodId);
+    expect(missingReview.data.approvalEligibility.canApprove).toBe(false);
+    expect(missingReview.data.readiness.hasBlockingAnomalies).toBe(true);
+    expect(missingReview.data.readiness.blockingWarningCodes).toContain(
+      'UNFINALIZED_MISSING_DAYS',
+    );
+
+    const recordCountBeforeBlockedApproval = recordStore.size;
+    await reviewController
+      .approvePeriod(
+        altPeriodId,
+        {
+          acknowledgeAnomalies: true,
+          reason: 'Attempting to approve without attendance finalization',
+        },
+        makeReq(),
+      )
+      .then(
+        () => {
+          throw new Error('Expected approval with missing days to fail');
+        },
+        (err: unknown) => {
+          expect(err).toMatchObject({
+            code: ErrorCode.CONCURRENT_MODIFICATION,
+            statusCode: HttpStatus.CONFLICT,
+          });
+          expect((err as Error).message).toContain('UNFINALIZED_MISSING_DAYS');
+        },
+      );
+    // Guard does not auto-create ABSENT attendance rows or mutate calculated snapshots
+    expect(
+      attendanceBuckets.some((b) => b.status === AttendanceStatus.ABSENT),
+    ).toBe(false);
+    expect(recordStore.size).toBe(recordCountBeforeBlockedApproval);
+
+    // Resolve missing working days cleanly (simulate attendance finalization + 1 reviewable INCOMPLETE record)
+    // and recalculate affected records so snapshots reflect finalized attendance
+    attendanceBuckets.splice(partialBucketsStart);
+    seedCompleteWeekdayAttendance(
+      [emp1Id, emp2Id],
+      '2026-05-01',
+      '2026-05-31',
+      {
+        incompleteOnDate: '2026-05-05',
+      },
+    );
+    await periodsService.updateStatus(
+      altPeriodId,
+      {
+        status: PayrollPeriodStatus.PROCESSING,
+        reason: 'Reprocess after attendance finalization',
+      },
+      actorId,
+      [roleId],
+    );
+    await processingController.processPeriod(altPeriodId, {}, makeReq());
+    await periodsService.updateStatus(
+      altPeriodId,
+      { status: PayrollPeriodStatus.COMPLETED },
+      actorId,
+      [roleId],
+    );
+
     await expect(
       reviewController.approvePeriod(altPeriodId, {}, makeReq()),
     ).rejects.toMatchObject({
@@ -1396,7 +1515,7 @@ describe('Step 6 — Payroll Review & Approval Integration Suite', () => {
       altPeriodId,
       {
         acknowledgeAnomalies: true,
-        reason: 'Missing days verified with site lead',
+        reason: 'Incomplete punch verified with site lead',
       },
       makeReq(),
     );
@@ -1646,6 +1765,11 @@ describe('Step 6 — Payroll Review & Approval Integration Suite', () => {
     } as unknown as EmployeeLean);
 
     // Process period -> 1 succeeds, 2 fail
+    seedCompleteWeekdayAttendance(
+      [healthyEmpId, failedEmp1Id, failedEmp2Id],
+      '2026-04-01',
+      '2026-04-30',
+    );
     const run1 = await processingService.processPeriod(periodId, {}, actorId);
     expect(run1.failedEmployees).toBe(2);
     expect(failureStore.size).toBe(2);

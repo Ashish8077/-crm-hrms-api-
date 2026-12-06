@@ -102,12 +102,12 @@ describe('EmployeeSalariesMeController', () => {
       );
       expect(result.data?.salaryAmount).toBe(50000);
       expect(result.data?.salarySnapshot.totalCtcMonthly).toBe(50000);
-      expect('createdBy' in (result.data as Record<string, unknown>)).toBe(
-        false,
-      );
-      expect('updatedBy' in (result.data as Record<string, unknown>)).toBe(
-        false,
-      );
+      expect(
+        'createdBy' in (result.data as unknown as Record<string, unknown>),
+      ).toBe(false);
+      expect(
+        'updatedBy' in (result.data as unknown as Record<string, unknown>),
+      ).toBe(false);
     });
 
     it('returns data: null with success: true when employee has no active salary assignment', async () => {

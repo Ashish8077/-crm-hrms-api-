@@ -42,6 +42,8 @@ import { AuditAction } from '../../audit-logs/constants/audit-log.constant';
 import { AuthorizationService } from '../../authorization/authorization.service';
 import { PermissionKeys } from '../../permissions/constants/permission.constant';
 import { WeeklyOffService } from '../../work-schedules/services/weekly-off.service';
+import { PayrollPeriodRepository } from '../../payroll-periods/repositories/payroll-period.repository';
+import { PayrollPeriodStatus } from '../../payroll-periods/constants/payroll-period.constant';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
 import {
@@ -50,6 +52,7 @@ import {
   LeaveTransactionType,
   CompOffStatus,
   HolidayType,
+  ReconcileCancellationAction,
 } from '../constants/leaves.constant';
 import {
   EmploymentStatus,
@@ -74,6 +77,7 @@ describe('LeavesService', () => {
   let auditLogsService: jest.Mocked<AuditLogsService>;
   let authorizationService: jest.Mocked<AuthorizationService>;
   let weeklyOffService: jest.Mocked<WeeklyOffService>;
+  let payrollPeriodRepo: jest.Mocked<PayrollPeriodRepository>;
 
   const mockSession = {
     withTransaction: jest
@@ -272,9 +276,11 @@ describe('LeavesService', () => {
             findById: jest.fn(),
             findByEmployeeTypeYear: jest.fn(),
             findAllByEmployeeAndYear: jest.fn(),
+            findByEmployeeAndLeaveTypeAllYears: jest.fn().mockResolvedValue([]),
             upsertAllocation: jest.fn(),
             reserveBalance: jest.fn(),
             releaseReservation: jest.fn(),
+            forfeitExpiredReservation: jest.fn(),
             debitApprovedBalance: jest.fn(),
             creditCancelledBalance: jest.fn(),
             manualAdjust: jest.fn(),
@@ -358,6 +364,12 @@ describe('LeavesService', () => {
           },
         },
         {
+          provide: PayrollPeriodRepository,
+          useValue: {
+            findLockedOverlappingPeriod: jest.fn().mockResolvedValue(null),
+          },
+        },
+        {
           provide: getConnectionToken(),
           useValue: mockConnection,
         },
@@ -378,6 +390,7 @@ describe('LeavesService', () => {
     auditLogsService = module.get(AuditLogsService);
     authorizationService = module.get(AuthorizationService);
     weeklyOffService = module.get(WeeklyOffService);
+    payrollPeriodRepo = module.get(PayrollPeriodRepository);
     authorizationService.hasPermission.mockResolvedValue(true);
     leaveTransactionRepo.findCarryForwardTransaction.mockResolvedValue(null);
   });
@@ -4085,6 +4098,234 @@ describe('LeavesService', () => {
         statusCode: HttpStatus.CONFLICT,
       });
     });
+
+    it('allows December-earned Comp-Off to be applied and approved in January via balanceYearBreakdown', async () => {
+      const compOffLeaveType: LeaveTypeLean = {
+        _id: new Types.ObjectId(),
+        name: 'Compensatory Off',
+        code: 'COMP_OFF',
+        isPaid: true,
+        annualAllocation: 0,
+        allowHalfDay: true,
+        allowNegativeBalance: false,
+        allowDuringNoticePeriod: false,
+        applicableEmploymentStatuses: [EmploymentStatus.ACTIVE],
+        deductWeekends: false,
+        deductHolidays: false,
+        maxConsecutiveDays: 5,
+        requiresAttachment: false,
+        isCarryForwardEnabled: false,
+        maxCarryForwardDays: 0,
+        isActive: true,
+        deletedAt: null,
+        createdBy: null,
+        updatedBy: null,
+        deletedBy: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+
+      const decCompOffRecord: CompOffRecordLean = {
+        _id: new Types.ObjectId(),
+        employeeId: mockEmployee._id,
+        attendanceDate: '2026-12-20',
+        overtimeMinutes: 480,
+        earnedDays: 1,
+        redeemedDays: 0,
+        remainingDays: 1,
+        expiredDays: 0,
+        status: CompOffStatus.APPROVED,
+        expiryDate: '2027-03-20',
+        redeemedAt: null,
+        redeemedLeaveRequestId: null,
+        reason: 'Year-end overtime',
+        reviewedBy: managerUserId,
+        reviewedAt: new Date(),
+        deletedAt: null,
+        createdBy: actorUserId,
+        updatedBy: null,
+        deletedBy: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+
+      employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+      leaveTypeRepo.findById.mockResolvedValue(compOffLeaveType);
+      holidayRepo.findApplicableHolidays.mockResolvedValue([]);
+      compOffRepo.findAvailableCompOffs.mockResolvedValue([decCompOffRecord]);
+      (
+        leaveBalanceRepo.findByEmployeeAndLeaveTypeAllYears as jest.Mock
+      ).mockResolvedValue([
+        {
+          ...mockBalance,
+          leaveTypeId: compOffLeaveType._id,
+          year: 2026,
+          availableBalance: 1,
+          pendingDays: 0,
+        },
+        {
+          ...mockBalance,
+          leaveTypeId: compOffLeaveType._id,
+          year: 2027,
+          availableBalance: 0,
+          pendingDays: 0,
+        },
+      ]);
+      leaveBalanceRepo.reserveBalance.mockResolvedValue({
+        ...mockBalance,
+        leaveTypeId: compOffLeaveType._id,
+        year: 2026,
+        availableBalance: 0,
+        pendingDays: 1,
+      });
+      leaveRequestRepo.create.mockImplementation((doc) =>
+        Promise.resolve(doc as unknown as LeaveRequestLean),
+      );
+
+      const applied = await service.applyLeave(actorUserId, {
+        leaveTypeId: compOffLeaveType._id.toString(),
+        startDate: '2027-01-15',
+        endDate: '2027-01-15',
+        isHalfDay: false,
+        reason: 'Using Dec Comp-Off in Jan',
+      });
+
+      expect(applied.yearBreakdown).toEqual([{ year: 2027, days: 1 }]);
+      expect(applied.balanceYearBreakdown).toEqual([{ year: 2026, days: 1 }]);
+      expect(leaveBalanceRepo.reserveBalance).toHaveBeenCalledWith(
+        mockEmployee._id,
+        compOffLeaveType._id,
+        2026,
+        1,
+        false,
+        actorUserId,
+        expect.anything(),
+      );
+
+      // Now approve that cross-year request: must debit year 2026 and redeem decCompOffRecord
+      employeeRepo.findByUserId.mockResolvedValue(mockManager);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      leaveRequestRepo.findById.mockResolvedValue(applied);
+      leaveRequestRepo.updateStatus.mockResolvedValue({
+        ...applied,
+        status: LeaveRequestStatus.APPROVED,
+      });
+      leaveBalanceRepo.debitApprovedBalance.mockResolvedValue({
+        ...mockBalance,
+        year: 2026,
+        pendingDays: 0,
+        usedDays: 1,
+        availableBalance: 0,
+      });
+
+      await service.approveLeave(managerUserId, applied._id, {
+        remarks: 'Approved Dec->Jan Comp-Off',
+      });
+
+      expect(leaveBalanceRepo.debitApprovedBalance).toHaveBeenCalledWith(
+        mockEmployee._id,
+        compOffLeaveType._id,
+        2026,
+        1,
+        managerUserId,
+        expect.anything(),
+      );
+      expect(compOffRepo.redeemCompOff).toHaveBeenCalledWith(
+        decCompOffRecord._id,
+        applied._id,
+        expect.anything(),
+      );
+    });
+
+    it('prevents phantom COMP_OFF availableBalance when pending request is rejected/cancelled after underlying Comp-Off expires', async () => {
+      const compOffTypeId = new Types.ObjectId();
+      const expiredPendingCompOffReq: LeaveRequestLean = {
+        _id: requestId,
+        employeeId: mockEmployee._id,
+        leaveTypeId: compOffTypeId,
+        leaveTypeSnapshot: {
+          name: 'Compensatory Off',
+          code: 'COMP_OFF',
+          isPaid: true,
+          allowHalfDay: true,
+          deductWeekends: false,
+          deductHolidays: false,
+        },
+        startDate: '2027-01-20',
+        endDate: '2027-01-20',
+        totalDays: 1,
+        isHalfDay: false,
+        halfDaySession: null,
+        yearBreakdown: [{ year: 2027, days: 1 }],
+        balanceYearBreakdown: [{ year: 2026, days: 1 }],
+        status: LeaveRequestStatus.PENDING,
+        reason: 'Comp-off expired while pending',
+        reportingManagerId: mockEmployee.reportingManagerId,
+        approvalTimeline: [],
+        appliedAt: new Date(),
+        deletedAt: null,
+        createdBy: actorUserId,
+        updatedBy: null,
+        deletedBy: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+
+      leaveRequestRepo.findById.mockResolvedValue(expiredPendingCompOffReq);
+      employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+      leaveRequestRepo.updateStatus.mockResolvedValue({
+        ...expiredPendingCompOffReq,
+        status: LeaveRequestStatus.CANCELLED,
+      });
+      // Underlying Comp-Off lot expired -> 0 active remaining credits
+      compOffRepo.findAvailableCompOffs.mockResolvedValue([]);
+      (
+        leaveBalanceRepo.findByEmployeeAndLeaveTypeAllYears as jest.Mock
+      ).mockResolvedValue([
+        {
+          ...mockBalance,
+          leaveTypeId: compOffTypeId,
+          year: 2026,
+          availableBalance: 0,
+          pendingDays: 1,
+        },
+      ]);
+      (
+        leaveBalanceRepo.forfeitExpiredReservation as jest.Mock
+      ).mockResolvedValue({
+        ...mockBalance,
+        leaveTypeId: compOffTypeId,
+        year: 2026,
+        availableBalance: 0,
+        pendingDays: 0,
+        debitedDays: 1,
+      });
+
+      const res = await service.cancelLeave(actorUserId, requestId, {
+        reason: 'Cancelling after comp-off expired',
+      });
+
+      expect(res.status).toBe(LeaveRequestStatus.CANCELLED);
+      expect(leaveBalanceRepo.forfeitExpiredReservation).toHaveBeenCalledWith(
+        mockEmployee._id,
+        compOffTypeId,
+        2026,
+        1,
+        0,
+        1,
+        actorUserId,
+        expect.anything(),
+      );
+      expect(leaveBalanceRepo.releaseReservation).not.toHaveBeenCalled();
+      expect(leaveTransactionRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          transactionType: LeaveTransactionType.EXPIRY,
+          days: -1,
+          year: 2026,
+        }),
+        expect.anything(),
+      );
+    });
   });
 
   // ===========================================================================
@@ -6098,7 +6339,23 @@ describe('LeavesService', () => {
         expect(err.statusCode).toBe(HttpStatus.CONFLICT);
         expect(err.code).toBe(ErrorCode.RESOURCE_ALREADY_EXISTS);
       }
-      expect(leaveTransactionRepo.create).toHaveBeenCalledTimes(1);
+      expect(leaveTransactionRepo.create).toHaveBeenCalledTimes(2);
+      expect(leaveTransactionRepo.create).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({
+          transactionType: LeaveTransactionType.CARRY_FORWARD,
+          days: 3,
+        }),
+        expect.anything(),
+      );
+      expect(leaveTransactionRepo.create).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          transactionType: LeaveTransactionType.ALLOCATION,
+          days: 12,
+        }),
+        expect.anything(),
+      );
     });
 
     it('Test 26: should abort transaction and roll back when database failure occurs during transaction', async () => {
@@ -6307,38 +6564,28 @@ describe('LeavesService', () => {
         expect(leaveBalanceRepo.upsertAllocation).toHaveBeenCalled();
       });
 
-      it('8. Maximum configured as zero (unlimited carry-forward) → success with any positive amount', async () => {
+      it('8. Maximum configured as zero → rejects positive carriedForwardDays (0 means 0 carry-forward allowed)', async () => {
         leaveTypeRepo.findById.mockResolvedValue({
           ...mockLeaveType,
           isCarryForwardEnabled: true,
-          maxCarryForwardDays: 0, // 0 = unlimited carry-forward under established policy
+          maxCarryForwardDays: 0,
         });
         employeeRepo.findById.mockResolvedValue(mockEmployee);
         leaveBalanceRepo.findByEmployeeTypeYear.mockResolvedValue(null);
-        leaveBalanceRepo.upsertAllocation.mockResolvedValue({
-          ...mockBalance,
-          carriedForwardDays: 50,
-          availableBalance: 62,
-        });
 
-        const result = await service.allocateLeave(actorUserId, {
-          employeeId: employeeId.toString(),
-          leaveTypeId: leaveTypeId.toString(),
-          year: 2026,
-          days: 12,
-          carriedForwardDays: 50,
+        await expect(
+          service.allocateLeave(actorUserId, {
+            employeeId: employeeId.toString(),
+            leaveTypeId: leaveTypeId.toString(),
+            year: 2026,
+            days: 12,
+            carriedForwardDays: 5,
+          }),
+        ).rejects.toMatchObject({
+          code: ErrorCode.VALIDATION_ERROR,
+          statusCode: HttpStatus.BAD_REQUEST,
         });
-
-        expect(result.length).toBe(1);
-        expect(leaveBalanceRepo.upsertAllocation).toHaveBeenCalledWith(
-          mockEmployee._id,
-          leaveTypeId,
-          2026,
-          12,
-          50,
-          actorUserId,
-          expect.anything(),
-        );
+        expect(leaveBalanceRepo.upsertAllocation).not.toHaveBeenCalled();
       });
     });
 
@@ -7436,6 +7683,146 @@ describe('LeavesService', () => {
           ),
         );
       });
+
+      it('Scenario 3d: should throw 409 Conflict on concurrent cancelLeave (PENDING) without releasing balance', async () => {
+        leaveRequestRepo.findById.mockResolvedValue({
+          ...pendingRequest,
+          status: LeaveRequestStatus.PENDING,
+        });
+        employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+        leaveRequestRepo.updateStatus.mockResolvedValue(null);
+
+        await expect(
+          service.cancelLeave(actorUserId, requestId, {
+            reason: 'Concurrent cancel attempt 1',
+          }),
+        ).rejects.toThrow(
+          new AppError(
+            ErrorCode.RESOURCE_ALREADY_EXISTS,
+            'Cannot cancel leave request: request is not in PENDING status',
+            HttpStatus.CONFLICT,
+          ),
+        );
+        expect(leaveBalanceRepo.releaseReservation).not.toHaveBeenCalled();
+        expect(leaveTransactionRepo.create).not.toHaveBeenCalled();
+      });
+
+      it('Scenario 3e: should throw 409 Conflict on concurrent cancelLeave (future APPROVED) without crediting balance', async () => {
+        leaveRequestRepo.findById.mockResolvedValue({
+          ...pendingRequest,
+          startDate: '2099-10-01',
+          endDate: '2099-10-02',
+          yearBreakdown: [{ year: 2099, days: 2 }],
+          status: LeaveRequestStatus.APPROVED,
+        });
+        employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+        leaveRequestRepo.updateStatus.mockResolvedValue(null);
+
+        await expect(
+          service.cancelLeave(actorUserId, requestId, {
+            reason: 'Concurrent cancel attempt 2',
+          }),
+        ).rejects.toThrow(
+          new AppError(
+            ErrorCode.RESOURCE_ALREADY_EXISTS,
+            'Cannot cancel leave request: request is not in APPROVED status',
+            HttpStatus.CONFLICT,
+          ),
+        );
+        expect(leaveBalanceRepo.creditCancelledBalance).not.toHaveBeenCalled();
+        expect(leaveTransactionRepo.create).not.toHaveBeenCalled();
+      });
+
+      it('Scenario 3f: should throw 409 Conflict on concurrent cancelLeave (past APPROVED) without creating audit log', async () => {
+        leaveRequestRepo.findById.mockResolvedValue({
+          ...pendingRequest,
+          startDate: '2020-01-10',
+          endDate: '2020-01-11',
+          yearBreakdown: [{ year: 2020, days: 2 }],
+          status: LeaveRequestStatus.APPROVED,
+        });
+        employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+        leaveRequestRepo.updateStatus.mockResolvedValue(null);
+
+        await expect(
+          service.cancelLeave(actorUserId, requestId, {
+            reason: 'Concurrent past cancel attempt',
+          }),
+        ).rejects.toThrow(
+          new AppError(
+            ErrorCode.RESOURCE_ALREADY_EXISTS,
+            'Cannot request cancellation: request is not in APPROVED status',
+            HttpStatus.CONFLICT,
+          ),
+        );
+        expect(auditLogsService.createAuditLog).not.toHaveBeenCalled();
+      });
+
+      it('Scenario 3g: should abort transaction if releaseReservation or creditCancelledBalance returns null in cancelLeave/rejectLeave', async () => {
+        leaveRequestRepo.findById.mockResolvedValue({
+          ...pendingRequest,
+          status: LeaveRequestStatus.PENDING,
+        });
+        employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+        leaveRequestRepo.updateStatus.mockResolvedValue({
+          ...pendingRequest,
+          status: LeaveRequestStatus.CANCELLED,
+        });
+        leaveBalanceRepo.releaseReservation.mockResolvedValue(null);
+
+        await expect(
+          service.cancelLeave(actorUserId, requestId, {
+            reason: 'Missing balance reservation doc',
+          }),
+        ).rejects.toThrow(
+          new AppError(
+            ErrorCode.INTERNAL_SERVER_ERROR,
+            'Failed to release leave balance reservation for year 2026',
+            HttpStatus.INTERNAL_SERVER_ERROR,
+          ),
+        );
+
+        leaveRequestRepo.findById.mockResolvedValue({
+          ...pendingRequest,
+          startDate: '2099-10-01',
+          endDate: '2099-10-02',
+          yearBreakdown: [{ year: 2099, days: 2 }],
+          status: LeaveRequestStatus.APPROVED,
+        });
+        leaveBalanceRepo.creditCancelledBalance.mockResolvedValue(null);
+
+        await expect(
+          service.cancelLeave(actorUserId, requestId, {
+            reason: 'Missing approved balance doc',
+          }),
+        ).rejects.toThrow(
+          new AppError(
+            ErrorCode.INTERNAL_SERVER_ERROR,
+            'Failed to restore cancelled leave balance for year 2099',
+            HttpStatus.INTERNAL_SERVER_ERROR,
+          ),
+        );
+
+        employeeRepo.findByUserId.mockResolvedValue(mockManager);
+        employeeRepo.findById.mockResolvedValue(mockEmployee);
+        leaveRequestRepo.findById.mockResolvedValue({
+          ...pendingRequest,
+          status: LeaveRequestStatus.PENDING,
+        });
+        leaveBalanceRepo.releaseReservation.mockResolvedValue(null);
+
+        await expect(
+          service.rejectLeave(managerUserId, requestId, {
+            reason: 'Missing pending balance on reject',
+          }),
+        ).rejects.toThrow(
+          new AppError(
+            ErrorCode.INTERNAL_SERVER_ERROR,
+            'Failed to release leave balance reservation for year 2026',
+            HttpStatus.INTERNAL_SERVER_ERROR,
+          ),
+        );
+      });
     });
 
     // -------------------------------------------------------------------------
@@ -8402,14 +8789,28 @@ describe('LeavesService', () => {
       findSummariesMock.mockClear();
       employeeRepo.findList.mockResolvedValueOnce({
         data: [{ _id: empId1 }, { _id: empId2 }] as never,
-        meta: { total: 2, page: 1, limit: 1000, totalPages: 1 },
+        meta: {
+          total: 2,
+          page: 1,
+          limit: 1000,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
       });
       const manyLeaves = Array.from({ length: 250 }, (_, idx) =>
         makeReq(idx % 2 === 0 ? empId1 : empId2),
       );
       leaveRequestRepo.findList.mockResolvedValueOnce({
         data: manyLeaves as never,
-        meta: { total: 250, page: 1, limit: 1000, totalPages: 1 },
+        meta: {
+          total: 250,
+          page: 1,
+          limit: 1000,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
       });
       holidayRepo.findApplicableHolidays.mockResolvedValueOnce([] as never);
 
@@ -8421,6 +8822,396 @@ describe('LeavesService', () => {
       expect(orgCal.leaves).toHaveLength(250);
       expect(orgCal.leaves[0].employee?.employeeCode).toBe('EMP-101');
       expect(orgCal.leaves[1].employee?.employeeCode).toBe('EMP-102');
+    });
+  });
+
+  describe('Server-Side Locked Payroll Period Immutability Guard (Batch 2.2)', () => {
+    const lockedPeriod = {
+      _id: new Types.ObjectId(),
+      periodCode: 'PAY-2026-11',
+      status: PayrollPeriodStatus.FINALIZED,
+    };
+
+    const lockedReq: LeaveRequestLean = {
+      _id: requestId,
+      employeeId: mockEmployee._id,
+      leaveTypeId,
+      leaveTypeSnapshot: {
+        name: 'Casual Leave',
+        code: 'CL',
+        isPaid: true,
+        allowHalfDay: true,
+        deductWeekends: false,
+        deductHolidays: false,
+      },
+      startDate: '2026-11-10',
+      endDate: '2026-11-11',
+      totalDays: 2,
+      isHalfDay: false,
+      halfDaySession: null,
+      yearBreakdown: [{ year: 2026, days: 2 }],
+      reason: 'Locked period test',
+      reportingManagerId: mockEmployee.reportingManagerId,
+      status: LeaveRequestStatus.PENDING,
+      approvalTimeline: [],
+      appliedAt: new Date(),
+      deletedAt: null,
+      createdBy: actorUserId,
+      updatedBy: null,
+      deletedBy: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+
+    beforeEach(() => {
+      payrollPeriodRepo.findLockedOverlappingPeriod.mockResolvedValue(
+        lockedPeriod as never,
+      );
+    });
+
+    it('rejects applyLeave with 409 Conflict when dates overlap a FINALIZED payroll period', async () => {
+      employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+      leaveTypeRepo.findById.mockResolvedValue(mockLeaveType);
+      holidayRepo.findApplicableHolidays.mockResolvedValue([]);
+
+      await expect(
+        service.applyLeave(actorUserId, {
+          leaveTypeId: leaveTypeId.toString(),
+          startDate: '2026-11-10',
+          endDate: '2026-11-11',
+          isHalfDay: false,
+          reason: 'Should fail on finalized period',
+        }),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.CONFLICT,
+      });
+      expect(leaveBalanceRepo.reserveBalance).not.toHaveBeenCalled();
+    });
+
+    it('rejects approveLeave and rejectLeave with 409 Conflict when dates overlap a FINALIZED payroll period', async () => {
+      leaveRequestRepo.findById.mockResolvedValue(lockedReq);
+      employeeRepo.findByUserId.mockResolvedValue(mockManager);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+
+      await expect(
+        service.approveLeave(managerUserId, requestId, { remarks: 'Approve' }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.CONFLICT });
+
+      await expect(
+        service.rejectLeave(managerUserId, requestId, { reason: 'Reject' }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.CONFLICT });
+
+      expect(leaveRequestRepo.updateStatus).not.toHaveBeenCalled();
+    });
+
+    it('rejects cancelLeave with 409 Conflict when dates overlap an APPROVED/FINALIZED payroll period', async () => {
+      employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+      payrollPeriodRepo.findLockedOverlappingPeriod.mockResolvedValue({
+        ...lockedPeriod,
+        status: PayrollPeriodStatus.APPROVED,
+      } as never);
+
+      leaveRequestRepo.findById.mockResolvedValueOnce(lockedReq);
+      await expect(
+        service.cancelLeave(actorUserId, requestId, {
+          reason: 'Cancel pending',
+        }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.CONFLICT });
+
+      leaveRequestRepo.findById.mockResolvedValueOnce({
+        ...lockedReq,
+        startDate: '2099-11-10',
+        endDate: '2099-11-11',
+        status: LeaveRequestStatus.APPROVED,
+      });
+      await expect(
+        service.cancelLeave(actorUserId, requestId, {
+          reason: 'Cancel future',
+        }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.CONFLICT });
+
+      leaveRequestRepo.findById.mockResolvedValueOnce({
+        ...lockedReq,
+        status: LeaveRequestStatus.APPROVED,
+      });
+      await expect(
+        service.cancelLeave(actorUserId, requestId, { reason: 'Cancel past' }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.CONFLICT });
+
+      expect(leaveRequestRepo.updateStatus).not.toHaveBeenCalled();
+    });
+
+    it('rejects reconcileLeaveCancellation with 409 Conflict even when client sends isPayrollProcessed: false', async () => {
+      const hrEmp = {
+        ...mockManager,
+        _id: new Types.ObjectId(),
+        userId: managerUserId,
+      };
+      const recentStart = new Date(Date.now() - 2 * 86400000)
+        .toISOString()
+        .slice(0, 10);
+      leaveRequestRepo.findById.mockResolvedValue({
+        ...lockedReq,
+        startDate: recentStart,
+        endDate: recentStart,
+        totalDays: 1,
+        status: LeaveRequestStatus.CANCELLATION_REQUESTED,
+      });
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      employeeRepo.findByUserId.mockResolvedValue(hrEmp);
+      authorizationService.hasPermission.mockResolvedValue(true);
+
+      await expect(
+        service.reconcileLeaveCancellation(managerUserId, requestId, {
+          action: ReconcileCancellationAction.APPROVE,
+          remarks: 'Attempt reconcile with false flag',
+          actualAttendanceDetails: 'Worked',
+          refundedDays: 1,
+          isPayrollProcessed: false,
+        }),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.CONFLICT,
+      });
+      expect(leaveRequestRepo.updateStatus).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Batch 3: Auth Scope, Carry-Forward Pagination, Unpaid Init, Timezone & Separation Dates', () => {
+    it('3.1: blocks non-reporting manager holding ONLY LEAVE_REQUESTS_APPROVE/REJECT from overriding unrelated employee requests', async () => {
+      const otherManagerUserId = new Types.ObjectId();
+      const otherManager: EmployeeLean = {
+        ...mockManager,
+        _id: new Types.ObjectId(),
+        userId: otherManagerUserId,
+      };
+      leaveRequestRepo.findById.mockResolvedValue(pendingRequest);
+      employeeRepo.findByUserId.mockResolvedValue(otherManager);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      // Team manager has LEAVE_REQUESTS_APPROVE / LEAVE_REQUESTS_REJECT, NOT LEAVES_APPROVE / EDIT
+      authorizationService.hasPermission.mockImplementation((_uid, perm) =>
+        Promise.resolve(
+          perm === PermissionKeys.LEAVE_REQUESTS_APPROVE ||
+            perm === PermissionKeys.LEAVE_REQUESTS_REJECT,
+        ),
+      );
+
+      await expect(
+        service.approveLeave(otherManagerUserId, requestId, {
+          remarks: 'Cross-team manager override attempt',
+        }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      await expect(
+        service.rejectLeave(otherManagerUserId, requestId, {
+          reason: 'Cross-team manager reject attempt',
+        }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+    });
+
+    it('3.2: processYearEndCarryForward paginates >1,000 employees and >100 leave types and reads balance inside transaction', async () => {
+      const ltPage1 = Array.from({ length: 100 }, (_, i) => ({
+        ...mockLeaveType,
+        _id: new Types.ObjectId(),
+        code: `LT1_${i}`,
+        isCarryForwardEnabled: true,
+        maxCarryForwardDays: 5,
+      }));
+      const ltPage2 = [
+        {
+          ...mockLeaveType,
+          _id: new Types.ObjectId(),
+          code: 'LT2_0',
+          isCarryForwardEnabled: true,
+          maxCarryForwardDays: 5,
+        },
+      ];
+      leaveTypeRepo.findList
+        .mockResolvedValueOnce({
+          data: ltPage1,
+          meta: {
+            total: 101,
+            page: 1,
+            limit: 100,
+            totalPages: 2,
+            hasNextPage: true,
+            hasPreviousPage: false,
+          },
+        })
+        .mockResolvedValueOnce({
+          data: ltPage2,
+          meta: {
+            total: 101,
+            page: 2,
+            limit: 100,
+            totalPages: 2,
+            hasNextPage: false,
+            hasPreviousPage: true,
+          },
+        });
+
+      const empPage1 = Array.from({ length: 500 }, () => ({
+        ...mockEmployee,
+        _id: new Types.ObjectId(),
+      }));
+      const empPage2 = Array.from({ length: 500 }, () => ({
+        ...mockEmployee,
+        _id: new Types.ObjectId(),
+      }));
+      const empTail = [{ ...mockEmployee, _id: new Types.ObjectId() }];
+
+      employeeRepo.findList
+        .mockResolvedValueOnce({
+          data: empPage1,
+          meta: {
+            total: 1001,
+            page: 1,
+            limit: 500,
+            totalPages: 3,
+            hasNextPage: true,
+            hasPreviousPage: false,
+          },
+        })
+        .mockResolvedValueOnce({
+          data: empPage2,
+          meta: {
+            total: 1001,
+            page: 2,
+            limit: 500,
+            totalPages: 3,
+            hasNextPage: true,
+            hasPreviousPage: true,
+          },
+        })
+        .mockResolvedValueOnce({
+          data: empTail,
+          meta: {
+            total: 1001,
+            page: 3,
+            limit: 500,
+            totalPages: 3,
+            hasNextPage: false,
+            hasPreviousPage: true,
+          },
+        });
+
+      leaveTransactionRepo.findCarryForwardTransaction.mockResolvedValue(null);
+      leaveBalanceRepo.findByEmployeeTypeYear.mockResolvedValue(null);
+
+      const summary = await service.processYearEndCarryForward(actorUserId, {
+        fromYear: 2025,
+        toYear: 2026,
+      });
+
+      expect(leaveTypeRepo.findList).toHaveBeenCalledTimes(2);
+      expect(employeeRepo.findList).toHaveBeenCalledTimes(3);
+      expect(summary.processedEmployees).toBe(1001);
+    });
+
+    it('3.3: auto-initializes 0-balance document for unpaid/allowNegativeBalance leave on applyLeave', async () => {
+      const lwpType: LeaveTypeLean = {
+        ...mockLeaveType,
+        code: 'LWP',
+        name: 'Loss of Pay',
+        isPaid: false,
+        annualAllocation: 0,
+        allowNegativeBalance: true,
+        deductWeekends: false,
+        deductHolidays: false,
+      };
+      employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+      leaveTypeRepo.findById.mockResolvedValue(lwpType);
+      holidayRepo.findApplicableHolidays.mockResolvedValue([]);
+      leaveBalanceRepo.findByEmployeeTypeYear.mockResolvedValue(null);
+      leaveBalanceRepo.upsertAllocation.mockResolvedValue({
+        ...mockBalance,
+        leaveTypeId: lwpType._id,
+        allocatedDays: 0,
+        availableBalance: 0,
+      });
+      leaveBalanceRepo.reserveBalance
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({
+          ...mockBalance,
+          leaveTypeId: lwpType._id,
+          allocatedDays: 0,
+          pendingDays: 1,
+          availableBalance: -1,
+        });
+      leaveRequestRepo.create.mockImplementation((doc) =>
+        Promise.resolve(doc as unknown as LeaveRequestLean),
+      );
+
+      const req = await service.applyLeave(actorUserId, {
+        leaveTypeId: lwpType._id.toString(),
+        startDate: '2026-08-10',
+        endDate: '2026-08-10',
+        isHalfDay: false,
+        reason: 'Emergency unpaid day',
+      });
+
+      expect(leaveBalanceRepo.upsertAllocation).toHaveBeenCalledWith(
+        mockEmployee._id,
+        lwpType._id,
+        2026,
+        0,
+        0,
+        actorUserId,
+        expect.anything(),
+      );
+      expect(req.totalDays).toBe(1);
+    });
+
+    it('3.5: uses branch timezone for joining date and blocks leave beyond lastWorkingDate', async () => {
+      // Employee joined on 2026-04-01T00:00:00+05:30 -> UTC 2026-03-31T18:30:00Z
+      // In Asia/Kolkata timezone, joining date is 2026-04-01 (not 2026-03-31!)
+      const istEmployee: EmployeeLean = {
+        ...mockEmployee,
+        dateOfJoining: new Date('2026-03-31T18:30:00.000Z'),
+        lastWorkingDate: new Date('2026-12-20T00:00:00.000Z'),
+      };
+
+      employeeRepo.findByUserId.mockResolvedValue(istEmployee);
+      branchRepo.findById.mockResolvedValue({
+        _id: branchId,
+        timezone: 'Asia/Kolkata',
+      } as never);
+      leaveTypeRepo.findById.mockResolvedValue(mockLeaveType);
+
+      // 2026-03-31 is BEFORE 2026-04-01 in Asia/Kolkata -> rejected!
+      await service
+        .applyLeave(actorUserId, {
+          leaveTypeId: leaveTypeId.toString(),
+          startDate: '2026-03-31',
+          endDate: '2026-03-31',
+          reason: 'Pre-joining in IST',
+        })
+        .then(
+          () => {
+            throw new Error('Expected pre-joining leave in IST to be rejected');
+          },
+          (err: unknown) => {
+            expect(err).toMatchObject({ statusCode: HttpStatus.BAD_REQUEST });
+            expect((err as Error).message).toContain('2026-04-01');
+          },
+        );
+
+      // 2026-12-21 is AFTER lastWorkingDate 2026-12-20 -> rejected!
+      await service
+        .applyLeave(actorUserId, {
+          leaveTypeId: leaveTypeId.toString(),
+          startDate: '2026-12-19',
+          endDate: '2026-12-21',
+          reason: 'Past separation date',
+        })
+        .then(
+          () => {
+            throw new Error('Expected post-separation leave to be rejected');
+          },
+          (err: unknown) => {
+            expect(err).toMatchObject({ statusCode: HttpStatus.BAD_REQUEST });
+            expect((err as Error).message).toContain('2026-12-20');
+          },
+        );
     });
   });
 });

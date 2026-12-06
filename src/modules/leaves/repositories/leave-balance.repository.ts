@@ -119,6 +119,28 @@ export class LeaveBalanceRepository implements OnModuleInit {
     return query.lean<LeaveBalanceLean[]>().exec();
   }
 
+  async findByEmployeeAndLeaveTypeAllYears(
+    employeeId: Types.ObjectId | string,
+    leaveTypeId: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<LeaveBalanceLean[]> {
+    const query = this.leaveBalanceModel
+      .find({
+        employeeId:
+          typeof employeeId === 'string'
+            ? new Types.ObjectId(employeeId)
+            : employeeId,
+        leaveTypeId:
+          typeof leaveTypeId === 'string'
+            ? new Types.ObjectId(leaveTypeId)
+            : leaveTypeId,
+        deletedAt: null,
+      })
+      .sort({ year: 1 });
+    if (session) query.session(session);
+    return query.lean<LeaveBalanceLean[]>().exec();
+  }
+
   async findList(
     filter: Record<string, unknown> = {},
     page: number = 1,
@@ -328,6 +350,59 @@ export class LeaveBalanceRepository implements OnModuleInit {
             : leaveTypeId,
         year,
         pendingDays: { $gte: days },
+        deletedAt: null,
+      },
+      update,
+      { new: true, session: actualSession },
+    );
+
+    return query.lean<LeaveBalanceLean>().exec();
+  }
+
+  /**
+   * Releases `totalPendingDays` from `pendingDays`, credits only `creditDays`
+   * back to `availableBalance`, and records any expired portion `forfeitDays`
+   * in `debitedDays` so expired comp-off credits cannot become phantom balance.
+   */
+  async forfeitExpiredReservation(
+    employeeId: Types.ObjectId | string,
+    leaveTypeId: Types.ObjectId | string,
+    year: number,
+    totalPendingDays: number,
+    creditDays: number,
+    forfeitDays: number,
+    updatedBy?: Types.ObjectId | string | null | ClientSession,
+    session?: ClientSession,
+  ): Promise<LeaveBalanceLean | null> {
+    const { actualUpdatedBy, actualSession } = resolveUpdatedByAndSession(
+      updatedBy,
+      session,
+    );
+
+    const update: Record<string, unknown> = {
+      $inc: {
+        pendingDays: -totalPendingDays,
+        availableBalance: creditDays,
+        debitedDays: forfeitDays,
+      },
+    };
+
+    if (actualUpdatedBy) {
+      update.$set = { updatedBy: actualUpdatedBy };
+    }
+
+    const query = this.leaveBalanceModel.findOneAndUpdate(
+      {
+        employeeId:
+          typeof employeeId === 'string'
+            ? new Types.ObjectId(employeeId)
+            : employeeId,
+        leaveTypeId:
+          typeof leaveTypeId === 'string'
+            ? new Types.ObjectId(leaveTypeId)
+            : leaveTypeId,
+        year,
+        pendingDays: { $gte: totalPendingDays },
         deletedAt: null,
       },
       update,

@@ -7762,6 +7762,10 @@ describe('AttendanceService', () => {
             appliedAt: new Date(),
             reviewedBy: null,
             reviewedAt: null,
+            deletedAt: null,
+            deletedBy: null,
+            createdAt: new Date(),
+            updatedAt: new Date(),
           },
         ],
         meta: {

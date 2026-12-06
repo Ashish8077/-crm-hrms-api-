@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { Module, forwardRef } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import {
   EmployeeSalary,
@@ -20,6 +20,8 @@ import { EmployeeSalariesMeController } from './employee-salaries-me.controller'
 import { AuditLogsModule } from '../audit-logs/audit-logs.module';
 import { SalaryStructuresModule } from '../salary-structures/salary-structures.module';
 import { EmployeesModule } from '../employees/employees.module';
+import { PayrollConfigurationModule } from '../payroll-configuration/payroll-configuration.module';
+import { PayrollPeriodsModule } from '../payroll-periods/payroll-periods.module';
 
 @Module({
   imports: [
@@ -32,6 +34,8 @@ import { EmployeesModule } from '../employees/employees.module';
     AuditLogsModule,
     SalaryStructuresModule,
     EmployeesModule,
+    PayrollConfigurationModule,
+    forwardRef(() => PayrollPeriodsModule),
   ],
   controllers: [EmployeeSalariesController, EmployeeSalariesMeController],
   providers: [EmployeeSalaryRepository, EmployeeSalariesService],
