@@ -2436,6 +2436,99 @@ describe('AttendanceService', () => {
         statusCode: HttpStatus.FORBIDDEN,
       });
     });
+
+    it('should resolve time-only checkOutTime on overnight shifts to the next calendar day', async () => {
+      const nightShift: ShiftLean = {
+        ...explicitShift,
+        code: 'NIGHT',
+        startTime: '22:00',
+        endTime: '06:00',
+        isOvernight: true,
+        minWorkMinutesForFullDay: 420,
+        minWorkMinutesForHalfDay: 210,
+        overtimeThresholdMinutes: 480,
+      };
+      authorizationService.hasPermission.mockResolvedValue(true);
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        _id: targetEmpId,
+      });
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValue(null);
+      shiftService.resolveShift.mockResolvedValue(nightShift);
+      attendanceRepo.create.mockImplementation((data) =>
+        Promise.resolve({
+          _id: new Types.ObjectId(),
+          ...data,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        } as unknown as AttendanceLean),
+      );
+
+      const res = await service.recordManualAttendance(
+        adminUserId,
+        {
+          employeeId: targetEmpId.toString(),
+          attendanceDate: '2026-10-23',
+          checkInTime: '22:00',
+          checkOutTime: '06:00',
+          shiftId: explicitShiftId.toString(),
+        },
+        clientMetadata,
+      );
+
+      expect(res.status).toBe(AttendanceStatus.PRESENT);
+      expect(res.totalWorkMinutes).toBe(480);
+      const createArg = attendanceRepo.create.mock.calls[0][0];
+      expect(createArg.checkInTime).toEqual(
+        new Date('2026-10-23T16:30:00.000Z'),
+      );
+      expect(createArg.checkOutTime).toEqual(
+        new Date('2026-10-24T00:30:00.000Z'),
+      );
+    });
+
+    it('should check dateOfJoining in negative UTC offset timezones using attendanceDate string without day shift', async () => {
+      const nyBranchId = new Types.ObjectId();
+      const nyBranch = {
+        ...mockBranch,
+        _id: nyBranchId,
+        name: 'New York',
+        code: 'NYC-01',
+        timezone: 'America/New_York',
+      } as unknown as Branch;
+      authorizationService.hasPermission.mockResolvedValue(true);
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        _id: targetEmpId,
+        branchId: nyBranchId,
+        dateOfJoining: new Date('2026-10-23T13:00:00.000Z'), // 09:00 EDT on 2026-10-23
+      });
+      branchRepo.findById.mockResolvedValue(nyBranch);
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValue(null);
+      shiftService.resolveShift.mockResolvedValue(explicitShift);
+      attendanceRepo.create.mockImplementation((data) =>
+        Promise.resolve({
+          _id: new Types.ObjectId(),
+          ...data,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        } as unknown as AttendanceLean),
+      );
+
+      const res = await service.recordManualAttendance(
+        adminUserId,
+        {
+          employeeId: targetEmpId.toString(),
+          attendanceDate: '2026-10-23',
+          checkInTime: '09:00',
+          checkOutTime: '18:00',
+        },
+        clientMetadata,
+      );
+
+      expect(res.attendanceDate).toBe('2026-10-23');
+      expect(res.status).toBe(AttendanceStatus.PRESENT);
+    });
   });
 
   describe('P0 Issue 1: Timezone Inconsistency Resolution', () => {
@@ -7608,6 +7701,218 @@ describe('AttendanceService', () => {
       expect(res.data).toHaveLength(1);
       expect(res.meta.total).toBe(1);
       expect(attendanceRepo.findList).toHaveBeenCalledWith({}, 1, 20);
+    });
+
+    it('hydrates unique employee summaries in a single batch query on listReports & listRegularizations', async () => {
+      const empId1 = new Types.ObjectId();
+      const empId2 = new Types.ObjectId();
+      const summary1 = {
+        id: empId1.toString(),
+        employeeId: empId1.toString(),
+        employeeCode: 'EMP-001',
+        firstName: 'Aarav',
+        lastName: 'Sharma',
+      };
+      const findSummariesMock = jest
+        .fn()
+        .mockResolvedValue(new Map([[empId1.toString(), summary1]]));
+      Object.assign(employeeRepo, { findSummariesByIds: findSummariesMock });
+
+      authorizationService.hasPermission.mockResolvedValue(true);
+      attendanceRepo.findList.mockResolvedValue({
+        data: [
+          { ...mockAttendance, employeeId: empId1 },
+          { ...mockAttendance, _id: new Types.ObjectId(), employeeId: empId1 },
+          { ...mockAttendance, _id: new Types.ObjectId(), employeeId: empId2 },
+        ],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 3,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const reportsRes = await service.listReports(managerUserId, {
+        page: 1,
+        limit: 20,
+      });
+      expect(findSummariesMock).toHaveBeenCalledTimes(1);
+      expect(reportsRes.data[0].employee).toEqual(summary1);
+      expect(reportsRes.data[1].employee).toEqual(summary1);
+      expect(reportsRes.data[2].employee).toBeUndefined();
+
+      findSummariesMock.mockClear();
+      regularizationRepo.findList.mockResolvedValue({
+        data: [
+          {
+            _id: new Types.ObjectId(),
+            employeeId: empId1,
+            attendanceId: null,
+            attendanceDate: '2026-10-15',
+            type: 'FORGOT_PUNCH' as never,
+            originalCheckInTime: null,
+            originalCheckOutTime: null,
+            requestedCheckInTime: new Date('2026-10-15T09:00:00Z'),
+            requestedCheckOutTime: null,
+            reason: 'Forgot punch',
+            status: 'PENDING' as never,
+            appliedAt: new Date(),
+            reviewedBy: null,
+            reviewedAt: null,
+          },
+        ],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 1,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const regRes = await service.listRegularizations(managerUserId, {
+        page: 1,
+        limit: 20,
+      });
+      expect(findSummariesMock).toHaveBeenCalledTimes(1);
+      expect(regRes.data[0].employee).toEqual(summary1);
+    });
+  });
+
+  describe('P1-2: Regularization approval/rejection for unlinked HR/Admin & strict authorization', () => {
+    it('allows unlinked HR Admin / Super Admin with ATTENDANCE_APPROVE to approve and reject regularizations while preserving actor identity', async () => {
+      const unlinkedHrAdminId = new Types.ObjectId();
+
+      regularizationRepo.findById.mockResolvedValue(mockRegularization);
+      employeeRepo.findByUserId.mockResolvedValue(null);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      authorizationService.hasPermission.mockResolvedValue(true);
+      regularizationRepo.updateStatus.mockResolvedValue({
+        ...mockRegularization,
+        status: RegularizationStatus.APPROVED,
+        reviewedBy: unlinkedHrAdminId,
+        reviewedAt: new Date(),
+        reviewRemarks: 'HR override approval',
+      });
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+        ...mockAttendance,
+        status: AttendanceStatus.INCOMPLETE,
+      });
+      shiftService.resolveShift.mockResolvedValue(mockShift);
+      attendanceRepo.updateById.mockResolvedValue({
+        ...mockAttendance,
+        status: AttendanceStatus.PRESENT,
+      });
+
+      const approved = await service.approveRegularization(
+        regularizationId,
+        unlinkedHrAdminId,
+        { reviewRemarks: 'HR override approval' },
+        clientMetadata,
+      );
+      expect(approved.status).toBe(RegularizationStatus.APPROVED);
+      expect(regularizationRepo.updateStatus).toHaveBeenCalledWith(
+        regularizationId,
+        RegularizationStatus.APPROVED,
+        unlinkedHrAdminId,
+        expect.any(Date),
+        'HR override approval',
+        expect.anything(),
+      );
+
+      // Same unlinked HR Admin can also reject
+      regularizationRepo.findById.mockResolvedValue(mockRegularization);
+      regularizationRepo.updateStatus.mockResolvedValue({
+        ...mockRegularization,
+        status: RegularizationStatus.REJECTED,
+        reviewedBy: unlinkedHrAdminId,
+        reviewedAt: new Date(),
+        reviewRemarks: 'Invalid timing proof',
+      });
+      const rejected = await service.rejectRegularization(
+        regularizationId,
+        unlinkedHrAdminId,
+        { reason: 'Invalid timing proof' },
+        clientMetadata,
+      );
+      expect(rejected.status).toBe(RegularizationStatus.REJECTED);
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({ actorId: unlinkedHrAdminId }),
+        expect.anything(),
+      );
+    });
+
+    it('allows linked active HR Admin (non-reporting manager) with ATTENDANCE_APPROVE to approve, while rejecting unlinked manager-only and soft-deleted actors with 403', async () => {
+      const hrEmployeeUserId = new Types.ObjectId();
+      const unlinkedUserId = new Types.ObjectId();
+
+      // 1. Linked active HR Admin (not direct reporting manager)
+      regularizationRepo.findById.mockResolvedValue(mockRegularization);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManagerEmployee,
+        _id: new Types.ObjectId(),
+        userId: hrEmployeeUserId,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManagerEmployee._id,
+      });
+      authorizationService.hasPermission.mockResolvedValue(true);
+      regularizationRepo.updateStatus.mockResolvedValue({
+        ...mockRegularization,
+        status: RegularizationStatus.APPROVED,
+      });
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+        ...mockAttendance,
+        status: AttendanceStatus.INCOMPLETE,
+      });
+      shiftService.resolveShift.mockResolvedValue(mockShift);
+      attendanceRepo.updateById.mockResolvedValue({
+        ...mockAttendance,
+        status: AttendanceStatus.PRESENT,
+      });
+
+      const linkedHrRes = await service.approveRegularization(
+        regularizationId,
+        hrEmployeeUserId,
+        { reviewRemarks: 'Linked HR approval' },
+        clientMetadata,
+      );
+      expect(linkedHrRes.status).toBe(RegularizationStatus.APPROVED);
+
+      // 2. Unlinked manager-only / unauthorized user (no ATTENDANCE_APPROVE) -> 403 FORBIDDEN (NOT 404)
+      regularizationRepo.findById.mockResolvedValue(mockRegularization);
+      employeeRepo.findByUserId.mockResolvedValue(null);
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.approveRegularization(
+          regularizationId,
+          unlinkedUserId,
+          { reviewRemarks: 'Should fail' },
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      await expect(
+        service.rejectRegularization(
+          regularizationId,
+          unlinkedUserId,
+          { reason: 'Should fail' },
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
     });
   });
 });

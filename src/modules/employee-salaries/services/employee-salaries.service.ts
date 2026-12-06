@@ -19,7 +19,10 @@ import {
   Employee,
   EmployeeDocument,
 } from '../../employees/schemas/employee.schema';
-import { ActiveEmploymentStatuses } from '../../employees/constants/employee.constant';
+import {
+  ActiveEmploymentStatuses,
+  EmploymentStatus,
+} from '../../employees/constants/employee.constant';
 import {
   SalaryStructure,
   SalaryStructureDocument,
@@ -185,14 +188,19 @@ export class EmployeeSalariesService {
     });
 
     const structureCompMap = new Map(
-      structure.components.map((c) => [c.componentId.toString(), c]),
+      structure.components.map((c, index) => [
+        c.componentId.toString(),
+        { comp: c, index },
+      ]),
     );
 
     const enrichItems = (
       items: typeof breakup.earnings,
     ): SalarySnapshotComponentItem[] =>
       items.map((item) => {
-        const conf = structureCompMap.get(item.componentId);
+        const entry = structureCompMap.get(item.componentId);
+        const conf = entry?.comp;
+        const master = masterMap[item.componentId];
         return {
           componentId: item.componentId,
           name: item.name,
@@ -204,6 +212,9 @@ export class EmployeeSalariesService {
           percentageOf: conf?.percentageOf ?? null,
           monthlyAmount: item.monthlyAmount,
           annualAmount: item.annualAmount,
+          isTaxable: Boolean(master?.isTaxable),
+          isStatutory: Boolean(master?.isStatutory),
+          displayOrder: entry?.index ?? null,
         };
       });
 
@@ -211,6 +222,10 @@ export class EmployeeSalariesService {
       salaryBasis: structure.salaryBasis,
       salaryFrequency: structure.salaryFrequency,
       inputSalaryAmount: structure.salaryAmount,
+      salaryStructureName: structure.name,
+      salaryStructureCode: structure.code,
+      salaryStructureVersion: structure.__v ?? 0,
+      snapshotCapturedAt: new Date(),
       grossSalaryMonthly: breakup.grossSalaryMonthly,
       grossSalaryAnnual: breakup.grossSalaryAnnual,
       totalEmployerContributionsMonthly:
@@ -483,20 +498,52 @@ export class EmployeeSalariesService {
     userId: Types.ObjectId | string,
     asOfDate?: string | Date,
   ): Promise<EmployeeSalaryLean | null> {
+    const normalizedUserId =
+      typeof userId === 'string' ? new Types.ObjectId(userId) : userId;
+
     const employee = await this.employeeModel
       .findOne({
-        userId:
-          typeof userId === 'string' ? new Types.ObjectId(userId) : userId,
+        userId: normalizedUserId,
         deletedAt: null,
       })
       .lean<(Employee & { _id: Types.ObjectId }) | null>()
       .exec();
 
     if (!employee) {
+      const deletedEmployee = await this.employeeModel
+        .findOne({
+          userId: normalizedUserId,
+          deletedAt: { $ne: null },
+        })
+        .lean<(Employee & { _id: Types.ObjectId }) | null>()
+        .exec();
+
+      if (deletedEmployee?.deletedAt != null) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Access to salary assignment is not permitted because your employee record has been deleted.',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
         'No linked employee profile found for user',
         HttpStatus.NOT_FOUND,
+      );
+    }
+
+    const isAllowedStatus =
+      ActiveEmploymentStatuses.includes(employee.employmentStatus) ||
+      employee.employmentStatus === EmploymentStatus.RESIGNED ||
+      employee.employmentStatus === EmploymentStatus.TERMINATED ||
+      employee.employmentStatus === EmploymentStatus.PENDING_APPROVAL;
+
+    if (!isAllowedStatus) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        `Salary assignment access is not permitted for employees with employment status '${String(employee.employmentStatus)}'.`,
+        HttpStatus.FORBIDDEN,
       );
     }
 

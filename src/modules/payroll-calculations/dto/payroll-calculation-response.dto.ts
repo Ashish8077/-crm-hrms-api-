@@ -129,6 +129,13 @@ export class PayrollCalculationSnapshotResponseDto {
   @ApiProperty({ example: 1 })
   salaryStructureVersion!: number;
 
+  @ApiPropertyOptional({
+    enum: ['ASSIGNMENT_SNAPSHOT', 'LEGACY_MASTER_FALLBACK'],
+    nullable: true,
+    example: 'ASSIGNMENT_SNAPSHOT',
+  })
+  salaryInputSource?: 'ASSIGNMENT_SNAPSHOT' | 'LEGACY_MASTER_FALLBACK' | null;
+
   @ApiProperty({ enum: SalaryStructureBasis })
   salaryBasis!: SalaryStructureBasis;
 

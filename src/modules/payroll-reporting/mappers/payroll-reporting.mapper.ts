@@ -262,14 +262,31 @@ export class PayrollReportingMapper {
     };
   }
 
-  static toEmployeeHistoryDetails(params: {
-    period: PayrollPeriodLean;
-    record: PayrollRecordLean;
-    payslipAvailable: boolean;
-  }): EmployeePayrollHistoryDetailsDto {
+  static toEmployeeHistoryDetails(
+    params: {
+      period: PayrollPeriodLean;
+      record: PayrollRecordLean;
+      payslipAvailable: boolean;
+    },
+    options?: { sanitizeForEss?: boolean },
+  ): EmployeePayrollHistoryDetailsDto {
     const { period, record, payslipAvailable } = params;
     const snap = record.calculationSnapshot;
     const p = snap.roundingPrecision ?? 2;
+    const mappedSnapshot = PayrollCalculationMapper.mapSnapshot(snap);
+
+    const safeSnapshot = options?.sanitizeForEss
+      ? {
+          ...mappedSnapshot,
+          inputFingerprint: null,
+          payrollSettingsId: '',
+          payrollCalculationRuleId: '',
+          payrollCalculationRuleVersion: 0,
+          pendingCancellationLeaveDays: 0,
+          attendanceLeaveWarnings: [],
+          leaveAttendanceMismatchDates: [],
+        }
+      : mappedSnapshot;
 
     return {
       periodId: period._id.toHexString(),
@@ -311,7 +328,7 @@ export class PayrollReportingMapper {
         halfDayDeductions: snap.halfDayDeductions ?? 0,
         totalLopDays: snap.totalLopDays ?? 0,
       },
-      calculationSnapshot: PayrollCalculationMapper.mapSnapshot(snap),
+      calculationSnapshot: safeSnapshot,
     };
   }
 

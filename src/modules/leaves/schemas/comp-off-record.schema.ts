@@ -4,6 +4,22 @@ import { CompOffStatus } from '../constants/leaves.constant';
 
 export type CompOffRecordDocument = HydratedDocument<CompOffRecord>;
 
+@Schema({ _id: false })
+export class CompOffRedemptionEntry {
+  @Prop({ type: Types.ObjectId, ref: 'LeaveRequest', required: true })
+  leaveRequestId!: Types.ObjectId;
+
+  @Prop({ type: Number, required: true, min: 0.5 })
+  days!: number;
+
+  @Prop({ type: Date, required: true })
+  redeemedAt!: Date;
+}
+
+export const CompOffRedemptionEntrySchema = SchemaFactory.createForClass(
+  CompOffRedemptionEntry,
+);
+
 @Schema({
   collection: 'comp_off_records',
   timestamps: true,
@@ -21,6 +37,25 @@ export class CompOffRecord {
 
   @Prop({ type: Number, required: true, default: 1, min: 0.5 })
   earnedDays!: number; // Compensatory credit earned (e.g. 0.5 or 1)
+
+  @Prop({ type: Number, default: 0, min: 0 })
+  redeemedDays?: number;
+
+  @Prop({ type: Number, min: 0 })
+  remainingDays?: number;
+
+  @Prop({ type: Number, default: 0, min: 0 })
+  expiredDays?: number;
+
+  @Prop({ type: Date, default: null })
+  expiredAt?: Date | null;
+
+  @Prop({
+    type: [CompOffRedemptionEntrySchema],
+    default: [],
+    _id: false,
+  })
+  redemptions?: CompOffRedemptionEntry[];
 
   @Prop({
     type: String,

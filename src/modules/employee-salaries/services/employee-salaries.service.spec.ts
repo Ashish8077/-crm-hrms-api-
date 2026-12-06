@@ -237,6 +237,23 @@ describe('EmployeeSalariesService', () => {
       expect(result.salarySnapshot.grossSalaryMonthly).toBe(50000);
       expect(result.salarySnapshot.totalCtcMonthly).toBe(50000);
       expect(result.salarySnapshot.earnings.length).toBe(2);
+      expect(result.salarySnapshot.salaryStructureName).toBe(
+        activeStructure.name,
+      );
+      expect(result.salarySnapshot.salaryStructureCode).toBe(
+        activeStructure.code,
+      );
+      expect(result.salarySnapshot.salaryStructureVersion).toBe(1);
+      expect(result.salarySnapshot.snapshotCapturedAt).toBeInstanceOf(Date);
+      expect(typeof result.salarySnapshot.earnings[0]?.displayOrder).toBe(
+        'number',
+      );
+      expect(typeof result.salarySnapshot.earnings[0]?.isTaxable).toBe(
+        'boolean',
+      );
+      expect(typeof result.salarySnapshot.earnings[0]?.isStatutory).toBe(
+        'boolean',
+      );
 
       expect(mockEmployeeSalaryRepo.create).toHaveBeenCalledTimes(1);
       expect(mockAuditLogsService.createAuditLog).toHaveBeenCalledTimes(1);
@@ -1336,6 +1353,94 @@ describe('EmployeeSalariesService', () => {
 
       expect(result.data).toHaveLength(0);
       expect(result.meta.total).toBe(0);
+    });
+  });
+
+  describe('getMyCurrentSalary (ESS Status & Soft-Delete Policy)', () => {
+    it('blocks soft-deleted and INACTIVE employees with 403 while allowing active and separated historical reads', async () => {
+      const userId = new Types.ObjectId();
+
+      // 1. Soft-deleted employee -> 403 Forbidden
+      mockEmployeeModel.findOne
+        .mockReturnValueOnce({
+          lean: jest.fn().mockReturnValue({
+            exec: jest.fn().mockResolvedValue(null),
+          }),
+        })
+        .mockReturnValueOnce({
+          lean: jest.fn().mockReturnValue({
+            exec: jest.fn().mockResolvedValue({
+              ...activeEmployee,
+              userId,
+              deletedAt: new Date(),
+            }),
+          }),
+        });
+
+      await expect(service.getMyCurrentSalary(userId)).rejects.toMatchObject({
+        statusCode: HttpStatus.FORBIDDEN,
+        code: ErrorCode.FORBIDDEN,
+      });
+
+      // 2. Genuinely unlinked user -> 404 Resource Not Found
+      mockEmployeeModel.findOne
+        .mockReturnValueOnce({
+          lean: jest.fn().mockReturnValue({
+            exec: jest.fn().mockResolvedValue(null),
+          }),
+        })
+        .mockReturnValueOnce({
+          lean: jest.fn().mockReturnValue({
+            exec: jest.fn().mockResolvedValue(null),
+          }),
+        });
+
+      await expect(service.getMyCurrentSalary(userId)).rejects.toMatchObject({
+        statusCode: HttpStatus.NOT_FOUND,
+        code: ErrorCode.RESOURCE_NOT_FOUND,
+      });
+
+      // 3. Unknown/unsupported employment status -> 403 Forbidden
+      mockEmployeeModel.findOne.mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue({
+            ...activeEmployee,
+            userId,
+            employmentStatus: 'suspended' as EmploymentStatus,
+          }),
+        }),
+      });
+      await expect(service.getMyCurrentSalary(userId)).rejects.toMatchObject({
+        statusCode: HttpStatus.FORBIDDEN,
+        code: ErrorCode.FORBIDDEN,
+      });
+
+      // 4. RESIGNED separated employee -> allowed read-only historical salary lookup
+      const salaryDoc = { _id: new Types.ObjectId(), employeeId };
+      mockEmployeeModel.findOne.mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue({
+            ...activeEmployee,
+            userId,
+            employmentStatus: EmploymentStatus.RESIGNED,
+          }),
+        }),
+      });
+      mockEmployeeModel.findById.mockReturnValueOnce({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue({
+            ...activeEmployee,
+            userId,
+            employmentStatus: EmploymentStatus.RESIGNED,
+          }),
+        }),
+      });
+      (
+        mockEmployeeSalaryRepo.findCurrentByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce(salaryDoc);
+
+      const resignedRes = await service.getMyCurrentSalary(userId);
+      expect(resignedRes).toEqual(salaryDoc);
     });
   });
 });

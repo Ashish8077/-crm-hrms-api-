@@ -8,6 +8,10 @@ import {
 } from '../../salary-components/schemas/salary-component.schema';
 import { SalaryComponentType } from '../../salary-components/constants/salary-component.constant';
 import {
+  EmployeeSalaryLean,
+  SalarySnapshotComponentItem,
+} from '../../employee-salaries/schemas/employee-salary.schema';
+import {
   SalaryStructureFrequency,
   StructureComponentCalculationType,
 } from '../../salary-structures/constants/salary-structure.constant';
@@ -68,6 +72,44 @@ export class SalaryComponentResolver {
     const masterMap = new Map<string, SalaryComponentLean>();
     for (const doc of masterDocs) {
       masterMap.set(doc._id.toString(), doc);
+    }
+
+    return this.resolveWithMasterMap(structure, masterMap);
+  }
+
+  /**
+   * Resolves structure component definitions strictly from an immutable assignment snapshot
+   * without querying or falling back to mutable live SalaryComponent master records.
+   */
+  resolveFromAssignmentSnapshot(
+    assignment: EmployeeSalaryLean,
+    structure: SalaryStructureLean,
+  ): ResolvedStructureComponents {
+    const snap = assignment.salarySnapshot;
+    const allSnapshotItems: SalarySnapshotComponentItem[] = [
+      ...(snap?.earnings ?? []),
+      ...(snap?.employeeDeductions ?? []),
+      ...(snap?.employerContributions ?? []),
+    ];
+
+    const masterMap = new Map<string, SalaryComponentLean>();
+    for (const item of allSnapshotItems) {
+      const idStr = String(item.componentId);
+      if (!masterMap.has(idStr) && Types.ObjectId.isValid(idStr)) {
+        masterMap.set(idStr, {
+          _id: new Types.ObjectId(idStr),
+          name: item.name,
+          code: item.code,
+          type: item.type,
+          isTaxable: Boolean(item.isTaxable),
+          isStatutory: Boolean(item.isStatutory),
+          isActive: true,
+          createdBy: null,
+          updatedBy: null,
+          createdAt: snap?.snapshotCapturedAt ?? assignment.createdAt,
+          updatedAt: snap?.snapshotCapturedAt ?? assignment.updatedAt,
+        });
+      }
     }
 
     return this.resolveWithMasterMap(structure, masterMap);

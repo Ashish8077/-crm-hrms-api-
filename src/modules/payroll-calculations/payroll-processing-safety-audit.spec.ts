@@ -824,7 +824,14 @@ describe('Step 5 — Independent Payroll Processing Safety Audit', () => {
         },
         {
           provide: PayrollSettingsRepository,
-          useValue: { findActive: jest.fn(async () => settingsDoc) },
+          useValue: {
+            findActive: jest.fn(async () => settingsDoc),
+            markHasProcessedPayroll: jest.fn(async () => {
+              if (settingsDoc) {
+                settingsDoc.hasProcessedPayroll = true;
+              }
+            }),
+          },
         },
         {
           provide: PayrollCalculationRuleRepository,
@@ -2081,6 +2088,165 @@ describe('Step 5 — Independent Payroll Processing Safety Audit', () => {
       await expect(
         processingService.verifyPeriodCompletionReadiness(period!),
       ).resolves.not.toThrow();
+    });
+
+    it('Test G: Two employees sharing one salaryStructureId calculate independently from their respective immutable snapshots even after master structure mutations', async () => {
+      const emp1Id = addEmployee('EMP_SNAP_1', { skipAssignment: true });
+      const emp2Id = addEmployee('EMP_SNAP_2', { skipAssignment: true });
+
+      const makeSnap = (
+        amount: number,
+        structName: string,
+        version: number,
+      ) => ({
+        salaryBasis: SalaryStructureBasis.GROSS,
+        salaryFrequency: SalaryStructureFrequency.MONTHLY,
+        inputSalaryAmount: amount,
+        salaryStructureName: structName,
+        salaryStructureCode: 'SHARED_STRUCT',
+        salaryStructureVersion: version,
+        snapshotCapturedAt: new Date('2026-01-01T00:00:00.000Z'),
+        grossSalaryMonthly: amount,
+        grossSalaryAnnual: amount * 12,
+        totalEmployerContributionsMonthly: 0,
+        totalEmployerContributionsAnnual: 0,
+        totalCtcMonthly: amount,
+        totalCtcAnnual: amount * 12,
+        totalEmployeeDeductionsMonthly: 0,
+        totalEmployeeDeductionsAnnual: 0,
+        estimatedNetSalaryMonthly: amount,
+        estimatedNetSalaryAnnual: amount * 12,
+        summary: {
+          monthly: {
+            grossSalary: amount,
+            employerContributions: 0,
+            totalCtc: amount,
+            employeeDeductions: 0,
+            estimatedNetSalary: amount,
+          },
+          annual: {
+            grossSalary: amount * 12,
+            employerContributions: 0,
+            totalCtc: amount * 12,
+            employeeDeductions: 0,
+            estimatedNetSalary: amount * 12,
+          },
+        },
+        earnings: [
+          {
+            componentId: basicCompId.toHexString(),
+            name: 'Basic Salary',
+            code: 'BASIC',
+            type: SalaryComponentType.EARNING,
+            calculationType: StructureComponentCalculationType.FIXED,
+            amount,
+            percentage: null,
+            percentageOf: null,
+            monthlyAmount: amount,
+            annualAmount: amount * 12,
+            isTaxable: true,
+            isStatutory: false,
+            displayOrder: 0,
+          },
+        ],
+        employeeDeductions: [],
+        employerContributions: [],
+      });
+
+      assignments.push(
+        {
+          _id: new Types.ObjectId(),
+          employeeId: emp1Id,
+          salaryStructureId: structureId,
+          effectiveFrom: new Date('2025-01-01T00:00:00.000Z'),
+          effectiveTo: null,
+          salaryBasis: SalaryStructureBasis.GROSS,
+          salaryFrequency: SalaryStructureFrequency.MONTHLY,
+          salaryAmount: 30000,
+          salaryStructureVersion: 1,
+          salarySnapshot: makeSnap(30000, 'Struct v1', 1),
+          status: EmployeeSalaryStatus.ACTIVE,
+          __v: 0,
+        } as unknown as EmployeeSalaryLean,
+        {
+          _id: new Types.ObjectId(),
+          employeeId: emp2Id,
+          salaryStructureId: structureId,
+          effectiveFrom: new Date('2025-02-01T00:00:00.000Z'),
+          effectiveTo: null,
+          salaryBasis: SalaryStructureBasis.GROSS,
+          salaryFrequency: SalaryStructureFrequency.MONTHLY,
+          salaryAmount: 55000,
+          salaryStructureVersion: 2,
+          salarySnapshot: makeSnap(55000, 'Struct v2', 2),
+          status: EmployeeSalaryStatus.ACTIVE,
+          __v: 0,
+        } as unknown as EmployeeSalaryLean,
+      );
+
+      // Corrupt live structure and master component after both assignments exist
+      const liveStruct = structures.get(structureId.toHexString())!;
+      liveStruct.salaryAmount = 99000;
+      liveStruct.components[0].amount = 99000;
+      liveStruct.__v = 99;
+      const liveBasic = components.get(basicCompId.toHexString())!;
+      liveBasic.isActive = false;
+      liveBasic.updatedAt = new Date('2030-01-01T00:00:00.000Z');
+
+      const s1 = await processingService.processPeriod(
+        periodId,
+        { batchSize: 50 },
+        actorId,
+      );
+      expect(s1.successfulEmployees).toBe(2);
+      expect(s1.failedEmployees).toBe(0);
+
+      const rec1 = Array.from(recordRepo.store.values()).find((r) =>
+        r.employeeId.equals(emp1Id),
+      )!;
+      const rec2 = Array.from(recordRepo.store.values()).find((r) =>
+        r.employeeId.equals(emp2Id),
+      )!;
+      expect(rec1.netSalary.toString()).toBe('30000.00');
+      expect(rec2.netSalary.toString()).toBe('55000.00');
+      expect(rec1.calculationSnapshot.salaryStructureName).toBe('Struct v1');
+      expect(rec2.calculationSnapshot.salaryStructureName).toBe('Struct v2');
+
+      // Re-run after further live master edit -> both remain up-to-date and skipped cleanly
+      liveBasic.updatedAt = new Date('2031-01-01T00:00:00.000Z');
+      const s2 = await processingService.processPeriod(
+        periodId,
+        { batchSize: 50 },
+        actorId,
+      );
+      expect(s2.skippedUpToDateEmployees).toBe(2);
+      expect(s2.recalculatedEmployees).toBe(0);
+    });
+
+    it('Test H: processPeriod marks settingsDoc.hasProcessedPayroll = true only when records succeed, and keeps retry idempotent', async () => {
+      if (settingsDoc) {
+        settingsDoc.hasProcessedPayroll = false;
+      }
+
+      // 1. Batch where all employees fail (no assignment) -> must NOT lock settings
+      addEmployee('EMP_FAIL_ONLY', { skipAssignment: true });
+      const failRun = await processingService.processPeriod(
+        periodId,
+        { batchSize: 50 },
+        actorId,
+      );
+      expect(failRun.successfulEmployees).toBe(0);
+      expect(settingsDoc?.hasProcessedPayroll).toBe(false);
+
+      // 2. Add valid employee & process -> marks hasProcessedPayroll = true
+      addEmployee('EMP_LOCK_OK');
+      const okRun = await processingService.processPeriod(
+        periodId,
+        { batchSize: 50 },
+        actorId,
+      );
+      expect(okRun.successfulEmployees).toBe(1);
+      expect(settingsDoc?.hasProcessedPayroll).toBe(true);
     });
   });
 });

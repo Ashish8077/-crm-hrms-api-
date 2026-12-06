@@ -25,6 +25,8 @@
     "migrate:roles:prod": "pnpm run build && cross-env NODE_ENV=production node dist/database/migrations/convert-legacy-system-roles.migration.js",
     "migrate:salary-components:dev": "pnpm run build && cross-env NODE_ENV=development node dist/database/migrations/migrate-salary-component-types.migration.js",
     "migrate:salary-components:prod": "pnpm run build && cross-env NODE_ENV=production node dist/database/migrations/migrate-salary-component-types.migration.js",
+    "migrate:employee-attendance:dev": "pnpm run build && cross-env NODE_ENV=development node dist/database/migrations/strip-privileged-attendance-from-employee-roles.migration.js",
+    "migrate:employee-attendance:prod": "pnpm run build && cross-env NODE_ENV=production node dist/database/migrations/strip-privileged-attendance-from-employee-roles.migration.js",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

@@ -2,6 +2,7 @@ import { EmployeeSalaryLean } from '../schemas/employee-salary.schema';
 import {
   EmployeeSalaryListItemDto,
   EmployeeSalaryResponseDto,
+  OwnEmployeeSalaryResponseDto,
 } from '../dto/employee-salary-response.dto';
 
 function formatDateOnly(d: Date | string | null | undefined): string | null {
@@ -28,6 +29,20 @@ export class EmployeeSalaryMapper {
         salaryBasis: doc.salarySnapshot.salaryBasis,
         salaryFrequency: doc.salarySnapshot.salaryFrequency,
         inputSalaryAmount: doc.salarySnapshot.inputSalaryAmount,
+        ...(doc.salarySnapshot.salaryStructureName !== undefined
+          ? { salaryStructureName: doc.salarySnapshot.salaryStructureName }
+          : {}),
+        ...(doc.salarySnapshot.salaryStructureCode !== undefined
+          ? { salaryStructureCode: doc.salarySnapshot.salaryStructureCode }
+          : {}),
+        ...(doc.salarySnapshot.salaryStructureVersion !== undefined
+          ? {
+              salaryStructureVersion: doc.salarySnapshot.salaryStructureVersion,
+            }
+          : {}),
+        ...(doc.salarySnapshot.snapshotCapturedAt !== undefined
+          ? { snapshotCapturedAt: doc.salarySnapshot.snapshotCapturedAt }
+          : {}),
         grossSalaryMonthly: doc.salarySnapshot.grossSalaryMonthly,
         grossSalaryAnnual: doc.salarySnapshot.grossSalaryAnnual,
         totalEmployerContributionsMonthly:
@@ -52,6 +67,16 @@ export class EmployeeSalaryMapper {
       createdAt: doc.createdAt,
       updatedAt: doc.updatedAt,
     };
+  }
+
+  static toEssResponseDto(
+    doc: EmployeeSalaryLean,
+  ): OwnEmployeeSalaryResponseDto {
+    const full = EmployeeSalaryMapper.toResponseDto(doc);
+    const { createdBy: _createdBy, updatedBy: _updatedBy, ...safe } = full;
+    void _createdBy;
+    void _updatedBy;
+    return safe;
   }
 
   static toListItemDto(doc: EmployeeSalaryLean): EmployeeSalaryListItemDto {

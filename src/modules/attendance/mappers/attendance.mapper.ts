@@ -18,6 +18,7 @@ import { CheckInDto, GeoLocationDto } from '../dto/check-in.dto';
 import { CheckOutDto } from '../dto/check-out.dto';
 import { StartBreakDto } from '../dto/start-break.dto';
 import { AttendanceCalculationUtil } from '../utils/attendance-calculation.util';
+import type { EmployeeSummaryDto } from '../../employees/dto/employee-lookup-response.dto';
 
 export interface ShiftSnapshotSource {
   name: string;
@@ -145,6 +146,7 @@ export interface ShiftSnapshotResponse {
 export interface AttendanceResponse {
   id: string;
   employeeId: string;
+  employee?: EmployeeSummaryDto;
   attendanceDate: string;
   date: string | Date;
   shiftId: string;
@@ -460,10 +462,17 @@ export class AttendanceMapper {
   /**
    * Maps an Attendance entity/lean document to an API response DTO.
    */
-  static toResponse(doc: AttendanceLean): AttendanceResponse {
+  static toResponse(
+    doc: AttendanceLean,
+    employeeSummary?: EmployeeSummaryDto,
+  ): AttendanceResponse {
+    const resolvedEmployee =
+      employeeSummary ??
+      (doc as AttendanceLean & { employee?: EmployeeSummaryDto }).employee;
     return {
       id: doc._id.toString(),
       employeeId: doc.employeeId.toString(),
+      ...(resolvedEmployee ? { employee: resolvedEmployee } : {}),
       attendanceDate: doc.attendanceDate,
       date:
         AttendanceCalculationUtil.formatZonedISO(
@@ -523,8 +532,13 @@ export class AttendanceMapper {
     };
   }
 
-  static toResponseList(attendances: AttendanceLean[]): AttendanceResponse[] {
-    return attendances.map((a) => AttendanceMapper.toResponse(a));
+  static toResponseList(
+    attendances: AttendanceLean[],
+    employeeMap?: Map<string, EmployeeSummaryDto>,
+  ): AttendanceResponse[] {
+    return attendances.map((a) =>
+      AttendanceMapper.toResponse(a, employeeMap?.get(a.employeeId.toString())),
+    );
   }
 
   static toTodayStatus(

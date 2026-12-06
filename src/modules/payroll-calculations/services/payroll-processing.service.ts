@@ -483,7 +483,7 @@ export class PayrollProcessingService {
               existing.status === PayrollRecordStatus.CALCULATED
             ) {
               const preResolved = resolvedStructureCache.get(
-                inputs.salaryStructure._id.toHexString(),
+                this.getComponentCacheKey(inputs),
               );
               if (preResolved) {
                 const fastFingerprint = computePayrollInputFingerprint(
@@ -831,6 +831,17 @@ export class PayrollProcessingService {
             if (recalcAuditEntries.length > 0) {
               await this.persistAuditLogsInSession(recalcAuditEntries, session);
             }
+          }
+
+          if (
+            (toCreate.length > 0 || batchRecalc > 0) &&
+            typeof this.payrollSettingsRepository?.markHasProcessedPayroll ===
+              'function'
+          ) {
+            await this.payrollSettingsRepository.markHasProcessedPayroll(
+              actorId,
+              session,
+            );
           }
 
           const actualFailureIdsToDelete = txSucceededIds.filter((id) =>
@@ -1366,7 +1377,7 @@ export class PayrollProcessingService {
 
           try {
             const compBundle = this.getResolvedStructureComponents(
-              resolvedInputs.salaryStructure,
+              resolvedInputs,
               masterComponentCache,
               resolvedStructureCache,
             );
@@ -1428,7 +1439,7 @@ export class PayrollProcessingService {
   ): Promise<ComputedEmployeeBatchItem> {
     try {
       const preResolvedComponents = resolvedStructureCache.get(
-        inputs.salaryStructure._id.toHexString(),
+        this.getComponentCacheKey(inputs),
       );
       const calculated =
         await this.calculationService.computeFromResolvedInputs(
@@ -1452,48 +1463,78 @@ export class PayrollProcessingService {
     }
   }
 
+  private getComponentCacheKey(inputs: ResolvedPayrollInputs): string {
+    return inputs.salaryInputSource === 'ASSIGNMENT_SNAPSHOT'
+      ? `assignment:${inputs.salaryAssignment._id.toHexString()}`
+      : `legacy:${inputs.salaryStructure._id.toHexString()}`;
+  }
+
   private async warmComponentCacheForResolvedInputs(
     resolvedList: ResolvedPayrollInputs[],
     masterComponentCache: Map<string, SalaryComponentLean>,
     resolvedStructureCache: Map<string, ResolvedStructureComponents>,
   ): Promise<void> {
-    const uncachedStructures: SalaryStructureLean[] = [];
-    const seenIds = new Set<string>();
+    const uncachedSnapshotItems: ResolvedPayrollInputs[] = [];
+    const uncachedLegacyItems: ResolvedPayrollInputs[] = [];
+    const seenKeys = new Set<string>();
 
     for (const item of resolvedList) {
-      const sId = item.salaryStructure._id.toHexString();
-      if (!resolvedStructureCache.has(sId) && !seenIds.has(sId)) {
-        seenIds.add(sId);
-        uncachedStructures.push(item.salaryStructure);
+      const cacheKey = this.getComponentCacheKey(item);
+      if (!resolvedStructureCache.has(cacheKey) && !seenKeys.has(cacheKey)) {
+        seenKeys.add(cacheKey);
+        if (item.salaryInputSource === 'ASSIGNMENT_SNAPSHOT') {
+          uncachedSnapshotItems.push(item);
+        } else {
+          uncachedLegacyItems.push(item);
+        }
       }
     }
 
-    if (uncachedStructures.length === 0) return;
+    for (const item of uncachedSnapshotItems) {
+      try {
+        resolvedStructureCache.set(
+          this.getComponentCacheKey(item),
+          this.componentResolver.resolveFromAssignmentSnapshot(
+            item.salaryAssignment,
+            item.salaryStructure,
+          ),
+        );
+      } catch {
+        // Isolate invalid snapshot structures to per-employee batch error handling
+      }
+    }
 
-    const missingCompIds: SalaryStructureLean[] = [];
-    for (const struct of uncachedStructures) {
+    if (uncachedLegacyItems.length === 0) return;
+
+    const missingCompStructures: SalaryStructureLean[] = [];
+    const seenLegacyStructs = new Set<string>();
+    for (const item of uncachedLegacyItems) {
+      const struct = item.salaryStructure;
+      const structId = struct._id.toHexString();
+      if (seenLegacyStructs.has(structId)) continue;
       const needsFetch = struct.components.some(
         (c) => !masterComponentCache.has(c.componentId.toString()),
       );
       if (needsFetch) {
-        missingCompIds.push(struct);
+        seenLegacyStructs.add(structId);
+        missingCompStructures.push(struct);
       }
     }
 
-    if (missingCompIds.length > 0) {
+    if (missingCompStructures.length > 0) {
       const fetchedMap =
         await this.componentResolver.fetchMasterMapForStructures(
-          missingCompIds,
+          missingCompStructures,
         );
       for (const [id, comp] of fetchedMap.entries()) {
         masterComponentCache.set(id, comp);
       }
     }
 
-    for (const struct of uncachedStructures) {
+    for (const item of uncachedLegacyItems) {
       try {
         this.getResolvedStructureComponents(
-          struct,
+          item,
           masterComponentCache,
           resolvedStructureCache,
         );
@@ -1504,18 +1545,24 @@ export class PayrollProcessingService {
   }
 
   private getResolvedStructureComponents(
-    structure: SalaryStructureLean,
+    inputs: ResolvedPayrollInputs,
     masterComponentCache: Map<string, SalaryComponentLean>,
     resolvedStructureCache: Map<string, ResolvedStructureComponents>,
   ): ResolvedStructureComponents {
-    const key = structure._id.toHexString();
+    const key = this.getComponentCacheKey(inputs);
     const cached = resolvedStructureCache.get(key);
     if (cached) return cached;
 
-    const resolved = this.componentResolver.resolveWithMasterMap(
-      structure,
-      masterComponentCache,
-    );
+    const resolved =
+      inputs.salaryInputSource === 'ASSIGNMENT_SNAPSHOT'
+        ? this.componentResolver.resolveFromAssignmentSnapshot(
+            inputs.salaryAssignment,
+            inputs.salaryStructure,
+          )
+        : this.componentResolver.resolveWithMasterMap(
+            inputs.salaryStructure,
+            masterComponentCache,
+          );
     resolvedStructureCache.set(key, resolved);
     return resolved;
   }

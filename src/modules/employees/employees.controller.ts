@@ -40,7 +40,8 @@ import { CreateEmployeeDto } from './dto/create-employee.dto';
 import { UpdateEmployeeDto } from './dto/update-employee.dto';
 import { UpdateEmploymentStatusDto } from './dto/update-employment-status.dto';
 import { ListEmployeesQueryDto } from './dto/list-employees-query.dto';
-import { LinkEmployeeDto } from './dto/link-employee.dto';
+import { LookupEmployeesQueryDto } from './dto/lookup-employees-query.dto';
+import { EmployeeLookupItemDto } from './dto/employee-lookup-response.dto';
 import {
   InviteEmployeeResponseDto,
   RevokeInviteResponseDto,
@@ -55,11 +56,15 @@ import { RejectOnboardingDto } from './dto/reject-onboarding.dto';
 import { OwnEmployeeProfileResponseDto } from './dto/own-employee-profile-response.dto';
 import { ListEmployeeDocumentsQueryDto } from './dto/list-employee-documents-query.dto';
 import { EmployeeDocumentResponseDto } from './dto/employee-document-response.dto';
-import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
+import {
+  RequireAnyPermission,
+  RequirePermissions,
+} from '../../common/decorators/require-permissions.decorator';
 import {
   PermissionModule,
   PermissionAction,
   PermissionKey,
+  PermissionKeys,
 } from '../permissions/constants/permission.constant';
 import { ParseObjectIdPipe } from '@nestjs/mongoose';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
@@ -107,6 +112,50 @@ export class EmployeesController {
   )
   async list(@Query() query: ListEmployeesQueryDto) {
     const result = await this.employeesService.list(query);
+    return { success: true, data: result.data, meta: result.meta };
+  }
+
+  @Get('lookup')
+  @ApiOperation({
+    summary: 'Lightweight paginated employee lookup for dropdowns and pickers',
+  })
+  @ApiOkResponse({
+    description: 'Paginated lightweight list of employees.',
+    type: [EmployeeLookupItemDto],
+  })
+  @RequireAnyPermission(
+    PermissionKeys.EMPLOYEES_VIEW,
+    PermissionKeys.EMPLOYEES_ASSIGN,
+    PermissionKeys.ATTENDANCE_VIEW,
+    PermissionKeys.ATTENDANCE_EDIT,
+    PermissionKeys.ATTENDANCE_APPROVE,
+    PermissionKeys.LEAVE_BALANCES_VIEW_TEAM,
+    PermissionKeys.LEAVE_BALANCES_ALLOCATE,
+    PermissionKeys.LEAVE_BALANCES_ADJUST,
+    PermissionKeys.LEAVE_REQUESTS_VIEW,
+    PermissionKeys.LEAVES_VIEW,
+    PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
+    PermissionKeys.LEAVE_REQUESTS_VIEW_PENDING_APPROVALS,
+    PermissionKeys.LEAVE_CALENDAR_VIEW_TEAM,
+    PermissionKeys.LEAVE_CALENDAR_VIEW_ORGANIZATION,
+    PermissionKeys.COMP_OFF_VIEW,
+    PermissionKeys.COMP_OFF_VIEW_TEAM,
+    PermissionKeys.EMPLOYEE_SALARIES_VIEW,
+    PermissionKeys.EMPLOYEE_SALARIES_ASSIGN,
+  )
+  async lookup(
+    @Query() query: LookupEmployeesQueryDto,
+    @Req() request?: AuthenticatedRequest,
+  ) {
+    if (!request?.user?.userId) {
+      const result = await this.employeesService.lookup(query);
+      return { success: true, data: result.data, meta: result.meta };
+    }
+    const result = await this.employeesService.lookupForActor(
+      request.user.userId,
+      request.user.roleIds,
+      query,
+    );
     return { success: true, data: result.data, meta: result.meta };
   }
 
@@ -715,55 +764,6 @@ export class EmployeesController {
       { ipAddress, userAgent },
     );
     return { success: true, message: 'Document successfully deleted' };
-  }
-
-  @Post(':id/link-user')
-  @ApiOperation({ summary: 'Link an existing user to an employee' })
-  @ApiParam({ name: 'id', description: 'Employee ID', type: String })
-  @ApiOkResponse({
-    description: 'User linked to employee successfully.',
-  })
-  @RequirePermissions(
-    PermissionKey.of(PermissionModule.EMPLOYEES, PermissionAction.ASSIGN),
-  )
-  async linkUser(
-    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
-    @Body() dto: LinkEmployeeDto,
-    @Req() request: AuthenticatedRequest,
-  ) {
-    const ipAddress = request.ip ?? null;
-    const userAgent = request.headers['user-agent'] ?? null;
-    const employee = await this.employeesService.linkUser(
-      id,
-      new Types.ObjectId(dto.userId),
-      request.user.userId,
-      { ipAddress, userAgent },
-      Boolean(dto.reassign),
-    );
-    return { success: true, data: employee };
-  }
-
-  @Post(':id/unlink-user')
-  @ApiOperation({ summary: 'Unlink user from an employee' })
-  @ApiParam({ name: 'id', description: 'Employee ID', type: String })
-  @ApiOkResponse({
-    description: 'User unlinked from employee successfully.',
-  })
-  @RequirePermissions(
-    PermissionKey.of(PermissionModule.EMPLOYEES, PermissionAction.ASSIGN),
-  )
-  async unlinkUser(
-    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
-    @Req() request: AuthenticatedRequest,
-  ) {
-    const ipAddress = request.ip ?? null;
-    const userAgent = request.headers['user-agent'] ?? null;
-    const employee = await this.employeesService.unlinkUser(
-      id,
-      request.user.userId,
-      { ipAddress, userAgent },
-    );
-    return { success: true, data: employee };
   }
 
   @Post(':id/invite')

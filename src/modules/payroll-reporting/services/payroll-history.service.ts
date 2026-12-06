@@ -5,6 +5,10 @@ import { ErrorCode } from '../../../common/errors/error-codes';
 import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import { AuthorizationService } from '../../authorization/authorization.service';
+import {
+  ActiveEmploymentStatuses,
+  EmploymentStatus,
+} from '../../employees/constants/employee.constant';
 import { EmployeeRepository } from '../../employees/repositories/employee.repository';
 import { PayrollPeriodStatus } from '../../payroll-periods/constants/payroll-period.constant';
 import { PermissionKeys } from '../../permissions/constants/permission.constant';
@@ -145,7 +149,11 @@ export class PayrollHistoryService {
     actorUserId: Types.ObjectId,
     roleIds: Types.ObjectId[],
   ): Promise<EmployeePayrollHistoryDetailsDto> {
-    await this.authorizeEmployeeHistoryAccess(actorUserId, roleIds, employeeId);
+    const { hasOrgPermission } = await this.authorizeEmployeeHistoryAccess(
+      actorUserId,
+      roleIds,
+      employeeId,
+    );
     await this.requireActiveEmployee(employeeId);
 
     const result =
@@ -162,7 +170,9 @@ export class PayrollHistoryService {
       );
     }
 
-    return PayrollReportingMapper.toEmployeeHistoryDetails(result);
+    return PayrollReportingMapper.toEmployeeHistoryDetails(result, {
+      sanitizeForEss: !hasOrgPermission,
+    });
   }
 
   private async requireActiveEmployee(
@@ -183,7 +193,39 @@ export class PayrollHistoryService {
     actorUserId: Types.ObjectId,
     roleIds: Types.ObjectId[],
     targetEmployeeId: Types.ObjectId,
-  ): Promise<void> {
+  ): Promise<{ hasOrgPermission: boolean }> {
+    const linkedEmployee =
+      await this.employeeRepository.findByUserId(actorUserId);
+
+    if (!linkedEmployee) {
+      const deletedEmployee =
+        typeof this.employeeRepository.findSoftDeletedByUserId === 'function'
+          ? await this.employeeRepository.findSoftDeletedByUserId(actorUserId)
+          : null;
+      if (deletedEmployee) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Payroll history access is not permitted because your linked employee record has been deleted.',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    }
+
+    const status = linkedEmployee?.employmentStatus;
+    if (status === EmploymentStatus.PENDING_APPROVAL) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Employees pending onboarding approval cannot access payroll history.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const isOperational =
+      !linkedEmployee || !status || ActiveEmploymentStatuses.includes(status);
+    const isSeparated =
+      status === EmploymentStatus.RESIGNED ||
+      status === EmploymentStatus.TERMINATED;
+
     const [hasOrgPermission, hasOwnPermission] = await Promise.all([
       this.authorizationService.hasPermissions(roleIds, [
         PermissionKeys.PAYROLL_HISTORY_VIEW,
@@ -193,16 +235,16 @@ export class PayrollHistoryService {
       ]),
     ]);
 
-    if (hasOrgPermission) {
-      return;
+    if (isOperational && hasOrgPermission) {
+      return { hasOrgPermission: true };
     }
 
-    if (hasOwnPermission) {
-      const linkedEmployee =
-        await this.employeeRepository.findByUserId(actorUserId);
-      if (linkedEmployee && linkedEmployee._id.equals(targetEmployeeId)) {
-        return;
-      }
+    if (
+      (isOperational || isSeparated) &&
+      hasOwnPermission &&
+      linkedEmployee?._id.equals(targetEmployeeId)
+    ) {
+      return { hasOrgPermission: false };
     }
 
     throw new AppError(

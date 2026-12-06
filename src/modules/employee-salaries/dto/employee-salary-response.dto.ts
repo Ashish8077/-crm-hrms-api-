@@ -1,4 +1,4 @@
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional, OmitType } from '@nestjs/swagger';
 import {
   SalaryStructureBasis,
   SalaryStructureFrequency,
@@ -85,6 +85,18 @@ export class SalarySnapshotDto {
 
   @ApiProperty({ example: 50000 })
   inputSalaryAmount!: number;
+
+  @ApiPropertyOptional({ example: 'Standard Engineering CTC', nullable: true })
+  salaryStructureName?: string | null;
+
+  @ApiPropertyOptional({ example: 'ENG_50K', nullable: true })
+  salaryStructureCode?: string | null;
+
+  @ApiPropertyOptional({ example: 1, nullable: true })
+  salaryStructureVersion?: number | null;
+
+  @ApiPropertyOptional({ example: '2026-04-01T00:00:00.000Z', nullable: true })
+  snapshotCapturedAt?: Date | string | null;
 
   @ApiProperty({ example: 46096.25 })
   grossSalaryMonthly!: number;
@@ -184,6 +196,11 @@ export class EmployeeSalaryResponseDto {
   @ApiProperty()
   updatedAt!: Date;
 }
+
+export class OwnEmployeeSalaryResponseDto extends OmitType(
+  EmployeeSalaryResponseDto,
+  ['createdBy', 'updatedBy'] as const,
+) {}
 
 export class EmployeeSalaryListItemDto {
   @ApiProperty({ example: '60d5ec49f1b2c82d8c8e4999' })

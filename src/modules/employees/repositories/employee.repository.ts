@@ -3,6 +3,17 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types, ClientSession } from 'mongoose';
 import { Employee } from '../schemas/employee.schema';
 import { ListEmployeesQueryDto } from '../dto/list-employees-query.dto';
+import { LookupEmployeesQueryDto } from '../dto/lookup-employees-query.dto';
+import {
+  EmployeeLookupProjection,
+  EmployeeMapper,
+  EmployeeSummaryProjection,
+  UserLinkedEmployeeSummaryProjection,
+} from '../mappers/employee.mapper';
+import type {
+  EmployeeSummaryDto,
+  UserLinkedEmployeeSummaryDto,
+} from '../dto/employee-lookup-response.dto';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import { escapeRegExp } from '../../../common/utils/regex.util';
 import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
@@ -72,6 +83,23 @@ export class EmployeeRepository {
     return query.lean().exec();
   }
 
+  async findSoftDeletedByUserId(
+    userId: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<EmployeeLean | null> {
+    const query = this.employeeModel
+      .findOne({
+        userId:
+          typeof userId === 'string' ? new Types.ObjectId(userId) : userId,
+        deletedAt: { $ne: null },
+      })
+      .sort({ deletedAt: -1 });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean().exec();
+  }
+
   async countByShiftId(
     shiftId: Types.ObjectId | string,
     session?: ClientSession,
@@ -130,6 +158,36 @@ export class EmployeeRepository {
     return mongooseQuery.lean().exec();
   }
 
+  private buildSearchOrClauses(
+    search?: string,
+    options?: { includeEmail?: boolean },
+  ): Record<string, unknown>[] | null {
+    if (!search) return null;
+    const trimmed = search.trim();
+    if (!trimmed) return null;
+
+    const cleanSearch = escapeRegExp(trimmed);
+    const searchRegex = { $regex: cleanSearch, $options: 'i' };
+    const orClauses: Record<string, unknown>[] = [
+      { firstName: searchRegex },
+      { lastName: searchRegex },
+      ...(options?.includeEmail !== false ? [{ workEmail: searchRegex }] : []),
+      { employeeCode: searchRegex },
+    ];
+    const tokens = trimmed.split(/\s+/).filter(Boolean);
+    if (tokens.length > 1) {
+      orClauses.push({
+        $and: tokens.slice(0, 4).map((token) => {
+          const tokenRegex = { $regex: escapeRegExp(token), $options: 'i' };
+          return {
+            $or: [{ firstName: tokenRegex }, { lastName: tokenRegex }],
+          };
+        }),
+      });
+    }
+    return orClauses;
+  }
+
   async findList(
     queryDto: ListEmployeesQueryDto,
   ): Promise<PaginatedResult<EmployeeLean>> {
@@ -155,30 +213,9 @@ export class EmployeeRepository {
       deletedAt: null,
     };
 
-    if (search) {
-      const trimmed = search.trim();
-      if (trimmed) {
-        const cleanSearch = escapeRegExp(trimmed);
-        const searchRegex = { $regex: cleanSearch, $options: 'i' };
-        const orClauses: Record<string, unknown>[] = [
-          { firstName: searchRegex },
-          { lastName: searchRegex },
-          { workEmail: searchRegex },
-          { employeeCode: searchRegex },
-        ];
-        const tokens = trimmed.split(/\s+/).filter(Boolean);
-        if (tokens.length > 1) {
-          orClauses.push({
-            $and: tokens.slice(0, 4).map((token) => {
-              const tokenRegex = { $regex: escapeRegExp(token), $options: 'i' };
-              return {
-                $or: [{ firstName: tokenRegex }, { lastName: tokenRegex }],
-              };
-            }),
-          });
-        }
-        query.$or = orClauses;
-      }
+    const searchOrClauses = this.buildSearchOrClauses(search);
+    if (searchOrClauses) {
+      query.$or = searchOrClauses;
     }
 
     if (departmentId) {
@@ -263,6 +300,175 @@ export class EmployeeRepository {
     };
   }
 
+  /**
+   * Lightweight server-side lookup for employee pickers and manager dropdowns.
+   * Projects only permitted display/identity fields and reuses the active-name sort order.
+   */
+  async findLookup(
+    queryDto: LookupEmployeesQueryDto,
+    policyOptions?: {
+      includeWorkEmail?: boolean;
+      reportingManagerId?: Types.ObjectId;
+    },
+  ): Promise<PaginatedResult<EmployeeLookupProjection>> {
+    const {
+      page = 1,
+      limit = 25,
+      search,
+      employmentStatuses,
+      excludeEmployeeId,
+      departmentId,
+      unlinkedOnly,
+    } = queryDto;
+    const includeWorkEmail = policyOptions?.includeWorkEmail ?? true;
+
+    const query: Record<string, unknown> = {
+      deletedAt: null,
+    };
+    const andClauses: Record<string, unknown>[] = [];
+
+    const searchOrClauses = this.buildSearchOrClauses(search, {
+      includeEmail: includeWorkEmail,
+    });
+    if (searchOrClauses) {
+      andClauses.push({ $or: searchOrClauses });
+    }
+
+    if (employmentStatuses && employmentStatuses.length > 0) {
+      query.employmentStatus = { $in: employmentStatuses };
+    }
+
+    if (excludeEmployeeId) {
+      query._id = { $ne: new Types.ObjectId(excludeEmployeeId) };
+    }
+
+    if (departmentId) {
+      query.departmentId = new Types.ObjectId(departmentId);
+    }
+
+    if (policyOptions?.reportingManagerId) {
+      andClauses.push({
+        $or: [
+          { reportingManagerId: policyOptions.reportingManagerId },
+          { _id: policyOptions.reportingManagerId },
+        ],
+      });
+    }
+
+    if (unlinkedOnly === true) {
+      andClauses.push({
+        $or: [{ userId: null }, { userId: { $exists: false } }],
+      });
+    }
+
+    if (andClauses.length === 1) {
+      Object.assign(query, andClauses[0]);
+    } else if (andClauses.length > 1) {
+      query.$and = andClauses;
+    }
+
+    const projection = includeWorkEmail
+      ? '_id employeeCode firstName lastName workEmail employmentStatus'
+      : '_id employeeCode firstName lastName employmentStatus';
+
+    const [data, total] = await Promise.all([
+      this.employeeModel
+        .find(query)
+        .select(projection)
+        .sort({ firstName: 1, lastName: 1, _id: 1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean<EmployeeLookupProjection[]>()
+        .exec(),
+      this.employeeModel.countDocuments(query).exec(),
+    ]);
+
+    return {
+      data,
+      meta: buildPaginationMeta(total, page, limit),
+    };
+  }
+
+  /**
+   * Batch resolves minimal active employee display summaries for a set of employee IDs.
+   * Executes a single projected `.lean()` query to eliminate table/calendar N+1 lookups.
+   */
+  async findSummariesByIds(
+    employeeIds: ReadonlyArray<Types.ObjectId | string>,
+  ): Promise<Map<string, EmployeeSummaryDto>> {
+    const seen = new Set<string>();
+    const objectIds: Types.ObjectId[] = [];
+    for (const rawId of employeeIds) {
+      const idStr = rawId?.toString().trim();
+      if (idStr && !seen.has(idStr) && Types.ObjectId.isValid(idStr)) {
+        seen.add(idStr);
+        objectIds.push(new Types.ObjectId(idStr));
+      }
+    }
+
+    const summaryMap = new Map<string, EmployeeSummaryDto>();
+    if (objectIds.length === 0) {
+      return summaryMap;
+    }
+
+    const docs = await this.employeeModel
+      .find({
+        _id: { $in: objectIds },
+        deletedAt: null,
+      })
+      .select('_id employeeCode firstName lastName')
+      .lean<EmployeeSummaryProjection[]>()
+      .exec();
+
+    for (const doc of docs) {
+      const summary = EmployeeMapper.toSummaryResponse(doc);
+      summaryMap.set(summary.id, summary);
+    }
+
+    return summaryMap;
+  }
+
+  /**
+   * Batch resolves lightweight active employee summaries keyed by user ID
+   * for HR Users, HR Roles, and SuperAdmin Governance views.
+   */
+  async findSummariesByUserIds(
+    userIds: ReadonlyArray<Types.ObjectId | string>,
+  ): Promise<Map<string, UserLinkedEmployeeSummaryDto>> {
+    const seen = new Set<string>();
+    const objectIds: Types.ObjectId[] = [];
+    for (const rawId of userIds) {
+      const idStr = rawId?.toString().trim();
+      if (idStr && !seen.has(idStr) && Types.ObjectId.isValid(idStr)) {
+        seen.add(idStr);
+        objectIds.push(new Types.ObjectId(idStr));
+      }
+    }
+
+    const summaryMap = new Map<string, UserLinkedEmployeeSummaryDto>();
+    if (objectIds.length === 0) {
+      return summaryMap;
+    }
+
+    const docs = await this.employeeModel
+      .find({
+        userId: { $in: objectIds },
+        deletedAt: null,
+      })
+      .select(
+        '_id userId employeeCode firstName lastName departmentId designationId employmentStatus',
+      )
+      .lean<UserLinkedEmployeeSummaryProjection[]>()
+      .exec();
+
+    for (const doc of docs) {
+      const summary = EmployeeMapper.toUserLinkedSummaryResponse(doc);
+      summaryMap.set(summary.userId, summary);
+    }
+
+    return summaryMap;
+  }
+
   async updateById(
     id: Types.ObjectId,
     data: Record<string, unknown>,
@@ -298,6 +504,35 @@ export class EmployeeRepository {
       query.session(session);
     }
     return query.lean().exec();
+  }
+
+  /**
+   * Clears `reportingManagerId` for all active (non-deleted) direct reports
+   * when their reporting manager is soft-deleted, preventing dangling manager links.
+   */
+  async clearReportingManagerForDirectReports(
+    managerId: Types.ObjectId,
+    updatedBy: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<number> {
+    const query = this.employeeModel.updateMany(
+      {
+        reportingManagerId: managerId,
+        deletedAt: null,
+      },
+      {
+        $set: {
+          reportingManagerId: null,
+          updatedBy,
+          updatedAt: new Date(),
+        },
+      },
+    );
+    if (session) {
+      query.session(session);
+    }
+    const result = await query.exec();
+    return result.modifiedCount;
   }
 
   async getNextEmployeeCode(): Promise<string> {
@@ -365,39 +600,6 @@ export class EmployeeRepository {
     }
 
     return code;
-  }
-
-  async linkUser(
-    employeeId: Types.ObjectId,
-    userId: Types.ObjectId,
-    updatedBy: Types.ObjectId,
-    session?: ClientSession,
-  ): Promise<EmployeeLean | null> {
-    const query = this.employeeModel.findOneAndUpdate(
-      { _id: employeeId, deletedAt: null },
-      { $set: { userId, updatedBy } },
-      { new: true, runValidators: true },
-    );
-    if (session) {
-      query.session(session);
-    }
-    return query.lean().exec();
-  }
-
-  async unlinkUser(
-    employeeId: Types.ObjectId,
-    updatedBy: Types.ObjectId,
-    session?: ClientSession,
-  ): Promise<EmployeeLean | null> {
-    const query = this.employeeModel.findOneAndUpdate(
-      { _id: employeeId, deletedAt: null },
-      { $set: { userId: null, updatedBy } },
-      { new: true, runValidators: true },
-    );
-    if (session) {
-      query.session(session);
-    }
-    return query.lean().exec();
   }
 
   async findAllByUserIds(

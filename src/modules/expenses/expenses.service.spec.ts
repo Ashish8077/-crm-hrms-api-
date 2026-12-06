@@ -77,6 +77,7 @@ describe('ExpensesService (Unit)', () => {
   const mockEmployeeRepo = {
     findById: jest.fn(),
     findByUserId: jest.fn(),
+    findSoftDeletedByUserId: jest.fn().mockResolvedValue(null),
   };
 
   const mockBranchRepo = {
@@ -1549,6 +1550,105 @@ describe('ExpensesService (Unit)', () => {
         const result = await service.getOrgExpenseSummary();
         expect(result).toEqual(mockSummary);
         expect(mockExpenseRepo.getOrgExpenseSummary).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    describe('Lifecycle & Read/Download Hardening (Phase 7)', () => {
+      const sampleReceiptDoc = baseExpenseDoc({
+        receipt: {
+          fileKey: 'hrms/employees/emp/expenses/invoice.pdf',
+          fileName: 'invoice.pdf',
+          mimeType: 'application/pdf',
+          fileSize: 1024,
+          uploadedAt: new Date('2026-11-20T10:00:00.000Z'),
+        },
+      });
+
+      it('blocks PENDING_APPROVAL employees from reading claim details or signed receipt URLs', async () => {
+        mockExpenseRepo.findById.mockResolvedValue(sampleReceiptDoc);
+        mockEmployeeRepo.findByUserId.mockResolvedValue({
+          ...activeEmployee,
+          employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+        });
+
+        await expect(
+          service.getExpenseById(employeeUserId, roleIds, sampleReceiptDoc._id),
+        ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+        await expect(
+          service.getExpenseReceiptDownloadUrl(
+            employeeUserId,
+            roleIds,
+            sampleReceiptDoc._id,
+          ),
+        ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      });
+
+      it('allows separated (RESIGNED) employees read-only own receipt download with safe Content-Disposition, but blocks cross-employee / manager / HR overrides and cancellation', async () => {
+        mockExpenseRepo.findById.mockResolvedValue(sampleReceiptDoc);
+        mockEmployeeRepo.findByUserId.mockResolvedValue({
+          ...activeEmployee,
+          employmentStatus: EmploymentStatus.RESIGNED,
+        });
+        mockAuthorizationService.hasPermissions.mockImplementation(
+          (_r: Types.ObjectId[], perms: string[]) =>
+            Promise.resolve(perms.includes(PermissionKeys.EXPENSES_VIEW_OWN)),
+        );
+
+        const signed = await service.getExpenseReceiptDownloadUrl(
+          employeeUserId,
+          roleIds,
+          sampleReceiptDoc._id,
+          { ipAddress: null, userAgent: null, requestId: 'req-1' },
+        );
+        expect(signed.fileName).toBe('invoice.pdf');
+        expect(mockStorageService.getSignedDownloadUrl).toHaveBeenCalledWith(
+          sampleReceiptDoc.receipt!.fileKey,
+          300,
+          'req-1',
+          { originalFileName: 'invoice.pdf', disposition: 'attachment' },
+        );
+
+        // Resigned manager/HR holding broad permissions cannot access another employee claim
+        const otherEmpClaim = baseExpenseDoc({
+          employeeId: new Types.ObjectId(),
+          reportingManagerId: employeeId,
+        });
+        mockExpenseRepo.findById.mockResolvedValue(otherEmpClaim);
+        mockAuthorizationService.hasPermissions.mockResolvedValue(true);
+
+        await expect(
+          service.getExpenseById(employeeUserId, roleIds, otherEmpClaim._id),
+        ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+        // Resigned employee cannot cancel pending claim
+        await expect(
+          service.cancelMyExpense(employeeUserId, sampleReceiptDoc._id),
+        ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+        // Soft-deleted employee with org expense permissions cannot access claims or receipts via ID
+        mockEmployeeRepo.findByUserId.mockResolvedValueOnce(null);
+        mockEmployeeRepo.findSoftDeletedByUserId.mockResolvedValueOnce({
+          _id: employeeId,
+          deletedAt: new Date(),
+        });
+        await expect(
+          service.getExpenseById(employeeUserId, roleIds, sampleReceiptDoc._id),
+        ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+        // PENDING_APPROVAL and unsupported statuses cannot call listMyExpenses directly
+        for (const blockedStatus of [
+          EmploymentStatus.PENDING_APPROVAL,
+          'suspended' as EmploymentStatus,
+        ]) {
+          mockEmployeeRepo.findByUserId.mockResolvedValueOnce({
+            ...activeEmployee,
+            employmentStatus: blockedStatus,
+          });
+          await expect(
+            service.listMyExpenses(employeeUserId, {}),
+          ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+        }
       });
     });
   });

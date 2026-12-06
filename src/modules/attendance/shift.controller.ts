@@ -63,10 +63,13 @@ export class ShiftController {
   })
   @ApiOkResponse({ description: 'List of shifts.' })
   @RequirePermissions(PermissionKeys.ATTENDANCE_VIEW)
-  async listShifts(@Query() query: ListShiftsQueryDto) {
+  async listShifts(
+    @Query() query: ListShiftsQueryDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
     const filter =
       query.isActive !== undefined ? { isActive: query.isActive } : undefined;
-    const result = await this.shiftService.list(filter);
+    const result = await this.shiftService.list(filter, request.user.userId);
     return { success: true, data: result };
   }
 
@@ -75,8 +78,11 @@ export class ShiftController {
   @ApiParam({ name: 'id', description: 'Shift ID', type: String })
   @ApiOkResponse({ description: 'Shift details.' })
   @RequirePermissions(PermissionKeys.ATTENDANCE_VIEW)
-  async getShiftById(@Param('id', ParseObjectIdPipe) id: Types.ObjectId) {
-    const result = await this.shiftService.getById(id);
+  async getShiftById(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const result = await this.shiftService.getById(id, request.user.userId);
     return { success: true, data: result };
   }
 

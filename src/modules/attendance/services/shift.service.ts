@@ -4,6 +4,8 @@ import { ClientSession, Connection, Types } from 'mongoose';
 import { ShiftLean, ShiftRepository } from '../repositories/shift.repository';
 import { EmployeeRepository } from '../../employees/repositories/employee.repository';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
+import { AuthorizationService } from '../../authorization/authorization.service';
+import { PermissionKeys } from '../../permissions/constants/permission.constant';
 import {
   AuditAction,
   AuditTargetModel,
@@ -32,8 +34,27 @@ export class ShiftService {
     private readonly shiftRepository: ShiftRepository,
     private readonly employeeRepository: EmployeeRepository,
     private readonly auditLogsService: AuditLogsService,
+    private readonly authorizationService: AuthorizationService,
     @InjectConnection() private readonly connection: Connection,
   ) {}
+
+  private async assertActorHasPermission(
+    actorId: Types.ObjectId,
+    permissionKey: string,
+    errorMessage: string,
+  ): Promise<void> {
+    const allowed = await this.authorizationService.hasPermission(
+      actorId,
+      permissionKey,
+    );
+    if (!allowed) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        errorMessage,
+        HttpStatus.FORBIDDEN,
+      );
+    }
+  }
 
   private isMongoDuplicateKeyError(error: unknown): boolean {
     if (typeof error !== 'object' || error === null) {
@@ -157,6 +178,12 @@ export class ShiftService {
     actorId: Types.ObjectId,
     metadata: ClientMetadata,
   ): Promise<ShiftResponse> {
+    await this.assertActorHasPermission(
+      actorId,
+      PermissionKeys.ATTENDANCE_EDIT,
+      'Insufficient permissions to create shifts',
+    );
+
     const isOvernight = dto.isOvernight ?? false;
     const breakDurationMinutes =
       dto.breakDurationMinutes ??
@@ -239,12 +266,32 @@ export class ShiftService {
     return ShiftMapper.toResponse(createdShift!);
   }
 
-  async list(filter?: { isActive?: boolean }): Promise<ShiftResponse[]> {
+  async list(
+    filter?: { isActive?: boolean },
+    actorId?: Types.ObjectId,
+  ): Promise<ShiftResponse[]> {
+    if (actorId) {
+      await this.assertActorHasPermission(
+        actorId,
+        PermissionKeys.ATTENDANCE_VIEW,
+        'Insufficient permissions to view shift configurations',
+      );
+    }
     const shifts = await this.shiftRepository.findAll(filter);
     return ShiftMapper.toResponseList(shifts);
   }
 
-  async getById(id: Types.ObjectId): Promise<ShiftResponse> {
+  async getById(
+    id: Types.ObjectId,
+    actorId?: Types.ObjectId,
+  ): Promise<ShiftResponse> {
+    if (actorId) {
+      await this.assertActorHasPermission(
+        actorId,
+        PermissionKeys.ATTENDANCE_VIEW,
+        'Insufficient permissions to view shift configurations',
+      );
+    }
     const shift = await this.shiftRepository.findById(id);
     if (!shift) {
       throw new AppError(
@@ -262,6 +309,12 @@ export class ShiftService {
     actorId: Types.ObjectId,
     metadata: ClientMetadata,
   ): Promise<ShiftResponse> {
+    await this.assertActorHasPermission(
+      actorId,
+      PermissionKeys.ATTENDANCE_EDIT,
+      'Insufficient permissions to update shifts',
+    );
+
     const existing = await this.shiftRepository.findById(id);
     if (!existing) {
       throw new AppError(
@@ -397,6 +450,12 @@ export class ShiftService {
     actorId: Types.ObjectId,
     metadata: ClientMetadata,
   ): Promise<void> {
+    await this.assertActorHasPermission(
+      actorId,
+      PermissionKeys.ATTENDANCE_EDIT,
+      'Insufficient permissions to delete shifts',
+    );
+
     const existing = await this.shiftRepository.findById(id);
     if (!existing) {
       throw new AppError(
@@ -451,6 +510,12 @@ export class ShiftService {
     actorId: Types.ObjectId,
     metadata: ClientMetadata,
   ): Promise<void> {
+    await this.assertActorHasPermission(
+      actorId,
+      PermissionKeys.ATTENDANCE_EDIT,
+      'Insufficient permissions to assign employee shifts',
+    );
+
     const employeeId = new Types.ObjectId(dto.employeeId);
     const shiftId = dto.shiftId ? new Types.ObjectId(dto.shiftId) : null;
 

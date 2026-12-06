@@ -19,7 +19,10 @@ import { ATTENDANCE_CONSTANTS } from '../../attendance/constants/attendance.cons
 import { AttendanceCalculationUtil } from '../../attendance/utils/attendance-calculation.util';
 import { AuthorizationService } from '../../authorization/authorization.service';
 import { BranchRepository } from '../../branches/repositories/branch.repository';
-import { ActiveEmploymentStatuses } from '../../employees/constants/employee.constant';
+import {
+  ActiveEmploymentStatuses,
+  EmploymentStatus,
+} from '../../employees/constants/employee.constant';
 import {
   EmployeeLean,
   EmployeeRepository,
@@ -346,7 +349,7 @@ export class ExpensesService {
     expenseId: Types.ObjectId,
     clientMetadata?: ClientMetadata,
   ): Promise<void> {
-    const employee = await this.requireEmployeeProfileByUser(actorUserId);
+    const employee = await this.requireEligibleEmployeeByUser(actorUserId);
     const existing = await this.requireExpense(expenseId);
 
     if (!existing.employeeId.equals(employee._id)) {
@@ -925,6 +928,10 @@ export class ExpensesService {
       expense.receipt.fileKey,
       300,
       clientMetadata?.requestId,
+      {
+        originalFileName: expense.receipt.fileName,
+        disposition: 'attachment',
+      },
     );
 
     return {
@@ -940,6 +947,42 @@ export class ExpensesService {
     roleIds: Types.ObjectId[],
     expense: ExpenseLean,
   ): Promise<void> {
+    const actingEmployee =
+      await this.employeeRepository.findByUserId(actorUserId);
+
+    if (!actingEmployee) {
+      const deletedEmployee =
+        typeof this.employeeRepository.findSoftDeletedByUserId === 'function'
+          ? await this.employeeRepository.findSoftDeletedByUserId(actorUserId)
+          : null;
+      if (deletedEmployee) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Expense access is not permitted because your linked employee record has been deleted.',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    }
+
+    if (
+      actingEmployee?.employmentStatus === EmploymentStatus.PENDING_APPROVAL
+    ) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Employees pending onboarding approval cannot access expense claims.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const isSeparated = Boolean(
+      actingEmployee &&
+      (actingEmployee.employmentStatus === EmploymentStatus.RESIGNED ||
+        actingEmployee.employmentStatus === EmploymentStatus.TERMINATED),
+    );
+    const isOperational =
+      !actingEmployee ||
+      ActiveEmploymentStatuses.includes(actingEmployee.employmentStatus);
+
     const [
       hasOrgView,
       hasHrApprove,
@@ -964,18 +1007,20 @@ export class ExpensesService {
       ]),
     ]);
 
-    if (hasOrgView || hasHrApprove || hasReimburse) {
+    if (isOperational && (hasOrgView || hasHrApprove || hasReimburse)) {
       return;
     }
 
-    const actingEmployee =
-      await this.employeeRepository.findByUserId(actorUserId);
     if (actingEmployee) {
-      if (hasOwnView && expense.employeeId.equals(actingEmployee._id)) {
+      if (
+        (isOperational || isSeparated) &&
+        hasOwnView &&
+        expense.employeeId.equals(actingEmployee._id)
+      ) {
         return;
       }
 
-      if (hasManagerApprove) {
+      if (isOperational && hasManagerApprove) {
         const claimEmployee = await this.employeeRepository.findById(
           expense.employeeId,
         );
@@ -1020,6 +1065,17 @@ export class ExpensesService {
         HttpStatus.FORBIDDEN,
       );
     }
+    const isReadableStatus =
+      ActiveEmploymentStatuses.includes(employee.employmentStatus) ||
+      employee.employmentStatus === EmploymentStatus.RESIGNED ||
+      employee.employmentStatus === EmploymentStatus.TERMINATED;
+    if (!isReadableStatus) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        `Employees with status '${employee.employmentStatus}' cannot access expense claims.`,
+        HttpStatus.FORBIDDEN,
+      );
+    }
     return employee;
   }
 
@@ -1044,6 +1100,20 @@ export class ExpensesService {
   ): Promise<void> {
     const actingEmployee =
       await this.employeeRepository.findByUserId(actorUserId);
+
+    if (!actingEmployee) {
+      const deletedEmployee =
+        typeof this.employeeRepository.findSoftDeletedByUserId === 'function'
+          ? await this.employeeRepository.findSoftDeletedByUserId(actorUserId)
+          : null;
+      if (deletedEmployee) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Expense access is not permitted because your linked employee record has been deleted.',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    }
     if (actingEmployee && actingEmployee._id.equals(claimEmployeeId)) {
       throw new AppError(
         ErrorCode.FORBIDDEN,

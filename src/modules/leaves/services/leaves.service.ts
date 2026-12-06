@@ -21,11 +21,18 @@ import {
   LeaveTransactionRepository,
   LeaveTransactionLean,
 } from '../repositories/leave-transaction.repository';
-import { CompOffRepository } from '../repositories/comp-off-record.repository';
+import {
+  CompOffRepository,
+  fromHalfDayUnits,
+  resolveCompOffRemainingDays,
+  toHalfDayUnits,
+} from '../repositories/comp-off-record.repository';
 import {
   EmployeeRepository,
   EmployeeLean,
 } from '../../employees/repositories/employee.repository';
+import type { EmployeeSummaryDto } from '../../employees/dto/employee-lookup-response.dto';
+import { attachEmployeeSummaries } from '../../employees/utils/employee-summary.util';
 import { BranchRepository } from '../../branches/repositories/branch.repository';
 import { AttendanceRepository } from '../../attendance/repositories/attendance.repository';
 import { ShiftService } from '../../attendance/services/shift.service';
@@ -1564,12 +1571,17 @@ export class LeavesService {
       filter.startDate = { $lte: query.endDate };
     }
 
-    return this.leaveRequestRepo.findList(
+    const result = await this.leaveRequestRepo.findList(
       filter,
       query.page || 1,
       query.limit || 20,
       { createdAt: -1 },
     );
+
+    return {
+      ...result,
+      data: await attachEmployeeSummaries(result.data, this.employeeRepo),
+    };
   }
 
   async listRequests(
@@ -1652,12 +1664,17 @@ export class LeavesService {
       filter.startDate = { $lte: query.endDate };
     }
 
-    return this.leaveRequestRepo.findList(
+    const result = await this.leaveRequestRepo.findList(
       filter,
       query.page || 1,
       query.limit || 20,
       { createdAt: -1 },
     );
+
+    return {
+      ...result,
+      data: await attachEmployeeSummaries(result.data, this.employeeRepo),
+    };
   }
 
   async getRequestById(
@@ -1743,12 +1760,17 @@ export class LeavesService {
       filter.startDate = { $lte: query.endDate };
     }
 
-    return this.leaveRequestRepo.findPendingApprovalsByManager(
+    const result = await this.leaveRequestRepo.findPendingApprovalsByManager(
       currentEmployee._id,
       query.page || 1,
       query.limit || 20,
       filter,
     );
+
+    return {
+      ...result,
+      data: await attachEmployeeSummaries(result.data, this.employeeRepo),
+    };
   }
 
   async approveLeave(
@@ -1888,7 +1910,7 @@ export class LeavesService {
           );
         }
 
-        // Part 12: Comp-Off Redemption Tracking
+        // Part 12: Comp-Off Remaining-Days FIFO Redemption Tracking
         if (request.leaveTypeSnapshot?.code === 'COMP_OFF') {
           const todayStr = AttendanceCalculationUtil.getAttendanceDateString(
             new Date(),
@@ -1899,12 +1921,56 @@ export class LeavesService {
               todayStr,
               s,
             );
-          const toRedeem = availableCompOffs.slice(
-            0,
-            Math.ceil(request.totalDays),
-          );
-          for (const co of toRedeem) {
-            await this.compOffRepo.redeemCompOff(co._id, request._id, s);
+
+          let remainingUnitsToRedeem = toHalfDayUnits(request.totalDays);
+
+          for (const co of availableCompOffs) {
+            if (remainingUnitsToRedeem <= 0) break;
+
+            const coRemainingUnits = toHalfDayUnits(
+              resolveCompOffRemainingDays(co),
+            );
+            if (coRemainingUnits <= 0) continue;
+
+            const takeUnits = Math.min(
+              remainingUnitsToRedeem,
+              coRemainingUnits,
+            );
+            const currentRedeemedUnits = toHalfDayUnits(co.redeemedDays ?? 0);
+
+            const redeemedDoc =
+              takeUnits === coRemainingUnits && currentRedeemedUnits === 0
+                ? await this.compOffRepo.redeemCompOff(co._id, request._id, s)
+                : typeof this.compOffRepo.redeemCompOffDays === 'function'
+                  ? await this.compOffRepo.redeemCompOffDays(
+                      co._id,
+                      request._id,
+                      fromHalfDayUnits(takeUnits),
+                      s,
+                    )
+                  : await this.compOffRepo.redeemCompOff(
+                      co._id,
+                      request._id,
+                      s,
+                    );
+
+            if (!redeemedDoc) {
+              throw new AppError(
+                ErrorCode.CONCURRENT_MODIFICATION,
+                'Compensatory off credit was modified concurrently or is insufficient. Please retry.',
+                HttpStatus.CONFLICT,
+              );
+            }
+
+            remainingUnitsToRedeem -= takeUnits;
+          }
+
+          if (remainingUnitsToRedeem > 0) {
+            throw new AppError(
+              ErrorCode.VALIDATION_ERROR,
+              'Insufficient non-expired compensatory off credits remaining to cover this leave request.',
+              HttpStatus.BAD_REQUEST,
+            );
           }
         }
 
@@ -3397,7 +3463,10 @@ export class LeavesService {
         firstName: e.firstName,
         lastName: e.lastName,
       })),
-      leaves: leavesResult.data,
+      leaves: await attachEmployeeSummaries(
+        leavesResult.data,
+        this.employeeRepo,
+      ),
       holidays,
     };
   }
@@ -3405,7 +3474,7 @@ export class LeavesService {
   async getOrganizationCalendar(query: OrganizationCalendarQueryDto): Promise<{
     startDate: string;
     endDate: string;
-    leaves: LeaveRequestLean[];
+    leaves: Array<LeaveRequestLean & { employee?: EmployeeSummaryDto }>;
     holidays: HolidayLean[];
   }> {
     if (query.startDate > query.endDate) {
@@ -3453,7 +3522,10 @@ export class LeavesService {
     return {
       startDate: query.startDate,
       endDate: query.endDate,
-      leaves: leavesResult.data,
+      leaves: await attachEmployeeSummaries(
+        leavesResult.data,
+        this.employeeRepo,
+      ),
       holidays,
     };
   }

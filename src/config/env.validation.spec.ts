@@ -1,7 +1,13 @@
 import { envValidationSchema } from './env.validation';
+import configuration from './configuration';
+import { shouldEnableSwagger } from './swagger.config';
+import { ConfigService } from '@nestjs/config';
 
 interface ValidatedEnv {
   NODE_ENV: string;
+  COOKIE_SECURE?: boolean;
+  TRUST_PROXY?: number;
+  SWAGGER_ENABLED?: boolean;
   SMTP_HOST?: string;
   SMTP_PORT?: number;
   SMTP_USER?: string;
@@ -125,6 +131,136 @@ describe('envValidationSchema', () => {
       expect(value.SMTP_USER).toBe('apikey');
       expect(value.SMTP_PASS).toBe('SG.valid_production_secret_key');
       expect(value.SMTP_FROM).toBe('"HR Team" <hr@company.com>');
+    });
+  });
+
+  describe('P1-6: Production COOKIE_SECURE, TRUST_PROXY, and SWAGGER_ENABLED consistency', () => {
+    const origEnv = { ...process.env };
+
+    afterEach(() => {
+      process.env = { ...origEnv };
+    });
+
+    it('defaults COOKIE_SECURE=false, TRUST_PROXY=0, SWAGGER_ENABLED=true in development when omitted', () => {
+      const devEnv = { ...baseValidEnv, NODE_ENV: 'development' };
+      const devValidation = envValidationSchema.validate(devEnv);
+      expect(devValidation.error).toBeUndefined();
+      const validated = devValidation.value as ValidatedEnv;
+      expect(validated.COOKIE_SECURE).toBe(false);
+      expect(validated.TRUST_PROXY).toBe(0);
+      expect(validated.SWAGGER_ENABLED).toBe(true);
+
+      process.env = { ...devEnv } as unknown as NodeJS.ProcessEnv;
+      delete process.env.COOKIE_SECURE;
+      delete process.env.TRUST_PROXY;
+      delete process.env.SWAGGER_ENABLED;
+      const loaded = configuration();
+      expect(loaded.cookie.secure).toBe(false);
+      expect(loaded.app.trustProxy).toBe(0);
+      expect(loaded.app.swaggerEnabled).toBe(true);
+    });
+
+    it('defaults COOKIE_SECURE=true, TRUST_PROXY=0, SWAGGER_ENABLED=false in production when omitted', () => {
+      const prodEnv = {
+        ...baseValidEnv,
+        NODE_ENV: 'production',
+        SMTP_HOST: 'smtp.sendgrid.net',
+        SMTP_USER: 'apikey',
+        SMTP_PASS: 'SG.valid',
+      };
+      const prodValidation = envValidationSchema.validate(prodEnv);
+      expect(prodValidation.error).toBeUndefined();
+      const validated = prodValidation.value as ValidatedEnv;
+      expect(validated.COOKIE_SECURE).toBe(true);
+      expect(validated.TRUST_PROXY).toBe(0);
+      expect(validated.SWAGGER_ENABLED).toBe(false);
+
+      process.env = { ...prodEnv } as unknown as NodeJS.ProcessEnv;
+      delete process.env.COOKIE_SECURE;
+      delete process.env.TRUST_PROXY;
+      delete process.env.SWAGGER_ENABLED;
+      const loaded = configuration();
+      expect(loaded.cookie.secure).toBe(true);
+      expect(loaded.app.trustProxy).toBe(0);
+      expect(loaded.app.swaggerEnabled).toBe(false);
+    });
+
+    it('honors explicit COOKIE_SECURE, TRUST_PROXY, and SWAGGER_ENABLED values and rejects invalid ones', () => {
+      const explicitProd = {
+        ...baseValidEnv,
+        NODE_ENV: 'production',
+        SMTP_HOST: 'smtp.sendgrid.net',
+        SMTP_USER: 'apikey',
+        SMTP_PASS: 'SG.valid',
+        COOKIE_SECURE: 'false',
+        TRUST_PROXY: '1',
+        SWAGGER_ENABLED: 'true',
+      };
+      const explicitValidation = envValidationSchema.validate(explicitProd);
+      expect(explicitValidation.error).toBeUndefined();
+      const validated = explicitValidation.value as ValidatedEnv;
+      expect(validated.COOKIE_SECURE).toBe(false);
+      expect(validated.TRUST_PROXY).toBe(1);
+      expect(validated.SWAGGER_ENABLED).toBe(true);
+
+      process.env = { ...explicitProd } as unknown as NodeJS.ProcessEnv;
+      const loaded = configuration();
+      expect(loaded.cookie.secure).toBe(false);
+      expect(loaded.app.trustProxy).toBe(1);
+      expect(loaded.app.swaggerEnabled).toBe(true);
+
+      expect(
+        envValidationSchema.validate({ ...baseValidEnv, TRUST_PROXY: -1 })
+          .error,
+      ).toBeDefined();
+      expect(
+        envValidationSchema.validate({
+          ...baseValidEnv,
+          COOKIE_SECURE: 'not-a-bool',
+        }).error,
+      ).toBeDefined();
+      expect(
+        envValidationSchema.validate({
+          ...baseValidEnv,
+          SWAGGER_ENABLED: 'not-a-bool',
+        }).error,
+      ).toBeDefined();
+    });
+
+    it('gates Swagger strictly via shouldEnableSwagger helper', () => {
+      expect(
+        shouldEnableSwagger(
+          new ConfigService({
+            app: { nodeEnv: 'production', swaggerEnabled: false },
+          }),
+        ),
+      ).toBe(false);
+      expect(
+        shouldEnableSwagger(
+          new ConfigService({ app: { nodeEnv: 'production' } }),
+        ),
+      ).toBe(false);
+      expect(
+        shouldEnableSwagger(
+          new ConfigService({
+            app: { nodeEnv: 'production', swaggerEnabled: true },
+          }),
+        ),
+      ).toBe(true);
+      expect(
+        shouldEnableSwagger(
+          new ConfigService({
+            app: { nodeEnv: 'development', swaggerEnabled: true },
+          }),
+        ),
+      ).toBe(true);
+      expect(
+        shouldEnableSwagger(
+          new ConfigService({
+            app: { nodeEnv: 'development', swaggerEnabled: false },
+          }),
+        ),
+      ).toBe(false);
     });
   });
 });

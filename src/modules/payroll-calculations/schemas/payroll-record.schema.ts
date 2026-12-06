@@ -161,6 +161,9 @@ export class PayrollCalculationSnapshot {
   @Prop({ type: Number, required: true })
   salaryStructureVersion!: number;
 
+  @Prop({ type: String, default: null })
+  salaryInputSource?: 'ASSIGNMENT_SNAPSHOT' | 'LEGACY_MASTER_FALLBACK' | null;
+
   @Prop({
     type: String,
     enum: Object.values(SalaryStructureBasis),

@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { Module, forwardRef } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { EmployeesService } from './employees.service';
 import { EmployeeDocumentsService } from './employee-documents.service';
@@ -32,6 +32,7 @@ import { UsersModule } from '../users/users.module';
 import { RolesModule } from '../roles/roles.module';
 import { PermissionsModule } from '../permissions/permissions.module';
 import { AuthorizationModule } from '../authorization/authorization.module';
+import { StorageModule } from '../storage/storage.module';
 
 @Module({
   imports: [
@@ -46,10 +47,11 @@ import { AuthorizationModule } from '../authorization/authorization.module';
     DesignationsModule,
     BranchesModule,
     TeamsModule,
-    UsersModule,
+    forwardRef(() => UsersModule),
     RolesModule,
     PermissionsModule,
-    AuthorizationModule,
+    forwardRef(() => AuthorizationModule),
+    StorageModule,
   ],
   controllers: [EmployeesController],
   providers: [

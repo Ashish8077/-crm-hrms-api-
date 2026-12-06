@@ -343,12 +343,16 @@ describe('Payslips — Unit Tests (Mapper, Renderer, Safety & Storage Compensati
     let service: PayslipsService;
     let payslipRepo: {
       findByPeriodAndEmployee: jest.Mock;
+      findLatestByEmployeeId: jest.Mock;
       create: jest.Mock;
       updateRegeneratedAtomically: jest.Mock;
       isDuplicateKeyError: jest.Mock;
     };
     let periodRepo: { findById: jest.Mock };
-    let recordRepo: { findByPeriodAndEmployee: jest.Mock };
+    let recordRepo: {
+      findByPeriodAndEmployee: jest.Mock;
+      findByIdAndPeriod: jest.Mock;
+    };
     let storageService: {
       uploadFile: jest.Mock;
       deleteFile: jest.Mock;
@@ -358,16 +362,22 @@ describe('Payslips — Unit Tests (Mapper, Renderer, Safety & Storage Compensati
     let pdfRenderer: { renderPdfBuffer: jest.Mock };
     let auditLogsService: { createAuditLog: jest.Mock };
     let authService: { hasPermissions: jest.Mock };
-    let employeeRepo: { findById: jest.Mock; findByUserId: jest.Mock };
+    let employeeRepo: {
+      findById: jest.Mock;
+      findByUserId: jest.Mock;
+      findSoftDeletedByUserId: jest.Mock;
+    };
 
     beforeEach(async () => {
       authService = { hasPermissions: jest.fn().mockResolvedValue(true) };
       employeeRepo = {
         findById: jest.fn().mockResolvedValue(null),
         findByUserId: jest.fn().mockResolvedValue(null),
+        findSoftDeletedByUserId: jest.fn().mockResolvedValue(null),
       };
       payslipRepo = {
         findByPeriodAndEmployee: jest.fn().mockResolvedValue(null),
+        findLatestByEmployeeId: jest.fn().mockResolvedValue(null),
         create: jest.fn(
           (input: Record<string, unknown>): Promise<Record<string, unknown>> =>
             Promise.resolve({
@@ -401,6 +411,7 @@ describe('Payslips — Unit Tests (Mapper, Renderer, Safety & Storage Compensati
       };
       recordRepo = {
         findByPeriodAndEmployee: jest.fn().mockResolvedValue(makeRecord()),
+        findByIdAndPeriod: jest.fn().mockResolvedValue(makeRecord()),
       };
       storageService = {
         uploadFile: jest.fn().mockResolvedValue({
@@ -758,6 +769,142 @@ describe('Payslips — Unit Tests (Mapper, Renderer, Safety & Storage Compensati
         code: ErrorCode.FORBIDDEN,
         statusCode: HttpStatus.FORBIDDEN,
       });
+
+      // 4. PENDING_APPROVAL employee cannot view or download payslips
+      employeeRepo.findByUserId.mockResolvedValue({
+        _id: employeeId,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+        deletedAt: null,
+      });
+      await expect(
+        service.downloadPayslip(periodId, employeeId, actorId, [
+          new Types.ObjectId(),
+        ]),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+    });
+
+    it('serializes Decimal128, zero, null, and invalid netSalary safely in getLatestPayslipSummary', async () => {
+      const generatedAt = new Date('2026-05-01T00:00:00.000Z');
+      payslipRepo.findLatestByEmployeeId.mockResolvedValue({
+        _id: new Types.ObjectId(),
+        payrollPeriodId: periodId,
+        payrollRecordId: recordId,
+        employeeId,
+        generatedAt,
+      });
+      periodRepo.findById.mockResolvedValue(
+        makePeriod({ status: PayrollPeriodStatus.FINALIZED }),
+      );
+
+      // 1. Normal Decimal128 value
+      recordRepo.findByIdAndPeriod.mockResolvedValueOnce(
+        makeRecord({
+          status: PayrollRecordStatus.APPROVED,
+          netSalary: Types.Decimal128.fromString('64500.75'),
+        }),
+      );
+      const normalSummary = await service.getLatestPayslipSummary(employeeId);
+      expect(normalSummary).toMatchObject({
+        netSalary: 64500.75,
+        currency: 'INR',
+      });
+      const parsedNormal = JSON.parse(JSON.stringify(normalSummary)) as {
+        netSalary: number;
+      };
+      expect(parsedNormal.netSalary).toBe(64500.75);
+
+      // 2. Zero Decimal128 salary
+      recordRepo.findByIdAndPeriod.mockResolvedValueOnce(
+        makeRecord({
+          status: PayrollRecordStatus.APPROVED,
+          netSalary: Types.Decimal128.fromString('0.00'),
+        }),
+      );
+      const zeroSummary = await service.getLatestPayslipSummary(employeeId);
+      expect(zeroSummary?.netSalary).toBe(0);
+      const parsedZero = JSON.parse(JSON.stringify(zeroSummary)) as {
+        netSalary: number;
+      };
+      expect(parsedZero.netSalary).toBe(0);
+
+      // 3. Null / missing salary
+      recordRepo.findByIdAndPeriod.mockResolvedValueOnce(
+        makeRecord({
+          status: PayrollRecordStatus.APPROVED,
+          netSalary: null as unknown as Types.Decimal128,
+        }),
+      );
+      const nullSummary = await service.getLatestPayslipSummary(employeeId);
+      expect(nullSummary?.netSalary).toBe(0);
+      const parsedNull = JSON.parse(JSON.stringify(nullSummary)) as {
+        netSalary: number;
+      };
+      expect(parsedNull.netSalary).toBe(0);
+
+      // 4. Invalid / non-finite conversion
+      recordRepo.findByIdAndPeriod.mockResolvedValueOnce(
+        makeRecord({
+          status: PayrollRecordStatus.APPROVED,
+          netSalary: 'not-a-number' as unknown as Types.Decimal128,
+        }),
+      );
+      const invalidSummary = await service.getLatestPayslipSummary(employeeId);
+      expect(invalidSummary?.netSalary).toBe(0);
+      expect(Number.isFinite(invalidSummary?.netSalary)).toBe(true);
+    });
+
+    it('blocks soft-deleted employees even with org payslip permissions while preserving unlinked HR Admin access', async () => {
+      const payslipBuf = Buffer.from('%PDF-1.4 sample payslip');
+      const payslipSha = createHash('sha256').update(payslipBuf).digest('hex');
+      payslipRepo.findByPeriodAndEmployee.mockResolvedValue({
+        _id: new Types.ObjectId(),
+        payrollPeriodId: periodId,
+        payrollRecordId: recordId,
+        employeeId,
+        payrollCalculationVersion: 1,
+        templateVersion: PAYSLIP_TEMPLATE_VERSION,
+        fileKey: 'hrms/payroll/payslips/test.pdf',
+        fileName: 'payslip-PR-2026-04-EMP-001.pdf',
+        mimeType: PAYSLIP_CONSTANTS.MIME_TYPE,
+        fileSize: payslipBuf.length,
+        checksumSha256: payslipSha,
+        generatedAt: new Date(),
+        generatedBy: actorId,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        __v: 0,
+      });
+      storageService.downloadFile.mockResolvedValue(payslipBuf);
+      authService.hasPermissions.mockResolvedValue(true);
+
+      // Soft-deleted linked employee holding org permissions -> 403 Forbidden
+      employeeRepo.findByUserId.mockResolvedValueOnce(null);
+      employeeRepo.findSoftDeletedByUserId.mockResolvedValueOnce({
+        _id: employeeId,
+        deletedAt: new Date(),
+      });
+      await expect(
+        service.downloadPayslip(periodId, employeeId, actorId, [
+          new Types.ObjectId(),
+        ]),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      // Genuinely unlinked HR Admin -> allowed
+      employeeRepo.findByUserId.mockResolvedValueOnce(null);
+      employeeRepo.findSoftDeletedByUserId.mockResolvedValueOnce(null);
+      const hrRes = await service.downloadPayslip(
+        periodId,
+        employeeId,
+        actorId,
+        [new Types.ObjectId()],
+      );
+      expect(hrRes.buffer).toEqual(payslipBuf);
     });
   });
 });

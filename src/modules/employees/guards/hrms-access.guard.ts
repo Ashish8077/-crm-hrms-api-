@@ -95,10 +95,24 @@ export class HrmsAccessGuard implements CanActivate {
       return true;
     }
 
-    // Check if the authenticated user has a linked Employee record
+    // Check if the authenticated user has an active (non-deleted) linked Employee record
     const employee = await this.employeeRepository.findByUserId(user.userId);
     if (!employee) {
-      // Do not block Admin/HR users who do not have an employee record
+      // Distinguish genuinely unlinked Admin/HR users from users whose employee record was soft-deleted
+      const deletedEmployee =
+        typeof this.employeeRepository.findSoftDeletedByUserId === 'function'
+          ? await this.employeeRepository.findSoftDeletedByUserId(user.userId)
+          : null;
+
+      if (deletedEmployee) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Operational HRMS access is not permitted because your linked employee record has been deleted.',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      // Do not block Admin/HR/Super Admin users who genuinely do not have an employee record
       return true;
     }
 

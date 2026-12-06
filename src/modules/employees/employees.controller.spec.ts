@@ -14,7 +14,11 @@ import {
   PermissionKey,
   PermissionModule,
 } from '../permissions/constants/permission.constant';
-import { REQUIRE_PERMISSIONS_KEY } from '../../common/decorators/require-permissions.decorator';
+import {
+  REQUIRE_ANY_PERMISSION_KEY,
+  REQUIRE_PERMISSIONS_KEY,
+} from '../../common/decorators/require-permissions.decorator';
+import { PermissionKeys } from '../permissions/constants/permission.constant';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 import { Gender } from './constants/employee.constant';
 import { EmployeeDocumentCategory } from './constants/employee-document.constant';
@@ -32,10 +36,11 @@ describe('EmployeesController', () => {
   const mockEmployeesService = {
     create: jest.fn(),
     list: jest.fn(),
+    lookup: jest.fn(),
+    lookupForActor: jest.fn(),
     getById: jest.fn(),
     update: jest.fn(),
     delete: jest.fn(),
-    linkUser: jest.fn(),
     inviteEmployee: jest.fn(),
     resendInvite: jest.fn(),
     revokeInvite: jest.fn(),
@@ -766,6 +771,65 @@ describe('EmployeesController', () => {
         { ipAddress: '10.10.1.5', userAgent: 'HR-Portal' },
       );
       expect(result).toEqual({ success: true, data: masked });
+    });
+  });
+
+  describe('GET /employees/lookup', () => {
+    it('guards lookup with non-ESS management permissions and delegates to lookupForActor with user context', async () => {
+      const handler = Object.getOwnPropertyDescriptor(
+        EmployeesController.prototype,
+        'lookup',
+      )?.value as (...args: unknown[]) => unknown;
+      const anyPermissions = reflector.get<string[]>(
+        REQUIRE_ANY_PERMISSION_KEY,
+        handler,
+      );
+      expect(anyPermissions).toContain(PermissionKeys.EMPLOYEES_VIEW);
+      expect(anyPermissions).toContain(PermissionKeys.EMPLOYEES_ASSIGN);
+      expect(anyPermissions).toContain(PermissionKeys.ATTENDANCE_VIEW);
+      expect(anyPermissions).toContain(PermissionKeys.LEAVE_BALANCES_ALLOCATE);
+      expect(anyPermissions).toContain(PermissionKeys.EMPLOYEE_SALARIES_ASSIGN);
+      expect(anyPermissions).not.toContain(PermissionKeys.ATTENDANCE_CREATE);
+      expect(anyPermissions).not.toContain(PermissionKeys.LEAVE_REQUESTS_APPLY);
+      expect(anyPermissions).not.toContain(PermissionKeys.PAYSLIPS_VIEW_OWN);
+
+      const lookupResult = {
+        data: [
+          {
+            id: '65b1c9e8d4a3e2f1a8b9c111',
+            employeeId: '65b1c9e8d4a3e2f1a8b9c111',
+            employeeCode: 'EMP-101',
+            firstName: 'Aarav',
+            lastName: 'Sharma',
+            employmentStatus: 'active',
+          },
+        ],
+        meta: { page: 1, limit: 25, total: 1500, totalPages: 60 },
+      };
+      mockEmployeesService.lookupForActor.mockResolvedValue(lookupResult);
+
+      const userId = new Types.ObjectId();
+      const roleIds = [new Types.ObjectId()];
+      const mockRequest = {
+        user: { userId, roleIds },
+      } as unknown as AuthenticatedRequest;
+      const query = {
+        search: 'aarav',
+        purpose: 'attendance' as never,
+        page: 1,
+        limit: 25,
+      };
+      const response = await controller.lookup(query, mockRequest);
+      expect(mockEmployeesService.lookupForActor).toHaveBeenCalledWith(
+        userId,
+        roleIds,
+        query,
+      );
+      expect(response).toEqual({
+        success: true,
+        data: lookupResult.data,
+        meta: lookupResult.meta,
+      });
     });
   });
 });

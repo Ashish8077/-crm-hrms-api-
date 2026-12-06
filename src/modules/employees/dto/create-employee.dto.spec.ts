@@ -2,7 +2,12 @@ import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { Types } from 'mongoose';
 import { CreateEmployeeDto } from './create-employee.dto';
-import { EmploymentType } from '../constants/employee.constant';
+import { UpdateEmployeeDto } from './update-employee.dto';
+import { LookupEmployeesQueryDto } from './lookup-employees-query.dto';
+import {
+  EmploymentStatus,
+  EmploymentType,
+} from '../constants/employee.constant';
 
 describe('CreateEmployeeDto Validation', () => {
   const validMongoId = new Types.ObjectId().toString();
@@ -123,5 +128,107 @@ describe('CreateEmployeeDto Validation', () => {
         );
       });
     });
+  });
+});
+
+describe('UpdateEmployeeDto Optional Relationship Validation', () => {
+  const validMongoId = new Types.ObjectId().toString();
+  const validatorOptions = {
+    whitelist: true,
+    forbidNonWhitelisted: true,
+  };
+
+  it('allows omitting optional teamId and reportingManagerId', async () => {
+    const dto = plainToInstance(UpdateEmployeeDto, { firstName: 'Updated' });
+    const errors = await validate(dto, validatorOptions);
+    expect(errors).toHaveLength(0);
+  });
+
+  it('allows setting valid MongoIds for teamId and reportingManagerId', async () => {
+    const dto = plainToInstance(UpdateEmployeeDto, {
+      teamId: validMongoId,
+      reportingManagerId: validMongoId,
+    });
+    const errors = await validate(dto, validatorOptions);
+    expect(errors).toHaveLength(0);
+  });
+
+  it('allows explicitly clearing teamId and reportingManagerId using null', async () => {
+    const dto = plainToInstance(UpdateEmployeeDto, {
+      teamId: null,
+      reportingManagerId: null,
+    });
+    const errors = await validate(dto, validatorOptions);
+    expect(errors).toHaveLength(0);
+    expect(dto.teamId).toBeNull();
+    expect(dto.reportingManagerId).toBeNull();
+  });
+
+  it('rejects empty strings or invalid IDs for teamId and reportingManagerId', async () => {
+    const dto = plainToInstance(UpdateEmployeeDto, {
+      teamId: '',
+      reportingManagerId: 'not-an-object-id',
+    });
+    const errors = await validate(dto, validatorOptions);
+    const props = errors.map((e) => e.property);
+    expect(props).toContain('teamId');
+    expect(props).toContain('reportingManagerId');
+  });
+});
+
+describe('LookupEmployeesQueryDto Validation', () => {
+  const validMongoId = new Types.ObjectId().toString();
+  const validatorOptions = {
+    whitelist: true,
+    forbidNonWhitelisted: true,
+  };
+
+  it('uses lightweight defaults and transforms comma-separated employmentStatuses & unlinkedOnly', async () => {
+    const dto = plainToInstance(LookupEmployeesQueryDto, {
+      search: 'aarav',
+      employmentStatuses: 'active, probation, active ,notice_period',
+      excludeEmployeeId: validMongoId,
+      departmentId: validMongoId,
+      unlinkedOnly: 'true',
+      page: '2',
+      limit: '30',
+    });
+
+    const errors = await validate(dto, validatorOptions);
+    expect(errors).toHaveLength(0);
+    expect(dto.employmentStatuses).toEqual([
+      EmploymentStatus.ACTIVE,
+      EmploymentStatus.PROBATION,
+      EmploymentStatus.NOTICE_PERIOD,
+    ]);
+    expect(dto.unlinkedOnly).toBe(true);
+    expect(dto.page).toBe(2);
+    expect(dto.limit).toBe(30);
+  });
+
+  it('accepts repeated array employmentStatuses and defaults limit to 25', async () => {
+    const dto = plainToInstance(LookupEmployeesQueryDto, {
+      employmentStatuses: [EmploymentStatus.ACTIVE, EmploymentStatus.PROBATION],
+    });
+    const errors = await validate(dto, validatorOptions);
+    expect(errors).toHaveLength(0);
+    expect(dto.limit).toBe(25);
+    expect(dto.employmentStatuses).toEqual([
+      EmploymentStatus.ACTIVE,
+      EmploymentStatus.PROBATION,
+    ]);
+  });
+
+  it('rejects invalid employmentStatuses, invalid excludeEmployeeId, and limit above 100', async () => {
+    const dto = plainToInstance(LookupEmployeesQueryDto, {
+      employmentStatuses: 'active,bogus_status',
+      excludeEmployeeId: 'bad-id',
+      limit: 500,
+    });
+    const errors = await validate(dto, validatorOptions);
+    const props = errors.map((e) => e.property);
+    expect(props).toContain('employmentStatuses');
+    expect(props).toContain('excludeEmployeeId');
+    expect(props).toContain('limit');
   });
 });

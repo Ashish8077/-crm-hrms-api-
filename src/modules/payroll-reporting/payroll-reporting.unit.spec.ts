@@ -352,6 +352,7 @@ describe('Payroll Reporting — Unit Tests (Financial Math, CSV Security, Mapper
         findByUserId: jest.fn(async (uid: Types.ObjectId) =>
           uid.equals(emp1UserId) ? ({ _id: emp1Id } as never) : null,
         ),
+        findSoftDeletedByUserId: jest.fn().mockResolvedValue(null),
       } as unknown as jest.Mocked<EmployeeRepository>;
 
       const module: TestingModule = await Test.createTestingModule({
@@ -570,7 +571,7 @@ describe('Payroll Reporting — Unit Tests (Financial Math, CSV Security, Mapper
       expect(resignedHistory.data).toHaveLength(1);
       expect(resignedHistory.data[0].periodCode).toBe('PR-2026-04');
 
-      // 2. Resigned employee can retrieve own period history details
+      // 2. Resigned employee can retrieve own period history details (with internal diagnostics sanitized)
       const resignedDetails =
         await historyController.getEmployeePeriodHistoryDetails(
           resignedEmpId,
@@ -581,6 +582,32 @@ describe('Payroll Reporting — Unit Tests (Financial Math, CSV Security, Mapper
         );
       expect(resignedDetails.success).toBe(true);
       expect(resignedDetails.data.employeeId).toBe(resignedEmpId.toHexString());
+      expect(
+        resignedDetails.data.calculationSnapshot.inputFingerprint,
+      ).toBeNull();
+      expect(
+        resignedDetails.data.calculationSnapshot.attendanceLeaveWarnings,
+      ).toEqual([]);
+      expect(resignedDetails.data.calculationSnapshot.payrollSettingsId).toBe(
+        '',
+      );
+
+      // 3. PENDING_APPROVAL employee cannot view payroll history
+      const pendingUserId = new Types.ObjectId();
+      const pendingEmpId = new Types.ObjectId();
+      employeeRepo.findByUserId.mockResolvedValueOnce({
+        _id: pendingEmpId,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+        deletedAt: null,
+      } as never);
+      await expect(
+        historyController.listEmployeeHistory(pendingEmpId, {}, {
+          user: { userId: pendingUserId, roleIds: [roleId] },
+        } as unknown as AuthenticatedRequest),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
 
       // 3. Terminated employee can retrieve own history list
       const termHistory = await historyController.listEmployeeHistory(
@@ -597,6 +624,23 @@ describe('Payroll Reporting — Unit Tests (Financial Math, CSV Security, Mapper
       await expect(
         historyController.listEmployeeHistory(termEmpId, {}, {
           user: { userId: resignedUserId, roleIds: [roleId] },
+        } as unknown as AuthenticatedRequest),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      // 5. Soft-deleted employee with org permissions CANNOT bypass soft-delete restriction (403)
+      const deletedUserId = new Types.ObjectId();
+      activePermissions = [PermissionKeys.PAYROLL_HISTORY_VIEW];
+      employeeRepo.findByUserId.mockResolvedValueOnce(null);
+      employeeRepo.findSoftDeletedByUserId.mockResolvedValueOnce({
+        _id: emp2Id,
+        deletedAt: new Date(),
+      } as never);
+      await expect(
+        historyController.listEmployeeHistory(emp1Id, {}, {
+          user: { userId: deletedUserId, roleIds: [roleId] },
         } as unknown as AuthenticatedRequest),
       ).rejects.toMatchObject({
         code: ErrorCode.FORBIDDEN,

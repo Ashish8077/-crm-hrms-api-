@@ -1014,10 +1014,13 @@ describe('CompOffService', () => {
   // ===========================================================================
 
   describe('expireApprovedCompOffs', () => {
-    it('should transition expired APPROVED record to EXPIRED cleanly without unsafe balance debits', async () => {
+    it('reconciles LeaveBalance and writes EXPIRY LeaveTransaction when unredeemed approved comp-off expires', async () => {
       const expiredRecord: CompOffRecordLean = {
         ...mockCompOffRecord,
         status: CompOffStatus.APPROVED,
+        earnedDays: 1,
+        redeemedDays: 0,
+        remainingDays: 1,
         expiryDate: '2026-05-01',
       };
       compOffRepo.findExpiredApprovedCompOffs.mockResolvedValue([
@@ -1026,7 +1029,14 @@ describe('CompOffService', () => {
       compOffRepo.updateStatus.mockResolvedValue({
         ...expiredRecord,
         status: CompOffStatus.EXPIRED,
+        remainingDays: 0,
+        expiredDays: 1,
       });
+      leaveTypeRepo.findByCode.mockResolvedValue(mockCompOffType);
+      leaveBalanceRepo.manualAdjust.mockResolvedValue({
+        _id: new Types.ObjectId(),
+        availableBalance: 2,
+      } as never);
 
       const summary = await service.expireApprovedCompOffs('2026-05-02');
 
@@ -1045,18 +1055,131 @@ describe('CompOffService', () => {
         expiredRecord._id,
         CompOffStatus.APPROVED,
         CompOffStatus.EXPIRED,
-        { updatedBy: null },
-        expect.anything(),
-      );
-      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
         expect.objectContaining({
-          action: AuditAction.COMP_OFF_EXPIRED,
-          targetId: expiredRecord._id,
+          remainingDays: 0,
+          expiredDays: 1,
+          updatedBy: null,
         }),
         expect.anything(),
       );
-      expect(leaveBalanceRepo.manualAdjust).not.toHaveBeenCalled();
-      expect(leaveTransactionRepo.create).not.toHaveBeenCalled();
+      expect(leaveBalanceRepo.manualAdjust).toHaveBeenCalledWith(
+        expiredRecord.employeeId,
+        mockCompOffType._id,
+        2026,
+        'DEBIT',
+        1,
+        null,
+        false,
+        expect.anything(),
+      );
+      expect(leaveTransactionRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          transactionType: LeaveTransactionType.EXPIRY,
+          days: -1,
+          previousAvailable: 3,
+          newAvailable: 2,
+          referenceId: expiredRecord._id,
+          referenceType: 'CompOffRecord',
+        }),
+        expect.anything(),
+      );
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledTimes(1);
+      const expiryAuditCall = auditLogsService.createAuditLog.mock.calls[0];
+      expect(expiryAuditCall?.[0]).toMatchObject({
+        action: AuditAction.COMP_OFF_EXPIRED,
+        targetId: expiredRecord._id,
+        details: {
+          expiredDays: 1,
+          balanceReconciledDays: 1,
+        },
+      });
+    });
+
+    it('reconciles ONLY unredeemed remainingDays for partially redeemed comp-off and debits 0 for fully redeemed records', async () => {
+      const partialRecord: CompOffRecordLean = {
+        ...mockCompOffRecord,
+        _id: new Types.ObjectId(),
+        status: CompOffStatus.APPROVED,
+        earnedDays: 1,
+        redeemedDays: 0.5,
+        remainingDays: 0.5,
+        expiryDate: '2026-05-01',
+      };
+      const zeroRemainingRecord: CompOffRecordLean = {
+        ...mockCompOffRecord,
+        _id: new Types.ObjectId(),
+        status: CompOffStatus.APPROVED,
+        earnedDays: 1,
+        redeemedDays: 1,
+        remainingDays: 0,
+        expiryDate: '2026-05-01',
+      };
+      compOffRepo.findExpiredApprovedCompOffs.mockResolvedValue([
+        partialRecord,
+        zeroRemainingRecord,
+      ]);
+      compOffRepo.updateStatus
+        .mockResolvedValueOnce({
+          ...partialRecord,
+          status: CompOffStatus.EXPIRED,
+        })
+        .mockResolvedValueOnce({
+          ...zeroRemainingRecord,
+          status: CompOffStatus.EXPIRED,
+        });
+      leaveTypeRepo.findByCode.mockResolvedValue(mockCompOffType);
+      leaveBalanceRepo.manualAdjust.mockResolvedValue({
+        _id: new Types.ObjectId(),
+        availableBalance: 0,
+      } as never);
+
+      const summary = await service.expireApprovedCompOffs('2026-05-02');
+      expect(summary.expiredCount).toBe(2);
+      // Only 1 call for partialRecord (0.5d), zero calls for zeroRemainingRecord
+      expect(leaveBalanceRepo.manualAdjust).toHaveBeenCalledTimes(1);
+      expect(leaveBalanceRepo.manualAdjust).toHaveBeenCalledWith(
+        partialRecord.employeeId,
+        mockCompOffType._id,
+        2026,
+        'DEBIT',
+        0.5,
+        null,
+        false,
+        expect.anything(),
+      );
+    });
+
+    it('handles legacy records lacking remainingDays cleanly using earnedDays fallback', async () => {
+      const legacyRecord: CompOffRecordLean = {
+        ...mockCompOffRecord,
+        status: CompOffStatus.APPROVED,
+        earnedDays: 0.5,
+        expiryDate: '2026-05-01',
+      };
+      delete legacyRecord.remainingDays;
+      compOffRepo.findExpiredApprovedCompOffs.mockResolvedValue([legacyRecord]);
+      compOffRepo.updateStatus.mockResolvedValue({
+        ...legacyRecord,
+        status: CompOffStatus.EXPIRED,
+      });
+      leaveTypeRepo.findByCode.mockResolvedValue(mockCompOffType);
+      leaveBalanceRepo.manualAdjust.mockResolvedValue({
+        _id: new Types.ObjectId(),
+        availableBalance: 1,
+      } as never);
+
+      const res = await service.expireApprovedCompOffs('2026-05-02');
+      expect(res.expiredCount).toBe(1);
+      expect(leaveBalanceRepo.manualAdjust).toHaveBeenCalledWith(
+        legacyRecord.employeeId,
+        mockCompOffType._id,
+        2026,
+        'DEBIT',
+        0.5,
+        null,
+        false,
+        expect.anything(),
+      );
     });
 
     it('should leave non-expired and redeemed records untouched and avoid duplicate debits on repeat runs', async () => {
@@ -1564,6 +1687,49 @@ describe('CompOffService', () => {
         createdAt: -1,
       });
       expect(hrRes.meta.total).toBe(1);
+    });
+
+    it('hydrates unique employee summaries in 1 batch query on listCompOff', async () => {
+      const hrUserId = new Types.ObjectId();
+      const summary = {
+        id: employeeId.toString(),
+        employeeId: employeeId.toString(),
+        employeeCode: 'EMP-404',
+        firstName: 'Kabir',
+        lastName: 'Mehta',
+      };
+      const findSummariesMock = jest
+        .fn()
+        .mockResolvedValue(new Map([[employeeId.toString(), summary]]));
+      Object.assign(employeeRepo, { findSummariesByIds: findSummariesMock });
+
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.COMP_OFF_VIEW),
+      );
+      employeeRepo.findByUserId.mockResolvedValueOnce(null);
+      compOffRepo.findList.mockResolvedValueOnce({
+        data: [
+          mockCompOffRecord,
+          { ...mockCompOffRecord, _id: new Types.ObjectId() },
+        ],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 2,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const res = await service.listCompOff(hrUserId, { page: 1, limit: 20 });
+      expect(findSummariesMock).toHaveBeenCalledTimes(1);
+      expect((res.data[0] as { employee?: typeof summary }).employee).toEqual(
+        summary,
+      );
+      expect((res.data[1] as { employee?: typeof summary }).employee).toEqual(
+        summary,
+      );
     });
   });
 });

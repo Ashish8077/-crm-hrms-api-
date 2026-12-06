@@ -11,7 +11,7 @@ import helmet from 'helmet';
 import { GlobalExceptionFilter } from './common/filters/global-exception.filter';
 import { RequestIdInterceptor } from './common/interceptors/request-id.interceptor';
 import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
-import { setupSwagger } from './config/swagger.config';
+import { setupSwagger, shouldEnableSwagger } from './config/swagger.config';
 import cookieParser from 'cookie-parser';
 import { ValidationError } from 'class-validator';
 import { AppError } from './common/errors/app-error';
@@ -58,7 +58,7 @@ async function bootstrap() {
   app.use(cookieParser());
 
   app.enableCors({
-    origin: configService.getOrThrow<string>('CORS_ORIGIN'),
+    origin: configService.getOrThrow<string>('app.corsOrigin'),
     credentials: true,
   });
 
@@ -69,7 +69,9 @@ async function bootstrap() {
 
   app.useGlobalFilters(new GlobalExceptionFilter());
 
-  setupSwagger(app);
+  if (shouldEnableSwagger(configService)) {
+    setupSwagger(app);
+  }
 
   const port = configService.getOrThrow<number>('app.port');
   await app.listen(port);

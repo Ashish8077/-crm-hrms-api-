@@ -44,8 +44,8 @@ export class LeaveTransaction {
   @Prop({ type: String, trim: true })
   remarks?: string;
 
-  @Prop({ type: Types.ObjectId, ref: 'User', required: true })
-  actorId!: Types.ObjectId;
+  @Prop({ type: Types.ObjectId, ref: 'User', default: null })
+  actorId?: Types.ObjectId | null;
 
   createdAt?: Date;
 }

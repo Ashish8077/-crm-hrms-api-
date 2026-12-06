@@ -7,7 +7,7 @@ import {
   ApiTags,
 } from '@nestjs/swagger';
 import { EmployeeSalariesService } from './services/employee-salaries.service';
-import { EmployeeSalaryResponseDto } from './dto/employee-salary-response.dto';
+import { OwnEmployeeSalaryResponseDto } from './dto/employee-salary-response.dto';
 import { EmployeeSalaryMapper } from './mappers/employee-salary.mapper';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 
@@ -37,12 +37,12 @@ export class EmployeeSalariesMeController {
   @ApiOkResponse({
     description:
       'Currently effective salary assignment, or null if unassigned.',
-    type: EmployeeSalaryResponseDto,
+    type: OwnEmployeeSalaryResponseDto,
   })
   async getMySalaryAssignment(
     @Req() request: AuthenticatedRequest,
     @Query('asOfDate') asOfDate?: string,
-  ): Promise<{ success: true; data: EmployeeSalaryResponseDto | null }> {
+  ): Promise<{ success: true; data: OwnEmployeeSalaryResponseDto | null }> {
     const result = await this.employeeSalariesService.getMyCurrentSalary(
       request.user.userId,
       asOfDate,
@@ -50,7 +50,7 @@ export class EmployeeSalariesMeController {
 
     return {
       success: true,
-      data: result ? EmployeeSalaryMapper.toResponseDto(result) : null,
+      data: result ? EmployeeSalaryMapper.toEssResponseDto(result) : null,
     };
   }
 }

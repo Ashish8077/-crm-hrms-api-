@@ -53,6 +53,7 @@ describe('HrmsAccessGuard', () => {
 
     employeeRepo = {
       findByUserId: jest.fn(),
+      findSoftDeletedByUserId: jest.fn().mockResolvedValue(null),
     } as unknown as jest.Mocked<EmployeeRepository>;
 
     guard = new HrmsAccessGuard(reflector, employeeRepo);
@@ -101,14 +102,75 @@ describe('HrmsAccessGuard', () => {
   });
 
   describe('Admin / HR Users Without Employee Record', () => {
-    it('does not block Admin/HR users who do not have an employee record', async () => {
+    it('does not block Admin/HR users who genuinely do not have an employee record', async () => {
       reflector.getAllAndOverride.mockReturnValue(['attendance.view']);
       employeeRepo.findByUserId.mockResolvedValueOnce(null);
+      employeeRepo.findSoftDeletedByUserId.mockResolvedValueOnce(null);
 
       const result = await guard.canActivate(context);
 
       expect(result).toBe(true);
       expect(employeeRepo.findByUserId).toHaveBeenCalledWith(mockUserId);
+      expect(employeeRepo.findSoftDeletedByUserId).toHaveBeenCalledWith(
+        mockUserId,
+      );
+    });
+
+    it('blocks operational HRMS access when user only has a soft-deleted linked employee record', async () => {
+      reflector.getAllAndOverride.mockReturnValue(['attendance.create']);
+      employeeRepo.findByUserId.mockResolvedValueOnce(null);
+      employeeRepo.findSoftDeletedByUserId.mockResolvedValueOnce({
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.ACTIVE,
+        deletedAt: new Date(),
+      } as any);
+
+      await expect(guard.canActivate(context)).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Operational HRMS access is not permitted because your linked employee record has been deleted.',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('blocks expenses.view_own when linked employee record is soft-deleted', async () => {
+      reflector.getAllAndOverride.mockReturnValue(['expenses.view_own']);
+      employeeRepo.findByUserId.mockResolvedValueOnce(null);
+      employeeRepo.findSoftDeletedByUserId.mockResolvedValueOnce({
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.RESIGNED,
+        deletedAt: new Date(),
+      } as any);
+
+      await expect(guard.canActivate(context)).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+    });
+
+    it('preserves CRM route access even if user had a soft-deleted linked employee record', async () => {
+      reflector.getAllAndOverride.mockReturnValue(['leads.view', 'deals.edit']);
+
+      const result = await guard.canActivate(context);
+
+      expect(result).toBe(true);
+      expect(employeeRepo.findByUserId).not.toHaveBeenCalled();
+      expect(employeeRepo.findSoftDeletedByUserId).not.toHaveBeenCalled();
+    });
+
+    it('uses active linked employee if user has both a prior soft-deleted employee and a newly linked active employee', async () => {
+      reflector.getAllAndOverride.mockReturnValue(['attendance.create']);
+      employeeRepo.findByUserId.mockResolvedValueOnce({
+        ...baseEmployee,
+        employmentStatus: EmploymentStatus.ACTIVE,
+        deletedAt: null,
+      } as any);
+
+      const result = await guard.canActivate(context);
+
+      expect(result).toBe(true);
+      expect(employeeRepo.findSoftDeletedByUserId).not.toHaveBeenCalled();
     });
   });
 

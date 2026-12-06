@@ -1,8 +1,10 @@
 import { LeaveRequestLean } from '../repositories/leave-request.repository';
+import type { EmployeeSummaryDto } from '../../employees/dto/employee-lookup-response.dto';
 
 export interface LeaveRequestResponse {
   id: string;
   employeeId: string;
+  employee?: EmployeeSummaryDto;
   leaveTypeId: string;
   leaveTypeSnapshot: {
     name: string;
@@ -41,10 +43,17 @@ export interface LeaveRequestResponse {
 }
 
 export class LeaveRequestMapper {
-  static toResponse(doc: LeaveRequestLean): LeaveRequestResponse {
+  static toResponse(
+    doc: LeaveRequestLean,
+    employeeSummary?: EmployeeSummaryDto,
+  ): LeaveRequestResponse {
+    const resolvedEmployee =
+      employeeSummary ??
+      (doc as LeaveRequestLean & { employee?: EmployeeSummaryDto }).employee;
     return {
       id: doc._id.toString(),
       employeeId: doc.employeeId.toString(),
+      ...(resolvedEmployee ? { employee: resolvedEmployee } : {}),
       leaveTypeId: doc.leaveTypeId.toString(),
       leaveTypeSnapshot: {
         name: doc.leaveTypeSnapshot.name,
@@ -91,7 +100,12 @@ export class LeaveRequestMapper {
     };
   }
 
-  static toResponseList(docs: LeaveRequestLean[]): LeaveRequestResponse[] {
-    return docs.map((d) => this.toResponse(d));
+  static toResponseList(
+    docs: LeaveRequestLean[],
+    employeeMap?: Map<string, EmployeeSummaryDto>,
+  ): LeaveRequestResponse[] {
+    return docs.map((d) =>
+      this.toResponse(d, employeeMap?.get(d.employeeId.toString())),
+    );
   }
 }

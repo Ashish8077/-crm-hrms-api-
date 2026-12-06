@@ -566,6 +566,14 @@ export class PayrollPeriodsService {
       );
     }
 
+    if (
+      toStatus === PayrollPeriodStatus.FINALIZED &&
+      typeof this.payrollSettingsRepository?.markHasProcessedPayroll ===
+        'function'
+    ) {
+      await this.payrollSettingsRepository.markHasProcessedPayroll(actorId);
+    }
+
     await this.auditLogsService.createAuditLog({
       actorId,
       action: AuditAction.PAYROLL_PERIOD_STATUS_CHANGED,

@@ -11,6 +11,8 @@ import { AppError } from '../../common/errors/app-error';
 import { HttpStatus } from '@nestjs/common';
 import { AuthorizationService } from '../authorization/authorization.service';
 import { SessionRepository } from '../auth/repositories/session.repository';
+import { EmployeeRepository } from '../employees/repositories/employee.repository';
+import { EmploymentStatus } from '../employees/constants/employee.constant';
 
 describe('UsersService - assignRoles', () => {
   let service: UsersService;
@@ -643,6 +645,96 @@ describe('UsersService - assignRoles', () => {
           { ipAddress: '127.0.0.1', userAgent: 'test' },
         ),
       ).rejects.toMatchObject({ code: ErrorCode.FORBIDDEN });
+    });
+  });
+
+  describe('list - user-linked employee summary mapping', () => {
+    it('hydrates linked employee summaries in 1 batch query, preserves unlinked users as null, and omits on empty list', async () => {
+      const userIdLinked = new Types.ObjectId();
+      const userIdUnlinked = new Types.ObjectId();
+      const empSummary = {
+        id: new Types.ObjectId().toString(),
+        employeeId: new Types.ObjectId().toString(),
+        userId: userIdLinked.toString(),
+        employeeCode: 'EMP-150',
+        firstName: 'Zoya',
+        lastName: 'Khan',
+        departmentId: new Types.ObjectId().toString(),
+        designationId: new Types.ObjectId().toString(),
+        employmentStatus: EmploymentStatus.ACTIVE,
+      };
+      const mockEmpRepo = {
+        findSummariesByUserIds: jest
+          .fn()
+          .mockResolvedValue(new Map([[userIdLinked.toString(), empSummary]])),
+      };
+
+      const moduleWithEmp: TestingModule = await Test.createTestingModule({
+        providers: [
+          UsersService,
+          { provide: UserRepository, useValue: userRepository },
+          { provide: RoleRepository, useValue: roleRepository },
+          { provide: AuditLogsService, useValue: auditLogsService },
+          {
+            provide: SessionRepository,
+            useValue: { revokeAllSessionsForUser: jest.fn() },
+          },
+          { provide: AuthorizationService, useValue: authService },
+          { provide: getConnectionToken(), useValue: connection },
+          { provide: EmployeeRepository, useValue: mockEmpRepo },
+        ],
+      }).compile();
+      const usersSvcWithEmp = moduleWithEmp.get<UsersService>(UsersService);
+
+      roleRepository.findByKey.mockResolvedValueOnce(null);
+      userRepository.findList.mockResolvedValueOnce({
+        data: [
+          {
+            _id: userIdLinked,
+            email: 'zoya@company.com',
+            status: 'active',
+            roleIds: [],
+            lastLoginAt: null,
+          },
+          {
+            _id: userIdUnlinked,
+            email: 'admin.unlinked@company.com',
+            status: 'active',
+            roleIds: [],
+            lastLoginAt: null,
+          },
+        ] as any,
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 2,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const listRes = await usersSvcWithEmp.list({ page: 1, limit: 20 });
+      expect(mockEmpRepo.findSummariesByUserIds).toHaveBeenCalledTimes(1);
+      expect(listRes.data[0].employee).toEqual(empSummary);
+      expect(listRes.data[1].employee).toBeNull();
+
+      mockEmpRepo.findSummariesByUserIds.mockClear();
+      roleRepository.findByKey.mockResolvedValueOnce(null);
+      userRepository.findList.mockResolvedValueOnce({
+        data: [],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 0,
+          totalPages: 0,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+      const emptyRes = await usersSvcWithEmp.list({ page: 1, limit: 20 });
+      expect(emptyRes.data).toEqual([]);
+      expect(mockEmpRepo.findSummariesByUserIds).not.toHaveBeenCalled();
     });
   });
 });

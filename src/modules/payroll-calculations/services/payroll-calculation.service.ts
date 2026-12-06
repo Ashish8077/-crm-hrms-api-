@@ -1,4 +1,4 @@
-import { HttpStatus, Injectable } from '@nestjs/common';
+import { HttpStatus, Injectable, Optional } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { ClientSession, Connection, Types } from 'mongoose';
 import {
@@ -37,6 +37,7 @@ import { PayrollCalculationMapper } from '../mappers/payroll-calculation.mapper'
 import { PayrollRecordRepository } from '../repositories/payroll-record.repository';
 import { PayrollProcessingFailureRepository } from '../repositories/payroll-processing-failure.repository';
 import { PayrollPeriodRepository } from '../../payroll-periods/repositories/payroll-period.repository';
+import { PayrollSettingsRepository } from '../../payroll-configuration/repositories/payroll-settings.repository';
 import { PayrollCalculationSnapshot } from '../schemas/payroll-record.schema';
 import {
   PayrollInputResolver,
@@ -73,6 +74,8 @@ export class PayrollCalculationService {
     private readonly auditLogsService: AuditLogsService,
     private readonly salaryStructureCalculationService: SalaryStructureCalculationService,
     @InjectConnection() private readonly connection: Connection,
+    @Optional()
+    private readonly payrollSettingsRepository?: PayrollSettingsRepository,
   ) {}
 
   async preview(
@@ -176,6 +179,16 @@ export class PayrollCalculationService {
           session,
         );
 
+        if (
+          typeof this.payrollSettingsRepository?.markHasProcessedPayroll ===
+          'function'
+        ) {
+          await this.payrollSettingsRepository.markHasProcessedPayroll(
+            actorId,
+            session,
+          );
+        }
+
         await this.auditLogsService.createAuditLog(
           {
             actorId,
@@ -265,6 +278,16 @@ export class PayrollCalculationService {
           [employeeId],
           session,
         );
+
+        if (
+          typeof this.payrollSettingsRepository?.markHasProcessedPayroll ===
+          'function'
+        ) {
+          await this.payrollSettingsRepository.markHasProcessedPayroll(
+            actorId,
+            session,
+          );
+        }
 
         await this.auditLogsService.createAuditLog(
           {
@@ -380,9 +403,14 @@ export class PayrollCalculationService {
   }> {
     const resolvedComponentsBundle =
       preResolvedComponents ??
-      (await this.componentResolver.resolveForStructure(
-        inputs.salaryStructure,
-      ));
+      (inputs.salaryInputSource === 'ASSIGNMENT_SNAPSHOT'
+        ? this.componentResolver.resolveFromAssignmentSnapshot(
+            inputs.salaryAssignment,
+            inputs.salaryStructure,
+          )
+        : await this.componentResolver.resolveForStructure(
+            inputs.salaryStructure,
+          ));
     const { components: resolvedComponents, masterMap } =
       resolvedComponentsBundle;
 

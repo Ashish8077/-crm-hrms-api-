@@ -104,6 +104,86 @@ export class AttendanceService {
     private readonly holidayRepository?: HolidayRepository,
   ) {}
 
+  private async authorizeRegularizationDecision(
+    actorId: Types.ObjectId,
+    targetEmployeeId: Types.ObjectId,
+    action: 'approve' | 'reject',
+  ): Promise<EmployeeLean> {
+    const approverEmployee =
+      await this.employeeRepository.findByUserId(actorId);
+
+    if (!approverEmployee) {
+      const deletedEmployee =
+        typeof this.employeeRepository.findSoftDeletedByUserId === 'function'
+          ? await this.employeeRepository.findSoftDeletedByUserId(actorId)
+          : null;
+      if (deletedEmployee) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Operational HRMS access is not permitted because your linked employee record has been deleted.',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    }
+
+    if (
+      approverEmployee &&
+      targetEmployeeId.toString() === approverEmployee._id.toString()
+    ) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        action === 'approve'
+          ? 'Self-approval of regularization requests is strictly prohibited'
+          : 'Self-review of regularization requests is strictly prohibited',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const requestedEmployee =
+      await this.employeeRepository.findById(targetEmployeeId);
+    if (!requestedEmployee) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        action === 'approve'
+          ? 'Employee associated with regularization request not found'
+          : 'Employee not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    const isApproverOperational =
+      !approverEmployee ||
+      ActiveEmploymentStatuses.includes(approverEmployee.employmentStatus);
+
+    const isReportingManager = Boolean(
+      approverEmployee &&
+      ActiveEmploymentStatuses.includes(approverEmployee.employmentStatus) &&
+      requestedEmployee.reportingManagerId &&
+      requestedEmployee.reportingManagerId.toString() ===
+        approverEmployee._id.toString(),
+    );
+
+    const hasApprovePermission = await this.authorizationService.hasPermission(
+      actorId,
+      PermissionKeys.ATTENDANCE_APPROVE,
+    );
+
+    const canApproveByPermission =
+      isApproverOperational && hasApprovePermission;
+
+    if (!isReportingManager && !canApproveByPermission) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        action === 'approve'
+          ? 'You are not authorized to approve this employee regularization request'
+          : 'You are not authorized to reject this employee regularization request',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    return requestedEmployee;
+  }
+
   /**
    * Helper to resolve the authenticated user's Employee record.
    */
@@ -853,7 +933,7 @@ export class AttendanceService {
       await this.resolveEmployeeBranchAndTimezone(targetEmployee);
     this.validateAttendanceEligibility(
       targetEmployee,
-      new Date(dto.attendanceDate),
+      dto.attendanceDate,
       branchTimezone,
       { isHistoricalAdminEntry: true },
     );
@@ -894,7 +974,13 @@ export class AttendanceService {
       );
     }
 
-    const checkOutTime = dto.checkOutTime
+    const isTimeOnlyCheckOut =
+      typeof dto.checkOutTime === 'string' &&
+      /^\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM))?$/i.test(
+        dto.checkOutTime.trim(),
+      );
+
+    let checkOutTime = dto.checkOutTime
       ? AttendanceCalculationUtil.parsePunchTimestamp(
           dto.checkOutTime,
           dto.attendanceDate,
@@ -906,6 +992,21 @@ export class AttendanceService {
         ErrorCode.VALIDATION_ERROR,
         'checkOutTime is an invalid date string',
         HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    // For overnight shifts (e.g. 22:00 -> 06:00), time-only check-out values earlier
+    // than check-in belong to the next calendar day.
+    if (
+      shift.isOvernight &&
+      checkOutTime &&
+      isTimeOnlyCheckOut &&
+      checkOutTime.getTime() <= checkInTime.getTime()
+    ) {
+      checkOutTime = AttendanceCalculationUtil.parsePunchTimestamp(
+        dto.checkOutTime,
+        AttendanceCalculationUtil.getNextDateString(dto.attendanceDate),
+        branchTimezone,
       );
     }
 
@@ -2176,10 +2277,29 @@ export class AttendanceService {
       query.limit || 20,
     );
 
+    const employeeMap = await this.fetchEmployeeSummaryMap(result.data);
+
     return {
-      data: AttendanceRegularizationMapper.toResponseList(result.data),
+      data: AttendanceRegularizationMapper.toResponseList(
+        result.data,
+        employeeMap,
+      ),
       meta: result.meta,
     };
+  }
+
+  private async fetchEmployeeSummaryMap(
+    records: ReadonlyArray<{ employeeId: Types.ObjectId }>,
+  ) {
+    if (
+      records.length === 0 ||
+      typeof this.employeeRepository.findSummariesByIds !== 'function'
+    ) {
+      return undefined;
+    }
+    return this.employeeRepository.findSummariesByIds(
+      records.map((r) => r.employeeId),
+    );
   }
 
   /**
@@ -2211,51 +2331,11 @@ export class AttendanceService {
       );
     }
 
-    const approverEmployee = await this.getEmployeeForUser(actorId);
-
-    // INVARIANT: Self-approval prohibited
-    if (
-      regularization.employeeId.toString() === approverEmployee._id.toString()
-    ) {
-      throw new AppError(
-        ErrorCode.FORBIDDEN,
-        'Self-approval of regularization requests is strictly prohibited',
-        HttpStatus.FORBIDDEN,
-      );
-    }
-
-    // Verify manager relationship or approval permission
-    const requestedEmployee = await this.employeeRepository.findById(
-      regularization.employeeId,
-    );
-    if (!requestedEmployee) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Employee associated with regularization request not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
-
-    const isReportingManager = Boolean(
-      approverEmployee &&
-      ActiveEmploymentStatuses.includes(approverEmployee.employmentStatus) &&
-      requestedEmployee.reportingManagerId &&
-      requestedEmployee.reportingManagerId.toString() ===
-        approverEmployee._id.toString(),
-    );
-
-    const hasApprovePermission = await this.authorizationService.hasPermission(
+    const requestedEmployee = await this.authorizeRegularizationDecision(
       actorId,
-      PermissionKeys.ATTENDANCE_APPROVE,
+      regularization.employeeId,
+      'approve',
     );
-
-    if (!isReportingManager && !hasApprovePermission) {
-      throw new AppError(
-        ErrorCode.FORBIDDEN,
-        'You are not authorized to approve this employee regularization request',
-        HttpStatus.FORBIDDEN,
-      );
-    }
 
     const effectiveRemarks = ReviewRegularizationDto.resolveRemarks(dto);
 
@@ -2546,50 +2626,11 @@ export class AttendanceService {
       );
     }
 
-    const approverEmployee = await this.getEmployeeForUser(actorId);
-
-    // INVARIANT: Self-review prohibited
-    if (
-      regularization.employeeId.toString() === approverEmployee._id.toString()
-    ) {
-      throw new AppError(
-        ErrorCode.FORBIDDEN,
-        'Self-review of regularization requests is strictly prohibited',
-        HttpStatus.FORBIDDEN,
-      );
-    }
-
-    const requestedEmployee = await this.employeeRepository.findById(
-      regularization.employeeId,
-    );
-    if (!requestedEmployee) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Employee not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
-
-    const isReportingManager = Boolean(
-      approverEmployee &&
-      ActiveEmploymentStatuses.includes(approverEmployee.employmentStatus) &&
-      requestedEmployee.reportingManagerId &&
-      requestedEmployee.reportingManagerId.toString() ===
-        approverEmployee._id.toString(),
-    );
-
-    const hasApprovePermission = await this.authorizationService.hasPermission(
+    await this.authorizeRegularizationDecision(
       actorId,
-      PermissionKeys.ATTENDANCE_APPROVE,
+      regularization.employeeId,
+      'reject',
     );
-
-    if (!isReportingManager && !hasApprovePermission) {
-      throw new AppError(
-        ErrorCode.FORBIDDEN,
-        'You are not authorized to reject this employee regularization request',
-        HttpStatus.FORBIDDEN,
-      );
-    }
 
     const session = await this.connection.startSession();
     let updatedReg: AttendanceRegularizationLean | null = null;
@@ -2754,8 +2795,10 @@ export class AttendanceService {
       limit,
     );
 
+    const employeeMap = await this.fetchEmployeeSummaryMap(result.data);
+
     return {
-      data: AttendanceMapper.toResponseList(result.data),
+      data: AttendanceMapper.toResponseList(result.data, employeeMap),
       meta: result.meta,
     };
   }

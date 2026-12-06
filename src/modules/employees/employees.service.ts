@@ -1,4 +1,4 @@
-import { Injectable, HttpStatus, Logger } from '@nestjs/common';
+import { Injectable, HttpStatus, Logger, Optional } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { Types, Connection, ClientSession } from 'mongoose';
 import { EmployeeRepository } from './repositories/employee.repository';
@@ -10,9 +10,11 @@ import { TeamRepository } from '../teams/repositories/team.repository';
 import { UserRepository } from '../users/repositories/user.repository';
 import { RoleRepository } from '../roles/repositories/role.repository';
 import { PermissionRepository } from '../permissions/repositories/permission.repository';
+import { AuthorizationService } from '../authorization/authorization.service';
 import {
   CRM_MODULES,
   HRMS_OFFBOARDING_MODULES,
+  PermissionKeys,
 } from '../permissions/constants/permission.constant';
 import { SystemRole } from '../roles/constants/role.constant';
 import {
@@ -31,6 +33,12 @@ import { CreateEmployeeDto } from './dto/create-employee.dto';
 import { UpdateEmployeeDto } from './dto/update-employee.dto';
 import { UpdateEmploymentStatusDto } from './dto/update-employment-status.dto';
 import { ListEmployeesQueryDto } from './dto/list-employees-query.dto';
+import {
+  EmployeeLookupPurpose,
+  LookupEmployeesQueryDto,
+} from './dto/lookup-employees-query.dto';
+import { EmployeeLookupItemDto } from './dto/employee-lookup-response.dto';
+import { buildPaginationMeta } from '../../common/pagination/pagination.util';
 import { GetEmployeeStatusHistoryQueryDto } from './dto/get-employee-status-history-query.dto';
 import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
@@ -38,7 +46,6 @@ import { EmployeeMapper, EmployeeResponse } from './mappers/employee.mapper';
 import { getChangedFields } from '../../common/utils/change-detection.util';
 import { ClientMetadata } from '../../common/types/client-metadata.type';
 import { PaginatedResult } from '../../common/pagination/types/pagination.types';
-import { UserStatus } from '../users/constants/user-status.constant';
 import { InvitationTokenRepository } from './repositories/invitation-token.repository';
 import { InvitationEmailService } from './services/invitation-email.service';
 import { TokenUtil } from '../../common/utils/crypto/token.util';
@@ -78,6 +85,8 @@ export class EmployeesService {
     private readonly invitationTokenRepository: InvitationTokenRepository,
     private readonly invitationEmailService: InvitationEmailService,
     @InjectConnection() private readonly connection: Connection,
+    @Optional()
+    private readonly authorizationService?: AuthorizationService,
   ) {}
 
   private async validateRelationships(
@@ -474,6 +483,220 @@ export class EmployeesService {
     };
   }
 
+  async lookup(
+    query: LookupEmployeesQueryDto,
+  ): Promise<PaginatedResult<EmployeeLookupItemDto>> {
+    const result = await this.employeeRepository.findLookup(query);
+    return {
+      data: result.data.map((e) => EmployeeMapper.toLookupResponse(e)),
+      meta: result.meta,
+    };
+  }
+
+  private async getActorPermissionSet(
+    actorId: Types.ObjectId,
+    roleIds?: Types.ObjectId[],
+  ): Promise<{ isSuperAdmin: boolean; permissions: Set<string> }> {
+    let effectiveRoleIds = roleIds;
+    if (!effectiveRoleIds || effectiveRoleIds.length === 0) {
+      const user = await this.userRepository.findById(actorId);
+      effectiveRoleIds = user?.roleIds ?? [];
+    }
+
+    if (this.authorizationService) {
+      const ctx =
+        await this.authorizationService.resolveUserAuthContext(
+          effectiveRoleIds,
+        );
+      const isSuperAdmin = ctx.permissions.includes('*');
+      return {
+        isSuperAdmin,
+        permissions: new Set(ctx.permissions),
+      };
+    }
+
+    if (!effectiveRoleIds.length) {
+      return { isSuperAdmin: false, permissions: new Set<string>() };
+    }
+
+    const activeRoles =
+      await this.roleRepository.findActiveByIds(effectiveRoleIds);
+    const isSuperAdmin = activeRoles.some(
+      (role) => role.key === (SystemRole.SUPER_ADMIN as string),
+    );
+    if (isSuperAdmin) {
+      return { isSuperAdmin: true, permissions: new Set<string>(['*']) };
+    }
+
+    const permissionIds = Array.from(
+      new Set(
+        activeRoles.flatMap((role) =>
+          (role.permissionIds ?? []).map((id) => id.toString()),
+        ),
+      ),
+    ).map((id) => new Types.ObjectId(id));
+
+    if (!permissionIds.length) {
+      return { isSuperAdmin: false, permissions: new Set<string>() };
+    }
+
+    const activePermissions =
+      await this.permissionRepository.findActiveByIds(permissionIds);
+    return {
+      isSuperAdmin: false,
+      permissions: new Set(
+        activePermissions
+          .map((p) => p.key)
+          .filter((k): k is string => Boolean(k)),
+      ),
+    };
+  }
+
+  /**
+   * Least-privilege employee lookup enforcing per-workflow permissions,
+   * linking separation, team vs org scope, and field minimization.
+   */
+  async lookupForActor(
+    actorId: Types.ObjectId,
+    roleIds: Types.ObjectId[] | undefined,
+    query: LookupEmployeesQueryDto,
+  ): Promise<PaginatedResult<EmployeeLookupItemDto>> {
+    const { isSuperAdmin, permissions } = await this.getActorPermissionSet(
+      actorId,
+      roleIds,
+    );
+    const has = (key: string) => isSuperAdmin || permissions.has(key);
+    const hasAny = (keys: readonly string[]) => keys.some(has);
+
+    const purpose = query.purpose ?? EmployeeLookupPurpose.DIRECTORY;
+    const canViewEmployees = has(PermissionKeys.EMPLOYEES_VIEW);
+    const canAssignEmployees = has(PermissionKeys.EMPLOYEES_ASSIGN);
+
+    if (query.unlinkedOnly === true && !canAssignEmployees) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Insufficient permission to list unlinked employees',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    let includeWorkEmail = canViewEmployees;
+    let reportingManagerId: Types.ObjectId | undefined;
+    let requiresTeamScope = false;
+
+    switch (purpose) {
+      case EmployeeLookupPurpose.DIRECTORY: {
+        if (!canViewEmployees) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Insufficient permission for directory employee lookup',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+        break;
+      }
+
+      case EmployeeLookupPurpose.LINKING: {
+        if (!canAssignEmployees) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Insufficient permission to lookup employees for user linking',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+        includeWorkEmail = true;
+        break;
+      }
+
+      case EmployeeLookupPurpose.ATTENDANCE: {
+        const orgAttendancePerms = [
+          PermissionKeys.EMPLOYEES_VIEW,
+          PermissionKeys.ATTENDANCE_VIEW,
+          PermissionKeys.ATTENDANCE_EDIT,
+        ];
+        const teamAttendancePerms = [PermissionKeys.ATTENDANCE_APPROVE];
+
+        if (!hasAny([...orgAttendancePerms, ...teamAttendancePerms])) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Insufficient permission for attendance employee lookup',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+        requiresTeamScope = !hasAny(orgAttendancePerms);
+        break;
+      }
+
+      case EmployeeLookupPurpose.LEAVES: {
+        const orgLeavePerms = [
+          PermissionKeys.EMPLOYEES_VIEW,
+          PermissionKeys.LEAVE_BALANCES_VIEW_TEAM,
+          PermissionKeys.LEAVE_BALANCES_ALLOCATE,
+          PermissionKeys.LEAVE_BALANCES_ADJUST,
+          PermissionKeys.LEAVE_REQUESTS_VIEW,
+          PermissionKeys.LEAVES_VIEW,
+          PermissionKeys.COMP_OFF_VIEW,
+          PermissionKeys.LEAVE_CALENDAR_VIEW_ORGANIZATION,
+        ];
+        const teamLeavePerms = [
+          PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
+          PermissionKeys.LEAVE_REQUESTS_VIEW_PENDING_APPROVALS,
+          PermissionKeys.LEAVE_CALENDAR_VIEW_TEAM,
+          PermissionKeys.COMP_OFF_VIEW_TEAM,
+        ];
+
+        if (!hasAny([...orgLeavePerms, ...teamLeavePerms])) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Insufficient permission for leave employee lookup',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+        requiresTeamScope = !hasAny(orgLeavePerms);
+        break;
+      }
+
+      case EmployeeLookupPurpose.PAYROLL: {
+        const payrollPerms = [
+          PermissionKeys.EMPLOYEES_VIEW,
+          PermissionKeys.EMPLOYEE_SALARIES_VIEW,
+          PermissionKeys.EMPLOYEE_SALARIES_ASSIGN,
+        ];
+        if (!hasAny(payrollPerms)) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Insufficient permission for payroll employee lookup',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+        break;
+      }
+    }
+
+    if (requiresTeamScope) {
+      const currentEmployee =
+        await this.employeeRepository.findByUserId(actorId);
+      if (!currentEmployee) {
+        return {
+          data: [],
+          meta: buildPaginationMeta(0, query.page ?? 1, query.limit ?? 25),
+        };
+      }
+      reportingManagerId = currentEmployee._id;
+    }
+
+    const result = await this.employeeRepository.findLookup(query, {
+      includeWorkEmail,
+      reportingManagerId,
+    });
+    return {
+      data: result.data.map((e) =>
+        EmployeeMapper.toLookupResponse(e, { includeWorkEmail }),
+      ),
+      meta: result.meta,
+    };
+  }
+
   async update(
     id: Types.ObjectId,
     dto: UpdateEmployeeDto,
@@ -772,6 +995,17 @@ export class EmployeesService {
           dto.employmentStatus === EmploymentStatus.RESIGNED ||
           dto.employmentStatus === EmploymentStatus.TERMINATED;
 
+        const clearedDirectReportsCount = isOffboarding
+          ? typeof this.employeeRepository
+              .clearReportingManagerForDirectReports === 'function'
+            ? await this.employeeRepository.clearReportingManagerForDirectReports(
+                id,
+                actorId,
+                session,
+              )
+            : 0
+          : 0;
+
         const removedHrmsRoleIds: Types.ObjectId[] = [];
         const preservedRoleIds: Types.ObjectId[] = [];
         const mixedRoleIds: Types.ObjectId[] = [];
@@ -873,6 +1107,10 @@ export class EmployeesService {
           reason: dto.reason || null,
         };
 
+        if (isOffboarding) {
+          auditDetails.clearedDirectReportsCount = clearedDirectReportsCount;
+        }
+
         if (isOffboarding && employeeBefore.userId) {
           auditDetails.removedHrmsRoleIds = removedHrmsRoleIds.map((rid) =>
             rid.toString(),
@@ -936,6 +1174,29 @@ export class EmployeesService {
           );
         }
 
+        // Revoke any pending onboarding invitation tokens inside the transaction
+        const revokedInvitationCount =
+          await this.invitationTokenRepository.revokePendingTokens(id, session);
+        await this.invitationTokenRepository.expireOldPendingTokens(
+          id,
+          session,
+        );
+
+        // Policy for direct reports: clear reportingManagerId to null on active direct reports
+        // so active employees do not keep dangling references to a soft-deleted manager,
+        // while preserving subordinate profiles, user links, and CRM access.
+        const clearedDirectReportsCount =
+          typeof this.employeeRepository
+            .clearReportingManagerForDirectReports === 'function'
+            ? await this.employeeRepository.clearReportingManagerForDirectReports(
+                id,
+                actorId,
+                session,
+              )
+            : 0;
+
+        // Keep userId on the soft-deleted Employee document so historical audit links remain intact
+        // and HrmsAccessGuard can distinguish soft-deleted employees from unlinked Admin/HR users.
         const auditLogData: CreateAuditLogParams = {
           action: AuditAction.EMPLOYEE_DELETED,
           targetModel: AuditTargetModel.EMPLOYEE,
@@ -944,6 +1205,9 @@ export class EmployeesService {
           details: {
             employeeCode: deletedEmployee.employeeCode,
             workEmail: deletedEmployee.workEmail,
+            linkedUserId: deletedEmployee.userId?.toString() ?? null,
+            revokedInvitationCount,
+            clearedDirectReportsCount,
           },
           ipAddress: metadata.ipAddress,
           userAgent: metadata.userAgent,
@@ -972,189 +1236,6 @@ export class EmployeesService {
       employeeId,
       query,
     );
-  }
-
-  async linkUser(
-    employeeId: Types.ObjectId,
-    userId: Types.ObjectId,
-    actorId: Types.ObjectId,
-    metadata: ClientMetadata,
-    allowReassign = false,
-  ): Promise<EmployeeResponse> {
-    // 1. Validate the target user exists and is active
-    const user = await this.userRepository.findById(userId);
-    if (!user) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'User not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
-    if (user.status !== UserStatus.ACTIVE) {
-      throw new AppError(
-        ErrorCode.VALIDATION_ERROR,
-        'User is not active',
-        HttpStatus.BAD_REQUEST,
-      );
-    }
-
-    // 2. Validate the target employee exists and is active
-    const employee = await this.employeeRepository.findById(employeeId);
-    if (!employee) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Employee not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
-    if (!ActiveEmploymentStatuses.includes(employee.employmentStatus)) {
-      throw new AppError(
-        ErrorCode.VALIDATION_ERROR,
-        'Employee is not active',
-        HttpStatus.BAD_REQUEST,
-      );
-    }
-
-    // 3. Check if Employee is already linked to a different User
-    if (employee.userId && !employee.userId.equals(userId)) {
-      if (!allowReassign) {
-        throw new AppError(
-          ErrorCode.RESOURCE_ALREADY_EXISTS,
-          'Employee is already linked to a user',
-          HttpStatus.CONFLICT,
-        );
-      }
-    }
-
-    // 4. Check if the User is already linked to a different Employee
-    const existingEmployee = await this.employeeRepository.findByUserId(userId);
-    if (existingEmployee && !existingEmployee._id.equals(employeeId)) {
-      if (!allowReassign) {
-        throw new AppError(
-          ErrorCode.RESOURCE_ALREADY_EXISTS,
-          'User is already linked to an employee',
-          HttpStatus.CONFLICT,
-        );
-      }
-    }
-
-    const session = await this.connection.startSession();
-    let result: EmployeeResponse;
-
-    try {
-      await session.withTransaction(async (session: ClientSession) => {
-        // If reassigning, clear previous user mapping for this target user if any
-        if (existingEmployee && !existingEmployee._id.equals(employeeId)) {
-          await this.employeeRepository.unlinkUser(
-            existingEmployee._id,
-            actorId,
-            session,
-          );
-        }
-
-        const updatedEmployee = await this.employeeRepository.linkUser(
-          employeeId,
-          userId,
-          actorId,
-          session,
-        );
-
-        if (!updatedEmployee) {
-          throw new AppError(
-            ErrorCode.RESOURCE_NOT_FOUND,
-            'Employee not found',
-            HttpStatus.NOT_FOUND,
-          );
-        }
-
-        await this.auditLogsService.createAuditLog(
-          {
-            action: AuditAction.EMPLOYEE_USER_LINKED,
-            targetModel: AuditTargetModel.EMPLOYEE,
-            targetId: employeeId,
-            actorId,
-            details: {
-              userId: userId.toString(),
-              employeeCode: updatedEmployee.employeeCode,
-              reassigned: allowReassign,
-            },
-            ipAddress: metadata.ipAddress,
-            userAgent: metadata.userAgent,
-          },
-          session,
-        );
-
-        result = EmployeeMapper.toResponse(updatedEmployee);
-      });
-    } finally {
-      await session.endSession();
-    }
-
-    return result!;
-  }
-
-  async unlinkUser(
-    employeeId: Types.ObjectId,
-    actorId: Types.ObjectId,
-    metadata: ClientMetadata,
-  ): Promise<EmployeeResponse> {
-    const employee = await this.employeeRepository.findById(employeeId);
-    if (!employee) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Employee not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
-
-    if (!employee.userId) {
-      return EmployeeMapper.toResponse(employee);
-    }
-
-    const previousUserId = employee.userId;
-    const session = await this.connection.startSession();
-    let result: EmployeeResponse;
-
-    try {
-      await session.withTransaction(async (session: ClientSession) => {
-        const updatedEmployee = await this.employeeRepository.unlinkUser(
-          employeeId,
-          actorId,
-          session,
-        );
-
-        if (!updatedEmployee) {
-          throw new AppError(
-            ErrorCode.RESOURCE_NOT_FOUND,
-            'Employee not found',
-            HttpStatus.NOT_FOUND,
-          );
-        }
-
-        await this.auditLogsService.createAuditLog(
-          {
-            action: AuditAction.EMPLOYEE_UPDATED,
-            targetModel: AuditTargetModel.EMPLOYEE,
-            targetId: employeeId,
-            actorId,
-            details: {
-              previousUserId: previousUserId.toString(),
-              operation: 'UNLINK_USER',
-              employeeCode: updatedEmployee.employeeCode,
-            },
-            ipAddress: metadata.ipAddress,
-            userAgent: metadata.userAgent,
-          },
-          session,
-        );
-
-        result = EmployeeMapper.toResponse(updatedEmployee);
-      });
-    } finally {
-      await session.endSession();
-    }
-
-    return result!;
   }
 
   /**

@@ -198,4 +198,39 @@ describe('ExpenseRepository - getOrgExpenseSummary (HR Dashboard)', () => {
       pendingReimbursementsByCurrency: [],
     });
   });
+
+  it('getEmployeeSummary converts BSON Decimal128 totals cleanly without NaN', async () => {
+    (mockExpenseModel.aggregate as jest.Mock).mockResolvedValue([
+      {
+        _id: ExpenseStatus.PENDING_MANAGER_APPROVAL,
+        count: 2,
+        totalAmount: Types.Decimal128.fromString('1500.75'),
+      },
+      {
+        _id: ExpenseStatus.PENDING_HR_APPROVAL,
+        count: 1,
+        totalAmount: Types.Decimal128.fromString('499.25'),
+      },
+      {
+        _id: ExpenseStatus.APPROVED,
+        count: 3,
+        totalAmount: Types.Decimal128.fromString('3200.00'),
+      },
+      {
+        _id: ExpenseStatus.PAID,
+        count: 4,
+        totalAmount: Types.Decimal128.fromString('8400.00'),
+      },
+    ]);
+
+    const result = await repository.getEmployeeSummary(new Types.ObjectId());
+
+    expect(result).toEqual({
+      pendingCount: 3,
+      approvedCount: 3,
+      reimbursedCount: 4,
+      totalCount: 10,
+      totalPendingAmount: 2000,
+    });
+  });
 });

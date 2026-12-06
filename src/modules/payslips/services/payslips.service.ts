@@ -18,8 +18,15 @@ import { AuthorizationService } from '../../authorization/authorization.service'
 import { BranchRepository } from '../../branches/repositories/branch.repository';
 import { DepartmentRepository } from '../../departments/repositories/department.repository';
 import { DesignationRepository } from '../../designations/repositories/designation.repository';
+import {
+  ActiveEmploymentStatuses,
+  EmploymentStatus,
+} from '../../employees/constants/employee.constant';
 import { EmployeeRepository } from '../../employees/repositories/employee.repository';
-import { PayrollRecordStatus } from '../../payroll-calculations/constants/payroll-calculation.constant';
+import {
+  PayrollRecordStatus,
+  decimal128ToString,
+} from '../../payroll-calculations/constants/payroll-calculation.constant';
 import { PayrollRecordRepository } from '../../payroll-calculations/repositories/payroll-record.repository';
 import { PayrollRecordLean } from '../../payroll-calculations/schemas/payroll-record.schema';
 import { PayrollPeriodStatus } from '../../payroll-periods/constants/payroll-period.constant';
@@ -495,6 +502,38 @@ export class PayslipsService {
     targetEmployeeId: Types.ObjectId,
     orgPermissionKey: string,
   ): Promise<void> {
+    const linkedEmployee =
+      await this.employeeRepository.findByUserId(actorUserId);
+
+    if (!linkedEmployee) {
+      const deletedEmployee =
+        typeof this.employeeRepository.findSoftDeletedByUserId === 'function'
+          ? await this.employeeRepository.findSoftDeletedByUserId(actorUserId)
+          : null;
+      if (deletedEmployee) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Payslip access is not permitted because your linked employee record has been deleted.',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    }
+
+    const status = linkedEmployee?.employmentStatus;
+    if (status === EmploymentStatus.PENDING_APPROVAL) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Employees pending onboarding approval cannot access payslips.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const isOperational =
+      !linkedEmployee || !status || ActiveEmploymentStatuses.includes(status);
+    const isSeparated =
+      status === EmploymentStatus.RESIGNED ||
+      status === EmploymentStatus.TERMINATED;
+
     const [hasOrgPermission, hasOwnPermission] = await Promise.all([
       this.authorizationService.hasPermissions(roleIds, [orgPermissionKey]),
       this.authorizationService.hasPermissions(roleIds, [
@@ -502,16 +541,16 @@ export class PayslipsService {
       ]),
     ]);
 
-    if (hasOrgPermission) {
+    if (isOperational && hasOrgPermission) {
       return;
     }
 
-    if (hasOwnPermission) {
-      const linkedEmployee =
-        await this.employeeRepository.findByUserId(actorUserId);
-      if (linkedEmployee && linkedEmployee._id.equals(targetEmployeeId)) {
-        return;
-      }
+    if (
+      (isOperational || isSeparated) &&
+      hasOwnPermission &&
+      linkedEmployee?._id.equals(targetEmployeeId)
+    ) {
+      return;
     }
 
     throw new AppError(
@@ -670,10 +709,35 @@ export class PayslipsService {
       periodName: period.periodName,
       month: period.month,
       year: period.year,
-      netSalary: Number(record.netSalary),
+      netSalary: this.toSafeNetSalaryNumber(record.netSalary),
       currency: record.calculationSnapshot?.currency ?? 'INR',
       generatedAt: payslip.generatedAt,
     };
+  }
+
+  private toSafeNetSalaryNumber(value: unknown): number {
+    if (value === null || value === undefined) {
+      return 0;
+    }
+    if (typeof value === 'number') {
+      return Number.isFinite(value) ? value : 0;
+    }
+    const rawDecimal =
+      typeof value === 'object' && '$numberDecimal' in value
+        ? (value as { $numberDecimal?: unknown }).$numberDecimal
+        : undefined;
+    const normalized =
+      typeof rawDecimal === 'string' || typeof rawDecimal === 'number'
+        ? String(rawDecimal)
+        : rawDecimal != null
+          ? decimal128ToString(rawDecimal as Types.Decimal128 | string | number)
+          : decimal128ToString(value as Types.Decimal128 | string | number);
+    const trimmed = normalized.trim();
+    if (!trimmed) {
+      return 0;
+    }
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : 0;
   }
 
   private async runInTransaction<T>(

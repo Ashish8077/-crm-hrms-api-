@@ -22,8 +22,12 @@ import {
 import { EmployeeSalaryRepository } from '../../employee-salaries/repositories/employee-salary.repository';
 import { EmployeeSalaryLean } from '../../employee-salaries/schemas/employee-salary.schema';
 import { normalizeEffectiveDate } from '../../employee-salaries/constants/employee-salary.constant';
+import { StructureComponentPercentageBasis } from '../../salary-structures/constants/salary-structure.constant';
 import { SalaryStructureRepository } from '../../salary-structures/repositories/salary-structure.repository';
-import { SalaryStructureLean } from '../../salary-structures/schemas/salary-structure.schema';
+import {
+  SalaryStructureComponentItem,
+  SalaryStructureLean,
+} from '../../salary-structures/schemas/salary-structure.schema';
 import { PayrollSettingsRepository } from '../../payroll-configuration/repositories/payroll-settings.repository';
 import { PayrollCalculationRuleRepository } from '../../payroll-configuration/repositories/payroll-calculation-rule.repository';
 import {
@@ -56,11 +60,15 @@ export interface ResolvedPayrollConfiguration {
   componentExecutionOrder: string[];
 }
 
+export type SalaryInputSource =
+  'ASSIGNMENT_SNAPSHOT' | 'LEGACY_MASTER_FALLBACK';
+
 export interface ResolvedPayrollInputs {
   period: PayrollPeriodLean;
   employee: EmployeeLean;
   salaryAssignment: EmployeeSalaryLean;
   salaryStructure: SalaryStructureLean;
+  salaryInputSource?: SalaryInputSource;
   configuration: ResolvedPayrollConfiguration;
   leaveAndAttendance: PayrollLeaveAttendanceResolution;
   calendarDays: number;
@@ -163,10 +171,18 @@ export class PayrollInputResolver {
       allAssignments,
     );
 
-    const [salaryStructure, leaveAndAttendance] = await Promise.all([
-      this.salaryStructureRepository.findById(
-        salaryAssignment.salaryStructureId,
-      ),
+    const usesSnapshot = this.hasCompleteSalarySnapshot(salaryAssignment);
+    const needsStructureMetaLookup =
+      !usesSnapshot ||
+      !salaryAssignment.salarySnapshot?.salaryStructureCode ||
+      !salaryAssignment.salarySnapshot?.salaryStructureName;
+
+    const [fetchedStructure, leaveAndAttendance] = await Promise.all([
+      needsStructureMetaLookup
+        ? this.salaryStructureRepository.findById(
+            salaryAssignment.salaryStructureId,
+          )
+        : Promise.resolve(null),
       this.payrollLeaveAttendanceResolver.resolveForEmployee({
         periodStartStr,
         periodEndStr,
@@ -176,6 +192,13 @@ export class PayrollInputResolver {
         },
       }),
     ]);
+
+    const salaryStructure = usesSnapshot
+      ? this.buildStructureFromSnapshot(salaryAssignment, fetchedStructure)
+      : fetchedStructure;
+    const salaryInputSource: SalaryInputSource = usesSnapshot
+      ? 'ASSIGNMENT_SNAPSHOT'
+      : 'LEGACY_MASTER_FALLBACK';
 
     this.validateSalaryStructure(salaryStructure, salaryAssignment);
 
@@ -192,6 +215,7 @@ export class PayrollInputResolver {
       employee: employeeRaw,
       salaryAssignment,
       salaryStructure: salaryStructure!,
+      salaryInputSource,
       configuration,
       leaveAndAttendance,
       calendarDays,
@@ -361,8 +385,13 @@ export class PayrollInputResolver {
             HttpStatus.INTERNAL_SERVER_ERROR,
           );
         }
+        const usesSnapshot = this.hasCompleteSalarySnapshot(assignment);
+        const needsMetaLookup =
+          !usesSnapshot ||
+          !assignment.salarySnapshot?.salaryStructureCode ||
+          !assignment.salarySnapshot?.salaryStructureName;
         const structKey = assignment.salaryStructureId.toHexString();
-        if (!structureCache.has(structKey)) {
+        if (needsMetaLookup && !structureCache.has(structKey)) {
           uncachedStructureIds.set(structKey, assignment.salaryStructureId);
         }
         matchedAssignments.push({
@@ -397,9 +426,16 @@ export class PayrollInputResolver {
 
     const resolved: ResolvedPayrollInputs[] = [];
     for (const item of matchedAssignments) {
-      const structure =
+      const cachedMetaStructure =
         structureCache.get(item.assignment.salaryStructureId.toHexString()) ??
         null;
+      const usesSnapshot = this.hasCompleteSalarySnapshot(item.assignment);
+      const structure = usesSnapshot
+        ? this.buildStructureFromSnapshot(item.assignment, cachedMetaStructure)
+        : cachedMetaStructure;
+      const salaryInputSource: SalaryInputSource = usesSnapshot
+        ? 'ASSIGNMENT_SNAPSHOT'
+        : 'LEGACY_MASTER_FALLBACK';
       const empName =
         `${item.employee.firstName ?? ''} ${item.employee.lastName ?? ''}`.trim() ||
         item.employee.employeeCode;
@@ -416,6 +452,7 @@ export class PayrollInputResolver {
           employee: item.employee,
           salaryAssignment: item.assignment,
           salaryStructure: structure!,
+          salaryInputSource,
           configuration: context.configuration,
           leaveAndAttendance: item.leaveAndAttendance,
           calendarDays: context.calendarDays,
@@ -561,6 +598,90 @@ export class PayrollInputResolver {
       .slice(0, 10);
 
     return { period, calendarDays, periodStartStr, periodEndStr };
+  }
+
+  private hasCompleteSalarySnapshot(assignment: EmployeeSalaryLean): boolean {
+    const snap = assignment.salarySnapshot;
+    if (!snap || !snap.salaryBasis || !snap.salaryFrequency) {
+      return false;
+    }
+    const totalComponents =
+      (snap.earnings?.length ?? 0) +
+      (snap.employeeDeductions?.length ?? 0) +
+      (snap.employerContributions?.length ?? 0);
+    return totalComponents > 0;
+  }
+
+  private buildStructureFromSnapshot(
+    assignment: EmployeeSalaryLean,
+    fallbackMeta?: Pick<SalaryStructureLean, 'code' | 'name'> | null,
+  ): SalaryStructureLean {
+    const snap = assignment.salarySnapshot;
+    const combined = [
+      ...(snap.earnings ?? []).map((item, idx) => ({
+        item,
+        fallbackOrder: idx,
+      })),
+      ...(snap.employeeDeductions ?? []).map((item, idx) => ({
+        item,
+        fallbackOrder: 10_000 + idx,
+      })),
+      ...(snap.employerContributions ?? []).map((item, idx) => ({
+        item,
+        fallbackOrder: 20_000 + idx,
+      })),
+    ];
+
+    combined.sort((a, b) => {
+      const orderA =
+        typeof a.item.displayOrder === 'number'
+          ? a.item.displayOrder
+          : a.fallbackOrder;
+      const orderB =
+        typeof b.item.displayOrder === 'number'
+          ? b.item.displayOrder
+          : b.fallbackOrder;
+      return orderA - orderB;
+    });
+
+    const components: SalaryStructureComponentItem[] = combined.map(
+      ({ item }) => ({
+        componentId: new Types.ObjectId(String(item.componentId)),
+        calculationType: item.calculationType,
+        amount: item.amount ?? null,
+        percentage: item.percentage ?? null,
+        percentageOf:
+          (item.percentageOf as StructureComponentPercentageBasis | null) ??
+          null,
+      }),
+    );
+
+    return {
+      _id: assignment.salaryStructureId,
+      name:
+        snap.salaryStructureName ??
+        fallbackMeta?.name ??
+        'Assigned Salary Structure',
+      code:
+        snap.salaryStructureCode ??
+        fallbackMeta?.code ??
+        assignment.salaryStructureId.toString(),
+      description: null,
+      salaryBasis: snap.salaryBasis ?? assignment.salaryBasis,
+      salaryFrequency: snap.salaryFrequency ?? assignment.salaryFrequency,
+      salaryAmount:
+        typeof snap.inputSalaryAmount === 'number'
+          ? snap.inputSalaryAmount
+          : assignment.salaryAmount,
+      components,
+      isActive: true,
+      createdBy: assignment.createdBy ?? null,
+      updatedBy: assignment.updatedBy ?? null,
+      createdAt: assignment.createdAt,
+      updatedAt: assignment.updatedAt,
+      __v:
+        snap.salaryStructureVersion ?? assignment.salaryStructureVersion ?? 0,
+    };
   }
 
   private validateSalaryStructure(

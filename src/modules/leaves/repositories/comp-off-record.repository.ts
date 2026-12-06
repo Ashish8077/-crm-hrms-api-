@@ -15,6 +15,44 @@ export type CompOffRecordLean = CompOffRecord & {
   updatedAt: Date;
 };
 
+export function toHalfDayUnits(days: number): number {
+  return Math.round(days * 2);
+}
+
+export function fromHalfDayUnits(units: number): number {
+  return units / 2;
+}
+
+/**
+ * Resolves exact remaining redeemable comp-off days using half-day integer units,
+ * including safe fallback derivation for legacy records lacking `remainingDays`.
+ */
+export function resolveCompOffRemainingDays(
+  record: Pick<
+    CompOffRecordLean,
+    'earnedDays' | 'redeemedDays' | 'remainingDays' | 'expiredDays' | 'status'
+  >,
+): number {
+  if (
+    record.status === CompOffStatus.REDEEMED ||
+    record.status === CompOffStatus.EXPIRED
+  ) {
+    return 0;
+  }
+  if (
+    typeof record.remainingDays === 'number' &&
+    Number.isFinite(record.remainingDays)
+  ) {
+    return fromHalfDayUnits(Math.max(0, toHalfDayUnits(record.remainingDays)));
+  }
+  const earnedUnits = toHalfDayUnits(record.earnedDays ?? 0);
+  const redeemedUnits = toHalfDayUnits(record.redeemedDays ?? 0);
+  const expiredUnits = toHalfDayUnits(record.expiredDays ?? 0);
+  return fromHalfDayUnits(
+    Math.max(0, earnedUnits - redeemedUnits - expiredUnits),
+  );
+}
+
 @Injectable()
 export class CompOffRepository implements OnModuleInit {
   private readonly logger = new Logger(CompOffRepository.name);
@@ -92,8 +130,13 @@ export class CompOffRepository implements OnModuleInit {
         status: CompOffStatus.APPROVED,
         expiryDate: { $gte: currentDate },
         deletedAt: null,
+        $or: [
+          { remainingDays: { $gt: 0 } },
+          { remainingDays: { $exists: false } },
+          { remainingDays: null },
+        ],
       })
-      .sort({ expiryDate: 1 }); // FIFO: oldest expiring comp-off first
+      .sort({ expiryDate: 1, attendanceDate: 1, _id: 1 }); // FIFO: oldest expiring comp-off first
 
     if (session) query.session(session);
     return query.lean<CompOffRecordLean[]>().exec();
@@ -176,20 +219,106 @@ export class CompOffRepository implements OnModuleInit {
     leaveRequestId: Types.ObjectId | string,
     session?: ClientSession,
   ): Promise<CompOffRecordLean | null> {
+    const objectId = typeof id === 'string' ? new Types.ObjectId(id) : id;
+    const lId =
+      typeof leaveRequestId === 'string'
+        ? new Types.ObjectId(leaveRequestId)
+        : leaveRequestId;
+
+    const existing = await this.findById(objectId, session);
+    if (!existing || existing.status !== CompOffStatus.APPROVED) {
+      return null;
+    }
+    const remainingUnits = toHalfDayUnits(
+      resolveCompOffRemainingDays(existing),
+    );
+    if (remainingUnits <= 0) {
+      return null;
+    }
+
+    return this.redeemCompOffDays(
+      objectId,
+      lId,
+      fromHalfDayUnits(remainingUnits),
+      session,
+      existing,
+    );
+  }
+
+  /**
+   * Atomically redeems `daysToRedeem` (in 0.5 increments) from an approved comp-off lot,
+   * supporting partial redemption when daysToRedeem < remainingDays and optimistic concurrency guards.
+   */
+  async redeemCompOffDays(
+    id: Types.ObjectId | string,
+    leaveRequestId: Types.ObjectId | string,
+    daysToRedeem: number,
+    session?: ClientSession,
+    prefetched?: CompOffRecordLean,
+  ): Promise<CompOffRecordLean | null> {
+    const objectId = typeof id === 'string' ? new Types.ObjectId(id) : id;
+    const lId =
+      typeof leaveRequestId === 'string'
+        ? new Types.ObjectId(leaveRequestId)
+        : leaveRequestId;
+
+    const current = prefetched ?? (await this.findById(objectId, session));
+    if (!current || current.status !== CompOffStatus.APPROVED) {
+      return null;
+    }
+
+    const consumeUnits = toHalfDayUnits(daysToRedeem);
+    const currentRemainingUnits = toHalfDayUnits(
+      resolveCompOffRemainingDays(current),
+    );
+    const currentRedeemedUnits = toHalfDayUnits(current.redeemedDays ?? 0);
+
+    if (consumeUnits <= 0 || consumeUnits > currentRemainingUnits) {
+      return null;
+    }
+
+    const nextRemainingUnits = currentRemainingUnits - consumeUnits;
+    const nextRedeemedUnits = currentRedeemedUnits + consumeUnits;
+    const nextStatus =
+      nextRemainingUnits === 0
+        ? CompOffStatus.REDEEMED
+        : CompOffStatus.APPROVED;
+    const now = new Date();
+
+    const filter: Record<string, unknown> = {
+      _id: objectId,
+      status: CompOffStatus.APPROVED,
+      deletedAt: null,
+    };
+    if (typeof current.remainingDays === 'number') {
+      filter.remainingDays = current.remainingDays;
+    } else {
+      filter.$or = [
+        { remainingDays: null },
+        { remainingDays: { $exists: false } },
+      ];
+    }
+
+    const setFields: Record<string, unknown> = {
+      redeemedDays: fromHalfDayUnits(nextRedeemedUnits),
+      remainingDays: fromHalfDayUnits(nextRemainingUnits),
+      status: nextStatus,
+    };
+    if (nextRemainingUnits === 0) {
+      setFields.redeemedAt = now;
+      setFields.redeemedLeaveRequestId = lId;
+    }
+
     const query = this.compOffModel.findOneAndUpdate(
+      filter,
       {
-        _id: typeof id === 'string' ? new Types.ObjectId(id) : id,
-        status: CompOffStatus.APPROVED,
-        deletedAt: null,
-      },
-      {
-        $set: {
-          status: CompOffStatus.REDEEMED,
-          redeemedAt: new Date(),
-          redeemedLeaveRequestId:
-            typeof leaveRequestId === 'string'
-              ? new Types.ObjectId(leaveRequestId)
-              : leaveRequestId,
+        $set: setFields,
+        $push: {
+          redemptions: {
+            leaveRequestId: lId,
+            days: fromHalfDayUnits(consumeUnits),
+            redeemedAt: now,
+          },
         },
       },
       { new: true, session },
@@ -207,23 +336,88 @@ export class CompOffRepository implements OnModuleInit {
         ? new Types.ObjectId(leaveRequestId)
         : leaveRequestId;
 
-    const result = await this.compOffModel.updateMany(
-      {
-        redeemedLeaveRequestId: lId,
-        status: CompOffStatus.REDEEMED,
-        deletedAt: null,
-      },
-      {
-        $set: {
-          status: CompOffStatus.APPROVED,
-          redeemedAt: null,
-          redeemedLeaveRequestId: null,
-        },
-      },
-      { session },
-    );
+    const docsQuery = this.compOffModel.find({
+      deletedAt: null,
+      $or: [
+        { 'redemptions.leaveRequestId': lId },
+        { redeemedLeaveRequestId: lId, status: CompOffStatus.REDEEMED },
+      ],
+    });
+    if (session) {
+      docsQuery.session(session);
+    }
+    const matchingDocs = await docsQuery.lean<CompOffRecordLean[]>().exec();
 
-    return result.modifiedCount;
+    let modifiedCount = 0;
+    for (const doc of matchingDocs) {
+      const redemptions = doc.redemptions ?? [];
+      const matchingEntries = redemptions.filter(
+        (entry) => entry.leaveRequestId.toString() === lId.toString(),
+      );
+
+      let revertedUnits = 0;
+      if (matchingEntries.length > 0) {
+        revertedUnits = matchingEntries.reduce(
+          (sum, entry) => sum + toHalfDayUnits(entry.days),
+          0,
+        );
+      } else if (
+        doc.status === CompOffStatus.REDEEMED &&
+        doc.redeemedLeaveRequestId?.toString() === lId.toString()
+      ) {
+        revertedUnits = toHalfDayUnits(doc.redeemedDays ?? doc.earnedDays);
+      }
+
+      if (revertedUnits <= 0) {
+        continue;
+      }
+
+      const currentRedeemedUnits = toHalfDayUnits(
+        doc.redeemedDays ??
+          (doc.status === CompOffStatus.REDEEMED ? doc.earnedDays : 0),
+      );
+      const earnedUnits = toHalfDayUnits(doc.earnedDays);
+      const expiredUnits = toHalfDayUnits(doc.expiredDays ?? 0);
+      const nextRedeemedUnits = Math.max(
+        0,
+        currentRedeemedUnits - revertedUnits,
+      );
+      const nextRemainingUnits =
+        doc.status === CompOffStatus.EXPIRED
+          ? 0
+          : Math.max(0, earnedUnits - nextRedeemedUnits - expiredUnits);
+      const nextStatus =
+        doc.status === CompOffStatus.EXPIRED
+          ? CompOffStatus.EXPIRED
+          : nextRemainingUnits > 0
+            ? CompOffStatus.APPROVED
+            : CompOffStatus.REDEEMED;
+
+      const remainingEntries = redemptions.filter(
+        (entry) => entry.leaveRequestId.toString() !== lId.toString(),
+      );
+
+      const updateFields: Record<string, unknown> = {
+        redeemedDays: fromHalfDayUnits(nextRedeemedUnits),
+        remainingDays: fromHalfDayUnits(nextRemainingUnits),
+        status: nextStatus,
+        redemptions: remainingEntries,
+      };
+      if (doc.redeemedLeaveRequestId?.toString() === lId.toString()) {
+        updateFields.redeemedAt = null;
+        updateFields.redeemedLeaveRequestId = null;
+      }
+
+      const updateQuery = this.compOffModel.updateOne(
+        { _id: doc._id, deletedAt: null },
+        { $set: updateFields },
+        { session },
+      );
+      const updateResult = await updateQuery.exec();
+      modifiedCount += updateResult.modifiedCount ?? 0;
+    }
+
+    return modifiedCount;
   }
 
   async softDelete(

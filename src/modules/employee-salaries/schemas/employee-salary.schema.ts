@@ -56,6 +56,15 @@ export class SalarySnapshotComponentItem {
 
   @Prop({ type: Number, required: true })
   annualAmount!: number;
+
+  @Prop({ type: Boolean, default: false })
+  isTaxable?: boolean;
+
+  @Prop({ type: Boolean, default: false })
+  isStatutory?: boolean;
+
+  @Prop({ type: Number, default: null })
+  displayOrder?: number | null;
 }
 
 @Schema({ _id: false })
@@ -103,6 +112,18 @@ export class SalarySnapshot {
 
   @Prop({ type: Number, required: true })
   inputSalaryAmount!: number;
+
+  @Prop({ type: String, default: null })
+  salaryStructureName?: string | null;
+
+  @Prop({ type: String, default: null })
+  salaryStructureCode?: string | null;
+
+  @Prop({ type: Number, default: null })
+  salaryStructureVersion?: number | null;
+
+  @Prop({ type: Date, default: null })
+  snapshotCapturedAt?: Date | null;
 
   @Prop({ type: Number, required: true })
   grossSalaryMonthly!: number;

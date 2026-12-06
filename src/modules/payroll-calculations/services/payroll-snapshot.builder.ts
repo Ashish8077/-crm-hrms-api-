@@ -95,7 +95,11 @@ export class PayrollSnapshotBuilder {
       salaryStructureCode: salaryStructure.code,
       salaryStructureName: salaryStructure.name,
       salaryStructureVersion:
-        salaryStructure.__v ?? salaryAssignment.salaryStructureVersion,
+        inputs.salaryInputSource === 'ASSIGNMENT_SNAPSHOT'
+          ? (salaryAssignment.salarySnapshot?.salaryStructureVersion ??
+            salaryAssignment.salaryStructureVersion)
+          : (salaryStructure.__v ?? salaryAssignment.salaryStructureVersion),
+      salaryInputSource: inputs.salaryInputSource ?? 'LEGACY_MASTER_FALLBACK',
       salaryBasis: salaryStructure.salaryBasis,
       salaryFrequency: salaryStructure.salaryFrequency,
       payrollSettingsId: configuration.payrollSettingsId,

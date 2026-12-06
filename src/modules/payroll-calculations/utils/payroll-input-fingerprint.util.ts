@@ -22,23 +22,38 @@ export function computePayrollInputFingerprint(
     employee,
     salaryAssignment,
     salaryStructure,
+    salaryInputSource,
     configuration,
     leaveAndAttendance,
     calendarDays,
     payableDays,
   } = inputs;
 
+  const isSnapshotSource = salaryInputSource === 'ASSIGNMENT_SNAPSHOT';
+
   const masterComponentsDigest = Object.values(resolvedComponents.masterMap)
-    .map((m) => ({
-      id: m._id.toString(),
-      code: m.code,
-      type: m.type,
-      isActive: m.isActive,
-      updatedAt:
-        m.updatedAt instanceof Date
-          ? m.updatedAt.toISOString()
-          : String(m.updatedAt ?? ''),
-    }))
+    .map((m) =>
+      isSnapshotSource
+        ? {
+            id: m._id.toString(),
+            code: m.code,
+            name: m.name,
+            type: m.type,
+            isTaxable: Boolean(m.isTaxable),
+            isStatutory: Boolean(m.isStatutory),
+            isActive: m.isActive,
+          }
+        : {
+            id: m._id.toString(),
+            code: m.code,
+            type: m.type,
+            isActive: m.isActive,
+            updatedAt:
+              m.updatedAt instanceof Date
+                ? m.updatedAt.toISOString()
+                : String(m.updatedAt ?? ''),
+          },
+    )
     .sort((a, b) => a.id.localeCompare(b.id));
 
   const structureComponentsDigest = salaryStructure.components.map((c) => ({
@@ -78,7 +93,11 @@ export function computePayrollInputFingerprint(
     },
     salaryStructure: {
       id: salaryStructure._id.toString(),
-      version: salaryStructure.__v ?? 0,
+      version: isSnapshotSource
+        ? (salaryAssignment.salarySnapshot?.salaryStructureVersion ??
+          salaryAssignment.salaryStructureVersion ??
+          0)
+        : (salaryStructure.__v ?? 0),
       salaryBasis: salaryStructure.salaryBasis,
       salaryFrequency: salaryStructure.salaryFrequency,
       salaryAmount: salaryStructure.salaryAmount,

@@ -63,10 +63,12 @@ interface MockEmployeeRepository {
   findByWorkEmail: jest.Mock;
   findByCode: jest.Mock;
   findList: jest.Mock;
+  findLookup?: jest.Mock;
   updateById: jest.Mock;
   updateStatus: jest.Mock;
   softDelete: jest.Mock;
   findByUserId: jest.Mock;
+  clearReportingManagerForDirectReports: jest.Mock;
   updateOnboardingStatusIfEligible: jest.Mock;
   getNextEmployeeCode?: jest.Mock;
 }
@@ -180,10 +182,22 @@ describe('EmployeesService', () => {
       findByWorkEmail: jest.fn(),
       findByCode: jest.fn(),
       findList: jest.fn(),
+      findLookup: jest.fn().mockResolvedValue({
+        data: [],
+        meta: {
+          page: 1,
+          limit: 25,
+          total: 0,
+          totalPages: 0,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      }),
       updateById: jest.fn(),
       findByUserId: jest.fn(),
       updateStatus: jest.fn(),
       softDelete: jest.fn(),
+      clearReportingManagerForDirectReports: jest.fn().mockResolvedValue(0),
       updateOnboardingStatusIfEligible: jest.fn(),
     };
 
@@ -2340,6 +2354,566 @@ describe('EmployeesService', () => {
           statusCode: HttpStatus.NOT_FOUND,
         });
       });
+    });
+  });
+
+  describe('optional relationship updates and clearing (teamId, reportingManagerId)', () => {
+    const empId = new Types.ObjectId();
+    const actorId = new Types.ObjectId();
+    const clientMetadata = { ipAddress: '127.0.0.1', userAgent: 'jest' };
+    const initialTeamId = new Types.ObjectId();
+    const secondTeamId = new Types.ObjectId();
+    const initialManagerId = new Types.ObjectId();
+    const secondManagerId = new Types.ObjectId();
+
+    const buildPersistedEmp = (
+      overrides: Partial<Record<string, unknown>> = {},
+    ) => ({
+      _id: empId,
+      employeeCode: 'EMP-0050',
+      firstName: 'Alex',
+      lastName: 'Mercer',
+      workEmail: 'alex@company.com',
+      dateOfJoining: new Date('2025-01-10T00:00:00.000Z'),
+      departmentId: activeDepartment._id,
+      designationId: activeDesignation._id,
+      branchId: activeBranch._id,
+      teamId: initialTeamId,
+      reportingManagerId: initialManagerId,
+      employmentType: EmploymentType.FULL_TIME,
+      employmentStatus: EmploymentStatus.ACTIVE,
+      skills: [],
+      certifications: [],
+      deletedAt: null,
+      ...overrides,
+    });
+
+    it('clears teamId and reportingManagerId to null when explicitly set to null', async () => {
+      const before = buildPersistedEmp();
+      const after = buildPersistedEmp({
+        teamId: null,
+        reportingManagerId: null,
+      });
+
+      employeeRepo.findById.mockResolvedValueOnce(before as any);
+      departmentRepo.findById.mockResolvedValueOnce(activeDepartment as any);
+      designationRepo.findById.mockResolvedValueOnce(activeDesignation as any);
+      branchRepo.findById.mockResolvedValueOnce(activeBranch as any);
+      employeeRepo.updateById.mockResolvedValueOnce(after as any);
+
+      const res = await service.update(
+        empId,
+        { teamId: null, reportingManagerId: null },
+        actorId,
+        clientMetadata,
+      );
+
+      expect(teamRepo.findById).not.toHaveBeenCalled();
+      expect(employeeRepo.updateById).toHaveBeenCalledWith(
+        empId,
+        expect.objectContaining({
+          teamId: null,
+          reportingManagerId: null,
+          updatedBy: actorId,
+        }),
+        mockSession,
+      );
+      expect(res.teamId).toBeNull();
+      expect(res.reportingManagerId).toBeNull();
+    });
+
+    it('preserves omitted teamId and reportingManagerId as unchanged', async () => {
+      const before = buildPersistedEmp();
+      const after = buildPersistedEmp({ firstName: 'Alexander' });
+
+      employeeRepo.findById.mockResolvedValueOnce(before as any);
+      employeeRepo.updateById.mockResolvedValueOnce(after as any);
+
+      const res = await service.update(
+        empId,
+        { firstName: 'Alexander' },
+        actorId,
+        clientMetadata,
+      );
+
+      const updatePayload = employeeRepo.updateById.mock.calls[0]?.[1] as
+        Record<string, unknown> | undefined;
+      expect(updatePayload?.firstName).toBe('Alexander');
+      expect(updatePayload).not.toHaveProperty('teamId');
+      expect(updatePayload).not.toHaveProperty('reportingManagerId');
+      expect(res.teamId).toBe(initialTeamId.toString());
+      expect(res.reportingManagerId).toBe(initialManagerId.toString());
+    });
+
+    it('sets and changes teamId and reportingManagerId with department compatibility and manager cycle checks', async () => {
+      const before = buildPersistedEmp({
+        teamId: null,
+        reportingManagerId: null,
+      });
+      const after = buildPersistedEmp({
+        teamId: secondTeamId,
+        reportingManagerId: secondManagerId,
+      });
+
+      employeeRepo.findById
+        .mockResolvedValueOnce(before as any)
+        .mockResolvedValueOnce({
+          ...activeManager,
+          _id: secondManagerId,
+        } as any);
+      departmentRepo.findById.mockResolvedValueOnce(activeDepartment as any);
+      designationRepo.findById.mockResolvedValueOnce(activeDesignation as any);
+      branchRepo.findById.mockResolvedValueOnce(activeBranch as any);
+      teamRepo.findById.mockResolvedValueOnce({
+        _id: secondTeamId,
+        name: 'Platform',
+        departmentId: activeDepartment._id,
+        isActive: true,
+      } as any);
+      employeeRepo.updateById.mockResolvedValueOnce(after as any);
+
+      const res = await service.update(
+        empId,
+        {
+          teamId: secondTeamId.toString(),
+          reportingManagerId: secondManagerId.toString(),
+        },
+        actorId,
+        clientMetadata,
+      );
+
+      expect(res.teamId).toBe(secondTeamId.toString());
+      expect(res.reportingManagerId).toBe(secondManagerId.toString());
+    });
+
+    it('allows changing departmentId when teamId is cleared to null simultaneously', async () => {
+      const newDeptId = new Types.ObjectId();
+      const before = buildPersistedEmp({ teamId: initialTeamId });
+      const after = buildPersistedEmp({
+        departmentId: newDeptId,
+        teamId: null,
+      });
+
+      employeeRepo.findById
+        .mockResolvedValueOnce(before as any)
+        .mockResolvedValueOnce({
+          ...activeManager,
+          _id: initialManagerId,
+        } as any);
+      departmentRepo.findById.mockResolvedValueOnce({
+        _id: newDeptId,
+        name: 'Finance',
+        isActive: true,
+      } as any);
+      designationRepo.findById.mockResolvedValueOnce(activeDesignation as any);
+      branchRepo.findById.mockResolvedValueOnce(activeBranch as any);
+      employeeRepo.updateById.mockResolvedValueOnce(after as any);
+
+      const res = await service.update(
+        empId,
+        { departmentId: newDeptId.toString(), teamId: null },
+        actorId,
+        clientMetadata,
+      );
+
+      expect(teamRepo.findById).not.toHaveBeenCalled();
+      expect(res.departmentId).toBe(newDeptId.toString());
+      expect(res.teamId).toBeNull();
+    });
+  });
+
+  describe('delete (soft-delete side effects & transaction boundaries)', () => {
+    it('revokes pending invitation tokens, clears reportingManagerId on direct reports, preserves linked user, and audits cleanup counts', async () => {
+      const empId = new Types.ObjectId();
+      const linkedUserId = new Types.ObjectId();
+      const actorId = new Types.ObjectId();
+      const existingEmployee = {
+        _id: empId,
+        userId: linkedUserId,
+        employeeCode: 'EMP-0099',
+        workEmail: 'deleted.emp@company.com',
+        employmentStatus: EmploymentStatus.ACTIVE,
+        deletedAt: null,
+      };
+
+      employeeRepo.findById.mockResolvedValueOnce(existingEmployee as any);
+      employeeRepo.softDelete.mockResolvedValueOnce({
+        ...existingEmployee,
+        deletedAt: new Date(),
+        deletedBy: actorId,
+      } as any);
+      invitationTokenRepo.revokePendingTokens.mockResolvedValueOnce(1);
+      invitationTokenRepo.expireOldPendingTokens.mockResolvedValueOnce(2);
+      employeeRepo.clearReportingManagerForDirectReports.mockResolvedValueOnce(
+        3,
+      );
+
+      await service.delete(empId, actorId, {
+        ipAddress: '10.0.0.1',
+        userAgent: 'jest',
+      });
+
+      expect(employeeRepo.softDelete).toHaveBeenCalledWith(
+        empId,
+        actorId,
+        mockSession,
+      );
+      expect(invitationTokenRepo.revokePendingTokens).toHaveBeenCalledWith(
+        empId,
+        mockSession,
+      );
+      expect(invitationTokenRepo.expireOldPendingTokens).toHaveBeenCalledWith(
+        empId,
+        mockSession,
+      );
+      expect(
+        employeeRepo.clearReportingManagerForDirectReports,
+      ).toHaveBeenCalledWith(empId, actorId, mockSession);
+      expect(userRepo.updateRoles).not.toHaveBeenCalled();
+      expect(userRepo.updateStatus).not.toHaveBeenCalled();
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: AuditAction.EMPLOYEE_DELETED,
+          targetModel: AuditTargetModel.EMPLOYEE,
+          targetId: empId,
+          actorId,
+          details: {
+            employeeCode: 'EMP-0099',
+            workEmail: 'deleted.emp@company.com',
+            linkedUserId: linkedUserId.toString(),
+            revokedInvitationCount: 1,
+            clearedDirectReportsCount: 3,
+          },
+        }),
+        mockSession,
+      );
+    });
+
+    it('throws RESOURCE_NOT_FOUND without mutating tokens or direct reports when employee does not exist', async () => {
+      employeeRepo.findById.mockResolvedValueOnce(null);
+
+      await expect(
+        service.delete(new Types.ObjectId(), new Types.ObjectId(), {
+          ipAddress: null,
+          userAgent: null,
+        }),
+      ).rejects.toMatchObject({
+        code: ErrorCode.RESOURCE_NOT_FOUND,
+        statusCode: HttpStatus.NOT_FOUND,
+      });
+
+      expect(employeeRepo.softDelete).not.toHaveBeenCalled();
+      expect(invitationTokenRepo.revokePendingTokens).not.toHaveBeenCalled();
+      expect(
+        employeeRepo.clearReportingManagerForDirectReports,
+      ).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('lookupForActor (Phase 2.1 least-privilege authorization)', () => {
+    const actorId = new Types.ObjectId();
+    const roleId = new Types.ObjectId();
+    const sampleDoc = {
+      _id: new Types.ObjectId(),
+      employeeCode: 'EMP-205',
+      firstName: 'Neha',
+      lastName: 'Kapoor',
+      workEmail: 'neha@company.com',
+      employmentStatus: EmploymentStatus.ACTIVE,
+    };
+
+    const mockActorPerms = (keys: string[]) => {
+      const permObjects = keys.map((key) => ({
+        _id: new Types.ObjectId(),
+        key,
+      }));
+      (roleRepo as any).findActiveByIds = jest.fn().mockResolvedValue([
+        {
+          _id: roleId,
+          key: 'CUSTOM_ROLE',
+          permissionIds: permObjects.map((p) => p._id),
+        },
+      ]);
+      (permissionRepo as any).findActiveByIds = jest
+        .fn()
+        .mockResolvedValue(permObjects);
+      userRepo.findById.mockResolvedValue({
+        _id: actorId,
+        roleIds: [roleId],
+      });
+    };
+
+    it('allows employees.view on directory (with workEmail) but denies unlinkedOnly without employees.assign', async () => {
+      mockActorPerms(['employees.view']);
+      employeeRepo.findLookup!.mockResolvedValueOnce({
+        data: [sampleDoc],
+        meta: { page: 1, limit: 25, total: 1, totalPages: 1 },
+      });
+
+      const res = await service.lookupForActor(actorId, [roleId], {});
+      expect(employeeRepo.findLookup).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ includeWorkEmail: true }),
+      );
+      expect(res.data[0].workEmail).toBe('neha@company.com');
+
+      await expect(
+        service.lookupForActor(actorId, [roleId], { unlinkedOnly: true }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+    });
+
+    it('allows employees.assign on linking/unlinkedOnly without employees.view, while blocking directory/payroll/attendance', async () => {
+      mockActorPerms(['employees.assign']);
+      employeeRepo.findLookup!.mockResolvedValueOnce({
+        data: [sampleDoc],
+        meta: { page: 1, limit: 25, total: 1, totalPages: 1 },
+      });
+
+      const linkRes = await service.lookupForActor(actorId, [roleId], {
+        purpose: 'linking' as never,
+        unlinkedOnly: true,
+      });
+      expect(linkRes.data).toHaveLength(1);
+      expect(linkRes.data[0].workEmail).toBe('neha@company.com');
+
+      for (const forbiddenPurpose of [
+        undefined,
+        'directory',
+        'attendance',
+        'leaves',
+        'payroll',
+      ]) {
+        await expect(
+          service.lookupForActor(actorId, [roleId], {
+            purpose: forbiddenPurpose as never,
+          }),
+        ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      }
+    });
+
+    it('allows attendance.view on attendance lookup without workEmail and blocks unrelated purposes', async () => {
+      mockActorPerms(['attendance.view']);
+      employeeRepo.findLookup!.mockResolvedValueOnce({
+        data: [{ ...sampleDoc, workEmail: undefined }],
+        meta: { page: 1, limit: 25, total: 1, totalPages: 1 },
+      });
+
+      const res = await service.lookupForActor(actorId, [roleId], {
+        purpose: 'attendance' as never,
+      });
+      expect(employeeRepo.findLookup).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ includeWorkEmail: false }),
+      );
+      expect(res.data[0].workEmail).toBeUndefined();
+
+      await expect(
+        service.lookupForActor(actorId, [roleId], {
+          purpose: 'payroll' as never,
+        }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      await expect(
+        service.lookupForActor(actorId, [roleId], { unlinkedOnly: true }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+    });
+
+    it('allows leave_balances.allocate org-wide for leaves without workEmail, and team-scopes leave_requests.view_team only', async () => {
+      mockActorPerms(['leave_balances.allocate']);
+      employeeRepo.findLookup!.mockResolvedValueOnce({
+        data: [{ ...sampleDoc, workEmail: undefined }],
+        meta: { page: 1, limit: 25, total: 1, totalPages: 1 },
+      });
+
+      const hrLeavesRes = await service.lookupForActor(actorId, [roleId], {
+        purpose: 'leaves' as never,
+      });
+      expect(employeeRepo.findLookup).toHaveBeenLastCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          includeWorkEmail: false,
+          reportingManagerId: undefined,
+        }),
+      );
+      expect(hrLeavesRes.data[0].workEmail).toBeUndefined();
+
+      const managerEmpId = new Types.ObjectId();
+      mockActorPerms(['leave_requests.view_team']);
+      employeeRepo.findByUserId.mockResolvedValueOnce({
+        _id: managerEmpId,
+      });
+      employeeRepo.findLookup!.mockResolvedValueOnce({
+        data: [{ ...sampleDoc, workEmail: undefined }],
+        meta: { page: 1, limit: 25, total: 1, totalPages: 1 },
+      });
+
+      await service.lookupForActor(actorId, [roleId], {
+        purpose: 'leaves' as never,
+      });
+      expect(employeeRepo.findLookup).toHaveBeenLastCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          includeWorkEmail: false,
+          reportingManagerId: managerEmpId,
+        }),
+      );
+    });
+
+    it('allows employee.salaries.assign for payroll lookup without workEmail', async () => {
+      mockActorPerms(['employee.salaries.assign']);
+      employeeRepo.findLookup!.mockResolvedValueOnce({
+        data: [{ ...sampleDoc, workEmail: undefined }],
+        meta: { page: 1, limit: 25, total: 1, totalPages: 1 },
+      });
+
+      const res = await service.lookupForActor(actorId, [roleId], {
+        purpose: 'payroll' as never,
+      });
+      expect(res.data[0].workEmail).toBeUndefined();
+      expect(res.data[0].employeeCode).toBe('EMP-205');
+
+      await expect(
+        service.lookupForActor(actorId, [roleId], {
+          purpose: 'leaves' as never,
+        }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+    });
+
+    it('blocks ordinary ESS users and users with zero relevant permissions across all purposes', async () => {
+      mockActorPerms([
+        'attendance.create',
+        'leave_requests.apply',
+        'comp_off.claim',
+        'payslips.view_own',
+      ]);
+
+      for (const purpose of [
+        undefined,
+        'directory',
+        'linking',
+        'attendance',
+        'leaves',
+        'payroll',
+      ]) {
+        await expect(
+          service.lookupForActor(actorId, [roleId], {
+            purpose: purpose as never,
+          }),
+        ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      }
+
+      mockActorPerms([]);
+      await expect(
+        service.lookupForActor(actorId, [roleId], {
+          purpose: 'attendance' as never,
+        }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+    });
+  });
+
+  describe('P1-4: Reporting Manager cleanup on RESIGNED / TERMINATED status transitions', () => {
+    it('clears subordinate reportingManagerId transactionally on RESIGNED and TERMINATED, leaves unrelated transitions intact, and rolls back cleanly on audit failure', async () => {
+      const managerEmpId = new Types.ObjectId();
+      const actorId = new Types.ObjectId();
+      const metadata = { ipAddress: '10.0.0.1', userAgent: 'jest' };
+      const managerEmployee = {
+        _id: managerEmpId,
+        employeeCode: 'EMP-MGR-1',
+        firstName: 'Boss',
+        lastName: 'User',
+        workEmail: 'boss@company.com',
+        dateOfBirth: new Date('1990-01-01'),
+        dateOfJoining: new Date('2024-01-01'),
+        departmentId: new Types.ObjectId(),
+        designationId: new Types.ObjectId(),
+        branchId: new Types.ObjectId(),
+        employmentType: 'full_time',
+        employmentStatus: EmploymentStatus.ACTIVE,
+        userId: null,
+        deletedAt: null,
+      };
+
+      // 1. Manager resigns -> clears direct reports inside session transaction
+      employeeRepo.findById.mockResolvedValueOnce(managerEmployee as any);
+      employeeRepo.updateById.mockResolvedValueOnce({
+        ...managerEmployee,
+        employmentStatus: EmploymentStatus.RESIGNED,
+        lastWorkingDate: new Date('2026-12-31'),
+      } as any);
+      employeeStatusHistoryRepo.create.mockResolvedValueOnce({});
+      employeeRepo.clearReportingManagerForDirectReports.mockResolvedValueOnce(
+        4,
+      );
+
+      await service.updateStatus(
+        managerEmpId,
+        {
+          employmentStatus: EmploymentStatus.RESIGNED,
+          lastWorkingDate: new Date('2026-12-31'),
+          reason: 'Voluntary resignation',
+        },
+        actorId,
+        metadata,
+      );
+
+      expect(
+        employeeRepo.clearReportingManagerForDirectReports,
+      ).toHaveBeenCalledWith(managerEmpId, actorId, mockSession);
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledTimes(1);
+      const [firstAuditCall] = auditLogsService.createAuditLog.mock
+        .calls as Array<[{ details?: Record<string, unknown> }, unknown]>;
+      expect(firstAuditCall?.[0]?.details).toMatchObject({
+        clearedDirectReportsCount: 4,
+      });
+      expect(firstAuditCall?.[1]).toBe(mockSession);
+
+      // 2. Manager terminates (and normal employee with 0 direct reports) -> clears inside transaction
+      jest.clearAllMocks();
+      employeeRepo.findById.mockResolvedValueOnce(managerEmployee as any);
+      employeeRepo.updateById.mockResolvedValueOnce({
+        ...managerEmployee,
+        employmentStatus: EmploymentStatus.TERMINATED,
+        terminationDate: new Date('2026-12-15'),
+      } as any);
+      employeeStatusHistoryRepo.create.mockResolvedValueOnce({});
+      employeeRepo.clearReportingManagerForDirectReports.mockResolvedValueOnce(
+        0,
+      );
+
+      await service.updateStatus(
+        managerEmpId,
+        {
+          employmentStatus: EmploymentStatus.TERMINATED,
+          terminationDate: new Date('2026-12-15'),
+          reason: 'Policy termination',
+        },
+        actorId,
+        metadata,
+      );
+      expect(
+        employeeRepo.clearReportingManagerForDirectReports,
+      ).toHaveBeenCalledWith(managerEmpId, actorId, mockSession);
+
+      // 3. Unrelated transition (PROBATION -> ACTIVE) must NOT clear reportingManagerId
+      jest.clearAllMocks();
+      employeeRepo.findById.mockResolvedValueOnce({
+        ...managerEmployee,
+        employmentStatus: EmploymentStatus.PROBATION,
+      } as any);
+      employeeRepo.updateById.mockResolvedValueOnce({
+        ...managerEmployee,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      } as any);
+      employeeStatusHistoryRepo.create.mockResolvedValueOnce({});
+
+      await service.updateStatus(
+        managerEmpId,
+        { employmentStatus: EmploymentStatus.ACTIVE, reason: 'Confirmed' },
+        actorId,
+        metadata,
+      );
+      expect(
+        employeeRepo.clearReportingManagerForDirectReports,
+      ).not.toHaveBeenCalled();
     });
   });
 });

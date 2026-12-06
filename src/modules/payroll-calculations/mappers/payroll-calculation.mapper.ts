@@ -63,6 +63,7 @@ export class PayrollCalculationMapper {
       salaryStructureCode: snapshot.salaryStructureCode,
       salaryStructureName: snapshot.salaryStructureName,
       salaryStructureVersion: snapshot.salaryStructureVersion,
+      salaryInputSource: snapshot.salaryInputSource ?? null,
       salaryBasis: snapshot.salaryBasis,
       salaryFrequency: snapshot.salaryFrequency,
       payrollSettingsId: snapshot.payrollSettingsId,

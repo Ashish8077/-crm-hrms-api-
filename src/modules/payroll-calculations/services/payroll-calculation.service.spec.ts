@@ -49,6 +49,7 @@ import {
   AuditTargetModel,
 } from '../../audit-logs/constants/audit-log.constant';
 import { PayrollRecordStatus } from '../constants/payroll-calculation.constant';
+import { computePayrollInputFingerprint } from '../utils/payroll-input-fingerprint.util';
 import { ErrorCode } from '../../../common/errors/error-codes';
 
 describe('PayrollCalculationService (Employee Payroll Calculation Engine)', () => {
@@ -61,7 +62,10 @@ describe('PayrollCalculationService (Employee Payroll Calculation Engine)', () =
   let employeeSalaryRepo: { findAllByEmployeeId: jest.Mock };
   let structureRepo: { findById: jest.Mock };
   let componentModel: { find: jest.Mock };
-  let settingsRepo: { findActive: jest.Mock };
+  let settingsRepo: {
+    findActive: jest.Mock;
+    markHasProcessedPayroll?: jest.Mock;
+  };
   let ruleRepo: { findActive: jest.Mock };
   let payrollRecordRepo: {
     findByPeriodAndEmployee: jest.Mock;
@@ -291,6 +295,7 @@ describe('PayrollCalculationService (Employee Payroll Calculation Engine)', () =
         currency: 'INR',
         __v: 0,
       }),
+      markHasProcessedPayroll: jest.fn().mockResolvedValue(undefined),
     };
     ruleRepo = {
       findActive: jest.fn().mockResolvedValue({
@@ -2197,6 +2202,381 @@ describe('PayrollCalculationService (Employee Payroll Calculation Engine)', () =
       expect(
         payrollProcessingFailureRepo.deleteByPeriodAndEmployees,
       ).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Immutable Salary Snapshot Resolution (P0-3)', () => {
+    const makeFullSnapshotAssignment = (
+      overrides: Record<string, unknown> = {},
+    ) =>
+      makeAssignment({
+        salarySnapshot: {
+          salaryBasis: SalaryStructureBasis.CTC,
+          salaryFrequency: SalaryStructureFrequency.MONTHLY,
+          inputSalaryAmount: 48600,
+          salaryStructureName: 'Frozen Jan Structure',
+          salaryStructureCode: 'STD_JAN',
+          salaryStructureVersion: 1,
+          snapshotCapturedAt: new Date('2026-01-01T00:00:00.000Z'),
+          grossSalaryMonthly: 45000,
+          grossSalaryAnnual: 540000,
+          totalEmployerContributionsMonthly: 3600,
+          totalEmployerContributionsAnnual: 43200,
+          totalCtcMonthly: 48600,
+          totalCtcAnnual: 583200,
+          totalEmployeeDeductionsMonthly: 3600,
+          totalEmployeeDeductionsAnnual: 43200,
+          estimatedNetSalaryMonthly: 41400,
+          estimatedNetSalaryAnnual: 496800,
+          summary: {
+            monthly: {
+              grossSalary: 45000,
+              employerContributions: 3600,
+              totalCtc: 48600,
+              employeeDeductions: 3600,
+              estimatedNetSalary: 41400,
+            },
+            annual: {
+              grossSalary: 540000,
+              employerContributions: 43200,
+              totalCtc: 583200,
+              employeeDeductions: 43200,
+              estimatedNetSalary: 496800,
+            },
+          },
+          earnings: [
+            {
+              componentId: basicId.toString(),
+              name: 'Basic Salary',
+              code: 'BASIC',
+              type: SalaryComponentType.EARNING,
+              calculationType: StructureComponentCalculationType.FIXED,
+              amount: 30000,
+              percentage: null,
+              percentageOf: null,
+              monthlyAmount: 30000,
+              annualAmount: 360000,
+              isTaxable: true,
+              isStatutory: false,
+              displayOrder: 3,
+            },
+            {
+              componentId: hraId.toString(),
+              name: 'House Rent Allowance',
+              code: 'HRA',
+              type: SalaryComponentType.EARNING,
+              calculationType: StructureComponentCalculationType.PERCENTAGE,
+              amount: null,
+              percentage: 50,
+              percentageOf: StructureComponentPercentageBasis.BASIC,
+              monthlyAmount: 15000,
+              annualAmount: 180000,
+              isTaxable: true,
+              isStatutory: false,
+              displayOrder: 0,
+            },
+          ],
+          employeeDeductions: [
+            {
+              componentId: pfEeId.toString(),
+              name: 'Employee PF',
+              code: 'PF_EE',
+              type: SalaryComponentType.EMPLOYEE_DEDUCTION,
+              calculationType: StructureComponentCalculationType.PERCENTAGE,
+              amount: null,
+              percentage: 12,
+              percentageOf: StructureComponentPercentageBasis.BASIC,
+              monthlyAmount: 3600,
+              annualAmount: 43200,
+              isTaxable: false,
+              isStatutory: true,
+              displayOrder: 1,
+            },
+          ],
+          employerContributions: [
+            {
+              componentId: pfErId.toString(),
+              name: 'Employer PF',
+              code: 'PF_ER',
+              type: SalaryComponentType.EMPLOYER_CONTRIBUTION,
+              calculationType: StructureComponentCalculationType.PERCENTAGE,
+              amount: null,
+              percentage: 12,
+              percentageOf: StructureComponentPercentageBasis.BASIC,
+              monthlyAmount: 3600,
+              annualAmount: 43200,
+              isTaxable: false,
+              isStatutory: true,
+              displayOrder: 2,
+            },
+          ],
+        },
+        ...overrides,
+      });
+
+    it('calculates strictly from immutable salarySnapshot even after SalaryStructure & SalaryComponent masters are edited or deactivated', async () => {
+      employeeSalaryRepo.findAllByEmployeeId.mockResolvedValue([
+        makeFullSnapshotAssignment(),
+      ]);
+
+      // Mutate live structure & live components completely (different amounts, inactive flag, renamed code/structure)
+      structureRepo.findById.mockResolvedValue(
+        makeStructure({
+          name: 'Mutated Structure',
+          code: 'MUTATED_STRUCT',
+          salaryAmount: 999999,
+          __v: 99,
+          components: [
+            {
+              componentId: basicId,
+              calculationType: StructureComponentCalculationType.FIXED,
+              amount: 90000,
+              percentage: null,
+              percentageOf: null,
+            },
+          ],
+        }),
+      );
+      mockComponentBatch([
+        {
+          _id: basicId,
+          code: 'BASIC_RENAMED',
+          name: 'Mutated Basic',
+          type: SalaryComponentType.EARNING,
+          isActive: false,
+          updatedAt: new Date('2026-12-01T00:00:00.000Z'),
+        },
+      ]);
+
+      const preview = await service.preview({
+        payrollPeriodId: periodId.toString(),
+        employeeId: employeeId.toString(),
+      });
+
+      // Must calculate from frozen snapshot (Basic 30,000, HRA 15,000, Gross 45,000, PF_EE 3,600, Net 41,400)
+      expect(preview.snapshot.grossEarnings).toBe('45000.00');
+      expect(preview.snapshot.totalDeductions).toBe('3600.00');
+      expect(preview.snapshot.employerContributionsTotal).toBe('3600.00');
+      expect(preview.snapshot.netSalary).toBe('41400.00');
+      expect(preview.snapshot.salaryStructureName).toBe('Frozen Jan Structure');
+      expect(preview.snapshot.salaryStructureCode).toBe('STD_JAN');
+      expect(preview.snapshot.salaryInputSource).toBe('ASSIGNMENT_SNAPSHOT');
+      // Should NOT have queried live SalaryStructure or live SalaryComponent
+      expect(structureRepo.findById).not.toHaveBeenCalled();
+      expect(componentModel.find).not.toHaveBeenCalled();
+    });
+
+    it('selects period-applicable revised assignment snapshot by effective date without altering prior periods', async () => {
+      const revAssignmentId = new Types.ObjectId();
+      const assignments = [
+        makeFullSnapshotAssignment({
+          _id: assignmentId,
+          effectiveFrom: new Date('2026-01-01T00:00:00.000Z'),
+          effectiveTo: new Date('2026-05-01T00:00:00.000Z'),
+        }),
+        makeFullSnapshotAssignment({
+          _id: revAssignmentId,
+          effectiveFrom: new Date('2026-05-01T00:00:00.000Z'),
+          effectiveTo: null,
+          salaryAmount: 60000,
+          salarySnapshot: {
+            ...makeFullSnapshotAssignment().salarySnapshot,
+            inputSalaryAmount: 64800,
+            salaryStructureName: 'Revised May Structure',
+            salaryStructureCode: 'STD_MAY',
+            grossSalaryMonthly: 60000,
+            earnings: [
+              {
+                componentId: basicId.toString(),
+                name: 'Basic Salary',
+                code: 'BASIC',
+                type: SalaryComponentType.EARNING,
+                calculationType: StructureComponentCalculationType.FIXED,
+                amount: 40000,
+                percentage: null,
+                percentageOf: null,
+                monthlyAmount: 40000,
+                annualAmount: 480000,
+                isTaxable: true,
+                isStatutory: false,
+                displayOrder: 0,
+              },
+              {
+                componentId: hraId.toString(),
+                name: 'House Rent Allowance',
+                code: 'HRA',
+                type: SalaryComponentType.EARNING,
+                calculationType: StructureComponentCalculationType.PERCENTAGE,
+                amount: null,
+                percentage: 50,
+                percentageOf: StructureComponentPercentageBasis.BASIC,
+                monthlyAmount: 20000,
+                annualAmount: 240000,
+                isTaxable: true,
+                isStatutory: false,
+                displayOrder: 1,
+              },
+            ],
+            employeeDeductions: [],
+            employerContributions: [],
+          },
+        }),
+      ];
+      employeeSalaryRepo.findAllByEmployeeId.mockResolvedValue(assignments);
+
+      // April period -> selects original snapshot (45,000 gross / 41,400 net)
+      const aprilPreview = await service.preview({
+        payrollPeriodId: periodId.toString(),
+        employeeId: employeeId.toString(),
+      });
+      expect(aprilPreview.snapshot.salaryAssignmentId).toBe(
+        assignmentId.toString(),
+      );
+      expect(aprilPreview.snapshot.netSalary).toBe('41400.00');
+
+      // May period -> selects revised snapshot (60,000 gross / 60,000 net)
+      periodRepo.findById.mockResolvedValue(
+        makePeriod({
+          startDate: new Date('2026-05-01T00:00:00.000Z'),
+          endDate: new Date('2026-05-31T00:00:00.000Z'),
+          month: 5,
+        }),
+      );
+      leaveAttendanceResolver.resolveForEmployee.mockResolvedValue(
+        makeLeaveAttendanceResolution(31, 0),
+      );
+      const mayPreview = await service.preview({
+        payrollPeriodId: periodId.toString(),
+        employeeId: employeeId.toString(),
+      });
+      expect(mayPreview.snapshot.salaryAssignmentId).toBe(
+        revAssignmentId.toString(),
+      );
+      expect(mayPreview.snapshot.salaryStructureName).toBe(
+        'Revised May Structure',
+      );
+      expect(mayPreview.snapshot.netSalary).toBe('60000.00');
+    });
+
+    it('keeps payroll inputFingerprint stable across master updatedAt/__v edits when using ASSIGNMENT_SNAPSHOT, and changes only when assignment changes', async () => {
+      const resolver = service['inputResolver'];
+      const compResolver = service['componentResolver'];
+      employeeSalaryRepo.findAllByEmployeeId.mockResolvedValue([
+        makeFullSnapshotAssignment(),
+      ]);
+
+      const resolved1 = await resolver.resolve(periodId, employeeId);
+      const bundle1 = compResolver.resolveFromAssignmentSnapshot(
+        resolved1.salaryAssignment,
+        resolved1.salaryStructure,
+      );
+      const fp1 = computePayrollInputFingerprint(resolved1, bundle1);
+
+      // Simulate mutated live master metadata / updatedAt / structure __v on synthetic copies
+      const withMutatedMasterTimes = {
+        ...bundle1,
+        masterMap: {
+          ...bundle1.masterMap,
+          [basicId.toString()]: {
+            ...bundle1.masterMap[basicId.toString()],
+            updatedAt: new Date('2030-01-01T00:00:00.000Z'),
+          },
+        },
+      };
+      const withMutatedStructureVersion = {
+        ...resolved1,
+        salaryStructure: {
+          ...resolved1.salaryStructure,
+          __v: 999,
+        },
+      };
+      const fpAfterMasterMutation = computePayrollInputFingerprint(
+        withMutatedStructureVersion,
+        withMutatedMasterTimes,
+      );
+      expect(fpAfterMasterMutation).toBe(fp1);
+
+      // Changing the assignment id or snapshot amount MUST change the fingerprint
+      const revisedAssignment = makeFullSnapshotAssignment({
+        _id: new Types.ObjectId(),
+        salaryAmount: 60000,
+      });
+      const fpAfterRevision = computePayrollInputFingerprint(
+        {
+          ...resolved1,
+          salaryAssignment: revisedAssignment,
+        },
+        bundle1,
+      );
+      expect(fpAfterRevision).not.toBe(fp1);
+    });
+
+    it('falls back explicitly with LEGACY_MASTER_FALLBACK for pre-snapshot assignments missing snapshot components', async () => {
+      employeeSalaryRepo.findAllByEmployeeId.mockResolvedValue([
+        makeAssignment({
+          salarySnapshot: {},
+        }),
+      ]);
+
+      const preview = await service.preview({
+        payrollPeriodId: periodId.toString(),
+        employeeId: employeeId.toString(),
+      });
+
+      expect(preview.snapshot.salaryInputSource).toBe('LEGACY_MASTER_FALLBACK');
+      expect(preview.snapshot.netSalary).toBe('41400.00');
+      expect(structureRepo.findById).toHaveBeenCalledTimes(1);
+      expect(componentModel.find).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('P1-5: Persist PayrollSettings.hasProcessedPayroll', () => {
+    it('does NOT mark hasProcessedPayroll on read-only preview(), marks atomically inside transaction on calculation persist, and skips on failure', async () => {
+      await service.preview({
+        payrollPeriodId: periodId.toString(),
+        employeeId: employeeId.toString(),
+      });
+      expect(settingsRepo.markHasProcessedPayroll).not.toHaveBeenCalled();
+
+      // Failed calculation (e.g. COMPLETED period) must NOT mark hasProcessedPayroll
+      periodRepo.findById.mockResolvedValueOnce(
+        makePeriod({ status: PayrollPeriodStatus.COMPLETED }),
+      );
+      await expect(
+        service.calculateAndPersistEmployeePayroll(
+          {
+            payrollPeriodId: periodId.toString(),
+            employeeId: employeeId.toString(),
+          },
+          actorId,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.CONFLICT });
+      expect(settingsRepo.markHasProcessedPayroll).not.toHaveBeenCalled();
+
+      // Successful calculation persistence -> marks inside transaction
+      periodRepo.findById.mockResolvedValue(makePeriod());
+      payrollRecordRepo.create.mockImplementation(
+        (input: Record<string, unknown>) =>
+          Promise.resolve({
+            _id: new Types.ObjectId(),
+            ...input,
+            createdAt: new Date(),
+            updatedAt: new Date(),
+            __v: 0,
+          }),
+      );
+      await service.calculateAndPersistEmployeePayroll(
+        {
+          payrollPeriodId: periodId.toString(),
+          employeeId: employeeId.toString(),
+        },
+        actorId,
+      );
+      expect(settingsRepo.markHasProcessedPayroll).toHaveBeenCalledTimes(1);
+      expect(settingsRepo.markHasProcessedPayroll).toHaveBeenCalledWith(
+        actorId,
+        sessionMock,
+      );
     });
   });
 });

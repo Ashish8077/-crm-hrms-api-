@@ -4,8 +4,36 @@ import { CreateEmployeeDto } from '../dto/create-employee.dto';
 import { UpdateEmployeeDto } from '../dto/update-employee.dto';
 import { EmploymentStatus } from '../constants/employee.constant';
 import { OnboardingStatus } from '../constants/onboarding.constant';
+import {
+  EmployeeLookupItemDto,
+  EmployeeSummaryDto,
+  UserLinkedEmployeeSummaryDto,
+} from '../dto/employee-lookup-response.dto';
 
 export type EmployeeMapperInput = Employee & { _id: Types.ObjectId };
+
+export interface EmployeeSummaryProjection {
+  _id: Types.ObjectId;
+  employeeCode: string;
+  firstName: string;
+  lastName: string;
+}
+
+export interface UserLinkedEmployeeSummaryProjection extends EmployeeSummaryProjection {
+  userId: Types.ObjectId;
+  departmentId?: Types.ObjectId;
+  designationId?: Types.ObjectId;
+  employmentStatus: EmploymentStatus;
+}
+
+export interface EmployeeLookupProjection {
+  _id: Types.ObjectId;
+  employeeCode: string;
+  firstName: string;
+  lastName: string;
+  workEmail?: string;
+  employmentStatus: EmploymentStatus;
+}
 
 export interface EmergencyContactResponse {
   name?: string;
@@ -104,6 +132,59 @@ export class EmployeeMapper {
         : null,
       createdAt: employee.createdAt,
       updatedAt: employee.updatedAt,
+    };
+  }
+
+  static toLookupResponse(
+    employee: EmployeeLookupProjection,
+    options?: { includeWorkEmail?: boolean },
+  ): EmployeeLookupItemDto {
+    const employeeId = employee._id.toString();
+    const includeWorkEmail = options?.includeWorkEmail ?? true;
+    return {
+      id: employeeId,
+      employeeId,
+      employeeCode: employee.employeeCode,
+      firstName: employee.firstName,
+      lastName: employee.lastName,
+      ...(includeWorkEmail && employee.workEmail !== undefined
+        ? { workEmail: employee.workEmail }
+        : {}),
+      employmentStatus: employee.employmentStatus,
+    };
+  }
+
+  static toSummaryResponse(
+    employee: EmployeeSummaryProjection,
+  ): EmployeeSummaryDto {
+    const employeeId = employee._id.toString();
+    return {
+      id: employeeId,
+      employeeId,
+      employeeCode: employee.employeeCode,
+      firstName: employee.firstName,
+      lastName: employee.lastName,
+    };
+  }
+
+  static toUserLinkedSummaryResponse(
+    employee: UserLinkedEmployeeSummaryProjection,
+  ): UserLinkedEmployeeSummaryDto {
+    const employeeId = employee._id.toString();
+    return {
+      id: employeeId,
+      employeeId,
+      userId: employee.userId.toString(),
+      employeeCode: employee.employeeCode,
+      firstName: employee.firstName,
+      lastName: employee.lastName,
+      ...(employee.departmentId
+        ? { departmentId: employee.departmentId.toString() }
+        : {}),
+      ...(employee.designationId
+        ? { designationId: employee.designationId.toString() }
+        : {}),
+      employmentStatus: employee.employmentStatus,
     };
   }
 

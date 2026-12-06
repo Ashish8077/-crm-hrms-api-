@@ -100,25 +100,44 @@ export class PayrollSettingsService {
       PAYROLL_CURRENCY_PRECISION_MAP[effectiveCurrency] ??
       PAYROLL_CONFIGURATION_DEFAULTS.CURRENCY_PRECISION;
 
+    const mutatesLockedPolicyField =
+      existing !== null &&
+      !existing.hasProcessedPayroll &&
+      ((dto.currency !== undefined && dto.currency !== existing.currency) ||
+        (dto.payrollFrequency !== undefined &&
+          dto.payrollFrequency !== existing.payrollFrequency) ||
+        (dto.financialYearStartMonth !== undefined &&
+          dto.financialYearStartMonth !== existing.financialYearStartMonth));
+
+    const settingsPayload = {
+      currency: dto.currency,
+      currencyPrecision:
+        dto.currency !== undefined ? currencyPrecision : undefined,
+      payrollFrequency: dto.payrollFrequency,
+      cutoffDay: dto.cutoffDay,
+      paymentDay: dto.paymentDay,
+      financialYearStartMonth: dto.financialYearStartMonth,
+      workingDaysPolicy: dto.workingDaysPolicy,
+      fixedWorkingDaysPerMonth: effectiveFixedWorkingDays,
+      isPayrollProcessingEnabled: dto.isPayrollProcessingEnabled,
+      updatedBy: actorId,
+    };
+
     let updated = null;
     try {
-      updated = await this.settingsRepository.upsertSettings(
-        {
-          currency: dto.currency,
-          currencyPrecision:
-            dto.currency !== undefined ? currencyPrecision : undefined,
-          payrollFrequency: dto.payrollFrequency,
-          cutoffDay: dto.cutoffDay,
-          paymentDay: dto.paymentDay,
-          financialYearStartMonth: dto.financialYearStartMonth,
-          workingDaysPolicy: dto.workingDaysPolicy,
-          fixedWorkingDaysPerMonth: effectiveFixedWorkingDays,
-          isPayrollProcessingEnabled: dto.isPayrollProcessingEnabled,
-          updatedBy: actorId,
-        },
-        actorId,
-        existing?.__v,
-      );
+      updated = mutatesLockedPolicyField
+        ? await this.settingsRepository.upsertSettings(
+            settingsPayload,
+            actorId,
+            existing?.__v,
+            undefined,
+            { requireUnprocessed: true },
+          )
+        : await this.settingsRepository.upsertSettings(
+            settingsPayload,
+            actorId,
+            existing?.__v,
+          );
     } catch (error: unknown) {
       if (this.settingsRepository.isDuplicateKeyError(error)) {
         throw new AppError(

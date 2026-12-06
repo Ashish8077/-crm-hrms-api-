@@ -305,6 +305,7 @@ describe('LeavesService', () => {
           useValue: {
             findAvailableCompOffs: jest.fn().mockResolvedValue([]),
             redeemCompOff: jest.fn().mockResolvedValue({}),
+            redeemCompOffDays: jest.fn().mockResolvedValue({}),
             revertCompOffRedemption: jest.fn().mockResolvedValue(1),
           },
         },
@@ -3876,6 +3877,213 @@ describe('LeavesService', () => {
         compOffRequestId,
         expect.anything(),
       );
+    });
+
+    it('allocates comp-off credits by remainingDays (two 0.5d lots for 1.0d, partial 0.5d from 1.0d lot, mixed lots for 1.5d) and rejects insufficient or concurrent depletion', async () => {
+      const compOffLeaveType: LeaveTypeLean = {
+        _id: new Types.ObjectId(),
+        name: 'Compensatory Off',
+        code: 'COMP_OFF',
+        isPaid: true,
+        annualAllocation: 0,
+        allowHalfDay: true,
+        allowNegativeBalance: false,
+        allowDuringNoticePeriod: false,
+        applicableEmploymentStatuses: [EmploymentStatus.ACTIVE],
+        deductWeekends: false,
+        deductHolidays: false,
+        maxConsecutiveDays: 5,
+        requiresAttachment: false,
+        isCarryForwardEnabled: false,
+        maxCarryForwardDays: 0,
+        isActive: true,
+        deletedAt: null,
+        createdBy: null,
+        updatedBy: null,
+        deletedBy: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+
+      const makeLeaveReq = (
+        id: Types.ObjectId,
+        days: number,
+      ): LeaveRequestLean =>
+        ({
+          _id: id,
+          employeeId,
+          leaveTypeId: compOffLeaveType._id,
+          leaveTypeSnapshot: compOffLeaveType,
+          startDate: '2026-06-15',
+          endDate: '2026-06-15',
+          isHalfDay: days === 0.5,
+          totalDays: days,
+          yearBreakdown: [{ year: 2026, days }],
+          status: LeaveRequestStatus.PENDING,
+          reason: 'Comp off test',
+          appliedBy: actorUserId,
+          deletedAt: null,
+          createdBy: actorUserId,
+          updatedBy: null,
+          deletedBy: null,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        }) as unknown as LeaveRequestLean;
+
+      const makeLot = (
+        earnedDays: number,
+        remainingDays: number,
+        redeemedDays = 0,
+      ): CompOffRecordLean => ({
+        _id: new Types.ObjectId(),
+        employeeId,
+        attendanceDate: '2026-05-10',
+        overtimeMinutes: earnedDays === 1 ? 480 : 200,
+        earnedDays,
+        redeemedDays,
+        remainingDays,
+        expiredDays: 0,
+        status: CompOffStatus.APPROVED,
+        expiryDate: '2026-08-10',
+        redeemedAt: null,
+        redeemedLeaveRequestId: null,
+        reason: 'Work',
+        reviewedBy: managerUserId,
+        reviewedAt: new Date(),
+        deletedAt: null,
+        createdBy: actorUserId,
+        updatedBy: null,
+        deletedBy: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+
+      employeeRepo.findByUserId.mockResolvedValue(mockManager);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      leaveBalanceRepo.debitApprovedBalance.mockResolvedValue(mockBalance);
+
+      // Case 1: Two 0.5d lots pay for a 1.0d leave request
+      const req1 = makeLeaveReq(new Types.ObjectId(), 1);
+      const halfLot1 = makeLot(0.5, 0.5);
+      const halfLot2 = makeLot(0.5, 0.5);
+      leaveRequestRepo.findById.mockResolvedValueOnce(req1);
+      leaveRequestRepo.updateStatus.mockResolvedValueOnce({
+        ...req1,
+        status: LeaveRequestStatus.APPROVED,
+      });
+      compOffRepo.findAvailableCompOffs.mockResolvedValueOnce([
+        halfLot1,
+        halfLot2,
+      ]);
+
+      await service.approveLeave(managerUserId, req1._id, { remarks: 'ok' });
+      expect(compOffRepo.redeemCompOff).toHaveBeenCalledTimes(2);
+      expect(compOffRepo.redeemCompOff).toHaveBeenNthCalledWith(
+        1,
+        halfLot1._id,
+        req1._id,
+        expect.anything(),
+      );
+      expect(compOffRepo.redeemCompOff).toHaveBeenNthCalledWith(
+        2,
+        halfLot2._id,
+        req1._id,
+        expect.anything(),
+      );
+
+      // Case 2: 0.5d leave partially consumes 0.5 out of a 1.0d lot via redeemCompOffDays
+      jest.clearAllMocks();
+      employeeRepo.findByUserId.mockResolvedValue(mockManager);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      leaveBalanceRepo.debitApprovedBalance.mockResolvedValue(mockBalance);
+      const req2 = makeLeaveReq(new Types.ObjectId(), 0.5);
+      const fullLot = makeLot(1, 1);
+      leaveRequestRepo.findById.mockResolvedValueOnce(req2);
+      leaveRequestRepo.updateStatus.mockResolvedValueOnce({
+        ...req2,
+        status: LeaveRequestStatus.APPROVED,
+      });
+      compOffRepo.findAvailableCompOffs.mockResolvedValueOnce([fullLot]);
+
+      await service.approveLeave(managerUserId, req2._id, { remarks: 'half' });
+      expect(compOffRepo.redeemCompOff).not.toHaveBeenCalled();
+      expect(compOffRepo.redeemCompOffDays).toHaveBeenCalledWith(
+        fullLot._id,
+        req2._id,
+        0.5,
+        expect.anything(),
+      );
+
+      // Case 3: Mixed lots (0.5d remaining + 1.0d remaining) cover 1.5d request
+      jest.clearAllMocks();
+      employeeRepo.findByUserId.mockResolvedValue(mockManager);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      leaveBalanceRepo.debitApprovedBalance.mockResolvedValue(mockBalance);
+      const req3 = makeLeaveReq(new Types.ObjectId(), 1.5);
+      const lotA = makeLot(1, 0.5, 0.5); // 0.5 remaining after earlier partial redemption
+      const lotB = makeLot(1, 1, 0);
+      leaveRequestRepo.findById.mockResolvedValueOnce(req3);
+      leaveRequestRepo.updateStatus.mockResolvedValueOnce({
+        ...req3,
+        status: LeaveRequestStatus.APPROVED,
+      });
+      compOffRepo.findAvailableCompOffs.mockResolvedValueOnce([lotA, lotB]);
+
+      await service.approveLeave(managerUserId, req3._id, { remarks: '1.5d' });
+      expect(compOffRepo.redeemCompOffDays).toHaveBeenCalledWith(
+        lotA._id,
+        req3._id,
+        0.5,
+        expect.anything(),
+      );
+      expect(compOffRepo.redeemCompOff).toHaveBeenCalledWith(
+        lotB._id,
+        req3._id,
+        expect.anything(),
+      );
+
+      // Case 4: Insufficient remaining days across valid lots -> 400 BAD_REQUEST
+      jest.clearAllMocks();
+      employeeRepo.findByUserId.mockResolvedValue(mockManager);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      leaveBalanceRepo.debitApprovedBalance.mockResolvedValue(mockBalance);
+      const req4 = makeLeaveReq(new Types.ObjectId(), 1);
+      leaveRequestRepo.findById.mockResolvedValueOnce(req4);
+      leaveRequestRepo.updateStatus.mockResolvedValueOnce({
+        ...req4,
+        status: LeaveRequestStatus.APPROVED,
+      });
+      compOffRepo.findAvailableCompOffs.mockResolvedValueOnce([
+        makeLot(0.5, 0.5),
+      ]);
+
+      await expect(
+        service.approveLeave(managerUserId, req4._id, { remarks: 'short' }),
+      ).rejects.toMatchObject({
+        code: ErrorCode.VALIDATION_ERROR,
+        statusCode: HttpStatus.BAD_REQUEST,
+      });
+
+      // Case 5: Concurrent depletion on lot -> 409 CONFLICT
+      jest.clearAllMocks();
+      employeeRepo.findByUserId.mockResolvedValue(mockManager);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      leaveBalanceRepo.debitApprovedBalance.mockResolvedValue(mockBalance);
+      const req5 = makeLeaveReq(new Types.ObjectId(), 0.5);
+      leaveRequestRepo.findById.mockResolvedValueOnce(req5);
+      leaveRequestRepo.updateStatus.mockResolvedValueOnce({
+        ...req5,
+        status: LeaveRequestStatus.APPROVED,
+      });
+      compOffRepo.findAvailableCompOffs.mockResolvedValueOnce([makeLot(1, 1)]);
+      (compOffRepo.redeemCompOffDays as jest.Mock).mockResolvedValueOnce(null);
+
+      await expect(
+        service.approveLeave(managerUserId, req5._id, { remarks: 'race' }),
+      ).rejects.toMatchObject({
+        code: ErrorCode.CONCURRENT_MODIFICATION,
+        statusCode: HttpStatus.CONFLICT,
+      });
     });
   });
 
@@ -8107,6 +8315,112 @@ describe('LeavesService', () => {
       });
       expect(res.data).toHaveLength(2);
       expect(res.meta.total).toBe(2);
+    });
+
+    it('hydrates employee summaries in 1 batch query across listRequests, getPendingApprovals, and large organization calendars', async () => {
+      const empId1 = new Types.ObjectId();
+      const empId2 = new Types.ObjectId();
+      const summaryMap = new Map([
+        [
+          empId1.toString(),
+          {
+            id: empId1.toString(),
+            employeeId: empId1.toString(),
+            employeeCode: 'EMP-101',
+            firstName: 'Aarav',
+            lastName: 'Sharma',
+          },
+        ],
+        [
+          empId2.toString(),
+          {
+            id: empId2.toString(),
+            employeeId: empId2.toString(),
+            employeeCode: 'EMP-102',
+            firstName: 'Zoya',
+            lastName: 'Khan',
+          },
+        ],
+      ]);
+      const findSummariesMock = jest.fn().mockResolvedValue(summaryMap);
+      Object.assign(employeeRepo, { findSummariesByIds: findSummariesMock });
+
+      authorizationService.hasPermission.mockResolvedValue(true);
+      employeeRepo.findByUserId.mockResolvedValue({
+        _id: new Types.ObjectId(),
+      } as never);
+      leaveRequestRepo.findList.mockResolvedValueOnce({
+        data: [makeReq(empId1), makeReq(empId1), makeReq(empId2)] as never,
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 3,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const reqRes = await service.listRequests(hrUserId, {
+        page: 1,
+        limit: 20,
+      });
+      expect(findSummariesMock).toHaveBeenCalledTimes(1);
+      expect(
+        (reqRes.data[0] as { employee?: { employeeCode: string } }).employee
+          ?.employeeCode,
+      ).toBe('EMP-101');
+      expect(
+        (reqRes.data[2] as { employee?: { employeeCode: string } }).employee
+          ?.employeeCode,
+      ).toBe('EMP-102');
+
+      findSummariesMock.mockClear();
+      leaveRequestRepo.findPendingApprovalsByManager.mockResolvedValueOnce({
+        data: [makeReq(empId2)] as never,
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 1,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const pendingRes = await service.getPendingApprovals(hrUserId, {
+        page: 1,
+        limit: 20,
+      });
+      expect(findSummariesMock).toHaveBeenCalledTimes(1);
+      expect(
+        (pendingRes.data[0] as { employee?: { firstName: string } }).employee
+          ?.firstName,
+      ).toBe('Zoya');
+
+      // Organization Calendar with 250 leaves executes 1 summary hydration query total
+      findSummariesMock.mockClear();
+      employeeRepo.findList.mockResolvedValueOnce({
+        data: [{ _id: empId1 }, { _id: empId2 }] as never,
+        meta: { total: 2, page: 1, limit: 1000, totalPages: 1 },
+      });
+      const manyLeaves = Array.from({ length: 250 }, (_, idx) =>
+        makeReq(idx % 2 === 0 ? empId1 : empId2),
+      );
+      leaveRequestRepo.findList.mockResolvedValueOnce({
+        data: manyLeaves as never,
+        meta: { total: 250, page: 1, limit: 1000, totalPages: 1 },
+      });
+      holidayRepo.findApplicableHolidays.mockResolvedValueOnce([] as never);
+
+      const orgCal = await service.getOrganizationCalendar({
+        startDate: '2026-12-01',
+        endDate: '2026-12-31',
+      });
+      expect(findSummariesMock).toHaveBeenCalledTimes(1);
+      expect(orgCal.leaves).toHaveLength(250);
+      expect(orgCal.leaves[0].employee?.employeeCode).toBe('EMP-101');
+      expect(orgCal.leaves[1].employee?.employeeCode).toBe('EMP-102');
     });
   });
 });

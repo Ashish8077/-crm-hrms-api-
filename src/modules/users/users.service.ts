@@ -1,7 +1,15 @@
-import { Injectable, HttpStatus, Inject, forwardRef } from '@nestjs/common';
+import {
+  Injectable,
+  HttpStatus,
+  Inject,
+  Optional,
+  forwardRef,
+} from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { Connection, Types, ClientSession } from 'mongoose';
 import { UserLean, UserRepository } from './repositories/user.repository';
+import { EmployeeRepository } from '../employees/repositories/employee.repository';
+import type { UserLinkedEmployeeSummaryDto } from '../employees/dto/employee-lookup-response.dto';
 import { RoleRepository } from '../roles/repositories/role.repository';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { AuthorizationService } from '../authorization/authorization.service';
@@ -47,6 +55,9 @@ export class UsersService {
     @Inject(forwardRef(() => AuthorizationService))
     private readonly authorizationService: AuthorizationService,
     @InjectConnection() private readonly connection: Connection,
+    @Optional()
+    @Inject(forwardRef(() => EmployeeRepository))
+    private readonly employeeRepository?: EmployeeRepository,
   ) {}
 
   async assignRoles(
@@ -213,10 +224,26 @@ export class UsersService {
     const excludedRoleIds = superAdminRole ? [superAdminRole._id] : [];
 
     const result = await this.userRepository.findList(query, excludedRoleIds);
+    let employeeMap: Map<string, UserLinkedEmployeeSummaryDto> | undefined;
+
+    if (
+      result.data.length > 0 &&
+      typeof this.employeeRepository?.findSummariesByUserIds === 'function'
+    ) {
+      employeeMap = await this.employeeRepository.findSummariesByUserIds(
+        result.data.map((u) => u._id),
+      );
+    }
+
     return {
       ...result,
       data: result.data.map((user) =>
-        UserMapper.toResponse(user as UserMapperInput),
+        UserMapper.toResponse(
+          user as UserMapperInput,
+          employeeMap
+            ? (employeeMap.get(user._id.toString()) ?? null)
+            : undefined,
+        ),
       ),
     };
   }

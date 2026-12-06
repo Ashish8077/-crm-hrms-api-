@@ -29,7 +29,7 @@ export interface LeaveTransactionResponse {
   referenceId: string | null;
   referenceType?: string;
   remarks?: string;
-  actorId: string;
+  actorId: string | null;
   createdAt?: string;
 }
 
@@ -71,7 +71,7 @@ export class LeaveBalanceMapper {
       referenceId: doc.referenceId ? doc.referenceId.toString() : null,
       referenceType: doc.referenceType,
       remarks: doc.remarks,
-      actorId: doc.actorId.toString(),
+      actorId: doc.actorId ? doc.actorId.toString() : null,
       createdAt: doc.createdAt?.toISOString(),
     };
   }

@@ -226,7 +226,7 @@ export class ExpenseRepository {
     const rows = await this.expenseModel.aggregate<{
       _id: ExpenseStatus;
       count: number;
-      totalAmount: number;
+      totalAmount: Types.Decimal128 | number | string | null;
     }>([
       { $match: { employeeId, deletedAt: null } },
       {
@@ -242,7 +242,7 @@ export class ExpenseRepository {
     let approvedCount = 0;
     let reimbursedCount = 0;
     let totalCount = 0;
-    let totalPendingAmount = 0;
+    let totalPendingAmountDec = toDecimal(0);
 
     for (const row of rows) {
       totalCount += row.count;
@@ -251,7 +251,10 @@ export class ExpenseRepository {
         row._id === ExpenseStatus.PENDING_HR_APPROVAL
       ) {
         pendingCount += row.count;
-        totalPendingAmount += Number(row.totalAmount);
+        const rowAmountDec = toDecimal(
+          decimal128ToString(row.totalAmount ?? '0'),
+        );
+        totalPendingAmountDec = totalPendingAmountDec.plus(rowAmountDec);
       } else if (row._id === ExpenseStatus.APPROVED) {
         approvedCount += row.count;
       } else if (row._id === ExpenseStatus.PAID) {
@@ -264,7 +267,9 @@ export class ExpenseRepository {
       approvedCount,
       reimbursedCount,
       totalCount,
-      totalPendingAmount,
+      totalPendingAmount: totalPendingAmountDec
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN)
+        .toNumber(),
     };
   }
 

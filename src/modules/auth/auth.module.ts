@@ -32,7 +32,7 @@ import { AuthorizationModule } from '../authorization/authorization.module.js';
     AuditLogsModule,
     forwardRef(() => EmployeesModule),
     RolesModule,
-    AuthorizationModule,
+    forwardRef(() => AuthorizationModule),
   ],
   controllers: [AuthController],
   providers: [

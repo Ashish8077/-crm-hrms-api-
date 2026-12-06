@@ -558,6 +558,17 @@ export class PayrollReviewService {
         }
       }
 
+      if (
+        (toApproveIds.length > 0 || alreadyApprovedRecordsCount > 0) &&
+        typeof this.payrollSettingsRepository?.markHasProcessedPayroll ===
+          'function'
+      ) {
+        await this.payrollSettingsRepository.markHasProcessedPayroll(
+          actorId,
+          session,
+        );
+      }
+
       const aggregated =
         await this.payrollRecordRepository.aggregateReviewSummary(
           periodId,

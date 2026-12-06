@@ -136,6 +136,7 @@ export class PayrollSettingsRepository {
     actorId: Types.ObjectId,
     expectedVersion?: number,
     session?: ClientSession,
+    options?: { requireUnprocessed?: boolean },
   ): Promise<PayrollSettingsLean | null> {
     const sanitizedSet: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(data)) {
@@ -151,6 +152,9 @@ export class PayrollSettingsRepository {
       filter.__v = expectedVersion;
     } else {
       filter.__v = { $exists: false };
+    }
+    if (options?.requireUnprocessed) {
+      filter.hasProcessedPayroll = false;
     }
 
     const query = this.settingsModel.findOneAndUpdate(
@@ -177,5 +181,63 @@ export class PayrollSettingsRepository {
     }
 
     return query.lean<PayrollSettingsLean>().exec();
+  }
+
+  /**
+   * Idempotently marks `hasProcessedPayroll = true` once a qualifying payroll calculation/processing
+   * write occurs, without bumping `__v` so existing payroll calculation input fingerprints remain valid.
+   */
+  async markHasProcessedPayroll(
+    actorId?: Types.ObjectId | null,
+    session?: ClientSession,
+  ): Promise<void> {
+    const updateQuery = this.settingsModel.updateOne(
+      {
+        singletonKey: PAYROLL_SETTINGS_SINGLETON_KEY,
+        hasProcessedPayroll: false,
+      },
+      {
+        $set: {
+          hasProcessedPayroll: true,
+          ...(actorId ? { updatedBy: actorId } : {}),
+        },
+      },
+      { session },
+    );
+    const updateRes = await updateQuery.exec();
+    if (updateRes.matchedCount > 0) {
+      return;
+    }
+
+    const existing = await this.findActive(session);
+    if (existing) {
+      // Already true
+      return;
+    }
+
+    const defaultPayload = {
+      singletonKey: PAYROLL_SETTINGS_SINGLETON_KEY,
+      currency: PAYROLL_CONFIGURATION_DEFAULTS.CURRENCY,
+      currencyPrecision: PAYROLL_CONFIGURATION_DEFAULTS.CURRENCY_PRECISION,
+      payrollFrequency: PAYROLL_CONFIGURATION_DEFAULTS.PAYROLL_FREQUENCY,
+      cutoffDay: PAYROLL_CONFIGURATION_DEFAULTS.CUTOFF_DAY,
+      paymentDay: PAYROLL_CONFIGURATION_DEFAULTS.PAYMENT_DAY,
+      financialYearStartMonth:
+        PAYROLL_CONFIGURATION_DEFAULTS.FINANCIAL_YEAR_START_MONTH,
+      workingDaysPolicy: PAYROLL_CONFIGURATION_DEFAULTS.WORKING_DAYS_POLICY,
+      fixedWorkingDaysPerMonth:
+        PAYROLL_CONFIGURATION_DEFAULTS.FIXED_WORKING_DAYS_PER_MONTH,
+      isPayrollProcessingEnabled:
+        PAYROLL_CONFIGURATION_DEFAULTS.IS_PAYROLL_PROCESSING_ENABLED,
+      hasProcessedPayroll: true,
+      createdBy: actorId ?? null,
+      updatedBy: actorId ?? null,
+    };
+
+    if (session) {
+      await this.settingsModel.create([defaultPayload], { session });
+    } else {
+      await this.settingsModel.create(defaultPayload);
+    }
   }
 }

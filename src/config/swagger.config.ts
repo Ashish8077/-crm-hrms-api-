@@ -1,5 +1,17 @@
 import { INestApplication } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+
+export function shouldEnableSwagger(
+  configService: Pick<ConfigService, 'get'>,
+): boolean {
+  const nodeEnv = configService.get<string>('app.nodeEnv') ?? 'development';
+  const explicitFlag = configService.get<boolean>('app.swaggerEnabled');
+  if (typeof explicitFlag === 'boolean') {
+    return explicitFlag;
+  }
+  return nodeEnv !== 'production';
+}
 
 export function setupSwagger(app: INestApplication): void {
   const config = new DocumentBuilder()

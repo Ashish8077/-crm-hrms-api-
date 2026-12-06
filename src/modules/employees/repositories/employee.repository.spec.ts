@@ -651,4 +651,213 @@ describe('EmployeeRepository - updateOnboardingStatusIfEligible', () => {
       expect(mockQuery.limit).toHaveBeenCalledWith(50);
     });
   });
+
+  describe('findLookup', () => {
+    it('excludes deleted employees and excludeEmployeeId, filters multi-status, projects only lookup fields, and sorts deterministically', async () => {
+      const excludeId = new Types.ObjectId();
+      const deptId = new Types.ObjectId();
+      const rowId = new Types.ObjectId();
+
+      const mockQuery = {
+        select: jest.fn().mockReturnThis(),
+        sort: jest.fn().mockReturnThis(),
+        skip: jest.fn().mockReturnThis(),
+        limit: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue([
+          {
+            _id: rowId,
+            employeeCode: 'EMP-101',
+            firstName: 'Aarav',
+            lastName: 'Sharma',
+            workEmail: 'aarav@company.com',
+            employmentStatus: EmploymentStatus.ACTIVE,
+          },
+        ]),
+      };
+      (mockEmployeeModel.find as jest.Mock).mockReturnValue(mockQuery);
+      (mockEmployeeModel as any).countDocuments = jest.fn().mockReturnValue({
+        exec: jest.fn().mockResolvedValue(125),
+      });
+
+      const result = await repository.findLookup({
+        page: 2,
+        limit: 25,
+        search: 'aarav',
+        employmentStatuses: [
+          EmploymentStatus.ACTIVE,
+          EmploymentStatus.PROBATION,
+          EmploymentStatus.NOTICE_PERIOD,
+        ],
+        excludeEmployeeId: excludeId.toString(),
+        departmentId: deptId.toString(),
+        unlinkedOnly: true,
+      });
+
+      const findCalls = (mockEmployeeModel.find as jest.Mock).mock
+        .calls as Array<[Record<string, unknown>]>;
+      const filter = findCalls[0][0];
+      expect(filter.deletedAt).toBeNull();
+      expect(filter._id).toEqual({ $ne: excludeId });
+      expect(filter.departmentId).toEqual(deptId);
+      expect(filter.employmentStatus).toEqual({
+        $in: [
+          EmploymentStatus.ACTIVE,
+          EmploymentStatus.PROBATION,
+          EmploymentStatus.NOTICE_PERIOD,
+        ],
+      });
+      // Search + unlinkedOnly both use $or, so they combine cleanly via $and
+      expect(Array.isArray(filter.$and)).toBe(true);
+      expect((filter.$and as unknown[]).length).toBe(2);
+
+      expect(mockQuery.select).toHaveBeenCalledWith(
+        '_id employeeCode firstName lastName workEmail employmentStatus',
+      );
+      expect(mockQuery.sort).toHaveBeenCalledWith({
+        firstName: 1,
+        lastName: 1,
+        _id: 1,
+      });
+      expect(mockQuery.skip).toHaveBeenCalledWith(25);
+      expect(mockQuery.limit).toHaveBeenCalledWith(25);
+      expect(result.meta).toEqual({
+        page: 2,
+        limit: 25,
+        total: 125,
+        totalPages: 5,
+        hasNextPage: true,
+        hasPreviousPage: true,
+      });
+    });
+
+    it('omits workEmail from projection and search and enforces reportingManagerId scope when restricted', async () => {
+      const managerId = new Types.ObjectId();
+      const mockQuery = {
+        select: jest.fn().mockReturnThis(),
+        sort: jest.fn().mockReturnThis(),
+        skip: jest.fn().mockReturnThis(),
+        limit: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue([]),
+      };
+      (mockEmployeeModel.find as jest.Mock).mockReturnValue(mockQuery);
+      (mockEmployeeModel as any).countDocuments = jest.fn().mockReturnValue({
+        exec: jest.fn().mockResolvedValue(0),
+      });
+
+      await repository.findLookup(
+        { page: 1, limit: 25, search: 'neha' },
+        { includeWorkEmail: false, reportingManagerId: managerId },
+      );
+
+      const findCalls = (mockEmployeeModel.find as jest.Mock).mock
+        .calls as Array<[{ $and?: unknown[] }]>;
+      const filter = findCalls[0][0];
+      expect(Array.isArray(filter.$and)).toBe(true);
+      const serialized = JSON.stringify(filter.$and);
+      expect(serialized).not.toContain('workEmail');
+      expect(serialized).toContain('reportingManagerId');
+      expect(mockQuery.select).toHaveBeenCalledWith(
+        '_id employeeCode firstName lastName employmentStatus',
+      );
+    });
+  });
+
+  describe('findSummariesByIds & findSummariesByUserIds', () => {
+    it('deduplicates employee IDs, excludes deletedAt!=null, and skips empty input', async () => {
+      const emptyMap = await repository.findSummariesByIds([]);
+      expect(emptyMap.size).toBe(0);
+      expect(mockEmployeeModel.find).not.toHaveBeenCalled();
+
+      const empId1 = new Types.ObjectId();
+      const empId2 = new Types.ObjectId();
+      const mockQuery = {
+        select: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue([
+          {
+            _id: empId1,
+            employeeCode: 'EMP-001',
+            firstName: 'Aarav',
+            lastName: 'Sharma',
+          },
+        ]),
+      };
+      (mockEmployeeModel.find as jest.Mock).mockReturnValue(mockQuery);
+
+      const map = await repository.findSummariesByIds([
+        empId1,
+        empId1.toString(),
+        empId2,
+      ]);
+
+      expect(mockEmployeeModel.find).toHaveBeenCalledTimes(1);
+      const findCalls = (mockEmployeeModel.find as jest.Mock).mock
+        .calls as Array<[{ deletedAt?: unknown; _id?: { $in: unknown[] } }]>;
+      const filter = findCalls[0][0];
+      expect(filter.deletedAt).toBeNull();
+      expect(filter._id?.$in).toHaveLength(2);
+      expect(mockQuery.select).toHaveBeenCalledWith(
+        '_id employeeCode firstName lastName',
+      );
+      expect(map.get(empId1.toString())).toEqual({
+        id: empId1.toString(),
+        employeeId: empId1.toString(),
+        employeeCode: 'EMP-001',
+        firstName: 'Aarav',
+        lastName: 'Sharma',
+      });
+      expect(map.get(empId2.toString())).toBeUndefined();
+    });
+
+    it('batch resolves user-linked employee summaries excluding soft-deleted records', async () => {
+      const userId1 = new Types.ObjectId();
+      const empId1 = new Types.ObjectId();
+      const deptId = new Types.ObjectId();
+      const desigId = new Types.ObjectId();
+
+      const mockQuery = {
+        select: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue([
+          {
+            _id: empId1,
+            userId: userId1,
+            employeeCode: 'EMP-150',
+            firstName: 'Zoya',
+            lastName: 'Khan',
+            departmentId: deptId,
+            designationId: desigId,
+            employmentStatus: EmploymentStatus.ACTIVE,
+          },
+        ]),
+      };
+      (mockEmployeeModel.find as jest.Mock).mockReturnValue(mockQuery);
+
+      const map = await repository.findSummariesByUserIds([
+        userId1,
+        userId1.toString(),
+      ]);
+
+      expect(mockEmployeeModel.find).toHaveBeenCalledWith({
+        userId: { $in: [userId1] },
+        deletedAt: null,
+      });
+      expect(mockQuery.select).toHaveBeenCalledWith(
+        '_id userId employeeCode firstName lastName departmentId designationId employmentStatus',
+      );
+      expect(map.get(userId1.toString())).toEqual({
+        id: empId1.toString(),
+        employeeId: empId1.toString(),
+        userId: userId1.toString(),
+        employeeCode: 'EMP-150',
+        firstName: 'Zoya',
+        lastName: 'Khan',
+        departmentId: deptId.toString(),
+        designationId: desigId.toString(),
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+    });
+  });
 });
