@@ -110,6 +110,9 @@ describe('LeavesController', () => {
               },
             }),
             getLeaveTypeById: jest.fn().mockResolvedValue(mockLeaveType),
+            getMyApplicableLeaveTypes: jest
+              .fn()
+              .mockResolvedValue([mockLeaveType]),
             updateLeaveType: jest.fn().mockResolvedValue(mockLeaveType),
             updateLeaveTypeStatus: jest.fn().mockResolvedValue(mockLeaveType),
             deleteLeaveType: jest.fn().mockResolvedValue(undefined),
@@ -252,6 +255,31 @@ describe('LeavesController', () => {
       page: 1,
       limit: 20,
     });
+  });
+
+  it('should return minimal applicable active leave types for the authenticated employee', async () => {
+    const result = await controller.getMyApplicableLeaveTypes(mockRequest);
+    expect(result.success).toBe(true);
+    expect(result.data).toHaveLength(1);
+    expect(result.data[0]).toEqual({
+      id: mockLeaveType._id.toString(),
+      name: mockLeaveType.name,
+      code: mockLeaveType.code,
+      isPaid: mockLeaveType.isPaid,
+      allowHalfDay: mockLeaveType.allowHalfDay,
+      allowNegativeBalance: mockLeaveType.allowNegativeBalance,
+      allowDuringNoticePeriod: mockLeaveType.allowDuringNoticePeriod,
+      deductWeekends: mockLeaveType.deductWeekends,
+      deductHolidays: mockLeaveType.deductHolidays,
+      maxConsecutiveDays: mockLeaveType.maxConsecutiveDays,
+      requiresAttachment: mockLeaveType.requiresAttachment,
+      isActive: mockLeaveType.isActive,
+    });
+    expect(result.data[0]).not.toHaveProperty('annualAllocation');
+    expect(result.data[0]).not.toHaveProperty('applicableEmploymentStatuses');
+    expect(leavesService.getMyApplicableLeaveTypes).toHaveBeenCalledWith(
+      userId,
+    );
   });
 
   it('should toggle or update leave type active status', async () => {

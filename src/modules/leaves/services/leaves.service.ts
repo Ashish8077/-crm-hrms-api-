@@ -207,6 +207,33 @@ export class LeavesService {
     return this.leaveTypeRepo.findList(filter, page, limit);
   }
 
+  async getMyApplicableLeaveTypes(
+    userId: Types.ObjectId,
+  ): Promise<LeaveTypeLean[]> {
+    const employee = await this.getEmployeeForUser(userId);
+
+    if (
+      employee.employmentStatus === EmploymentStatus.TERMINATED ||
+      employee.employmentStatus === EmploymentStatus.RESIGNED ||
+      employee.employmentStatus === EmploymentStatus.PENDING_APPROVAL
+    ) {
+      return [];
+    }
+
+    const activeTypes = await this.leaveTypeRepo.findAllActive();
+    return activeTypes.filter((leaveType) => {
+      if (employee.employmentStatus === EmploymentStatus.NOTICE_PERIOD) {
+        return leaveType.allowDuringNoticePeriod;
+      }
+      return (
+        !leaveType.applicableEmploymentStatuses?.length ||
+        leaveType.applicableEmploymentStatuses.includes(
+          employee.employmentStatus,
+        )
+      );
+    });
+  }
+
   async getLeaveTypeById(id: Types.ObjectId): Promise<LeaveTypeLean> {
     const leaveType = await this.leaveTypeRepo.findById(id);
     if (!leaveType) {

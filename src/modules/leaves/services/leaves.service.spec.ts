@@ -252,6 +252,7 @@ describe('LeavesService', () => {
             findById: jest.fn(),
             findByCode: jest.fn(),
             findList: jest.fn(),
+            findAllActive: jest.fn().mockResolvedValue([mockLeaveType]),
             updateById: jest.fn(),
             softDelete: jest.fn(),
           },
@@ -265,6 +266,7 @@ describe('LeavesService', () => {
             findApplicableHolidays: jest.fn().mockResolvedValue([]),
             findHolidaysInRange: jest.fn().mockResolvedValue([]),
             findList: jest.fn(),
+            findAllActive: jest.fn().mockResolvedValue([mockLeaveType]),
             updateById: jest.fn(),
             softDelete: jest.fn(),
           },
@@ -9212,6 +9214,75 @@ describe('LeavesService', () => {
             expect((err as Error).message).toContain('2026-12-20');
           },
         );
+    });
+  });
+
+  describe('getMyApplicableLeaveTypes', () => {
+    it('returns active leave types matching employee employmentStatus', async () => {
+      const probationOnlyType: LeaveTypeLean = {
+        ...mockLeaveType,
+        _id: new Types.ObjectId(),
+        code: 'PRB',
+        name: 'Probation Only',
+        applicableEmploymentStatuses: [EmploymentStatus.PROBATION],
+      };
+      const allActiveType: LeaveTypeLean = {
+        ...mockLeaveType,
+        _id: new Types.ObjectId(),
+        code: 'SL',
+        name: 'Sick Leave',
+        applicableEmploymentStatuses: [],
+      };
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockEmployee,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+      leaveTypeRepo.findAllActive.mockResolvedValue([
+        mockLeaveType,
+        probationOnlyType,
+        allActiveType,
+      ]);
+
+      const result = await service.getMyApplicableLeaveTypes(actorUserId);
+      expect(result.map((item) => item.code)).toEqual(['CL', 'SL']);
+    });
+
+    it('restricts notice period employees to types with allowDuringNoticePeriod=true', async () => {
+      const noticeAllowedType: LeaveTypeLean = {
+        ...mockLeaveType,
+        _id: new Types.ObjectId(),
+        code: 'LWP',
+        name: 'Leave Without Pay',
+        allowDuringNoticePeriod: true,
+        applicableEmploymentStatuses: [EmploymentStatus.ACTIVE],
+      };
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockEmployee,
+        employmentStatus: EmploymentStatus.NOTICE_PERIOD,
+      });
+      leaveTypeRepo.findAllActive.mockResolvedValue([
+        mockLeaveType,
+        noticeAllowedType,
+      ]);
+
+      const result = await service.getMyApplicableLeaveTypes(actorUserId);
+      expect(result.map((item) => item.code)).toEqual(['LWP']);
+    });
+
+    it('returns empty list for terminated, resigned, or pending approval employees', async () => {
+      for (const status of [
+        EmploymentStatus.TERMINATED,
+        EmploymentStatus.RESIGNED,
+        EmploymentStatus.PENDING_APPROVAL,
+      ]) {
+        employeeRepo.findByUserId.mockResolvedValue({
+          ...mockEmployee,
+          employmentStatus: status,
+        });
+        const result = await service.getMyApplicableLeaveTypes(actorUserId);
+        expect(result).toEqual([]);
+      }
+      expect(leaveTypeRepo.findAllActive).not.toHaveBeenCalled();
     });
   });
 });

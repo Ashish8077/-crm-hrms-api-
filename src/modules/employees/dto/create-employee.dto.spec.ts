@@ -144,6 +144,32 @@ describe('UpdateEmployeeDto Optional Relationship Validation', () => {
     expect(errors).toHaveLength(0);
   });
 
+  it('allows optional boolean isRemoteAllowed on CreateEmployeeDto and UpdateEmployeeDto and rejects non-boolean values', async () => {
+    const createValid = plainToInstance(CreateEmployeeDto, {
+      firstName: 'John',
+      lastName: 'Doe',
+      workEmail: 'john.doe@company.com',
+      dateOfJoining: '2026-03-01',
+      departmentId: validMongoId,
+      designationId: validMongoId,
+      branchId: validMongoId,
+      employmentType: EmploymentType.FULL_TIME,
+      isRemoteAllowed: true,
+    });
+    expect(await validate(createValid, validatorOptions)).toHaveLength(0);
+
+    const updateValid = plainToInstance(UpdateEmployeeDto, {
+      isRemoteAllowed: false,
+    });
+    expect(await validate(updateValid, validatorOptions)).toHaveLength(0);
+
+    const invalidType = plainToInstance(UpdateEmployeeDto, {
+      isRemoteAllowed: 'true',
+    });
+    const errors = await validate(invalidType, validatorOptions);
+    expect(errors.some((e) => e.property === 'isRemoteAllowed')).toBe(true);
+  });
+
   it('allows setting valid MongoIds for teamId and reportingManagerId', async () => {
     const dto = plainToInstance(UpdateEmployeeDto, {
       teamId: validMongoId,

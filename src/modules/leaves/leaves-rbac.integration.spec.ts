@@ -16,7 +16,10 @@ import { PermissionsGuard } from '../authorization/guards/permissions.guard';
 import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
 import { PermissionKeys } from '../permissions/constants/permission.constant';
-import { REQUIRE_ANY_PERMISSION_KEY } from '../../common/decorators/require-permissions.decorator';
+import {
+  REQUIRE_ANY_PERMISSION_KEY,
+  REQUIRE_PERMISSIONS_KEY,
+} from '../../common/decorators/require-permissions.decorator';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 
 describe('Leaves Module Granular RBAC Integration Test Suite (29 Leaves APIs + Comp-Off)', () => {
@@ -82,6 +85,7 @@ describe('Leaves Module Granular RBAC Integration Test Suite (29 Leaves APIs + C
 
   const hrAdminPermissions = new Set<string>([
     ...Array.from(managerPermissions),
+    PermissionKeys.LEAVE_TYPES_VIEW,
     PermissionKeys.LEAVE_TYPES_CREATE,
     PermissionKeys.LEAVE_TYPES_EDIT,
     PermissionKeys.LEAVE_TYPES_DELETE,
@@ -581,6 +585,211 @@ describe('Leaves Module Granular RBAC Integration Test Suite (29 Leaves APIs + C
       ]);
       await expect(permissionsGuard.canActivate(mgrCtx)).rejects.toThrow(
         AppError,
+      );
+    });
+  });
+
+  describe('5. ESS Applicable Leave Types RBAC (/leaves/types/me vs /leaves/types*)', () => {
+    const getHandler = (methodName: keyof LeavesController) =>
+      Object.getOwnPropertyDescriptor(LeavesController.prototype, methodName)
+        ?.value as (...args: unknown[]) => unknown;
+
+    const useHandlerMetadataInReflector = () => {
+      getAllAndOverrideSpy.mockImplementation(
+        (
+          key: string,
+          targets: Array<object | ((...args: unknown[]) => unknown)>,
+        ) => {
+          for (const target of targets) {
+            const val: unknown = Reflect.getMetadata(key, target);
+            if (val !== undefined) return val;
+          }
+          return undefined;
+        },
+      );
+    };
+
+    it('Employee with ONLY leave_requests.apply (no leave_types.view) MUST pass GET /leaves/types/me and be rejected with 403 on ALL HR /leaves/types* endpoints', async () => {
+      const essOnlyUserId = new Types.ObjectId();
+      const essOnlyRoleId = new Types.ObjectId();
+      const essOnlySessionId = new Types.ObjectId();
+      const essOnlyToken = jwtService.sign({
+        sub: essOnlyUserId.toString(),
+        sid: essOnlySessionId.toString(),
+        type: 'access',
+      });
+      const essOnlyReq = {
+        headers: { authorization: `Bearer ${essOnlyToken}` },
+        cookies: { access_token: essOnlyToken },
+        user: {
+          userId: essOnlyUserId,
+          roleIds: [essOnlyRoleId],
+          sessionId: essOnlySessionId,
+        },
+        ip: '127.0.0.1',
+      } as unknown as AuthenticatedRequest;
+
+      mockAuthorizationService.hasPermissions.mockImplementation(
+        (_roleIds: Types.ObjectId[], perms: string[]) =>
+          Promise.resolve(
+            perms.every((p) => p === PermissionKeys.LEAVE_REQUESTS_APPLY),
+          ),
+      );
+
+      const essHandler = getHandler('getMyApplicableLeaveTypes');
+      const required = Reflect.getMetadata(
+        REQUIRE_PERMISSIONS_KEY,
+        essHandler,
+      ) as string[];
+      expect(required).toEqual([PermissionKeys.LEAVE_REQUESTS_APPLY]);
+
+      const essCtx = {
+        switchToHttp: () => ({
+          getRequest: () => essOnlyReq,
+          getResponse: () => ({}),
+        }),
+        getHandler: () => essHandler,
+        getClass: () => LeavesController,
+      } as unknown as ExecutionContext;
+      useHandlerMetadataInReflector();
+      await expect(permissionsGuard.canActivate(essCtx)).resolves.toBe(true);
+
+      const hrCases: Array<[keyof LeavesController, string]> = [
+        ['listLeaveTypes', PermissionKeys.LEAVE_TYPES_VIEW],
+        ['getLeaveTypeById', PermissionKeys.LEAVE_TYPES_VIEW],
+        ['createLeaveType', PermissionKeys.LEAVE_TYPES_CREATE],
+        ['updateLeaveType', PermissionKeys.LEAVE_TYPES_EDIT],
+        ['toggleLeaveTypeStatus', PermissionKeys.LEAVE_TYPES_EDIT],
+        ['deleteLeaveType', PermissionKeys.LEAVE_TYPES_DELETE],
+      ];
+
+      for (const [methodName, expectedPermission] of hrCases) {
+        const handler = getHandler(methodName);
+        const hrRequired = Reflect.getMetadata(
+          REQUIRE_PERMISSIONS_KEY,
+          handler,
+        ) as string[];
+        expect(hrRequired).toEqual([expectedPermission]);
+
+        const handlerCtx = {
+          switchToHttp: () => ({
+            getRequest: () => essOnlyReq,
+            getResponse: () => ({}),
+          }),
+          getHandler: () => handler,
+          getClass: () => LeavesController,
+        } as unknown as ExecutionContext;
+        useHandlerMetadataInReflector();
+
+        await expect(permissionsGuard.canActivate(handlerCtx)).rejects.toThrow(
+          new AppError(
+            ErrorCode.FORBIDDEN,
+            `Insufficient permission. Required: ${expectedPermission}`,
+            HttpStatus.FORBIDDEN,
+          ),
+        );
+      }
+    });
+
+    it('Standard Employee role MUST still be rejected with 403 on leave-type management endpoints', async () => {
+      const ctx = createMockContext(employeeToken);
+      getAllAndOverrideSpy.mockReturnValue(false);
+      await jwtAuthGuard.canActivate(ctx);
+
+      const mgmtCases: Array<[keyof LeavesController, string]> = [
+        ['createLeaveType', PermissionKeys.LEAVE_TYPES_CREATE],
+        ['updateLeaveType', PermissionKeys.LEAVE_TYPES_EDIT],
+        ['toggleLeaveTypeStatus', PermissionKeys.LEAVE_TYPES_EDIT],
+        ['deleteLeaveType', PermissionKeys.LEAVE_TYPES_DELETE],
+      ];
+
+      for (const [methodName, expectedPermission] of mgmtCases) {
+        const handler = getHandler(methodName);
+        const handlerCtx = {
+          ...ctx,
+          getHandler: () => handler,
+        } as unknown as ExecutionContext;
+        useHandlerMetadataInReflector();
+
+        await expect(permissionsGuard.canActivate(handlerCtx)).rejects.toThrow(
+          new AppError(
+            ErrorCode.FORBIDDEN,
+            `Insufficient permission. Required: ${expectedPermission}`,
+            HttpStatus.FORBIDDEN,
+          ),
+        );
+      }
+    });
+
+    it('HR / Admin MUST retain access to HR leave-type view and management endpoints', async () => {
+      const ctx = createMockContext(hrAdminToken);
+      getAllAndOverrideSpy.mockReturnValue(false);
+      await jwtAuthGuard.canActivate(ctx);
+
+      const hrMethods: Array<keyof LeavesController> = [
+        'listLeaveTypes',
+        'getLeaveTypeById',
+        'createLeaveType',
+        'updateLeaveType',
+        'toggleLeaveTypeStatus',
+        'deleteLeaveType',
+      ];
+
+      for (const methodName of hrMethods) {
+        const handler = getHandler(methodName);
+        const handlerCtx = {
+          ...ctx,
+          getHandler: () => handler,
+        } as unknown as ExecutionContext;
+        useHandlerMetadataInReflector();
+        await expect(permissionsGuard.canActivate(handlerCtx)).resolves.toBe(
+          true,
+        );
+      }
+    });
+
+    it('Unauthenticated or unauthorized user without leave_requests.apply MUST be rejected on GET /leaves/types/me', async () => {
+      const unauthCtx = createMockContext('');
+      getAllAndOverrideSpy.mockReturnValue(false);
+      await expect(jwtAuthGuard.canActivate(unauthCtx)).rejects.toThrow(
+        AppError,
+      );
+
+      const noApplyUserId = new Types.ObjectId();
+      const noApplyRoleId = new Types.ObjectId();
+      const noApplySessionId = new Types.ObjectId();
+      const noApplyToken = jwtService.sign({
+        sub: noApplyUserId.toString(),
+        sid: noApplySessionId.toString(),
+        type: 'access',
+      });
+      const noApplyReq = {
+        headers: { authorization: `Bearer ${noApplyToken}` },
+        cookies: { access_token: noApplyToken },
+        user: {
+          userId: noApplyUserId,
+          roleIds: [noApplyRoleId],
+          sessionId: noApplySessionId,
+        },
+        ip: '127.0.0.1',
+      } as unknown as AuthenticatedRequest;
+      const handler = getHandler('getMyApplicableLeaveTypes');
+      const noApplyCtx = {
+        switchToHttp: () => ({
+          getRequest: () => noApplyReq,
+          getResponse: () => ({}),
+        }),
+        getHandler: () => handler,
+        getClass: () => LeavesController,
+      } as unknown as ExecutionContext;
+
+      useHandlerMetadataInReflector();
+      await expect(permissionsGuard.canActivate(noApplyCtx)).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          `Insufficient permission. Required: ${PermissionKeys.LEAVE_REQUESTS_APPLY}`,
+          HttpStatus.FORBIDDEN,
+        ),
       );
     });
   });

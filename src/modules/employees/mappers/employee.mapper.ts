@@ -59,6 +59,7 @@ export interface EmployeeResponse {
   shiftId: string | null;
   employmentType: string;
   employmentStatus: string;
+  isRemoteAllowed: boolean;
   emergencyContact?: EmergencyContactResponse | null;
   skills: string[];
   certifications: string[];
@@ -100,6 +101,7 @@ export class EmployeeMapper {
       shiftId: employee.shiftId?.toString() ?? null,
       employmentType: employee.employmentType,
       employmentStatus: employee.employmentStatus,
+      isRemoteAllowed: Boolean(employee.isRemoteAllowed),
       emergencyContact: employee.emergencyContact ?? null,
       skills: employee.skills ?? [],
       certifications: employee.certifications ?? [],
@@ -203,6 +205,7 @@ export class EmployeeMapper {
         : null,
       employmentType: dto.employmentType,
       employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      isRemoteAllowed: dto.isRemoteAllowed ?? false,
       onboardingStatus: OnboardingStatus.PENDING_INVITE,
       userId: null,
       skills: [],
@@ -231,6 +234,8 @@ export class EmployeeMapper {
         : null;
     if (dto.employmentType !== undefined)
       data.employmentType = dto.employmentType;
+    if (dto.isRemoteAllowed !== undefined)
+      data.isRemoteAllowed = dto.isRemoteAllowed;
 
     return data;
   }
