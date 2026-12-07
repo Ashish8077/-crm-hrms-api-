@@ -724,7 +724,7 @@ describe('Leave Carry Forward API Integration Suite (POST /api/v1/leaves/balance
       expect(ledgerEntry.previousAvailable).toBe(0);
       expect(ledgerEntry.newAvailable).toBe(5);
       expect(ledgerEntry.referenceType).toBe('YearEndCarryForward');
-      expect(ledgerEntry.actorId.toString()).toBe(adminUserId.toString());
+      expect(ledgerEntry.actorId?.toString()).toBe(adminUserId.toString());
       expect(ledgerEntry.remarks).toBe(
         'Year-end carry forward of 5 days from year 2025',
       );

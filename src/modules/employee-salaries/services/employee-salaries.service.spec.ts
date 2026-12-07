@@ -23,10 +23,21 @@ import {
 import { ErrorCode } from '../../../common/errors/error-codes';
 import { EmployeeSalaryLean } from '../schemas/employee-salary.schema';
 import { CreateEmployeeSalaryInput } from '../repositories/employee-salary.repository';
+import { PayrollPeriodRepository } from '../../payroll-periods/repositories/payroll-period.repository';
+import { PayrollSettingsRepository } from '../../payroll-configuration/repositories/payroll-settings.repository';
+import { PayrollFrequency } from '../../payroll-configuration/constants/payroll-configuration.constant';
+import { PayrollPeriodStatus } from '../../payroll-periods/constants/payroll-period.constant';
 
 describe('EmployeeSalariesService', () => {
   let service: EmployeeSalariesService;
   let mockEmployeeSalaryRepo: Partial<jest.Mocked<EmployeeSalaryRepository>>;
+  let mockPayrollPeriodRepo: {
+    findCoveringDate: jest.Mock;
+    findNonDraftEndingOnOrAfter: jest.Mock;
+  };
+  let mockPayrollSettingsRepo: {
+    findActive: jest.Mock;
+  };
   let mockAuditLogsService: Partial<jest.Mocked<AuditLogsService>>;
   let mockEmployeeModel: { findById: jest.Mock; findOne: jest.Mock };
   let mockSalaryStructureModel: { findById: jest.Mock };
@@ -147,6 +158,17 @@ describe('EmployeeSalariesService', () => {
       isDuplicateKeyError: jest.fn().mockReturnValue(false),
     };
 
+    mockPayrollPeriodRepo = {
+      findCoveringDate: jest.fn().mockResolvedValue(null),
+      findNonDraftEndingOnOrAfter: jest.fn().mockResolvedValue(null),
+    };
+
+    mockPayrollSettingsRepo = {
+      findActive: jest.fn().mockResolvedValue({
+        payrollFrequency: PayrollFrequency.MONTHLY,
+      }),
+    };
+
     mockAuditLogsService = {
       createAuditLog: jest.fn().mockResolvedValue(undefined),
     };
@@ -209,6 +231,14 @@ describe('EmployeeSalariesService', () => {
         {
           provide: getModelToken(SalaryComponent.name),
           useValue: mockSalaryComponentModel,
+        },
+        {
+          provide: PayrollPeriodRepository,
+          useValue: mockPayrollPeriodRepo,
+        },
+        {
+          provide: PayrollSettingsRepository,
+          useValue: mockPayrollSettingsRepo,
         },
       ],
     }).compile();
@@ -1441,6 +1471,283 @@ describe('EmployeeSalariesService', () => {
 
       const resignedRes = await service.getMyCurrentSalary(userId);
       expect(resignedRes).toEqual(salaryDoc);
+    });
+  });
+
+  describe('Mid-Month Salary Revision Guard (MVP Payroll Boundary Policy)', () => {
+    it('allows a valid payroll cycle-boundary revision and preserves existing history', async () => {
+      const priorClosed = {
+        _id: new Types.ObjectId(),
+        employeeId,
+        salaryStructureId: structureId,
+        effectiveFrom: new Date('2025-10-01T00:00:00.000Z'),
+        effectiveTo: new Date('2026-01-01T00:00:00.000Z'),
+        salaryAmount: 40000,
+        status: EmployeeSalaryStatus.SUPERSEDED,
+      } as EmployeeSalaryLean;
+      const currentActive = {
+        _id: new Types.ObjectId(),
+        employeeId,
+        salaryStructureId: structureId,
+        effectiveFrom: new Date('2026-01-01T00:00:00.000Z'),
+        effectiveTo: null,
+        salaryAmount: 50000,
+        salarySnapshot: {
+          grossSalaryMonthly: 50000,
+          totalCtcMonthly: 50000,
+        },
+        status: EmployeeSalaryStatus.ACTIVE,
+      } as EmployeeSalaryLean;
+
+      (
+        mockEmployeeSalaryRepo.findAllByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce([currentActive, priorClosed]);
+      (
+        mockEmployeeSalaryRepo.closePreviousAssignment as jest.Mock
+      ).mockResolvedValueOnce({
+        ...currentActive,
+        effectiveTo: new Date('2026-07-01T00:00:00.000Z'),
+        status: EmployeeSalaryStatus.SUPERSEDED,
+      });
+
+      const created = await service.assignSalary(
+        employeeId,
+        {
+          salaryStructureId: structureId.toString(),
+          effectiveFrom: '2026-07-01',
+        },
+        actorId,
+      );
+
+      expect(created.effectiveFrom).toEqual(
+        new Date('2026-07-01T00:00:00.000Z'),
+      );
+      expect(
+        mockEmployeeSalaryRepo.closePreviousAssignment,
+      ).toHaveBeenCalledWith(
+        currentActive._id,
+        new Date('2026-07-01T00:00:00.000Z'),
+        actorId,
+        mockSession,
+      );
+      expect(priorClosed.effectiveTo).toEqual(
+        new Date('2026-01-01T00:00:00.000Z'),
+      );
+    });
+
+    it('rejects mid-cycle salary revision under MONTHLY frequency and within a DRAFT period without closing history', async () => {
+      const currentActive = {
+        _id: new Types.ObjectId(),
+        employeeId,
+        salaryStructureId: structureId,
+        effectiveFrom: new Date('2026-01-01T00:00:00.000Z'),
+        effectiveTo: null,
+        salaryAmount: 50000,
+        salarySnapshot: {
+          grossSalaryMonthly: 50000,
+          totalCtcMonthly: 50000,
+        },
+        status: EmployeeSalaryStatus.ACTIVE,
+      } as EmployeeSalaryLean;
+
+      (
+        mockEmployeeSalaryRepo.findAllByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce([currentActive]);
+
+      await service
+        .assignSalary(
+          employeeId,
+          {
+            salaryStructureId: structureId.toString(),
+            effectiveFrom: '2026-07-15',
+          },
+          actorId,
+        )
+        .then(
+          () => {
+            throw new Error('Expected mid-period revision to be rejected');
+          },
+          (err: unknown) => {
+            expect(err).toMatchObject({
+              statusCode: HttpStatus.BAD_REQUEST,
+              code: ErrorCode.VALIDATION_ERROR,
+            });
+            expect((err as Error).message).toContain(
+              'Mid-period salary revisions',
+            );
+          },
+        );
+      expect(
+        mockEmployeeSalaryRepo.closePreviousAssignment,
+      ).not.toHaveBeenCalled();
+
+      // Also enforce against explicit covering DRAFT period startDate
+      (
+        mockEmployeeSalaryRepo.findAllByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce([currentActive]);
+      mockPayrollPeriodRepo.findCoveringDate.mockResolvedValueOnce({
+        periodCode: 'PR-2026-07',
+        startDate: new Date('2026-07-01T00:00:00.000Z'),
+        endDate: new Date('2026-07-31T00:00:00.000Z'),
+        status: PayrollPeriodStatus.DRAFT,
+      });
+
+      await service
+        .assignSalary(
+          employeeId,
+          {
+            salaryStructureId: structureId.toString(),
+            effectiveFrom: '2026-07-10',
+          },
+          actorId,
+        )
+        .then(
+          () => {
+            throw new Error(
+              'Expected DRAFT mid-period revision to be rejected',
+            );
+          },
+          (err: unknown) => {
+            expect(err).toMatchObject({
+              statusCode: HttpStatus.BAD_REQUEST,
+              code: ErrorCode.VALIDATION_ERROR,
+            });
+            expect((err as Error).message).toContain('PR-2026-07');
+          },
+        );
+      expect(mockEmployeeSalaryRepo.create).not.toHaveBeenCalled();
+    });
+
+    it('allows initial salary assignment on a mid-month joining date for a new employee', async () => {
+      const midMonthJoiner = {
+        ...activeEmployee,
+        dateOfJoining: new Date('2026-06-15T00:00:00.000Z'),
+      };
+      mockEmployeeModel.findById.mockReturnValue({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue(midMonthJoiner),
+        }),
+      });
+      (
+        mockEmployeeSalaryRepo.findAllByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce([]);
+
+      const created = await service.assignSalary(
+        employeeId,
+        {
+          salaryStructureId: structureId.toString(),
+          effectiveFrom: '2026-06-15',
+        },
+        actorId,
+      );
+
+      expect(created.effectiveFrom).toEqual(
+        new Date('2026-06-15T00:00:00.000Z'),
+      );
+      expect(created.status).toBe(EmployeeSalaryStatus.ACTIVE);
+
+      // Mid-month initial date that is NOT the employee's joining date is rejected
+      (
+        mockEmployeeSalaryRepo.findAllByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce([]);
+      await expect(
+        service.assignSalary(
+          employeeId,
+          {
+            salaryStructureId: structureId.toString(),
+            effectiveFrom: '2026-06-20',
+          },
+          actorId,
+        ),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.BAD_REQUEST,
+        code: ErrorCode.VALIDATION_ERROR,
+      });
+    });
+
+    it('rejects salary assignment/revision touching an active or locked payroll period while allowing next open cycle', async () => {
+      const currentActive = {
+        _id: new Types.ObjectId(),
+        employeeId,
+        salaryStructureId: structureId,
+        effectiveFrom: new Date('2026-01-01T00:00:00.000Z'),
+        effectiveTo: null,
+        salaryAmount: 50000,
+        salarySnapshot: {
+          grossSalaryMonthly: 50000,
+          totalCtcMonthly: 50000,
+        },
+        status: EmployeeSalaryStatus.ACTIVE,
+      } as EmployeeSalaryLean;
+
+      (
+        mockEmployeeSalaryRepo.findAllByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce([currentActive]);
+      mockPayrollPeriodRepo.findCoveringDate.mockResolvedValueOnce({
+        periodCode: 'PR-2026-06',
+        startDate: new Date('2026-06-01T00:00:00.000Z'),
+        endDate: new Date('2026-06-30T00:00:00.000Z'),
+        status: PayrollPeriodStatus.PROCESSING,
+      });
+      mockPayrollPeriodRepo.findNonDraftEndingOnOrAfter.mockResolvedValueOnce({
+        periodCode: 'PR-2026-06',
+        startDate: new Date('2026-06-01T00:00:00.000Z'),
+        endDate: new Date('2026-06-30T00:00:00.000Z'),
+        status: PayrollPeriodStatus.PROCESSING,
+      });
+
+      await service
+        .assignSalary(
+          employeeId,
+          {
+            salaryStructureId: structureId.toString(),
+            effectiveFrom: '2026-06-01',
+          },
+          actorId,
+        )
+        .then(
+          () => {
+            throw new Error('Expected active period assignment to be rejected');
+          },
+          (err: unknown) => {
+            expect(err).toMatchObject({
+              statusCode: HttpStatus.CONFLICT,
+              code: ErrorCode.CONCURRENT_MODIFICATION,
+            });
+            expect((err as Error).message).toContain('PR-2026-06');
+          },
+        );
+      expect(
+        mockEmployeeSalaryRepo.closePreviousAssignment,
+      ).not.toHaveBeenCalled();
+
+      // Next open cycle boundary succeeds
+      (
+        mockEmployeeSalaryRepo.findAllByEmployeeId as jest.Mock
+      ).mockResolvedValueOnce([currentActive]);
+      (
+        mockEmployeeSalaryRepo.closePreviousAssignment as jest.Mock
+      ).mockResolvedValueOnce({
+        ...currentActive,
+        effectiveTo: new Date('2026-07-01T00:00:00.000Z'),
+        status: EmployeeSalaryStatus.SUPERSEDED,
+      });
+      mockPayrollPeriodRepo.findCoveringDate.mockResolvedValueOnce(null);
+      mockPayrollPeriodRepo.findNonDraftEndingOnOrAfter.mockResolvedValueOnce(
+        null,
+      );
+
+      const nextCycle = await service.assignSalary(
+        employeeId,
+        {
+          salaryStructureId: structureId.toString(),
+          effectiveFrom: '2026-07-01',
+        },
+        actorId,
+      );
+      expect(nextCycle.effectiveFrom).toEqual(
+        new Date('2026-07-01T00:00:00.000Z'),
+      );
     });
   });
 });

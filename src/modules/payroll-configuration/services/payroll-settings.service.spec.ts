@@ -4,10 +4,12 @@ import { HttpStatus } from '@nestjs/common';
 import { Types } from 'mongoose';
 import { PayrollSettingsService } from './payroll-settings.service';
 import { PayrollSettingsRepository } from '../repositories/payroll-settings.repository';
+import { PayrollCalculationRuleRepository } from '../repositories/payroll-calculation-rule.repository';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { PayrollSettingsLean } from '../schemas/payroll-settings.schema';
 import {
   PayrollFrequency,
+  PayrollProrationPolicy,
   WorkingDaysPolicy,
 } from '../constants/payroll-configuration.constant';
 import { AuditAction } from '../../audit-logs/constants/audit-log.constant';
@@ -17,6 +19,7 @@ import { ErrorCode } from '../../../common/errors/error-codes';
 describe('PayrollSettingsService', () => {
   let service: PayrollSettingsService;
   let repository: jest.Mocked<PayrollSettingsRepository>;
+  let ruleRepository: { findActive: jest.Mock };
   let auditLogsService: jest.Mocked<AuditLogsService>;
 
   const actorId = new Types.ObjectId();
@@ -64,13 +67,21 @@ describe('PayrollSettingsService', () => {
             createAuditLog: jest.fn().mockResolvedValue({}),
           },
         },
+        {
+          provide: PayrollCalculationRuleRepository,
+          useValue: {
+            findActive: jest.fn().mockResolvedValue(null),
+          },
+        },
       ],
     }).compile();
 
     service = module.get(PayrollSettingsService);
     repository = module.get(PayrollSettingsRepository);
+    ruleRepository = module.get(PayrollCalculationRuleRepository);
     auditLogsService = module.get(AuditLogsService);
     jest.clearAllMocks();
+    ruleRepository.findActive.mockResolvedValue(null);
   });
 
   it('returns default company payroll settings when queried for the first time', async () => {
@@ -239,5 +250,28 @@ describe('PayrollSettingsService', () => {
 
     const result = await service.updateSettings({ cutoffDay: 24 }, actorId);
     expect(result.cutoffDay).toBe(24);
+  });
+
+  it('prevents clearing fixedWorkingDaysPerMonth while calculation rules use WORKING_DAYS prorationPolicy', async () => {
+    repository.findActive.mockResolvedValue(
+      buildSettings({
+        workingDaysPolicy: WorkingDaysPolicy.FIXED_WORKING_DAYS,
+        fixedWorkingDaysPerMonth: 22,
+      }),
+    );
+    ruleRepository.findActive.mockResolvedValue({
+      prorationPolicy: PayrollProrationPolicy.WORKING_DAYS,
+    });
+
+    await expect(
+      service.updateSettings(
+        { workingDaysPolicy: WorkingDaysPolicy.CALENDAR_DAYS },
+        actorId,
+      ),
+    ).rejects.toMatchObject({
+      code: ErrorCode.VALIDATION_ERROR,
+      statusCode: HttpStatus.BAD_REQUEST,
+    });
+    expect(repository.upsertSettings).not.toHaveBeenCalled();
   });
 });

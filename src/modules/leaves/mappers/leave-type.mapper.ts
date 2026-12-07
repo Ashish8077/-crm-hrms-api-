@@ -1,5 +1,20 @@
 import { LeaveTypeLean } from '../repositories/leave-type.repository';
 
+export interface EssLeaveTypeResponse {
+  id: string;
+  name: string;
+  code: string;
+  isPaid: boolean;
+  allowHalfDay: boolean;
+  allowNegativeBalance: boolean;
+  allowDuringNoticePeriod: boolean;
+  deductWeekends: boolean;
+  deductHolidays: boolean;
+  maxConsecutiveDays: number | null;
+  requiresAttachment: boolean;
+  isActive: boolean;
+}
+
 export interface LeaveTypeResponse {
   id: string;
   name: string;
@@ -49,5 +64,27 @@ export class LeaveTypeMapper {
 
   static toResponseList(docs: LeaveTypeLean[]): LeaveTypeResponse[] {
     return docs.map((d) => this.toResponse(d));
+  }
+
+  static toEssResponse(doc: LeaveTypeLean): EssLeaveTypeResponse {
+    const r = this.toResponse(doc);
+    return {
+      id: r.id,
+      name: r.name,
+      code: r.code,
+      isPaid: r.isPaid,
+      allowHalfDay: r.allowHalfDay,
+      allowNegativeBalance: r.allowNegativeBalance,
+      allowDuringNoticePeriod: r.allowDuringNoticePeriod,
+      deductWeekends: r.deductWeekends,
+      deductHolidays: r.deductHolidays,
+      maxConsecutiveDays: r.maxConsecutiveDays,
+      requiresAttachment: r.requiresAttachment,
+      isActive: r.isActive,
+    };
+  }
+
+  static toEssResponseList(docs: LeaveTypeLean[]): EssLeaveTypeResponse[] {
+    return docs.map((d) => this.toEssResponse(d));
   }
 }

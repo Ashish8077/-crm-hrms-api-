@@ -123,6 +123,110 @@ export class PayrollPeriodRepository {
     return query.lean<PayrollPeriodLean>().exec();
   }
 
+  /**
+   * Returns any locked (APPROVED or FINALIZED) payroll period overlapping [startDateStr, endDateStr].
+   * Used by LeavesService to enforce payroll snapshot immutability server-side.
+   */
+  async findLockedOverlappingPeriod(
+    startDateStr: string,
+    endDateStr: string,
+    session?: ClientSession,
+  ): Promise<PayrollPeriodLean | null> {
+    const rangeStart = new Date(`${startDateStr}T00:00:00.000Z`);
+    const rangeEnd = new Date(`${endDateStr}T23:59:59.999Z`);
+    const query = this.periodModel
+      .findOne({
+        deletedAt: null,
+        status: {
+          $in: [PayrollPeriodStatus.APPROVED, PayrollPeriodStatus.FINALIZED],
+        },
+        startDate: { $lte: rangeEnd },
+        endDate: { $gte: rangeStart },
+      })
+      .sort({ status: -1, endDate: -1 });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean<PayrollPeriodLean>().exec();
+  }
+
+  /**
+   * Returns a non-deleted payroll period covering the specified UTC calendar date.
+   */
+  async findCoveringDate(
+    date: Date,
+    session?: ClientSession,
+  ): Promise<PayrollPeriodLean | null> {
+    const dayStart = new Date(
+      Date.UTC(
+        date.getUTCFullYear(),
+        date.getUTCMonth(),
+        date.getUTCDate(),
+        0,
+        0,
+        0,
+        0,
+      ),
+    );
+    const dayEnd = new Date(
+      Date.UTC(
+        date.getUTCFullYear(),
+        date.getUTCMonth(),
+        date.getUTCDate(),
+        23,
+        59,
+        59,
+        999,
+      ),
+    );
+
+    const query = this.periodModel
+      .findOne({
+        deletedAt: null,
+        startDate: { $lte: dayEnd },
+        endDate: { $gte: dayStart },
+      })
+      .sort({ startDate: 1 });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean<PayrollPeriodLean>().exec();
+  }
+
+  /**
+   * Returns the earliest non-DRAFT (PROCESSING, COMPLETED, APPROVED, FINALIZED)
+   * payroll period whose endDate falls on or after the specified UTC date.
+   * Used to block salary assignments/revisions that would alter an active or locked period.
+   */
+  async findNonDraftEndingOnOrAfter(
+    date: Date,
+    session?: ClientSession,
+  ): Promise<PayrollPeriodLean | null> {
+    const dayStart = new Date(
+      Date.UTC(
+        date.getUTCFullYear(),
+        date.getUTCMonth(),
+        date.getUTCDate(),
+        0,
+        0,
+        0,
+        0,
+      ),
+    );
+
+    const query = this.periodModel
+      .findOne({
+        deletedAt: null,
+        status: { $ne: PayrollPeriodStatus.DRAFT },
+        endDate: { $gte: dayStart },
+      })
+      .sort({ startDate: 1 });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean<PayrollPeriodLean>().exec();
+  }
+
   async findDuplicateCycle(
     year: number,
     month: number,

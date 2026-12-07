@@ -1135,7 +1135,7 @@ describe('PayrollPeriodsService', () => {
             empId.toHexString(),
             {
               warnings: [
-                'UNFINALIZED_MISSING_DAYS',
+                'INCOMPLETE_ATTENDANCE_RECORD',
                 'LEAVE_ATTENDANCE_MISMATCH',
               ],
             },
@@ -1194,12 +1194,79 @@ describe('PayrollPeriodsService', () => {
             acknowledgeAnomalies: true,
             acknowledgedAnomalyEmployees: 1,
             acknowledgedWarningCodes: [
-              'UNFINALIZED_MISSING_DAYS',
+              'INCOMPLETE_ATTENDANCE_RECORD',
               'LEAVE_ATTENDANCE_MISMATCH',
             ],
           }),
         }),
       );
+    });
+
+    it('hard-blocks FINALIZED when UNFINALIZED_MISSING_DAYS remains even if acknowledgeAnomalies=true with reason', async () => {
+      const approved = createMockPeriod({
+        status: PayrollPeriodStatus.APPROVED,
+        approval: {
+          approvedBy: actorId,
+          approvedAt: new Date('2026-04-30T12:00:00.000Z'),
+          approvedRecordsCount: 1,
+          alreadyApprovedRecordsCount: 0,
+          totalGrossEarnings: '10000.00',
+          totalDeductions: '0.00',
+          totalEmployerContributions: '0.00',
+          totalNetSalary: '10000.00',
+          totalEmployerCost: '10000.00',
+          reason: null,
+          acknowledgeAnomalies: false,
+          acknowledgedAnomalyEmployees: 0,
+          acknowledgedWarningCodes: [],
+        },
+      });
+      const empId = new Types.ObjectId();
+
+      periodRepo.findById.mockResolvedValue(approved);
+      authorizationService.hasPermissions.mockResolvedValue(true);
+      employeeRepo.findForPayrollAttendanceSummary.mockResolvedValue([
+        {
+          _id: empId,
+          employeeCode: 'EMP-MISS-1',
+          firstName: 'Mira',
+          lastName: 'Sen',
+          employmentStatus: EmploymentStatus.ACTIVE,
+          employmentType: EmploymentType.FULL_TIME,
+          dateOfJoining: new Date('2025-01-01T00:00:00.000Z'),
+          deletedAt: null,
+          branchId: null,
+        },
+      ]);
+      leaveAttendanceResolver.resolveBatch.mockResolvedValue(
+        new Map([
+          [
+            empId.toHexString(),
+            {
+              warnings: ['UNFINALIZED_MISSING_DAYS'],
+            },
+          ],
+        ]),
+      );
+
+      await expect(
+        service.updateStatus(
+          periodId,
+          {
+            status: PayrollPeriodStatus.FINALIZED,
+            acknowledgeAnomalies: true,
+            reason: 'Attempted override of unfinalized attendance days',
+          },
+          actorId,
+          [roleId],
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.CONCURRENT_MODIFICATION,
+        statusCode: HttpStatus.CONFLICT,
+        message: expect.stringContaining('UNFINALIZED_MISSING_DAYS'),
+      });
+      expect(periodRepo.updateStatus).not.toHaveBeenCalled();
     });
 
     it('invokes verifyPeriodCompletionReadiness and blocks COMPLETED or FINALIZED transition when processing is incomplete', async () => {

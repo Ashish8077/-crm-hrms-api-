@@ -1,4 +1,5 @@
 import {
+  IsBoolean,
   IsDate,
   IsEmail,
   IsEnum,
@@ -69,4 +70,13 @@ export class CreateEmployeeDto {
   @IsNotEmpty()
   @IsEnum(EmploymentType)
   employmentType!: EmploymentType;
+
+  @ApiPropertyOptional({
+    description:
+      'Whether the employee is authorized to punch in remotely (WORK_FROM_HOME / ON_DUTY)',
+    default: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  isRemoteAllowed?: boolean;
 }

@@ -473,25 +473,35 @@ export class CompOffService {
       );
     }
 
+    const isActorActive =
+      !currentEmployee ||
+      (!currentEmployee.deletedAt &&
+        ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus));
+
     const isReportingManager = Boolean(
       currentEmployee &&
-      ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus) &&
+      isActorActive &&
       targetEmployee.reportingManagerId &&
       targetEmployee.reportingManagerId.toString() ===
         currentEmployee._id.toString(),
     );
 
-    const hasApprovePermission =
-      (await this.authorizationService.hasPermission(
-        actorId,
-        PermissionKeys.COMP_OFF_REVIEW,
-      )) ||
-      (await this.authorizationService.hasPermission(
+    const hasOrgOverridePermission =
+      isActorActive &&
+      ((await this.authorizationService.hasPermission(
         actorId,
         PermissionKeys.LEAVES_APPROVE,
-      ));
+      )) ||
+        (await this.authorizationService.hasPermission(
+          actorId,
+          PermissionKeys.LEAVE_REQUESTS_EDIT,
+        )) ||
+        (await this.authorizationService.hasPermission(
+          actorId,
+          PermissionKeys.LEAVES_EDIT,
+        )));
 
-    if (!isReportingManager && !hasApprovePermission) {
+    if (!isReportingManager && !hasOrgOverridePermission) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
         'Only the assigned reporting manager or authorized HR can review comp-off claims',
@@ -836,177 +846,226 @@ export class CompOffService {
     const businessDate =
       asOfDate || AttendanceCalculationUtil.getAttendanceDateString(new Date());
 
-    const candidates = await this.compOffRepo.findExpiredApprovedCompOffs(
-      businessDate,
-      500,
-    );
+    const batchSize = 500;
+    const seenIds = new Set<string>();
+    const excludeIds: Types.ObjectId[] = [];
 
+    let evaluatedCount = 0;
     let expiredCount = 0;
     let skippedCount = 0;
     let errorCount = 0;
 
-    for (const candidate of candidates) {
-      const session = await this.connection.startSession();
-      try {
-        let transitioned = false;
+    while (true) {
+      const candidates =
+        excludeIds.length > 0
+          ? await this.compOffRepo.findExpiredApprovedCompOffs(
+              businessDate,
+              batchSize,
+              excludeIds,
+            )
+          : await this.compOffRepo.findExpiredApprovedCompOffs(
+              businessDate,
+              batchSize,
+            );
 
-        await session.withTransaction(async (s: ClientSession) => {
-          const unredeemedDays = resolveCompOffRemainingDays(candidate);
+      const batch = candidates.filter((c) => !seenIds.has(c._id.toString()));
+      if (batch.length === 0) {
+        break;
+      }
 
-          const updated = await this.compOffRepo.updateStatus(
-            candidate._id,
-            CompOffStatus.APPROVED,
-            CompOffStatus.EXPIRED,
-            {
-              remainingDays: 0,
-              expiredDays: unredeemedDays,
-              expiredAt: new Date(),
-              updatedBy: null,
-            },
-            s,
-          );
+      for (const candidate of batch) {
+        seenIds.add(candidate._id.toString());
+        excludeIds.push(candidate._id);
+        evaluatedCount += 1;
 
-          if (!updated) {
-            return;
-          }
+        const session = await this.connection.startSession();
+        try {
+          let transitioned = false;
 
-          let balanceReconciledDays = 0;
-          let reconciliationNote =
-            unredeemedDays === 0
-              ? 'Fully redeemed comp-off expired with zero remaining days.'
-              : 'COMP_OFF balance reconciled.';
+          await session.withTransaction(async (s: ClientSession) => {
+            const fresh =
+              typeof this.compOffRepo.findById === 'function'
+                ? await this.compOffRepo.findById(candidate._id, s)
+                : undefined;
 
-          if (unredeemedDays > 0) {
-            const compOffType = await this.leaveTypeRepo.findByCode(
-              'COMP_OFF',
+            // If record was deleted or modified concurrently (no longer expired APPROVED), skip safely
+            if (fresh === null) {
+              return;
+            }
+            const activeCandidate = fresh ?? candidate;
+            if (
+              activeCandidate.status !== CompOffStatus.APPROVED ||
+              activeCandidate.expiryDate >= businessDate
+            ) {
+              return;
+            }
+
+            const unredeemedDays = resolveCompOffRemainingDays(activeCandidate);
+
+            const updated = await this.compOffRepo.updateStatus(
+              activeCandidate._id,
+              CompOffStatus.APPROVED,
+              CompOffStatus.EXPIRED,
+              {
+                remainingDays: 0,
+                expiredDays: unredeemedDays,
+                expiredAt: new Date(),
+                updatedBy: null,
+              },
               s,
             );
-            const recordYear = parseInt(
-              candidate.attendanceDate.split('-')[0],
-              10,
-            );
 
-            if (compOffType) {
-              let debitedBalance = await this.leaveBalanceRepo.manualAdjust(
-                candidate.employeeId,
-                compOffType._id,
-                recordYear,
-                'DEBIT',
-                unredeemedDays,
-                null,
-                false,
+            if (!updated) {
+              return;
+            }
+
+            let balanceReconciledDays = 0;
+            let reconciliationNote =
+              unredeemedDays === 0
+                ? 'Fully redeemed comp-off expired with zero remaining days.'
+                : 'COMP_OFF balance reconciled.';
+
+            if (unredeemedDays > 0) {
+              const compOffType = await this.leaveTypeRepo.findByCode(
+                'COMP_OFF',
                 s,
               );
+              const recordYear = parseInt(
+                candidate.attendanceDate.split('-')[0],
+                10,
+              );
 
-              let actualDebit = debitedBalance ? unredeemedDays : 0;
-
-              if (
-                !debitedBalance &&
-                typeof this.leaveBalanceRepo.findByEmployeeTypeYear ===
-                  'function'
-              ) {
-                const currentBalance =
-                  await this.leaveBalanceRepo.findByEmployeeTypeYear(
-                    candidate.employeeId,
-                    compOffType._id,
-                    recordYear,
-                    s,
-                  );
-                const clampable =
-                  currentBalance && currentBalance.availableBalance > 0
-                    ? Math.min(unredeemedDays, currentBalance.availableBalance)
-                    : 0;
-                if (clampable > 0) {
-                  debitedBalance = await this.leaveBalanceRepo.manualAdjust(
-                    candidate.employeeId,
-                    compOffType._id,
-                    recordYear,
-                    'DEBIT',
-                    clampable,
-                    null,
-                    false,
-                    s,
-                  );
-                  if (debitedBalance) {
-                    actualDebit = clampable;
-                    reconciliationNote = `Clamped COMP_OFF expiry debit (${clampable}d of ${unredeemedDays}d unredeemed) to prevent negative leave balance.`;
-                  }
-                } else {
-                  reconciliationNote =
-                    'Skipped negative debit because available COMP_OFF balance was already 0.';
-                }
-              }
-
-              if (debitedBalance && actualDebit > 0) {
-                balanceReconciledDays = actualDebit;
-                await this.leaveTransactionRepo.create(
-                  {
-                    employeeId: candidate.employeeId,
-                    leaveTypeId: compOffType._id,
-                    year: recordYear,
-                    transactionType: LeaveTransactionType.EXPIRY,
-                    days: -actualDebit,
-                    previousAvailable:
-                      debitedBalance.availableBalance + actualDebit,
-                    newAvailable: debitedBalance.availableBalance,
-                    referenceId: candidate._id,
-                    referenceType: 'CompOffRecord',
-                    remarks: `Expired compensatory off (${actualDebit}d lapsed after ${candidate.expiryDate})`,
-                    actorId: null,
-                  },
+              if (compOffType) {
+                let debitedBalance = await this.leaveBalanceRepo.manualAdjust(
+                  candidate.employeeId,
+                  compOffType._id,
+                  recordYear,
+                  'DEBIT',
+                  unredeemedDays,
+                  null,
+                  false,
                   s,
                 );
+
+                let actualDebit = debitedBalance ? unredeemedDays : 0;
+
+                if (
+                  !debitedBalance &&
+                  typeof this.leaveBalanceRepo.findByEmployeeTypeYear ===
+                    'function'
+                ) {
+                  const currentBalance =
+                    await this.leaveBalanceRepo.findByEmployeeTypeYear(
+                      candidate.employeeId,
+                      compOffType._id,
+                      recordYear,
+                      s,
+                    );
+                  const clampable =
+                    currentBalance && currentBalance.availableBalance > 0
+                      ? Math.min(
+                          unredeemedDays,
+                          currentBalance.availableBalance,
+                        )
+                      : 0;
+                  if (clampable > 0) {
+                    debitedBalance = await this.leaveBalanceRepo.manualAdjust(
+                      candidate.employeeId,
+                      compOffType._id,
+                      recordYear,
+                      'DEBIT',
+                      clampable,
+                      null,
+                      false,
+                      s,
+                    );
+                    if (debitedBalance) {
+                      actualDebit = clampable;
+                      reconciliationNote = `Clamped COMP_OFF expiry debit (${clampable}d of ${unredeemedDays}d unredeemed) to prevent negative leave balance.`;
+                    }
+                  } else {
+                    reconciliationNote =
+                      currentBalance && (currentBalance.pendingDays ?? 0) > 0
+                        ? 'Pending COMP_OFF leave reservation holds this credit; expired days will be forfeited if pending request is rejected or cancelled.'
+                        : 'Skipped negative debit because available COMP_OFF balance was already 0.';
+                  }
+                }
+
+                if (debitedBalance && actualDebit > 0) {
+                  balanceReconciledDays = actualDebit;
+                  await this.leaveTransactionRepo.create(
+                    {
+                      employeeId: candidate.employeeId,
+                      leaveTypeId: compOffType._id,
+                      year: recordYear,
+                      transactionType: LeaveTransactionType.EXPIRY,
+                      days: -actualDebit,
+                      previousAvailable:
+                        debitedBalance.availableBalance + actualDebit,
+                      newAvailable: debitedBalance.availableBalance,
+                      referenceId: candidate._id,
+                      referenceType: 'CompOffRecord',
+                      remarks: `Expired compensatory off (${actualDebit}d lapsed after ${candidate.expiryDate})`,
+                      actorId: null,
+                    },
+                    s,
+                  );
+                }
+              } else {
+                reconciliationNote =
+                  'Skipped balance debit because COMP_OFF leave type configuration does not exist.';
               }
-            } else {
-              reconciliationNote =
-                'Skipped balance debit because COMP_OFF leave type configuration does not exist.';
             }
-          }
 
-          await this.auditLogsService.createAuditLog(
-            {
-              actorId: null,
-              action: AuditAction.COMP_OFF_EXPIRED,
-              targetId: candidate._id,
-              targetModel: AuditTargetModel.COMP_OFF_RECORD,
-              ipAddress: null,
-              userAgent: 'SystemScheduler/CompOffExpiry',
-              details: {
-                employeeId: candidate.employeeId.toString(),
-                attendanceDate: candidate.attendanceDate,
-                expiryDate: candidate.expiryDate,
-                earnedDays: candidate.earnedDays,
-                redeemedDays: candidate.redeemedDays ?? 0,
-                expiredDays: unredeemedDays,
-                balanceReconciledDays,
-                businessDate,
-                reason: reconciliationNote,
+            await this.auditLogsService.createAuditLog(
+              {
+                actorId: null,
+                action: AuditAction.COMP_OFF_EXPIRED,
+                targetId: candidate._id,
+                targetModel: AuditTargetModel.COMP_OFF_RECORD,
+                ipAddress: null,
+                userAgent: 'SystemScheduler/CompOffExpiry',
+                details: {
+                  employeeId: activeCandidate.employeeId.toString(),
+                  attendanceDate: activeCandidate.attendanceDate,
+                  expiryDate: activeCandidate.expiryDate,
+                  earnedDays: activeCandidate.earnedDays,
+                  redeemedDays: activeCandidate.redeemedDays ?? 0,
+                  expiredDays: unredeemedDays,
+                  balanceReconciledDays,
+                  businessDate,
+                  reason: reconciliationNote,
+                },
               },
-            },
-            s,
+              s,
+            );
+
+            transitioned = true;
+          });
+
+          if (transitioned) {
+            expiredCount += 1;
+          } else {
+            skippedCount += 1;
+          }
+        } catch (err: unknown) {
+          errorCount += 1;
+          this.logger.error(
+            `Failed to expire comp-off record ${candidate._id.toString()}: ${err instanceof Error ? err.message : String(err)}`,
           );
-
-          transitioned = true;
-        });
-
-        if (transitioned) {
-          expiredCount += 1;
-        } else {
-          skippedCount += 1;
+        } finally {
+          await session.endSession();
         }
-      } catch (err: unknown) {
-        errorCount += 1;
-        this.logger.error(
-          `Failed to expire comp-off record ${candidate._id.toString()}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      } finally {
-        await session.endSession();
+      }
+
+      if (candidates.length < batchSize) {
+        break;
       }
     }
 
     return {
       businessDate,
-      evaluatedCount: candidates.length,
+      evaluatedCount,
       expiredCount,
       skippedCount,
       errorCount,

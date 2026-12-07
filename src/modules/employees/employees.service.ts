@@ -337,6 +337,7 @@ export class EmployeesService {
         : null,
       employmentType: employee.employmentType,
       employmentStatus: employee.employmentStatus,
+      isRemoteAllowed: Boolean(employee.isRemoteAllowed),
       onboardingStatus: employee.onboardingStatus ?? null,
       emergencyContact: employee.emergencyContact
         ? {

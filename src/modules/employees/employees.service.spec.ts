@@ -2058,6 +2058,7 @@ describe('EmployeesService', () => {
           reportingManagerName: 'Alice Smith',
           employmentType: EmploymentType.FULL_TIME,
           employmentStatus: EmploymentStatus.ACTIVE,
+          isRemoteAllowed: false,
           onboardingStatus: OnboardingStatus.COMPLETED,
           emergencyContact: {
             name: 'Jane Doe',
@@ -2914,6 +2915,115 @@ describe('EmployeesService', () => {
       expect(
         employeeRepo.clearReportingManagerForDirectReports,
       ).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('isRemoteAllowed HR management & defaults', () => {
+    const actorId = new Types.ObjectId();
+    const metadata = { ipAddress: '127.0.0.1', userAgent: 'Jest' };
+
+    it('defaults isRemoteAllowed to false on create when omitted and returns it in EmployeeResponse', async () => {
+      employeeRepo.findByWorkEmail.mockResolvedValueOnce(null);
+      departmentRepo.findById.mockResolvedValueOnce(activeDepartment);
+      designationRepo.findById.mockResolvedValueOnce(activeDesignation);
+      branchRepo.findById.mockResolvedValueOnce(activeBranch);
+      employeeRepo.getNextEmployeeCode = jest.fn().mockResolvedValue('EMP-901');
+      employeeRepo.create.mockImplementationOnce(
+        (data: Record<string, unknown>) =>
+          Promise.resolve({
+            _id: new Types.ObjectId(),
+            ...data,
+          }),
+      );
+
+      const res = await service.create(
+        {
+          firstName: 'Neha',
+          lastName: 'Verma',
+          workEmail: 'neha.verma@company.com',
+          dateOfJoining: new Date('2026-06-01'),
+          departmentId: activeDepartment._id.toString(),
+          designationId: activeDesignation._id.toString(),
+          branchId: activeBranch._id.toString(),
+          employmentType: EmploymentType.FULL_TIME,
+        },
+        actorId,
+        metadata,
+      );
+
+      expect(employeeRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({ isRemoteAllowed: false }),
+        mockSession,
+      );
+      expect(res.isRemoteAllowed).toBe(false);
+    });
+
+    it('allows HR to create and update isRemoteAllowed and exposes boolean on getOwnProfile', async () => {
+      const empId = new Types.ObjectId();
+      const userId = new Types.ObjectId();
+      const baseDoc = {
+        _id: empId,
+        userId,
+        employeeCode: 'EMP-902',
+        firstName: 'Rohan',
+        lastName: 'Kapoor',
+        workEmail: 'rohan.kapoor@company.com',
+        dateOfJoining: new Date('2026-06-01'),
+        departmentId: activeDepartment._id,
+        designationId: activeDesignation._id,
+        branchId: activeBranch._id,
+        teamId: null,
+        reportingManagerId: null,
+        shiftId: null,
+        employmentType: EmploymentType.FULL_TIME,
+        employmentStatus: EmploymentStatus.ACTIVE,
+        onboardingStatus: OnboardingStatus.COMPLETED,
+        isRemoteAllowed: false,
+        skills: [],
+        certifications: [],
+      };
+
+      employeeRepo.findById.mockResolvedValueOnce(baseDoc);
+      employeeRepo.updateById.mockResolvedValueOnce({
+        ...baseDoc,
+        isRemoteAllowed: true,
+      });
+
+      const updated = await service.update(
+        empId,
+        { isRemoteAllowed: true },
+        actorId,
+        metadata,
+      );
+
+      expect(employeeRepo.updateById).toHaveBeenCalledWith(
+        empId,
+        expect.objectContaining({ isRemoteAllowed: true }),
+        mockSession,
+      );
+      expect(updated.isRemoteAllowed).toBe(true);
+
+      employeeRepo.findByUserId.mockResolvedValueOnce({
+        ...baseDoc,
+        isRemoteAllowed: undefined,
+      });
+      departmentRepo.findById.mockResolvedValueOnce(activeDepartment);
+      designationRepo.findById.mockResolvedValueOnce(activeDesignation);
+      branchRepo.findById.mockResolvedValueOnce(activeBranch);
+
+      const ownLegacy = await service.getOwnProfile(userId);
+      expect(ownLegacy.isRemoteAllowed).toBe(false);
+
+      employeeRepo.findByUserId.mockResolvedValueOnce({
+        ...baseDoc,
+        isRemoteAllowed: true,
+      });
+      departmentRepo.findById.mockResolvedValueOnce(activeDepartment);
+      designationRepo.findById.mockResolvedValueOnce(activeDesignation);
+      branchRepo.findById.mockResolvedValueOnce(activeBranch);
+
+      const ownAllowed = await service.getOwnProfile(userId);
+      expect(ownAllowed.isRemoteAllowed).toBe(true);
     });
   });
 });

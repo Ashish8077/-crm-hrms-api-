@@ -1,4 +1,5 @@
 import {
+  IsBoolean,
   IsInt,
   IsMongoId,
   IsNotEmpty,
@@ -70,6 +71,15 @@ export class AllocateLeaveDto {
   @Min(0, { message: 'carriedForwardDays cannot be negative' })
   @Max(365, { message: 'carriedForwardDays cannot exceed 365' })
   carriedForwardDays?: number = 0;
+
+  @ApiPropertyOptional({
+    description:
+      'When true, permits pro-rata allocation less than or equal to annualAllocation for mid-year joiners',
+    default: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  isProRata?: boolean;
 
   @ApiPropertyOptional({
     description: 'Audit remarks for allocation',

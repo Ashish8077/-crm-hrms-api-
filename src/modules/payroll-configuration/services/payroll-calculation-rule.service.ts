@@ -1,13 +1,17 @@
-import { HttpStatus, Injectable } from '@nestjs/common';
+import { HttpStatus, Injectable, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { PayrollCalculationRuleRepository } from '../repositories/payroll-calculation-rule.repository';
+import { PayrollSettingsRepository } from '../repositories/payroll-settings.repository';
 import { UpdateCalculationRulesDto } from '../dto/update-calculation-rules.dto';
 import {
   PayrollCalculationRuleResponse,
   PayrollConfigurationMapper,
 } from '../mappers/payroll-configuration.mapper';
-import { PAYROLL_CONFIGURATION_DEFAULTS } from '../constants/payroll-configuration.constant';
+import {
+  PAYROLL_CONFIGURATION_DEFAULTS,
+  PayrollProrationPolicy,
+} from '../constants/payroll-configuration.constant';
 import {
   SalaryComponent,
   SalaryComponentDocument,
@@ -29,6 +33,8 @@ export class PayrollCalculationRuleService {
     @InjectModel(SalaryComponent.name)
     private readonly salaryComponentModel: Model<SalaryComponentDocument>,
     private readonly auditLogsService: AuditLogsService,
+    @Optional()
+    private readonly settingsRepository?: PayrollSettingsRepository,
   ) {}
 
   async getCalculationRules(): Promise<PayrollCalculationRuleResponse> {
@@ -42,6 +48,31 @@ export class PayrollCalculationRuleService {
     clientMetadata?: ClientMetadata,
   ): Promise<PayrollCalculationRuleResponse> {
     const existing = await this.ruleRepository.findActive();
+
+    const effectiveProrationPolicy =
+      dto.prorationPolicy ??
+      existing?.prorationPolicy ??
+      PAYROLL_CONFIGURATION_DEFAULTS.PRORATION_POLICY;
+
+    if (
+      effectiveProrationPolicy === PayrollProrationPolicy.WORKING_DAYS &&
+      this.settingsRepository
+    ) {
+      const settings = await this.settingsRepository.findActive();
+      const fixedDays = settings?.fixedWorkingDaysPerMonth;
+      if (
+        typeof fixedDays !== 'number' ||
+        !Number.isInteger(fixedDays) ||
+        fixedDays < 1 ||
+        fixedDays > 31
+      ) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Cannot enable WORKING_DAYS prorationPolicy without a valid integer fixedWorkingDaysPerMonth (1-31) configured in company payroll settings.',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+    }
 
     if (dto.componentExecutionOrder && dto.componentExecutionOrder.length > 0) {
       const normalizedCodes = dto.componentExecutionOrder.map((c) =>

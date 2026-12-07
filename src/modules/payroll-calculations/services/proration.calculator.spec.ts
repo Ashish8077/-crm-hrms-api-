@@ -362,4 +362,42 @@ describe('ProrationCalculator', () => {
         .components[0].finalAmountDec.toFixed(4),
     ).toBe('5.0250');
   });
+
+  it('fails fast for WORKING_DAYS when fixedWorkingDaysPerMonth is missing or invalid instead of falling back to CALENDAR_DAYS', () => {
+    for (const invalidDays of [null, 0, -5, 22.5, 32]) {
+      expect(() =>
+        calculator.applyProration(monthlyItems, 30, 15, {
+          ...defaultConfig,
+          prorationPolicy: PayrollProrationPolicy.WORKING_DAYS,
+          fixedWorkingDaysPerMonth: invalidDays,
+        }),
+      ).toThrow(/fixedWorkingDaysPerMonth/);
+    }
+
+    // Valid integer fixedWorkingDaysPerMonth computes 22-day denominator cleanly
+    const validWorkingDays = calculator.applyProration(monthlyItems, 30, 11, {
+      ...defaultConfig,
+      prorationPolicy: PayrollProrationPolicy.WORKING_DAYS,
+      fixedWorkingDaysPerMonth: 22,
+    });
+    expect(validWorkingDays.prorationDenominatorDays).toBe(22);
+    expect(validWorkingDays.components[0].finalAmountDec.toFixed(2)).toBe(
+      '15000.00',
+    );
+
+    // CALENDAR_DAYS and FIXED_30_DAYS continue working without fixedWorkingDaysPerMonth
+    const cal = calculator.applyProration(monthlyItems, 30, 15, {
+      ...defaultConfig,
+      prorationPolicy: PayrollProrationPolicy.CALENDAR_DAYS,
+      fixedWorkingDaysPerMonth: null,
+    });
+    expect(cal.prorationDenominatorDays).toBe(30);
+
+    const f30 = calculator.applyProration(monthlyItems, 31, 15, {
+      ...defaultConfig,
+      prorationPolicy: PayrollProrationPolicy.FIXED_30_DAYS,
+      fixedWorkingDaysPerMonth: null,
+    });
+    expect(f30.prorationDenominatorDays).toBe(30);
+  });
 });

@@ -98,6 +98,20 @@ export class LeavesController {
     };
   }
 
+  @Get('types/me')
+  @ApiOperation({ summary: 'List active leave types applicable to employee' })
+  @ApiOkResponse({ description: 'Applicable active leave types list.' })
+  @RequirePermissions(PermissionKeys.LEAVE_REQUESTS_APPLY)
+  async getMyApplicableLeaveTypes(@Req() request: AuthenticatedRequest) {
+    const result = await this.leavesService.getMyApplicableLeaveTypes(
+      request.user.userId,
+    );
+    return {
+      success: true,
+      data: LeaveTypeMapper.toEssResponseList(result),
+    };
+  }
+
   @Get('types/:id')
   @ApiOperation({ summary: 'Get leave type details by ID' })
   @ApiParam({

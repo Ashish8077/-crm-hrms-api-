@@ -1,6 +1,6 @@
-import { HttpStatus, Injectable } from '@nestjs/common';
+import { HttpStatus, Injectable, Optional } from '@nestjs/common';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
-import { Connection, Model, Types } from 'mongoose';
+import { ClientSession, Connection, Model, Types } from 'mongoose';
 import {
   EmployeeSalaryLean,
   SalarySnapshot,
@@ -48,6 +48,9 @@ import { ClientMetadata } from '../../../common/types/client-metadata.type';
 import { EmployeeSalaryHistoryQueryDto } from '../dto/employee-salary-history-query.dto';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import { AssignSalaryDto } from '../dto/assign-salary.dto';
+import { PayrollPeriodRepository } from '../../payroll-periods/repositories/payroll-period.repository';
+import { PayrollSettingsRepository } from '../../payroll-configuration/repositories/payroll-settings.repository';
+import { PayrollFrequency } from '../../payroll-configuration/constants/payroll-configuration.constant';
 
 @Injectable()
 export class EmployeeSalariesService {
@@ -62,6 +65,10 @@ export class EmployeeSalariesService {
     private readonly salaryStructureModel: Model<SalaryStructureDocument>,
     @InjectModel(SalaryComponent.name)
     private readonly salaryComponentModel: Model<SalaryComponentDocument>,
+    @Optional()
+    private readonly payrollPeriodRepository?: PayrollPeriodRepository,
+    @Optional()
+    private readonly payrollSettingsRepository?: PayrollSettingsRepository,
   ) {}
 
   /**
@@ -311,6 +318,13 @@ export class EmployeeSalariesService {
             );
           }
         }
+
+        await this.validateCycleBoundaryAndActivePeriod(
+          normalizedEffectiveFrom,
+          normalizedJoiningDate,
+          existingAssignments.length > 0,
+          session,
+        );
 
         if (!activeAssignment) {
           // --- Initial Assignment (or Re-assignment with only historical closed assignments) ---
@@ -574,5 +588,79 @@ export class EmployeeSalariesService {
       employeeId,
       query,
     );
+  }
+
+  /**
+   * Enforces the MVP payroll-cycle boundary policy for salary assignments/revisions
+   * and prevents mutations affecting active or locked payroll periods.
+   */
+  private async validateCycleBoundaryAndActivePeriod(
+    normalizedEffectiveFrom: Date,
+    normalizedJoiningDate: Date,
+    isRevision: boolean,
+    session: ClientSession,
+  ): Promise<void> {
+    const effectiveFromStr = normalizedEffectiveFrom.toISOString().slice(0, 10);
+    const joiningDateStr = normalizedJoiningDate.toISOString().slice(0, 10);
+    const isInitialJoinerDateMatch =
+      !isRevision &&
+      normalizedEffectiveFrom.getTime() === normalizedJoiningDate.getTime();
+
+    const coveringPeriod = this.payrollPeriodRepository
+      ? await this.payrollPeriodRepository.findCoveringDate(
+          normalizedEffectiveFrom,
+          session,
+        )
+      : null;
+
+    if (!isInitialJoinerDateMatch) {
+      if (coveringPeriod) {
+        const periodStart = normalizeEffectiveDate(coveringPeriod.startDate);
+        if (periodStart.getTime() !== normalizedEffectiveFrom.getTime()) {
+          throw new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            `Salary ${isRevision ? 'revision' : 'assignment'} effectiveFrom (${effectiveFromStr}) must align with payroll period '${coveringPeriod.periodCode}' startDate (${periodStart.toISOString().slice(0, 10)})${!isRevision ? ` or the employee's dateOfJoining (${joiningDateStr})` : ''}. Mid-period salary revisions are not supported.`,
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+      } else {
+        const settings = this.payrollSettingsRepository
+          ? await this.payrollSettingsRepository.findActive(session)
+          : null;
+        const frequency =
+          settings?.payrollFrequency ?? PayrollFrequency.MONTHLY;
+
+        if (frequency === PayrollFrequency.MONTHLY) {
+          if (normalizedEffectiveFrom.getUTCDate() !== 1) {
+            throw new AppError(
+              ErrorCode.VALIDATION_ERROR,
+              `Salary ${isRevision ? 'revision' : 'assignment'} effectiveFrom (${effectiveFromStr}) must start on a monthly payroll cycle boundary (day 1 of the month)${!isRevision ? ` or equal the employee's dateOfJoining (${joiningDateStr})` : ''}. Mid-period salary revisions are not supported.`,
+              HttpStatus.BAD_REQUEST,
+            );
+          }
+        } else {
+          throw new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            `Configured payroll frequency '${String(frequency)}' requires a matching payroll period whose startDate equals effectiveFrom (${effectiveFromStr}) to verify cycle boundaries.`,
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+      }
+    }
+
+    if (this.payrollPeriodRepository) {
+      const blockingPeriod =
+        await this.payrollPeriodRepository.findNonDraftEndingOnOrAfter(
+          normalizedEffectiveFrom,
+          session,
+        );
+      if (blockingPeriod) {
+        throw new AppError(
+          ErrorCode.CONCURRENT_MODIFICATION,
+          `Cannot ${isRevision ? 'revise' : 'assign'} salary effective ${effectiveFromStr}: payroll period '${blockingPeriod.periodCode}' is currently in '${blockingPeriod.status}' status. Assign the salary effective from the next open payroll cycle boundary.`,
+          HttpStatus.CONFLICT,
+        );
+      }
+    }
   }
 }

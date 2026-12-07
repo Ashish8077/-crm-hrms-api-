@@ -86,6 +86,9 @@ export class OwnEmployeeProfileResponseDto {
   @ApiProperty({ enum: EmploymentStatus, example: EmploymentStatus.ACTIVE })
   employmentStatus!: EmploymentStatus;
 
+  @ApiPropertyOptional({ example: false, default: false })
+  isRemoteAllowed?: boolean;
+
   @ApiPropertyOptional({
     enum: OnboardingStatus,
     example: OnboardingStatus.COMPLETED,

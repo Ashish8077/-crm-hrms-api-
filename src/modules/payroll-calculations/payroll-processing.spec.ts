@@ -1295,6 +1295,29 @@ describe('Step 5 — Payroll Run / Processing Integration Suite', () => {
       useNegativeNetStructure: true,
     });
 
+    // Seed complete calendar-day PRESENT attendance for April 2026 (WeeklyOffConfigRepository returns [] -> all days scheduled)
+    for (const empId of [healthy1, healthy2, missingSalary, negNetEmp]) {
+      for (let day = 1; day <= 30; day++) {
+        const attendanceDate = `2026-04-${String(day).padStart(2, '0')}`;
+        attendanceBuckets.push({
+          employeeId: empId,
+          attendanceDate,
+          recordCount: 1,
+          status: AttendanceStatus.PRESENT,
+          statuses: [AttendanceStatus.PRESENT],
+          isLate: false,
+          lateMinutes: 0,
+          isEarlyDeparture: false,
+          earlyDepartureMinutes: 0,
+          totalWorkMinutes: 480,
+          totalBreakMinutes: 0,
+          overtimeMinutes: 0,
+          regularizationId: null,
+          leaveRequestId: null,
+        });
+      }
+    }
+
     const run1 = await controller.processPeriod(periodId, {}, makeReq());
     expect(run1.data.processingStatus).toBe(
       PayrollProcessingStatus.COMPLETED_WITH_ERRORS,
@@ -1409,7 +1432,41 @@ describe('Step 5 — Payroll Run / Processing Integration Suite', () => {
     recordRepo.approveAllCalculatedForPeriod(periodId, actorId);
     periodRepo.approveForTest(periodId, actorId);
 
-    // Step 4.2 anomaly gate still protects FINALIZED (UNFINALIZED_MISSING_DAYS when no attendance buckets exist)
+    // 1. Missing attendance (UNFINALIZED_MISSING_DAYS) hard-blocks FINALIZED even with acknowledgeAnomalies=true
+    const removedBucketIdx = attendanceBuckets.findIndex(
+      (b) => b.employeeId.equals(healthy1) && b.attendanceDate === '2026-04-06',
+    );
+    const removedBucket = attendanceBuckets.splice(removedBucketIdx, 1)[0];
+    await periodsService
+      .updateStatus(
+        periodId,
+        {
+          status: PayrollPeriodStatus.FINALIZED,
+          acknowledgeAnomalies: true,
+          reason: 'Should not bypass unfinalized missing attendance days',
+        },
+        actorId,
+        [roleId],
+      )
+      .then(
+        () => {
+          throw new Error('Expected FINALIZED with missing days to fail');
+        },
+        (err: unknown) => {
+          expect(err).toMatchObject({
+            code: ErrorCode.CONCURRENT_MODIFICATION,
+            statusCode: HttpStatus.CONFLICT,
+          });
+          expect((err as Error).message).toContain('UNFINALIZED_MISSING_DAYS');
+        },
+      );
+
+    // 2. Restore day as INCOMPLETE (reviewable warning) -> blocked without ack, passes with ack + reason
+    attendanceBuckets.push({
+      ...removedBucket,
+      status: AttendanceStatus.INCOMPLETE,
+      statuses: [AttendanceStatus.INCOMPLETE],
+    });
     await expect(
       periodsService.updateStatus(
         periodId,
@@ -1429,13 +1486,14 @@ describe('Step 5 — Payroll Run / Processing Integration Suite', () => {
           status: PayrollPeriodStatus.FINALIZED,
           acknowledgeAnomalies: true,
           reason:
-            'Verified payroll completion and acknowledged test missing-day flags',
+            'Verified payroll completion and acknowledged test incomplete attendance flag',
         },
         actorId,
         [roleId],
       ),
     );
     expect(finalized.status).toBe(PayrollPeriodStatus.FINALIZED);
+    attendanceBuckets.length = 0;
   });
 
   it('detects stale records after leave/attendance/salary/rule change, blocks COMPLETED, and recalculates only affected employees', async () => {

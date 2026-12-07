@@ -44,6 +44,7 @@ import { PayrollPeriod } from '../schemas/payroll-period.schema';
 
 const HARD_BLOCKING_FINALIZATION_WARNINGS =
   new Set<PayrollLeaveAttendanceWarningCode>([
+    'UNFINALIZED_MISSING_DAYS',
     'OVERLAPPING_LEAVE_REQUESTS',
     'CONFLICTING_LEAVE_CLASSIFICATION',
     'PENDING_LEAVE_CANCELLATION_RECONCILIATION',
@@ -745,9 +746,16 @@ export class PayrollPeriodsService {
     const gateAction = options?.gateLabel ?? 'finalize';
 
     if (options?.enforceGate && blockingFindings.length > 0) {
+      const hasMissingAttendance = blockingCodeSet.has(
+        'UNFINALIZED_MISSING_DAYS',
+      );
+      const remediationHint = hasMissingAttendance
+        ? `Finalize attendance (or record/regularize attendance or leave for missing working days) and resolve any blocking conflicts before ${gateAction}.`
+        : 'Resolve these requests before finalization.';
+
       throw new AppError(
         ErrorCode.CONCURRENT_MODIFICATION,
-        `Cannot ${gateAction} payroll period '${period.periodCode}': ${blockingFindings.length} employee(s) have unresolved blocking leave/attendance conflicts (${distinctBlockingCodes.join(', ')}). Resolve these requests before finalization.`,
+        `Cannot ${gateAction} payroll period '${period.periodCode}': ${blockingFindings.length} employee(s) have unresolved blocking leave/attendance conflicts (${distinctBlockingCodes.join(', ')}). ${remediationHint}`,
         HttpStatus.CONFLICT,
         {
           blockingWarnings: distinctBlockingCodes,

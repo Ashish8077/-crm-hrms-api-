@@ -49,6 +49,7 @@ export interface PayrollAttendanceBucket {
   overtimeMinutes: number;
   regularizationId: Types.ObjectId | null;
   leaveRequestId: Types.ObjectId | null;
+  checkInTime?: Date | null;
 }
 
 @Injectable()
@@ -581,6 +582,7 @@ export class AttendanceRepository implements OnModuleInit {
         overtimeMinutes: number;
         regularizationId: Types.ObjectId | null;
         leaveRequestId: Types.ObjectId | null;
+        checkInTime: Date | null;
       }>([
         {
           $match: {
@@ -623,6 +625,7 @@ export class AttendanceRepository implements OnModuleInit {
               $first: { $ifNull: ['$regularizationId', null] },
             },
             leaveRequestId: { $first: { $ifNull: ['$leaveRequestId', null] } },
+            checkInTime: { $first: { $ifNull: ['$checkInTime', null] } },
           },
         },
         {
@@ -642,6 +645,7 @@ export class AttendanceRepository implements OnModuleInit {
             overtimeMinutes: 1,
             regularizationId: 1,
             leaveRequestId: 1,
+            checkInTime: 1,
           },
         },
       ])

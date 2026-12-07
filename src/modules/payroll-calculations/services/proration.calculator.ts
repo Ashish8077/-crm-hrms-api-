@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { HttpStatus, Injectable } from '@nestjs/common';
 import { SalaryComponentType } from '../../salary-components/constants/salary-component.constant';
 import { StructureComponentCalculationType } from '../../salary-structures/constants/salary-structure.constant';
 import { PayrollProrationPolicy } from '../../payroll-configuration/constants/payroll-configuration.constant';
@@ -6,6 +6,8 @@ import { Decimal, toDecimal } from '../../../common/utils/financial-math.util';
 import { roundDecimal } from '../constants/payroll-calculation.constant';
 import { MonthlyCalculatedComponent } from './component-calculation.engine';
 import { ResolvedPayrollConfiguration } from './payroll-input.resolver';
+import { AppError } from '../../../common/errors/app-error';
+import { ErrorCode } from '../../../common/errors/error-codes';
 
 export interface ProratedComponentResult {
   componentId: string;
@@ -132,11 +134,19 @@ export class ProrationCalculator {
     if (config.prorationPolicy === PayrollProrationPolicy.FIXED_30_DAYS) {
       return 30;
     }
-    if (
-      config.prorationPolicy === PayrollProrationPolicy.WORKING_DAYS &&
-      config.fixedWorkingDaysPerMonth &&
-      config.fixedWorkingDaysPerMonth > 0
-    ) {
+    if (config.prorationPolicy === PayrollProrationPolicy.WORKING_DAYS) {
+      if (
+        typeof config.fixedWorkingDaysPerMonth !== 'number' ||
+        !Number.isInteger(config.fixedWorkingDaysPerMonth) ||
+        config.fixedWorkingDaysPerMonth < 1 ||
+        config.fixedWorkingDaysPerMonth > 31
+      ) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Payroll prorationPolicy WORKING_DAYS requires a valid integer fixedWorkingDaysPerMonth (1-31) in payroll settings.',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
       return config.fixedWorkingDaysPerMonth;
     }
     return calendarDays;

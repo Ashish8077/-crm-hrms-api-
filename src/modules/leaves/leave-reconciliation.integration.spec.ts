@@ -187,6 +187,7 @@ describe('HR Leave Cancellation Reconciliation Integration Spec (Tier 3 Policy)'
 
     mockCompOffRepo = {
       revertCompOffRedemption: jest.fn().mockResolvedValue(undefined),
+      revertPartialCompOffRedemption: jest.fn().mockResolvedValue(1),
     };
 
     mockHolidayRepo = {
@@ -203,7 +204,10 @@ describe('HR Leave Cancellation Reconciliation Integration Spec (Tier 3 Policy)'
 
     mockAuthorizationService = {
       hasPermission: jest.fn().mockImplementation((_uId, perm) => {
-        if (perm === PermissionKeys.LEAVE_REQUESTS_APPROVE)
+        if (
+          perm === PermissionKeys.LEAVE_REQUESTS_APPROVE ||
+          perm === PermissionKeys.LEAVES_APPROVE
+        )
           return Promise.resolve(true);
         return Promise.resolve(false);
       }),
@@ -305,7 +309,12 @@ describe('HR Leave Cancellation Reconciliation Integration Spec (Tier 3 Policy)'
       dto,
     );
 
-    expect(result.status).toBe(LeaveRequestStatus.CANCELLED);
+    expect(result.status).toBe(LeaveRequestStatus.APPROVED);
+    expect(result.totalDays).toBe(2);
+    expect(result.excludedDates).toEqual([dateDay1]);
+    expect(
+      mockAttendanceRepo.removeFutureLeaveAttendance,
+    ).not.toHaveBeenCalled();
     expect(mockLeaveBalanceRepo.creditCancelledBalance).toHaveBeenCalledWith(
       regularEmployeeId,
       leaveTypeId,
@@ -378,7 +387,8 @@ describe('HR Leave Cancellation Reconciliation Integration Spec (Tier 3 Policy)'
       dto,
     );
 
-    expect(result.status).toBe(LeaveRequestStatus.CANCELLED);
+    expect(result.status).toBe(LeaveRequestStatus.APPROVED);
+    expect(result.totalDays).toBe(3);
     expect(mockLeaveBalanceRepo.creditCancelledBalance).not.toHaveBeenCalled();
     expect(mockLeaveTransactionRepo.create).not.toHaveBeenCalled();
     expect(mockAuditLogsService.createAuditLog).toHaveBeenCalledWith(
@@ -484,7 +494,8 @@ describe('HR Leave Cancellation Reconciliation Integration Spec (Tier 3 Policy)'
       dto,
     );
 
-    expect(result.status).toBe(LeaveRequestStatus.CANCELLED);
+    expect(result.status).toBe(LeaveRequestStatus.APPROVED);
+    expect(result.totalDays).toBe(2.5);
     expect(mockAttendanceRepo.updateById).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -769,5 +780,92 @@ describe('HR Leave Cancellation Reconciliation Integration Spec (Tier 3 Policy)'
       service.reconcileLeaveCancellation(hrUserId, requestId, dto),
     ).rejects.toThrow('Database write failure');
     expect(mockSession.endSession).toHaveBeenCalled();
+  });
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // 13. PARTIAL CANCELLATION: COMP-OFF PARTIAL REVERSION & FUTURE ATTENDANCE
+  // ─────────────────────────────────────────────────────────────────────────
+  it('Scenario 13a: should partially revert COMP_OFF redemptions for totalRefundedDays only and keep remaining days APPROVED', async () => {
+    const futureDay3 = fmt(new Date(now.getTime() + 2 * 86400000));
+    const compOffPartialRequest: LeaveRequestLean = {
+      ...mockLeaveRequest,
+      startDate: dateDay1,
+      endDate: futureDay3,
+      totalDays: 3,
+      yearBreakdown: [{ year: Number(dateDay1.slice(0, 4)), days: 3 }],
+      leaveTypeSnapshot: {
+        ...mockLeaveRequest.leaveTypeSnapshot,
+        code: 'COMP_OFF',
+        name: 'Compensatory Off',
+      },
+    };
+    mockLeaveRequestRepo.findById.mockResolvedValue(compOffPartialRequest);
+
+    const dto: ReconcileLeaveCancellationDto = {
+      action: ReconcileCancellationAction.APPROVE,
+      remarks: 'Employee worked dateDay1 only on a 3-day Comp-Off request',
+      actualAttendanceDetails: 'Biometric verified on dateDay1',
+      datesWorked: [dateDay1],
+      refundedDays: 1,
+    };
+
+    const result = await service.reconcileLeaveCancellation(
+      hrUserId,
+      requestId,
+      dto,
+    );
+
+    expect(result.status).toBe(LeaveRequestStatus.APPROVED);
+    expect(result.totalDays).toBe(2);
+    expect(result.excludedDates).toEqual([dateDay1]);
+    expect(mockCompOffRepo.revertPartialCompOffRedemption).toHaveBeenCalledWith(
+      requestId,
+      1,
+      mockSession,
+    );
+    expect(mockCompOffRepo.revertCompOffRedemption).not.toHaveBeenCalled();
+    expect(
+      mockAttendanceRepo.removeFutureLeaveAttendance,
+    ).not.toHaveBeenCalled();
+  });
+
+  it('Scenario 13b: should revert full COMP_OFF redemption and transition to CANCELLED when all days are refunded', async () => {
+    const futureDay3 = fmt(new Date(now.getTime() + 2 * 86400000));
+    const compOffFullRequest: LeaveRequestLean = {
+      ...mockLeaveRequest,
+      startDate: dateDay1,
+      endDate: futureDay3,
+      totalDays: 3,
+      yearBreakdown: [{ year: Number(dateDay1.slice(0, 4)), days: 3 }],
+      leaveTypeSnapshot: {
+        ...mockLeaveRequest.leaveTypeSnapshot,
+        code: 'COMP_OFF',
+        name: 'Compensatory Off',
+      },
+    };
+    mockLeaveRequestRepo.findById.mockResolvedValue(compOffFullRequest);
+
+    const dto: ReconcileLeaveCancellationDto = {
+      action: ReconcileCancellationAction.APPROVE,
+      remarks: 'Full cancellation approved',
+      actualAttendanceDetails: 'All days worked or cancelled',
+      refundedDays: 3,
+    };
+
+    const result = await service.reconcileLeaveCancellation(
+      hrUserId,
+      requestId,
+      dto,
+    );
+
+    expect(result.status).toBe(LeaveRequestStatus.CANCELLED);
+    expect(mockCompOffRepo.revertCompOffRedemption).toHaveBeenCalledWith(
+      requestId,
+      mockSession,
+    );
+    expect(
+      mockCompOffRepo.revertPartialCompOffRedemption,
+    ).not.toHaveBeenCalled();
+    expect(mockAttendanceRepo.removeFutureLeaveAttendance).toHaveBeenCalled();
   });
 });
