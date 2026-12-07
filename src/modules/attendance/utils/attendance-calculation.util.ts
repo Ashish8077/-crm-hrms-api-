@@ -1,8 +1,8 @@
-import * as net from 'net';
 import {
   ATTENDANCE_CONSTANTS,
   AttendanceStatus,
 } from '../constants/attendance.constant';
+import { isIpAllowed as checkIpAllowed } from '../../../common/utils/ip-validation.util';
 import {
   WeeklyOffCalculationUtil,
   WeeklyOffRuleItem,
@@ -561,42 +561,7 @@ export class AttendanceCalculationUtil {
     clientIp?: string | null,
     allowedIps: string[] = [],
   ): boolean {
-    if (!clientIp || !allowedIps || !allowedIps.length) {
-      return false;
-    }
-
-    const cleanIp = clientIp.replace(/^::ffff:/, '').trim();
-    if (!net.isIPv4(cleanIp) && !net.isIPv6(cleanIp)) {
-      return false;
-    }
-
-    const blockList = new net.BlockList();
-
-    for (const entry of allowedIps) {
-      const cleanEntry = entry.replace(/^::ffff:/, '').trim();
-      if (!cleanEntry) continue;
-
-      if (cleanEntry.includes('/')) {
-        const [subnet, prefixStr] = cleanEntry.split('/');
-        const prefix = parseInt(prefixStr, 10);
-        if (isNaN(prefix)) continue;
-
-        if (net.isIPv4(subnet)) {
-          blockList.addSubnet(subnet, prefix, 'ipv4');
-        } else if (net.isIPv6(subnet)) {
-          blockList.addSubnet(subnet, prefix, 'ipv6');
-        }
-      } else {
-        if (net.isIPv4(cleanEntry)) {
-          blockList.addAddress(cleanEntry, 'ipv4');
-        } else if (net.isIPv6(cleanEntry)) {
-          blockList.addAddress(cleanEntry, 'ipv6');
-        }
-      }
-    }
-
-    const clientIpType = net.isIPv6(cleanIp) ? 'ipv6' : 'ipv4';
-    return blockList.check(cleanIp, clientIpType);
+    return checkIpAllowed(clientIp, allowedIps);
   }
 }
 

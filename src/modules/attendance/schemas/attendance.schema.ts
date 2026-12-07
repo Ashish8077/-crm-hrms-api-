@@ -205,6 +205,12 @@ export class Attendance {
   @Prop({ type: GeoLocation })
   checkOutLocation?: GeoLocation;
 
+  @Prop({ type: Boolean, default: false })
+  checkoutNeedsReview?: boolean;
+
+  @Prop({ type: String, default: null, trim: true })
+  checkoutReviewReason?: string | null;
+
   @Prop({ type: String, trim: true })
   checkInNotes?: string;
 

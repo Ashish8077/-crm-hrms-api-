@@ -24,6 +24,11 @@ import {
 import { BranchRepository } from '../../branches/repositories/branch.repository';
 import { Branch } from '../../branches/schemas/branch.schema';
 import {
+  BRANCH_VERIFICATION_CONSTANTS,
+  OfficeVerificationMode,
+  resolveBranchVerificationMode,
+} from '../../branches/constants/branch.constant';
+import {
   ActiveEmploymentStatuses,
   EmploymentStatus,
 } from '../../employees/constants/employee.constant';
@@ -39,6 +44,7 @@ import {
   AttendanceSource,
   AttendanceStatus,
   RegularizationStatus,
+  RegularizationType,
   WorkMode,
 } from '../constants/attendance.constant';
 import { LeaveRequestRepository } from '../../leaves/repositories/leave-request.repository';
@@ -52,7 +58,8 @@ import {
   AttendanceCalculationUtil,
   ShiftCalculationParams,
 } from '../utils/attendance-calculation.util';
-import { CheckInDto } from '../dto/check-in.dto';
+import { GeoLocation } from '../schemas/attendance.schema';
+import { CheckInDto, GeoLocationDto } from '../dto/check-in.dto';
 import { AdminManualAttendanceDto } from '../dto/admin-manual-attendance.dto';
 import { CheckOutDto } from '../dto/check-out.dto';
 import { StartBreakDto } from '../dto/start-break.dto';
@@ -234,6 +241,375 @@ export class AttendanceService {
       timezone,
     );
     return { attendanceDate, timezone, branch };
+  }
+
+  private sanitizeLocationAddress(address?: string): string | undefined {
+    if (typeof address !== 'string') return undefined;
+    const cleaned = address
+      .replace(/<[^>]*>/g, '')
+      .trim()
+      .slice(0, 200);
+    return cleaned || undefined;
+  }
+
+  private isValidCoordinatePair(
+    latitude: unknown,
+    longitude: unknown,
+  ): boolean {
+    return (
+      typeof latitude === 'number' &&
+      Number.isFinite(latitude) &&
+      latitude >= -90 &&
+      latitude <= 90 &&
+      typeof longitude === 'number' &&
+      Number.isFinite(longitude) &&
+      longitude >= -180 &&
+      longitude <= 180
+    );
+  }
+
+  /**
+   * Validates GPS coordinates/accuracy and verifies distance against branch geofence.
+   * Fails closed if branch coordinates or radius are missing/invalid.
+   */
+  private verifyOfficeGpsLocation(
+    location: GeoLocationDto | undefined,
+    branch: Branch | null,
+    isIpMatched: boolean,
+    actionLabel: 'punch in' | 'punch out',
+  ): GeoLocation {
+    const clientLatitude = location?.latitude;
+    const clientLongitude = location?.longitude;
+    if (
+      !location ||
+      typeof clientLatitude !== 'number' ||
+      typeof clientLongitude !== 'number' ||
+      !this.isValidCoordinatePair(clientLatitude, clientLongitude)
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Valid GPS coordinates (latitude and longitude) are required to ${actionLabel}.`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (
+      typeof location.accuracyMeters !== 'number' ||
+      !Number.isFinite(location.accuracyMeters) ||
+      location.accuracyMeters < 0
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Valid GPS accuracyMeters is required when GPS verification is active.',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    // Reject weak/cell-tower GPS locks (prevents false jumps & cheap spoofing)
+    if (location.accuracyMeters > 100) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `GPS signal is too weak (accuracy: ${Math.round(location.accuracyMeters)}m). Step near a window and retry.`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const branchLatitude = branch?.latitude;
+    const branchLongitude = branch?.longitude;
+    if (
+      !branch ||
+      typeof branchLatitude !== 'number' ||
+      typeof branchLongitude !== 'number' ||
+      !this.isValidCoordinatePair(branchLatitude, branchLongitude)
+    ) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Branch geofence coordinates are not configured for GPS verification.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const allowedRadius =
+      branch.radiusMeters ??
+      BRANCH_VERIFICATION_CONSTANTS.DEFAULT_RADIUS_METERS;
+    if (
+      typeof allowedRadius !== 'number' ||
+      !Number.isFinite(allowedRadius) ||
+      allowedRadius < BRANCH_VERIFICATION_CONSTANTS.MIN_RADIUS_METERS ||
+      allowedRadius > BRANCH_VERIFICATION_CONSTANTS.MAX_RADIUS_METERS
+    ) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Branch geofence radius is not configured for GPS verification.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const distance = AttendanceCalculationUtil.calculateHaversineDistance(
+      clientLatitude,
+      clientLongitude,
+      branchLatitude,
+      branchLongitude,
+    );
+
+    if (distance > allowedRadius) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        `You are ${distance}m away from ${branch.name}. Must be within ${allowedRadius}m to ${actionLabel}.`,
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const address = this.sanitizeLocationAddress(location.address);
+    return {
+      latitude: clientLatitude,
+      longitude: clientLongitude,
+      accuracyMeters: location.accuracyMeters,
+      ...(address ? { address } : {}),
+      isWithinGeofence: true,
+      isGeofenceVerified: true,
+      isIpVerified: isIpMatched,
+      distanceMeters: distance,
+    };
+  }
+
+  /**
+   * Validates optional remote location fields and builds an explicit unverified GeoLocation payload.
+   */
+  private validateOptionalRemoteLocation(
+    location: GeoLocationDto,
+  ): GeoLocation {
+    const hasLat = location.latitude !== undefined;
+    const hasLng = location.longitude !== undefined;
+    if (
+      (hasLat || hasLng) &&
+      !this.isValidCoordinatePair(location.latitude, location.longitude)
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'GPS coordinates must include valid latitude (-90 to 90) and longitude (-180 to 180).',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (
+      location.accuracyMeters !== undefined &&
+      (typeof location.accuracyMeters !== 'number' ||
+        !Number.isFinite(location.accuracyMeters) ||
+        location.accuracyMeters < 0)
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'accuracyMeters must be a valid non-negative number.',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const address = this.sanitizeLocationAddress(location.address);
+    return {
+      ...(hasLat ? { latitude: location.latitude } : {}),
+      ...(hasLng ? { longitude: location.longitude } : {}),
+      ...(location.accuracyMeters !== undefined
+        ? { accuracyMeters: location.accuracyMeters }
+        : {}),
+      ...(address ? { address } : {}),
+      isWithinGeofence: false,
+      isGeofenceVerified: false,
+      isIpVerified: false,
+      distanceMeters: null,
+    };
+  }
+
+  private sanitizeOptionalLocationCoords(location?: GeoLocationDto): {
+    latitude?: number;
+    longitude?: number;
+    accuracyMeters?: number;
+    address?: string;
+  } {
+    if (!location) return {};
+    const hasValidCoords = this.isValidCoordinatePair(
+      location.latitude,
+      location.longitude,
+    );
+    const hasValidAccuracy =
+      typeof location.accuracyMeters === 'number' &&
+      Number.isFinite(location.accuracyMeters) &&
+      location.accuracyMeters >= 0;
+    const address = this.sanitizeLocationAddress(location.address);
+    return {
+      ...(hasValidCoords
+        ? {
+            latitude: location.latitude,
+            longitude: location.longitude,
+          }
+        : {}),
+      ...(hasValidAccuracy ? { accuracyMeters: location.accuracyMeters } : {}),
+      ...(address ? { address } : {}),
+    };
+  }
+
+  /**
+   * Evaluates check-out verification without blocking check-out.
+   * Failed or incomplete verifications are marked unverified and flagged for HR review.
+   */
+  private evaluateCheckOutVerification(
+    location: GeoLocationDto | undefined,
+    workMode: WorkMode,
+    branch: Branch | null,
+    ipAddress: string | null,
+  ): {
+    checkOutLocation?: GeoLocation;
+    checkoutNeedsReview: boolean;
+    checkoutReviewReason: string | null;
+  } {
+    const safeCoords = this.sanitizeOptionalLocationCoords(location);
+
+    if (workMode !== WorkMode.OFFICE) {
+      return {
+        ...(location !== undefined
+          ? {
+              checkOutLocation: {
+                ...safeCoords,
+                isWithinGeofence: false,
+                isGeofenceVerified: false,
+                isIpVerified: false,
+                distanceMeters: null,
+              },
+            }
+          : {}),
+        checkoutNeedsReview: false,
+        checkoutReviewReason: null,
+      };
+    }
+
+    const verificationMode = resolveBranchVerificationMode(branch);
+
+    if (verificationMode === OfficeVerificationMode.IP_ONLY) {
+      const branchAllowedIps = (branch?.allowedIps ?? [])
+        .map((ip) => ip.trim())
+        .filter(Boolean);
+      const isIpMatched =
+        branchAllowedIps.length > 0
+          ? AttendanceCalculationUtil.isIpAllowed(ipAddress, branchAllowedIps)
+          : false;
+
+      if (!branch || branchAllowedIps.length === 0) {
+        return {
+          checkOutLocation: {
+            ...safeCoords,
+            isWithinGeofence: false,
+            isGeofenceVerified: false,
+            isIpVerified: false,
+            distanceMeters: null,
+          },
+          checkoutNeedsReview: true,
+          checkoutReviewReason: 'BRANCH_IP_CONFIG_MISSING',
+        };
+      }
+
+      return {
+        checkOutLocation: {
+          ...safeCoords,
+          isWithinGeofence: false,
+          isGeofenceVerified: false,
+          isIpVerified: isIpMatched,
+          distanceMeters: null,
+        },
+        checkoutNeedsReview: !isIpMatched,
+        checkoutReviewReason: isIpMatched ? null : 'IP_VERIFICATION_FAILED',
+      };
+    }
+
+    // GPS_ONLY checkout verification (never blocks checkout)
+    const branchLat = branch?.latitude;
+    const branchLng = branch?.longitude;
+    const allowedRadius =
+      branch?.radiusMeters ??
+      BRANCH_VERIFICATION_CONSTANTS.DEFAULT_RADIUS_METERS;
+    const hasValidBranchGeo =
+      Boolean(branch) &&
+      typeof branchLat === 'number' &&
+      typeof branchLng === 'number' &&
+      this.isValidCoordinatePair(branchLat, branchLng) &&
+      typeof allowedRadius === 'number' &&
+      Number.isFinite(allowedRadius) &&
+      allowedRadius >= BRANCH_VERIFICATION_CONSTANTS.MIN_RADIUS_METERS &&
+      allowedRadius <= BRANCH_VERIFICATION_CONSTANTS.MAX_RADIUS_METERS;
+
+    if (!hasValidBranchGeo || branchLat == null || branchLng == null) {
+      return {
+        checkOutLocation: {
+          ...safeCoords,
+          isWithinGeofence: false,
+          isGeofenceVerified: false,
+          isIpVerified: false,
+          distanceMeters: null,
+        },
+        checkoutNeedsReview: true,
+        checkoutReviewReason: 'BRANCH_COORDS_MISSING',
+      };
+    }
+
+    const clientLat = location?.latitude;
+    const clientLng = location?.longitude;
+    if (
+      !location ||
+      typeof clientLat !== 'number' ||
+      typeof clientLng !== 'number' ||
+      !this.isValidCoordinatePair(clientLat, clientLng)
+    ) {
+      return {
+        checkOutLocation: {
+          ...safeCoords,
+          isWithinGeofence: false,
+          isGeofenceVerified: false,
+          isIpVerified: false,
+          distanceMeters: null,
+        },
+        checkoutNeedsReview: true,
+        checkoutReviewReason: 'LOCATION_UNAVAILABLE',
+      };
+    }
+
+    const distance = AttendanceCalculationUtil.calculateHaversineDistance(
+      clientLat,
+      clientLng,
+      branchLat,
+      branchLng,
+    );
+
+    const hasAcceptableAccuracy =
+      typeof location.accuracyMeters === 'number' &&
+      Number.isFinite(location.accuracyMeters) &&
+      location.accuracyMeters >= 0 &&
+      location.accuracyMeters <= 100;
+
+    if (!hasAcceptableAccuracy) {
+      return {
+        checkOutLocation: {
+          ...safeCoords,
+          isWithinGeofence: false,
+          isGeofenceVerified: false,
+          isIpVerified: false,
+          distanceMeters: distance,
+        },
+        checkoutNeedsReview: true,
+        checkoutReviewReason: 'INACCURATE_GPS',
+      };
+    }
+
+    const isWithinGeofence = distance <= allowedRadius;
+    return {
+      checkOutLocation: {
+        ...safeCoords,
+        isWithinGeofence,
+        isGeofenceVerified: isWithinGeofence,
+        isIpVerified: false,
+        distanceMeters: distance,
+      },
+      checkoutNeedsReview: !isWithinGeofence,
+      checkoutReviewReason: isWithinGeofence ? null : 'OUTSIDE_GEOFENCE',
+    };
   }
 
   /**
@@ -615,16 +991,13 @@ export class AttendanceService {
       }
     }
 
-    // 4. Source & Network/Geofence Verification
-    // Production Rule: Avoid Desktop GPS Trap (desktops lack GPS chips; navigator.geolocation is 2-10km off).
-    // WEB punches enforce office Wi-Fi / static IP whitelist; MOBILE punches enforce GPS geofencing.
-    const isMobileDevice =
+    // 4. Source telemetry (audit only) & Network/Geofence Verification
+    const resolvedSource =
+      dto.source === AttendanceSource.MOBILE ||
       Boolean(dto.deviceInfo?.deviceId) ||
-      /Mobile|Android|iPhone|iPad/i.test(metadata.userAgent || '') ||
-      dto.source === AttendanceSource.MOBILE;
-    const resolvedSource = isMobileDevice
-      ? AttendanceSource.MOBILE
-      : AttendanceSource.WEB;
+      /Mobile|Android|iPhone|iPad/i.test(metadata.userAgent || '')
+        ? AttendanceSource.MOBILE
+        : AttendanceSource.WEB;
 
     let geofenceResult:
       | {
@@ -644,20 +1017,27 @@ export class AttendanceService {
         );
       }
 
-      const branchAllowedIps = branch.allowedIps ?? [];
-      const isIpMatched = AttendanceCalculationUtil.isIpAllowed(
-        metadata.ipAddress,
-        branchAllowedIps,
-      );
+      const verificationMode = resolveBranchVerificationMode(branch);
 
-      // CASE 2A: WEB PUNCH -> Enforce Office Wi-Fi / Static IP Whitelist
-      if (resolvedSource === AttendanceSource.WEB) {
-        const enforceIp = branch.enforceIpCheck !== false;
-
-        if (enforceIp && branchAllowedIps.length > 0 && !isIpMatched) {
+      if (verificationMode === OfficeVerificationMode.IP_ONLY) {
+        const branchAllowedIps = (branch.allowedIps ?? [])
+          .map((ip) => ip.trim())
+          .filter(Boolean);
+        if (branchAllowedIps.length === 0) {
           throw new AppError(
             ErrorCode.FORBIDDEN,
-            `Web punch-in restricted to office Wi-Fi network. Your IP (${metadata.ipAddress ?? 'unknown'}) is not authorized.`,
+            'Office IP verification is enabled for this branch, but no allowed IP addresses are configured.',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+        const isIpMatched = AttendanceCalculationUtil.isIpAllowed(
+          metadata.ipAddress,
+          branchAllowedIps,
+        );
+        if (!isIpMatched) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            `Office punch-in restricted to office Wi-Fi network. Your IP (${metadata.ipAddress ?? 'unknown'}) is not authorized.`,
             HttpStatus.FORBIDDEN,
           );
         }
@@ -665,65 +1045,29 @@ export class AttendanceService {
         geofenceResult = {
           isWithinGeofence: false,
           isGeofenceVerified: false,
-          isIpVerified: enforceIp ? isIpMatched : true,
+          isIpVerified: true,
           distanceMeters: null,
         };
       } else {
-        // CASE 2B: MOBILE PUNCH -> Enforce GPS Geofence
-        if (
-          !dto.location ||
-          typeof dto.location.latitude !== 'number' ||
-          typeof dto.location.longitude !== 'number'
-        ) {
-          throw new AppError(
-            ErrorCode.VALIDATION_ERROR,
-            'GPS coordinates (latitude and longitude) are required for mobile punch-in.',
-            HttpStatus.BAD_REQUEST,
-          );
-        }
-
-        // Reject weak/cell-tower GPS locks (prevents false jumps & cheap spoofing)
-        if (dto.location.accuracyMeters && dto.location.accuracyMeters > 100) {
-          throw new AppError(
-            ErrorCode.VALIDATION_ERROR,
-            `GPS signal is too weak (accuracy: ${Math.round(dto.location.accuracyMeters)}m). Step near a window and retry.`,
-            HttpStatus.BAD_REQUEST,
-          );
-        }
-
-        if (branch.latitude != null && branch.longitude != null) {
-          const allowedRadius = branch.radiusMeters ?? 150;
-          const distance = AttendanceCalculationUtil.calculateHaversineDistance(
-            dto.location.latitude,
-            dto.location.longitude,
-            branch.latitude,
-            branch.longitude,
-          );
-
-          if (distance > allowedRadius) {
-            throw new AppError(
-              ErrorCode.FORBIDDEN,
-              `You are ${distance}m away from ${branch.name}. Must be within ${allowedRadius}m to punch in.`,
-              HttpStatus.FORBIDDEN,
-            );
-          }
-
-          geofenceResult = {
-            isWithinGeofence: true,
-            isGeofenceVerified: true,
-            isIpVerified: isIpMatched,
-            distanceMeters: distance,
-          };
-        } else {
-          geofenceResult = {
-            isWithinGeofence: true,
-            isGeofenceVerified: true,
-            isIpVerified: isIpMatched,
-            distanceMeters: null,
-          };
-        }
+        // GPS_ONLY: identical for both WEB and MOBILE requests
+        const verifiedOfficeLocation = this.verifyOfficeGpsLocation(
+          dto.location,
+          branch,
+          false,
+          'punch in',
+        );
+        geofenceResult = {
+          isWithinGeofence: verifiedOfficeLocation.isWithinGeofence ?? false,
+          isGeofenceVerified:
+            verifiedOfficeLocation.isGeofenceVerified ?? false,
+          isIpVerified: false,
+          distanceMeters: verifiedOfficeLocation.distanceMeters ?? null,
+        };
       }
     } else {
+      if (dto.location !== undefined) {
+        this.validateOptionalRemoteLocation(dto.location);
+      }
       geofenceResult = {
         isWithinGeofence: false,
         isGeofenceVerified: false,
@@ -1148,8 +1492,11 @@ export class AttendanceService {
   ): Promise<AttendanceResponse> {
     const now = new Date();
     const employee = await this.getEmployeeForUser(actorId);
-    const { attendanceDate, timezone: branchTimezone } =
-      await this.resolveAttendanceDateForEmployee(employee, now);
+    const {
+      attendanceDate,
+      timezone: branchTimezone,
+      branch,
+    } = await this.resolveAttendanceDateForEmployee(employee, now);
 
     const attendance = await this.resolveActiveOrTodayAttendance(
       employee._id,
@@ -1322,6 +1669,13 @@ export class AttendanceService {
       shiftParams.minWorkMinutesForHalfDay,
     );
 
+    const checkOutVerification = this.evaluateCheckOutVerification(
+      dto.location,
+      attendance.workMode,
+      branch,
+      metadata.ipAddress,
+    );
+
     const session = await this.connection.startSession();
     let updated: AttendanceLean | null = null;
 
@@ -1361,6 +1715,9 @@ export class AttendanceService {
           isEarlyDeparture: earlyCalc.isEarlyDeparture,
           earlyDepartureMinutes: earlyCalc.earlyDepartureMinutes,
           dto,
+          checkOutLocation: checkOutVerification.checkOutLocation,
+          checkoutNeedsReview: checkOutVerification.checkoutNeedsReview,
+          checkoutReviewReason: checkOutVerification.checkoutReviewReason,
           ipAddress: metadata.ipAddress,
         });
 
@@ -1390,6 +1747,8 @@ export class AttendanceService {
               attendanceDate: attendance.attendanceDate,
               totalWorkMinutes: workCalc.totalWorkMinutes,
               dayStatus,
+              checkoutNeedsReview: checkOutVerification.checkoutNeedsReview,
+              checkoutReviewReason: checkOutVerification.checkoutReviewReason,
             },
           },
           s,
@@ -1592,17 +1951,19 @@ export class AttendanceService {
   ): Promise<TodayAttendanceStatusResponse> {
     const now = new Date();
     const employee = await this.getEligibleEmployeeForAttendance(actorId, now);
-    const { attendanceDate } = await this.resolveAttendanceDateForEmployee(
-      employee,
-      now,
-    );
+    const { attendanceDate, branch } =
+      await this.resolveAttendanceDateForEmployee(employee, now);
 
     const attendance = await this.resolveActiveOrTodayAttendance(
       employee._id,
       attendanceDate,
     );
 
-    return AttendanceMapper.toTodayStatus(attendance);
+    const officeVerificationMode = branch
+      ? resolveBranchVerificationMode(branch)
+      : null;
+
+    return AttendanceMapper.toTodayStatus(attendance, officeVerificationMode);
   }
 
   /**
@@ -2486,12 +2847,18 @@ export class AttendanceService {
             shiftParams,
           );
 
+        const regularizedWorkMode =
+          regularization.type === RegularizationType.ON_DUTY
+            ? WorkMode.ON_DUTY
+            : undefined;
+
         if (attendance) {
           // Update existing attendance record through mapper
           const updateData = AttendanceMapper.toRegularizedUpdateData({
             checkInTime: effectiveCheckIn,
             checkOutTime: effectiveCheckOut,
             status: calculatedStatus,
+            workMode: regularizedWorkMode,
             totalBreakMinutes,
             totalWorkMinutes: workCalc.totalWorkMinutes,
             overtimeMinutes: workCalc.overtimeMinutes,
@@ -2516,6 +2883,7 @@ export class AttendanceService {
             checkInTime: effectiveCheckIn,
             checkOutTime: effectiveCheckOut,
             status: calculatedStatus,
+            workMode: regularizedWorkMode,
             totalBreakMinutes,
             totalWorkMinutes: workCalc.totalWorkMinutes,
             overtimeMinutes: workCalc.overtimeMinutes,

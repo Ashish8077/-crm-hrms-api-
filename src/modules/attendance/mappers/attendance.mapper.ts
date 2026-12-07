@@ -14,11 +14,12 @@ import {
   GeoLocation,
   ShiftSnapshot,
 } from '../schemas/attendance.schema';
-import { CheckInDto, GeoLocationDto } from '../dto/check-in.dto';
+import { CheckInDto } from '../dto/check-in.dto';
 import { CheckOutDto } from '../dto/check-out.dto';
 import { StartBreakDto } from '../dto/start-break.dto';
 import { AttendanceCalculationUtil } from '../utils/attendance-calculation.util';
 import type { EmployeeSummaryDto } from '../../employees/dto/employee-lookup-response.dto';
+import type { OfficeVerificationMode } from '../../branches/constants/branch.constant';
 
 export interface ShiftSnapshotSource {
   name: string;
@@ -84,7 +85,9 @@ export interface CheckOutUpdateInput {
   ipAddress?: string | null;
   checkOutSource?: AttendanceSource;
   checkOutIp?: string | null;
-  checkOutLocation?: GeoLocationDto | GeoLocation;
+  checkOutLocation?: GeoLocation;
+  checkoutNeedsReview?: boolean;
+  checkoutReviewReason?: string | null;
   checkOutNotes?: string;
 }
 
@@ -95,6 +98,7 @@ export interface RegularizedAttendanceCreateInput {
   checkInTime: Date;
   checkOutTime: Date;
   status?: AttendanceStatus;
+  workMode?: WorkMode;
   totalBreakMinutes?: number;
   totalWorkMinutes: number;
   overtimeMinutes: number;
@@ -112,6 +116,7 @@ export interface RegularizedAttendanceUpdateInput {
   checkInTime: Date;
   checkOutTime: Date;
   status: AttendanceStatus;
+  workMode?: WorkMode;
   totalBreakMinutes?: number;
   totalWorkMinutes: number;
   overtimeMinutes: number;
@@ -168,6 +173,8 @@ export interface AttendanceResponse {
   checkOutSource?: AttendanceSource;
   checkInLocation?: GeoLocation;
   checkOutLocation?: GeoLocation;
+  checkoutNeedsReview?: boolean;
+  checkoutReviewReason?: string | null;
   checkInDeviceInfo?: DeviceInfo;
   checkOutDeviceInfo?: DeviceInfo;
   checkInNotes?: string;
@@ -180,6 +187,7 @@ export interface AttendanceResponse {
 export interface TodayAttendanceStatusResponse {
   isCheckedIn: boolean;
   isOnBreak: boolean;
+  officeVerificationMode?: OfficeVerificationMode | null;
   attendance: AttendanceResponse | null;
 }
 
@@ -375,8 +383,17 @@ export class AttendanceMapper {
     const ip = input.ipAddress || input.checkOutIp;
     if (ip) data.checkOutIp = ip;
 
-    const loc = input.dto?.location ?? input.checkOutLocation;
-    if (loc !== undefined) data.checkOutLocation = loc;
+    if (input.checkOutLocation !== undefined) {
+      data.checkOutLocation = input.checkOutLocation;
+    }
+
+    if (input.checkoutNeedsReview !== undefined) {
+      data.checkoutNeedsReview = input.checkoutNeedsReview;
+    }
+
+    if (input.checkoutReviewReason !== undefined) {
+      data.checkoutReviewReason = input.checkoutReviewReason;
+    }
 
     const notes = input.dto?.notes?.trim() ?? input.checkOutNotes?.trim();
     if (notes !== undefined) data.checkOutNotes = notes;
@@ -412,7 +429,7 @@ export class AttendanceMapper {
       checkInTime: input.checkInTime,
       checkOutTime: input.checkOutTime,
       status: input.status ?? AttendanceStatus.REGULARIZED,
-      workMode: WorkMode.OFFICE,
+      workMode: input.workMode ?? WorkMode.OFFICE,
       breaks: [],
       totalBreakMinutes: input.totalBreakMinutes ?? 0,
       totalWorkMinutes: input.totalWorkMinutes,
@@ -454,6 +471,10 @@ export class AttendanceMapper {
 
     if (input.totalBreakMinutes !== undefined) {
       data.totalBreakMinutes = input.totalBreakMinutes;
+    }
+
+    if (input.workMode !== undefined) {
+      data.workMode = input.workMode;
     }
 
     return data;
@@ -518,6 +539,8 @@ export class AttendanceMapper {
       checkOutSource: doc.checkOutSource,
       checkInLocation: doc.checkInLocation,
       checkOutLocation: doc.checkOutLocation,
+      checkoutNeedsReview: Boolean(doc.checkoutNeedsReview),
+      checkoutReviewReason: doc.checkoutReviewReason ?? null,
       checkInDeviceInfo: doc.checkInDeviceInfo,
       checkOutDeviceInfo: doc.checkOutDeviceInfo,
       checkInNotes: doc.checkInNotes,
@@ -543,11 +566,15 @@ export class AttendanceMapper {
 
   static toTodayStatus(
     attendance: AttendanceLean | null,
+    officeVerificationMode?: OfficeVerificationMode | null,
   ): TodayAttendanceStatusResponse {
+    const modeField =
+      officeVerificationMode !== undefined ? { officeVerificationMode } : {};
     if (!attendance) {
       return {
         isCheckedIn: false,
         isOnBreak: false,
+        ...modeField,
         attendance: null,
       };
     }
@@ -557,6 +584,7 @@ export class AttendanceMapper {
         attendance.status === AttendanceStatus.CHECKED_IN ||
         attendance.status === AttendanceStatus.ON_BREAK,
       isOnBreak: attendance.status === AttendanceStatus.ON_BREAK,
+      ...modeField,
       attendance: AttendanceMapper.toResponse(attendance),
     };
   }

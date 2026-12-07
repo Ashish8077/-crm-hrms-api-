@@ -313,16 +313,28 @@ describe('POST /api/v1/attendance/check-in (Production Edge Cases)', () => {
   // 2. Location & Network Security Validation
   // ───────────────────────────────────────────────────────────────────────────
   describe('2. Location & Network Security Validation', () => {
-    it('Mobile Geofence Pass: should allow check-in when mobile coordinates are within branch radius (50m away)', async () => {
-      // 50m offset north: ~0.00045 degrees latitude
+    it('GPS_ONLY Geofence Pass: allows both WEB and MOBILE when coordinates are within branch radius (including 60m default)', async () => {
+      await branchModel.updateOne(
+        { _id: defaultBranch._id },
+        {
+          $set: {
+            verificationMode: 'GPS_ONLY',
+            enforceIpCheck: false,
+          },
+          $unset: { radiusMeters: 1 },
+        },
+      );
+
+      // 50m offset north: ~0.00045 degrees latitude (within 60m default)
       const closeLocation = {
         latitude: 12.97205,
         longitude: 77.5946,
         accuracyMeters: 15,
       };
 
-      const response = await request(app.getHttpServer())
+      const mobileRes = await request(app.getHttpServer())
         .post('/api/v1/attendance/check-in')
+        .set('X-Forwarded-For', '203.0.113.88')
         .set(
           'User-Agent',
           'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)',
@@ -334,15 +346,36 @@ describe('POST /api/v1/attendance/check-in (Production Edge Cases)', () => {
         })
         .expect(HttpStatus.CREATED);
 
-      expect(response.body.success).toBe(true);
-      expect(response.body.data.checkInSource).toBe(AttendanceSource.MOBILE);
-      expect(response.body.data.checkInLocation.isGeofenceVerified).toBe(true);
+      expect(mobileRes.body.success).toBe(true);
+      expect(mobileRes.body.data.checkInSource).toBe(AttendanceSource.MOBILE);
+      expect(mobileRes.body.data.checkInLocation.isGeofenceVerified).toBe(true);
+      expect(mobileRes.body.data.checkInLocation.isIpVerified).toBe(false);
       expect(
-        response.body.data.checkInLocation.distanceMeters,
-      ).toBeLessThanOrEqual(150);
+        mobileRes.body.data.checkInLocation.distanceMeters,
+      ).toBeLessThanOrEqual(60);
+
+      await attendanceModel.deleteMany({});
+
+      const webRes = await request(app.getHttpServer())
+        .post('/api/v1/attendance/check-in')
+        .set('X-Forwarded-For', '203.0.113.88')
+        .set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)')
+        .send({
+          source: AttendanceSource.WEB,
+          location: closeLocation,
+        })
+        .expect(HttpStatus.CREATED);
+
+      expect(webRes.body.data.checkInSource).toBe(AttendanceSource.WEB);
+      expect(webRes.body.data.checkInLocation.isGeofenceVerified).toBe(true);
     });
 
-    it('Mobile Geofence Fail: should reject with HTTP 403 when mobile coordinates are outside radius (500m away)', async () => {
+    it('GPS_ONLY Geofence Fail: rejects with HTTP 403 when coordinates are outside radius (500m away) for WEB and MOBILE', async () => {
+      await branchModel.updateOne(
+        { _id: defaultBranch._id },
+        { $set: { verificationMode: 'GPS_ONLY', enforceIpCheck: false } },
+      );
+
       // 500m offset north: ~0.0045 degrees latitude
       const farLocation = {
         latitude: 12.9761,
@@ -352,6 +385,7 @@ describe('POST /api/v1/attendance/check-in (Production Edge Cases)', () => {
 
       const response = await request(app.getHttpServer())
         .post('/api/v1/attendance/check-in')
+        .set('X-Forwarded-For', '192.168.1.100')
         .set(
           'User-Agent',
           'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)',
@@ -370,7 +404,12 @@ describe('POST /api/v1/attendance/check-in (Production Edge Cases)', () => {
       expect(count).toBe(0);
     });
 
-    it('Weak GPS Accuracy Rejection: should reject mobile punch with HTTP 400 when accuracyMeters > 100m', async () => {
+    it('GPS_ONLY Weak Accuracy Rejection: rejects punch with HTTP 400 when accuracyMeters > 100m', async () => {
+      await branchModel.updateOne(
+        { _id: defaultBranch._id },
+        { $set: { verificationMode: 'GPS_ONLY', enforceIpCheck: false } },
+      );
+
       const weakGpsLocation = {
         latitude: 12.9716,
         longitude: 77.5946,
@@ -379,6 +418,7 @@ describe('POST /api/v1/attendance/check-in (Production Edge Cases)', () => {
 
       const response = await request(app.getHttpServer())
         .post('/api/v1/attendance/check-in')
+        .set('X-Forwarded-For', '192.168.1.100')
         .set('User-Agent', 'Mozilla/5.0 (Linux; Android 14; Pixel 8)')
         .send({
           source: AttendanceSource.MOBILE,
@@ -390,7 +430,7 @@ describe('POST /api/v1/attendance/check-in (Production Edge Cases)', () => {
       expect(response.body.error.message).toMatch(/GPS signal is too weak/i);
     });
 
-    it('Web IP Whitelist CIDR Subnet Enforcement: should allow authorized subnet IP (10.0.0.45) and reject unauthorized external IP with HTTP 403', async () => {
+    it('IP_ONLY CIDR Subnet Enforcement: allows authorized subnet IP for both WEB and MOBILE without GPS and rejects unauthorized IP', async () => {
       // 1. Authorized CIDR subnet IP (10.0.0.45 matches 10.0.0.0/24)
       const allowedRes = await request(app.getHttpServer())
         .post('/api/v1/attendance/check-in')
@@ -400,11 +440,30 @@ describe('POST /api/v1/attendance/check-in (Production Edge Cases)', () => {
         .expect(HttpStatus.CREATED);
 
       expect(allowedRes.body.data.checkInLocation.isIpVerified).toBe(true);
+      expect(allowedRes.body.data.checkInLocation.isGeofenceVerified).toBe(
+        false,
+      );
 
       // Clean attendance record for second test
       await attendanceModel.deleteMany({});
 
-      // 2. Unauthorized public ISP IP (203.0.113.88)
+      // 2. MOBILE on authorized IP succeeds without GPS on IP_ONLY branch
+      const mobileIpRes = await request(app.getHttpServer())
+        .post('/api/v1/attendance/check-in')
+        .set('X-Forwarded-For', '10.0.0.45')
+        .set(
+          'User-Agent',
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)',
+        )
+        .send({ source: AttendanceSource.MOBILE })
+        .expect(HttpStatus.CREATED);
+
+      expect(mobileIpRes.body.data.checkInSource).toBe(AttendanceSource.MOBILE);
+      expect(mobileIpRes.body.data.checkInLocation.isIpVerified).toBe(true);
+
+      await attendanceModel.deleteMany({});
+
+      // 3. Unauthorized public ISP IP (203.0.113.88)
       const blockedRes = await request(app.getHttpServer())
         .post('/api/v1/attendance/check-in')
         .set('X-Forwarded-For', '203.0.113.88')
@@ -413,7 +472,156 @@ describe('POST /api/v1/attendance/check-in (Production Edge Cases)', () => {
         .expect(HttpStatus.FORBIDDEN);
 
       expect(blockedRes.body.error.message).toMatch(
-        /Web punch-in restricted to office Wi-Fi network/i,
+        /punch-in restricted to office Wi-Fi network/i,
+      );
+    });
+
+    it('IP_ONLY Anti-Bypass (E2E): rejects source: MOBILE bypass from unauthorized IP even with valid GPS coordinates', async () => {
+      const response = await request(app.getHttpServer())
+        .post('/api/v1/attendance/check-in')
+        .set('X-Forwarded-For', '203.0.113.88')
+        .set(
+          'User-Agent',
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)',
+        )
+        .send({
+          source: AttendanceSource.MOBILE,
+          deviceInfo: { deviceId: 'iphone-spoof-id' },
+          location: {
+            latitude: branchCoordinates.latitude,
+            longitude: branchCoordinates.longitude,
+            accuracyMeters: 10,
+          },
+        })
+        .expect(HttpStatus.FORBIDDEN);
+
+      expect(response.body.error.message).toMatch(
+        /punch-in restricted to office Wi-Fi network/i,
+      );
+    });
+
+    it('IP_ONLY Fail-Closed (E2E): fails closed when allowedIps is empty', async () => {
+      await branchModel.updateOne(
+        { _id: defaultBranch._id },
+        {
+          $set: {
+            allowedIps: [],
+            verificationMode: 'IP_ONLY',
+            enforceIpCheck: true,
+          },
+        },
+      );
+
+      await request(app.getHttpServer())
+        .post('/api/v1/attendance/check-in')
+        .set('X-Forwarded-For', '192.168.1.100')
+        .set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)')
+        .send({ source: AttendanceSource.WEB })
+        .expect(HttpStatus.FORBIDDEN);
+    });
+
+    it('GPS_ONLY Fail-Closed & Honest Audit (E2E): fails closed when branch coords missing; requires GPS on WEB and sets isIpVerified: false', async () => {
+      await branchModel.updateOne(
+        { _id: defaultBranch._id },
+        {
+          $set: {
+            verificationMode: 'GPS_ONLY',
+            enforceIpCheck: false,
+            latitude: null,
+            longitude: null,
+          },
+        },
+      );
+
+      // Missing branch coordinates -> fails closed (403)
+      await request(app.getHttpServer())
+        .post('/api/v1/attendance/check-in')
+        .set('X-Forwarded-For', '203.0.113.88')
+        .send({
+          source: AttendanceSource.MOBILE,
+          location: {
+            latitude: branchCoordinates.latitude,
+            longitude: branchCoordinates.longitude,
+            accuracyMeters: 10,
+          },
+        })
+        .expect(HttpStatus.FORBIDDEN);
+
+      // Restore branch coordinates -> external IP + valid GPS succeeds with isIpVerified: false
+      await branchModel.updateOne(
+        { _id: defaultBranch._id },
+        {
+          $set: {
+            latitude: branchCoordinates.latitude,
+            longitude: branchCoordinates.longitude,
+          },
+        },
+      );
+
+      const okRes = await request(app.getHttpServer())
+        .post('/api/v1/attendance/check-in')
+        .set('X-Forwarded-For', '203.0.113.88')
+        .set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)')
+        .send({
+          source: AttendanceSource.WEB,
+          location: {
+            latitude: branchCoordinates.latitude,
+            longitude: branchCoordinates.longitude,
+            accuracyMeters: 10,
+          },
+        })
+        .expect(HttpStatus.CREATED);
+
+      expect(okRes.body.data.checkInLocation.isGeofenceVerified).toBe(true);
+      expect(okRes.body.data.checkInLocation.isIpVerified).toBe(false);
+    });
+
+    it('Non-blocking Check-out (E2E): succeeds when GPS location fails/unavailable under GPS_ONLY and flags checkoutNeedsReview for HR', async () => {
+      await branchModel.updateOne(
+        { _id: defaultBranch._id },
+        { $set: { verificationMode: 'GPS_ONLY', enforceIpCheck: false } },
+      );
+
+      await request(app.getHttpServer())
+        .post('/api/v1/attendance/check-in')
+        .set('X-Forwarded-For', '203.0.113.88')
+        .send({
+          source: AttendanceSource.WEB,
+          location: {
+            latitude: branchCoordinates.latitude,
+            longitude: branchCoordinates.longitude,
+            accuracyMeters: 10,
+          },
+        })
+        .expect(HttpStatus.CREATED);
+
+      // Backdate checkInTime past 60s cooldown
+      await attendanceModel.updateOne(
+        { employeeId: activeEmployee._id },
+        { $set: { checkInTime: new Date(Date.now() - 5 * 60 * 1000) } },
+      );
+
+      const checkOutRes = await request(app.getHttpServer())
+        .post('/api/v1/attendance/check-out')
+        .set('X-Forwarded-For', '203.0.113.88')
+        .send({
+          location: {
+            latitude: 12.9761,
+            longitude: 77.5946,
+            accuracyMeters: 15,
+          },
+        })
+        .expect(HttpStatus.OK);
+
+      expect(checkOutRes.body.data.checkOutLocation.isGeofenceVerified).toBe(
+        false,
+      );
+      expect(checkOutRes.body.data.checkOutLocation.isWithinGeofence).toBe(
+        false,
+      );
+      expect(checkOutRes.body.data.checkoutNeedsReview).toBe(true);
+      expect(checkOutRes.body.data.checkoutReviewReason).toBe(
+        'OUTSIDE_GEOFENCE',
       );
     });
 
