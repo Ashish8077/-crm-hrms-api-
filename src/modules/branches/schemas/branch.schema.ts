@@ -1,5 +1,9 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument, Types } from 'mongoose';
+import {
+  BRANCH_VERIFICATION_CONSTANTS,
+  OfficeVerificationMode,
+} from '../constants/branch.constant';
 
 export type BranchDocument = HydratedDocument<Branch>;
 
@@ -26,18 +30,20 @@ export class Branch {
   @Prop({
     type: Number,
     required: false,
+    default: null,
   })
-  latitude?: number;
+  latitude?: number | null;
 
   @Prop({
     type: Number,
     required: false,
+    default: null,
   })
-  longitude?: number;
+  longitude?: number | null;
 
   @Prop({
     type: Number,
-    default: 150,
+    default: BRANCH_VERIFICATION_CONSTANTS.DEFAULT_RADIUS_METERS,
   })
   radiusMeters?: number;
 
@@ -46,6 +52,13 @@ export class Branch {
     default: [],
   })
   allowedIps?: string[];
+
+  @Prop({
+    type: String,
+    enum: Object.values(OfficeVerificationMode),
+    default: OfficeVerificationMode.IP_ONLY,
+  })
+  verificationMode?: OfficeVerificationMode;
 
   @Prop({
     type: Boolean,

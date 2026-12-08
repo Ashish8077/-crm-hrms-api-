@@ -92,3 +92,44 @@ export const ATTENDANCE_CONSTANTS = {
   // Attendance Regularization Guards (SLA / Payroll Lockout Window)
   REGULARIZATION_MAX_PAST_DAYS: 7,
 } as const;
+
+export enum WorkModeRequestType {
+  WFH = 'WFH',
+  ON_DUTY = 'ON_DUTY',
+}
+
+export enum WorkModeRequestStatus {
+  PENDING = 'PENDING',
+  APPROVED = 'APPROVED',
+  REJECTED = 'REJECTED',
+  CANCELLED = 'CANCELLED',
+}
+
+export const WORK_MODE_REQUEST_CONSTANTS = {
+  MAX_DATE_RANGE_DAYS: 60,
+  REASON_MIN_LENGTH: 5,
+  REASON_MAX_LENGTH: 500,
+  PURPOSE_MIN_LENGTH: 3,
+  PURPOSE_MAX_LENGTH: 200,
+  DESTINATION_MIN_LENGTH: 2,
+  DESTINATION_MAX_LENGTH: 200,
+  ATTACHMENT_URL_MAX_LENGTH: 500,
+  REMARKS_MAX_LENGTH: 500,
+  REJECTION_REASON_MIN_LENGTH: 5,
+} as const;
+
+export function mapRequestTypeToWorkMode(
+  requestType: WorkModeRequestType,
+): WorkMode {
+  return requestType === WorkModeRequestType.ON_DUTY
+    ? WorkMode.ON_DUTY
+    : WorkMode.WORK_FROM_HOME;
+}
+
+export function mapWorkModeToRequestType(
+  workMode?: WorkMode,
+): WorkModeRequestType | null {
+  if (workMode === WorkMode.WORK_FROM_HOME) return WorkModeRequestType.WFH;
+  if (workMode === WorkMode.ON_DUTY) return WorkModeRequestType.ON_DUTY;
+  return null;
+}

@@ -142,6 +142,11 @@ export class EmployeeDashboardService {
         checkOutTime: att?.checkOutTime ? new Date(att.checkOutTime) : null,
         status: att?.status ?? null,
         attendanceDate: att?.attendanceDate ?? null,
+        officeVerificationMode: todayAttendance.officeVerificationMode ?? null,
+        workMode: att?.workMode ?? null,
+        ...(todayAttendance.approvedWorkMode !== undefined
+          ? { approvedWorkMode: todayAttendance.approvedWorkMode }
+          : {}),
       };
     }
 

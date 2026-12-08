@@ -21,6 +21,7 @@ import {
   EmploymentType,
 } from '../../employees/constants/employee.constant';
 import { ShiftService } from './shift.service';
+import { WorkModeRequestService } from './work-mode-request.service';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { AuditAction } from '../../audit-logs/constants/audit-log.constant';
 import { AuthorizationService } from '../../authorization/authorization.service';
@@ -34,10 +35,13 @@ import {
   RegularizationStatus,
   RegularizationType,
   WorkMode,
+  WorkModeRequestStatus,
+  WorkModeRequestType,
 } from '../constants/attendance.constant';
 import { ShiftLean } from '../repositories/shift.repository';
 import { BranchRepository } from '../../branches/repositories/branch.repository';
 import { Branch } from '../../branches/schemas/branch.schema';
+import { OfficeVerificationMode } from '../../branches/constants/branch.constant';
 import { CheckInDto } from '../dto/check-in.dto';
 import { CheckOutDto } from '../dto/check-out.dto';
 import { StartBreakDto } from '../dto/start-break.dto';
@@ -84,6 +88,7 @@ describe('AttendanceService', () => {
   let employeeRepo: jest.Mocked<EmployeeRepository>;
   let branchRepo: jest.Mocked<BranchRepository>;
   let shiftService: jest.Mocked<ShiftService>;
+  let workModeRequestService: jest.Mocked<WorkModeRequestService>;
   let auditLogsService: jest.Mocked<AuditLogsService>;
   let authorizationService: jest.Mocked<AuthorizationService>;
   let leaveRequestRepo: jest.Mocked<LeaveRequestRepository>;
@@ -311,6 +316,15 @@ describe('AttendanceService', () => {
           },
         },
         {
+          provide: WorkModeRequestService,
+          useValue: {
+            findApprovedRequestForAttendance: jest.fn().mockResolvedValue(null),
+            findAnyApprovedRemoteForAttendanceDate: jest
+              .fn()
+              .mockResolvedValue(null),
+          },
+        },
+        {
           provide: AuditLogsService,
           useValue: {
             createAuditLog: jest.fn(),
@@ -351,6 +365,7 @@ describe('AttendanceService', () => {
     branchRepo = module.get(BranchRepository);
     branchRepo.findById.mockResolvedValue(mockBranch);
     shiftService = module.get(ShiftService);
+    workModeRequestService = module.get(WorkModeRequestService);
     auditLogsService = module.get(AuditLogsService);
     authorizationService = module.get(AuthorizationService);
     leaveRequestRepo = module.get(LeaveRequestRepository);
@@ -1274,11 +1289,17 @@ describe('AttendanceService', () => {
         );
       });
 
-      it('should allow check-in within branch geofence (<150m) and populate isWithinGeofence: true and distance', async () => {
-        branchRepo.findById.mockResolvedValue(mockBranch);
+      it('GPS_ONLY: allows WEB and MOBILE check-in within configured radius (150m preserved) and sets isGeofenceVerified: true, isIpVerified: false', async () => {
+        const gpsBranch = {
+          ...mockBranch,
+          verificationMode: OfficeVerificationMode.GPS_ONLY,
+          enforceIpCheck: false,
+          radiusMeters: 150,
+        } as unknown as Branch;
+        branchRepo.findById.mockResolvedValue(gpsBranch);
 
-        // Near point ~70m away
-        const dto: CheckInDto = {
+        // ~70m away — inside explicit 150m radius for both WEB and MOBILE
+        const mobileDto: CheckInDto = {
           source: AttendanceSource.MOBILE,
           location: {
             latitude: 12.9721,
@@ -1287,163 +1308,87 @@ describe('AttendanceService', () => {
           },
         };
 
-        const result = await service.checkIn(actorUserId, dto, clientMetadata);
-        expect(result.status).toBe(AttendanceStatus.CHECKED_IN);
-        expect(result.checkInLocation?.isWithinGeofence).toBe(true);
-        expect(result.checkInLocation?.isGeofenceVerified).toBe(true);
-        expect(result.checkInLocation?.isIpVerified).toBe(true);
-        expect(typeof result.checkInLocation?.distanceMeters).toBe('number');
-      });
-
-      it('should reject check-in when coordinates are outside the 150m geofence radius', async () => {
-        branchRepo.findById.mockResolvedValue(mockBranch);
-
-        // Point ~500m away
-        const dto: CheckInDto = {
-          source: AttendanceSource.MOBILE,
-          location: {
-            latitude: 12.976,
-            longitude: 77.5946,
-          },
-        };
-
-        await expect(
-          service.checkIn(actorUserId, dto, clientMetadata),
-        ).rejects.toMatchObject({
-          code: ErrorCode.FORBIDDEN,
-          statusCode: HttpStatus.FORBIDDEN,
-        });
-      });
-
-      it('should reject weak GPS accuracy (>100m) to prevent cell-tower jumps and spoofing', async () => {
-        branchRepo.findById.mockResolvedValue(mockBranch);
-
-        const dto: CheckInDto = {
-          source: AttendanceSource.MOBILE,
-          location: {
-            latitude: 12.9721,
-            longitude: 77.595,
-            accuracyMeters: 180, // Weak accuracy
-          },
-        };
-
-        await expect(
-          service.checkIn(actorUserId, dto, clientMetadata),
-        ).rejects.toMatchObject({
-          code: ErrorCode.VALIDATION_ERROR,
-          statusCode: HttpStatus.BAD_REQUEST,
-        });
-      });
-
-      it('should never trust client-provided address string when coordinates are outside geofence', async () => {
-        branchRepo.findById.mockResolvedValue(mockBranch);
-
-        // Employee sitting at home passes fake branch address text with home GPS coordinates
-        const dto: CheckInDto = {
-          source: AttendanceSource.MOBILE,
-          location: {
-            latitude: 12.976,
-            longitude: 77.5946,
-            address: 'Headquarters Tower A, President Suite',
-          },
-        };
-
-        await expect(
-          service.checkIn(actorUserId, dto, clientMetadata),
-        ).rejects.toMatchObject({
-          code: ErrorCode.FORBIDDEN,
-          statusCode: HttpStatus.FORBIDDEN,
-        });
-      });
-
-      it('should allow WEB check-in without GPS when client IP matches branch office Wi-Fi static IP (avoids Desktop GPS trap)', async () => {
-        branchRepo.findById.mockResolvedValue(mockBranch);
-
-        const dto: CheckInDto = {
-          source: AttendanceSource.WEB,
-        };
-        const officeMetadata = {
-          ipAddress: '192.168.1.100',
-          userAgent: 'Desktop/Browser',
-        };
-
-        const result = await service.checkIn(actorUserId, dto, officeMetadata);
-        expect(result.status).toBe(AttendanceStatus.CHECKED_IN);
-        expect(result.checkInSource).toBe(AttendanceSource.WEB);
-        expect(result.checkInLocation?.isIpVerified).toBe(true);
-        expect(result.checkInLocation?.isGeofenceVerified).toBe(false);
-        expect(attendanceRepo.create).toHaveBeenCalledWith(
-          expect.objectContaining({
-            checkInSource: AttendanceSource.WEB,
-            checkInIp: '192.168.1.100',
-          }),
-          expect.anything(),
+        const mobileRes = await service.checkIn(
+          actorUserId,
+          mobileDto,
+          clientMetadata,
         );
+        expect(mobileRes.status).toBe(AttendanceStatus.CHECKED_IN);
+        expect(mobileRes.checkInLocation?.isWithinGeofence).toBe(true);
+        expect(mobileRes.checkInLocation?.isGeofenceVerified).toBe(true);
+        expect(mobileRes.checkInLocation?.isIpVerified).toBe(false);
+        expect(typeof mobileRes.checkInLocation?.distanceMeters).toBe('number');
+
+        const webRes = await service.checkIn(
+          actorUserId,
+          { ...mobileDto, source: AttendanceSource.WEB },
+          { ipAddress: '203.0.113.99', userAgent: 'Desktop/Browser' },
+        );
+        expect(webRes.checkInLocation?.isGeofenceVerified).toBe(true);
+        expect(webRes.checkInLocation?.isIpVerified).toBe(false);
       });
 
-      it('should reject WEB check-in without GPS when client IP does not match branch office static IP', async () => {
-        branchRepo.findById.mockResolvedValue(mockBranch);
+      it('GPS_ONLY: defaults to 60m geofence radius when branch.radiusMeters is omitted (50m passes, 70m rejects)', async () => {
+        const defaultRadiusBranch = {
+          ...mockBranch,
+          verificationMode: OfficeVerificationMode.GPS_ONLY,
+          enforceIpCheck: false,
+          radiusMeters: undefined,
+        } as unknown as Branch;
+        branchRepo.findById.mockResolvedValue(defaultRadiusBranch);
 
-        // Rogue employee sends source: WEB from outside office Wi-Fi without GPS
-        const dto: CheckInDto = {
-          source: AttendanceSource.WEB,
-        };
-        const externalMetadata = {
-          ipAddress: '203.0.113.199',
-          userAgent: 'Desktop/Browser',
-        };
+        // ~50m north passes 60m default
+        const within60 = await service.checkIn(
+          actorUserId,
+          {
+            location: {
+              latitude: 12.97205,
+              longitude: 77.5946,
+              accuracyMeters: 10,
+            },
+          },
+          clientMetadata,
+        );
+        expect(within60.checkInLocation?.isGeofenceVerified).toBe(true);
+        expect(within60.checkInLocation?.distanceMeters).toBeLessThanOrEqual(
+          60,
+        );
 
+        // ~70m away rejects 60m default for both WEB and MOBILE
         await expect(
-          service.checkIn(actorUserId, dto, externalMetadata),
+          service.checkIn(
+            actorUserId,
+            {
+              source: AttendanceSource.WEB,
+              location: {
+                latitude: 12.9721,
+                longitude: 77.595,
+                accuracyMeters: 10,
+              },
+            },
+            clientMetadata,
+          ),
         ).rejects.toMatchObject({
           code: ErrorCode.FORBIDDEN,
           statusCode: HttpStatus.FORBIDDEN,
         });
       });
 
-      it('should detect mobile User-Agent and force GPS coordinates even if client specifies source: WEB (spoofing prevention)', async () => {
-        branchRepo.findById.mockResolvedValue(mockBranch);
-
-        // Rogue employee on mobile fakes source: WEB without GPS
-        const dto: CheckInDto = {
-          source: AttendanceSource.WEB,
-        };
-        const mobileMetadata = {
-          ipAddress: '192.168.1.100',
-          userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X)',
-        };
-
-        await expect(
-          service.checkIn(actorUserId, dto, mobileMetadata),
-        ).rejects.toMatchObject({
-          code: ErrorCode.VALIDATION_ERROR,
-          statusCode: HttpStatus.BAD_REQUEST,
-        });
-      });
-
-      it('should strictly reject MOBILE check-in when GPS coordinates are omitted', async () => {
-        branchRepo.findById.mockResolvedValue(mockBranch);
+      it('GPS_ONLY: rejects check-in when coordinates are outside branch radius (500m away) for WEB and MOBILE', async () => {
+        const gpsBranch = {
+          ...mockBranch,
+          verificationMode: OfficeVerificationMode.GPS_ONLY,
+          enforceIpCheck: false,
+        } as unknown as Branch;
+        branchRepo.findById.mockResolvedValue(gpsBranch);
 
         const dto: CheckInDto = {
           source: AttendanceSource.MOBILE,
-        };
-
-        await expect(
-          service.checkIn(actorUserId, dto, clientMetadata),
-        ).rejects.toMatchObject({
-          code: ErrorCode.VALIDATION_ERROR,
-          statusCode: HttpStatus.BAD_REQUEST,
-        });
-      });
-
-      it('should reject WFH or ON_DUTY workMode with 403 FORBIDDEN when employee isRemoteAllowed is false', async () => {
-        employeeRepo.findByUserId.mockResolvedValue({
-          ...mockEmployee,
-          isRemoteAllowed: false,
-        });
-
-        const dto: CheckInDto = {
-          workMode: WorkMode.WORK_FROM_HOME,
+          location: {
+            latitude: 12.976,
+            longitude: 77.5946,
+            accuracyMeters: 20,
+          },
         };
 
         await expect(
@@ -1454,21 +1399,309 @@ describe('AttendanceService', () => {
         });
       });
 
-      it('should allow WFH workMode when employee isRemoteAllowed is true, bypassing branch geofence', async () => {
+      it('GPS_ONLY: rejects weak GPS accuracy (>100m)', async () => {
+        const gpsBranch = {
+          ...mockBranch,
+          verificationMode: OfficeVerificationMode.GPS_ONLY,
+          enforceIpCheck: false,
+        } as unknown as Branch;
+        branchRepo.findById.mockResolvedValue(gpsBranch);
+
+        await expect(
+          service.checkIn(
+            actorUserId,
+            {
+              source: AttendanceSource.MOBILE,
+              location: {
+                latitude: 12.9716,
+                longitude: 77.5946,
+                accuracyMeters: 180,
+              },
+            },
+            clientMetadata,
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.VALIDATION_ERROR,
+          statusCode: HttpStatus.BAD_REQUEST,
+        });
+      });
+
+      it('GPS_ONLY: never trusts client-provided address string when coordinates are outside geofence', async () => {
+        const gpsBranch = {
+          ...mockBranch,
+          verificationMode: OfficeVerificationMode.GPS_ONLY,
+          enforceIpCheck: false,
+        } as unknown as Branch;
+        branchRepo.findById.mockResolvedValue(gpsBranch);
+
+        await expect(
+          service.checkIn(
+            actorUserId,
+            {
+              source: AttendanceSource.MOBILE,
+              location: {
+                latitude: 12.976,
+                longitude: 77.5946,
+                accuracyMeters: 20,
+                address: 'Headquarters Tower A, President Suite',
+              },
+            },
+            clientMetadata,
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+        });
+      });
+
+      it('IP_ONLY: allows both WEB and MOBILE without GPS when client IP matches branch static IP', async () => {
+        const ipOnlyBranch = {
+          ...mockBranch,
+          verificationMode: OfficeVerificationMode.IP_ONLY,
+        } as unknown as Branch;
+        branchRepo.findById.mockResolvedValue(ipOnlyBranch);
+
+        const webRes = await service.checkIn(
+          actorUserId,
+          { source: AttendanceSource.WEB },
+          { ipAddress: '192.168.1.100', userAgent: 'Desktop/Browser' },
+        );
+        expect(webRes.status).toBe(AttendanceStatus.CHECKED_IN);
+        expect(webRes.checkInSource).toBe(AttendanceSource.WEB);
+        expect(webRes.checkInLocation?.isIpVerified).toBe(true);
+        expect(webRes.checkInLocation?.isGeofenceVerified).toBe(false);
+
+        const mobileRes = await service.checkIn(
+          actorUserId,
+          { source: AttendanceSource.MOBILE },
+          {
+            ipAddress: '192.168.1.100',
+            userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)',
+          },
+        );
+        expect(mobileRes.status).toBe(AttendanceStatus.CHECKED_IN);
+        expect(mobileRes.checkInSource).toBe(AttendanceSource.MOBILE);
+        expect(mobileRes.checkInLocation?.isIpVerified).toBe(true);
+        expect(mobileRes.checkInLocation?.isGeofenceVerified).toBe(false);
+      });
+
+      it('IP_ONLY: rejects unauthorized IP for both WEB and MOBILE even if valid GPS coordinates are passed', async () => {
+        const ipOnlyBranch = {
+          ...mockBranch,
+          verificationMode: OfficeVerificationMode.IP_ONLY,
+        } as unknown as Branch;
+        branchRepo.findById.mockResolvedValue(ipOnlyBranch);
+
+        await expect(
+          service.checkIn(
+            actorUserId,
+            { source: AttendanceSource.WEB },
+            { ipAddress: '203.0.113.199', userAgent: 'Desktop/Browser' },
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+        });
+
+        await expect(
+          service.checkIn(
+            actorUserId,
+            {
+              source: AttendanceSource.MOBILE,
+              deviceInfo: { deviceId: 'attacker-device-id' },
+              location: {
+                latitude: 12.9716,
+                longitude: 77.5946,
+                accuracyMeters: 10,
+              },
+            },
+            { ipAddress: '203.0.113.250', userAgent: 'iPhone' },
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+        });
+      });
+
+      it('GPS_ONLY: rejects omitted, missing accuracy, NaN, or out-of-range coordinates regardless of WEB/MOBILE source', async () => {
+        const gpsBranch = {
+          ...mockBranch,
+          verificationMode: OfficeVerificationMode.GPS_ONLY,
+          enforceIpCheck: false,
+        } as unknown as Branch;
+        branchRepo.findById.mockResolvedValue(gpsBranch);
+
+        // Omitted location with source: WEB
+        await expect(
+          service.checkIn(
+            actorUserId,
+            { source: AttendanceSource.WEB },
+            { ipAddress: '192.168.1.100', userAgent: 'Desktop/Browser' },
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.VALIDATION_ERROR,
+          statusCode: HttpStatus.BAD_REQUEST,
+        });
+
+        // Missing accuracyMeters
+        await expect(
+          service.checkIn(
+            actorUserId,
+            {
+              source: AttendanceSource.MOBILE,
+              location: { latitude: 12.9716, longitude: 77.5946 },
+            },
+            clientMetadata,
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.VALIDATION_ERROR,
+          statusCode: HttpStatus.BAD_REQUEST,
+        });
+
+        // NaN coordinate
+        await expect(
+          service.checkIn(
+            actorUserId,
+            {
+              source: AttendanceSource.MOBILE,
+              location: {
+                latitude: Number.NaN,
+                longitude: 77.5946,
+                accuracyMeters: 10,
+              },
+            },
+            clientMetadata,
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.VALIDATION_ERROR,
+          statusCode: HttpStatus.BAD_REQUEST,
+        });
+
+        // Out-of-range coordinate
+        await expect(
+          service.checkIn(
+            actorUserId,
+            {
+              source: AttendanceSource.MOBILE,
+              location: {
+                latitude: 95,
+                longitude: 77.5946,
+                accuracyMeters: 10,
+              },
+            },
+            clientMetadata,
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.VALIDATION_ERROR,
+          statusCode: HttpStatus.BAD_REQUEST,
+        });
+      });
+
+      it('should reject WFH or ON_DUTY workMode with 403 FORBIDDEN when no approved request covers attendance date (even if isRemoteAllowed is true)', async () => {
         employeeRepo.findByUserId.mockResolvedValue({
           ...mockEmployee,
           isRemoteAllowed: true,
         });
+        workModeRequestService.findApprovedRequestForAttendance.mockResolvedValue(
+          null,
+        );
+
+        await expect(
+          service.checkIn(
+            actorUserId,
+            { workMode: WorkMode.WORK_FROM_HOME },
+            clientMetadata,
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+        });
+
+        await expect(
+          service.checkIn(
+            actorUserId,
+            { workMode: WorkMode.ON_DUTY },
+            clientMetadata,
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+        });
+      });
+
+      it('should allow WFH check-in when an approved WFH request exists for employee and date, bypassing office IP/GPS checks even when isRemoteAllowed is false', async () => {
+        const wfhReqId = new Types.ObjectId();
+        employeeRepo.findByUserId.mockResolvedValue({
+          ...mockEmployee,
+          isRemoteAllowed: false,
+        });
         branchRepo.findById.mockResolvedValue(mockBranch);
+        workModeRequestService.findApprovedRequestForAttendance.mockImplementation(
+          (_empId, _date, mode) =>
+            Promise.resolve(
+              mode === WorkMode.WORK_FROM_HOME
+                ? ({
+                    _id: wfhReqId,
+                    employeeId,
+                    requestType: WorkModeRequestType.WFH,
+                    startDate: '2026-10-15',
+                    endDate: '2026-10-15',
+                    status: WorkModeRequestStatus.APPROVED,
+                  } as never)
+                : null,
+            ),
+        );
 
-        const dto: CheckInDto = {
-          workMode: WorkMode.WORK_FROM_HOME,
-        };
-
-        const result = await service.checkIn(actorUserId, dto, clientMetadata);
+        const result = await service.checkIn(
+          actorUserId,
+          { workMode: WorkMode.WORK_FROM_HOME },
+          { ipAddress: '198.51.100.99', userAgent: 'Jest/1.0' },
+        );
         expect(result.status).toBe(AttendanceStatus.CHECKED_IN);
         expect(result.workMode).toBe(WorkMode.WORK_FROM_HOME);
+        expect(result.workModeRequestId).toBe(wfhReqId.toString());
         expect(result.checkInLocation?.isGeofenceVerified).toBe(false);
+        expect(result.checkInLocation?.isIpVerified).toBe(false);
+      });
+
+      it('should reject WFH check-in when only ON_DUTY is approved, and allow ON_DUTY when an approved ON_DUTY request exists', async () => {
+        const onDutyReqId = new Types.ObjectId();
+        employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+        branchRepo.findById.mockResolvedValue(mockBranch);
+        workModeRequestService.findApprovedRequestForAttendance.mockImplementation(
+          (_empId, _date, mode) =>
+            Promise.resolve(
+              mode === WorkMode.ON_DUTY
+                ? ({
+                    _id: onDutyReqId,
+                    employeeId,
+                    requestType: WorkModeRequestType.ON_DUTY,
+                    startDate: '2026-10-15',
+                    endDate: '2026-10-15',
+                    status: WorkModeRequestStatus.APPROVED,
+                  } as never)
+                : null,
+            ),
+        );
+
+        await expect(
+          service.checkIn(
+            actorUserId,
+            { workMode: WorkMode.WORK_FROM_HOME },
+            clientMetadata,
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+        });
+
+        const result = await service.checkIn(
+          actorUserId,
+          { workMode: WorkMode.ON_DUTY },
+          { ipAddress: '198.51.100.99', userAgent: 'Jest/1.0' },
+        );
+        expect(result.workMode).toBe(WorkMode.ON_DUTY);
+        expect(result.workModeRequestId).toBe(onDutyReqId.toString());
       });
 
       it('should sanitize HTML tags from notes and trim whitespace', async () => {
@@ -1479,6 +1712,88 @@ describe('AttendanceService', () => {
         const result = await service.checkIn(actorUserId, dto, clientMetadata);
         expect(result.checkInNotes).toBe(
           'alert("hack")Client meeting at 10 AM',
+        );
+      });
+
+      it('fails closed when IP_ONLY branch has empty allowedIps', async () => {
+        const emptyIpBranch = {
+          ...mockBranch,
+          verificationMode: OfficeVerificationMode.IP_ONLY,
+          allowedIps: [],
+        } as unknown as Branch;
+        branchRepo.findById.mockResolvedValue(emptyIpBranch);
+
+        await expect(
+          service.checkIn(
+            actorUserId,
+            { source: AttendanceSource.WEB },
+            clientMetadata,
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+        });
+        expect(attendanceRepo.create).not.toHaveBeenCalled();
+      });
+
+      it('fails closed when GPS_ONLY branch coordinates are missing', async () => {
+        const noCoordsBranch = {
+          ...mockBranch,
+          latitude: null,
+          longitude: null,
+          verificationMode: OfficeVerificationMode.GPS_ONLY,
+          enforceIpCheck: false,
+        } as unknown as Branch;
+        branchRepo.findById.mockResolvedValue(noCoordsBranch);
+
+        await expect(
+          service.checkIn(
+            actorUserId,
+            {
+              source: AttendanceSource.MOBILE,
+              location: {
+                latitude: 12.9716,
+                longitude: 77.5946,
+                accuracyMeters: 10,
+              },
+            },
+            clientMetadata,
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+        });
+        expect(attendanceRepo.create).not.toHaveBeenCalled();
+      });
+
+      it('safely ignores invalid CIDR prefix in branch allowedIps without throwing', async () => {
+        const badCidrBranch = {
+          ...mockBranch,
+          allowedIps: ['192.168.1.0/99', '127.0.0.1'],
+          verificationMode: OfficeVerificationMode.IP_ONLY,
+        } as unknown as Branch;
+        branchRepo.findById.mockResolvedValue(badCidrBranch);
+
+        const res = await service.checkIn(
+          actorUserId,
+          { workMode: WorkMode.OFFICE },
+          clientMetadata,
+        );
+        expect(res.status).toBe(AttendanceStatus.CHECKED_IN);
+        expect(res.checkInLocation?.isIpVerified).toBe(true);
+      });
+
+      it('getTodayStatus returns resolved officeVerificationMode for the employee branch', async () => {
+        branchRepo.findById.mockResolvedValue({
+          ...mockBranch,
+          verificationMode: OfficeVerificationMode.GPS_ONLY,
+        });
+        attendanceRepo.findByEmployeeAndDate.mockResolvedValue(null);
+        attendanceRepo.findActiveSessionByEmployee.mockResolvedValue(null);
+
+        const todayStatus = await service.getTodayStatus(actorUserId);
+        expect(todayStatus.officeVerificationMode).toBe(
+          OfficeVerificationMode.GPS_ONLY,
         );
       });
     });
@@ -1610,6 +1925,213 @@ describe('AttendanceService', () => {
       );
       expect(auditLogsService.createAuditLog).toHaveBeenCalled();
       expect(result.status).toBe(AttendanceStatus.PRESENT);
+    });
+
+    it('Non-blocking checkOut (GPS_ONLY): allows checkout when location is unavailable, out of geofence, or weak accuracy and flags HR review without marking verified', async () => {
+      employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+      branchRepo.findById.mockResolvedValue({
+        ...mockBranch,
+        verificationMode: OfficeVerificationMode.GPS_ONLY,
+        enforceIpCheck: false,
+      });
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+        ...mockAttendance,
+        workMode: WorkMode.OFFICE,
+        checkInTime: new Date(Date.now() - 4 * 60 * 60 * 1000),
+      });
+      attendanceRepo.checkOutSession.mockImplementation((_id, data) =>
+        Promise.resolve({
+          ...mockAttendance,
+          ...(data as Partial<AttendanceLean>),
+        }),
+      );
+
+      // 1. GPS unavailable (location omitted)
+      const unavailableRes = await service.checkOut(
+        actorUserId,
+        {},
+        clientMetadata,
+      );
+      expect(unavailableRes.status).toBe(AttendanceStatus.HALF_DAY);
+      expect(unavailableRes.checkoutNeedsReview).toBe(true);
+      expect(unavailableRes.checkoutReviewReason).toBe('LOCATION_UNAVAILABLE');
+      expect(unavailableRes.checkOutLocation?.isGeofenceVerified).toBe(false);
+      expect(unavailableRes.checkOutLocation?.isWithinGeofence).toBe(false);
+      expect(unavailableRes.checkOutLocation?.isIpVerified).toBe(false);
+
+      // 2. Outside geofence
+      const outsideRes = await service.checkOut(
+        actorUserId,
+        {
+          location: {
+            latitude: 12.976,
+            longitude: 77.5946,
+            accuracyMeters: 20,
+          },
+        },
+        clientMetadata,
+      );
+      expect(outsideRes.checkoutNeedsReview).toBe(true);
+      expect(outsideRes.checkoutReviewReason).toBe('OUTSIDE_GEOFENCE');
+      expect(outsideRes.checkOutLocation?.isGeofenceVerified).toBe(false);
+      expect(outsideRes.checkOutLocation?.isWithinGeofence).toBe(false);
+      expect(outsideRes.checkOutLocation?.distanceMeters).toBeGreaterThan(150);
+
+      // 3. Inaccurate GPS (accuracy > 100m or missing)
+      const weakRes = await service.checkOut(
+        actorUserId,
+        {
+          location: {
+            latitude: 12.9716,
+            longitude: 77.5946,
+            accuracyMeters: 250,
+          },
+        },
+        clientMetadata,
+      );
+      expect(weakRes.checkoutNeedsReview).toBe(true);
+      expect(weakRes.checkoutReviewReason).toBe('INACCURATE_GPS');
+      expect(weakRes.checkOutLocation?.isGeofenceVerified).toBe(false);
+    });
+
+    it('Non-blocking checkOut (GPS_ONLY): verifies valid in-radius checkout without HR review flag and ignores spoofed client booleans', async () => {
+      employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+      branchRepo.findById.mockResolvedValue({
+        ...mockBranch,
+        verificationMode: OfficeVerificationMode.GPS_ONLY,
+        enforceIpCheck: false,
+      });
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+        ...mockAttendance,
+        workMode: WorkMode.OFFICE,
+        checkInTime: new Date(Date.now() - 4 * 60 * 60 * 1000),
+      });
+      attendanceRepo.checkOutSession.mockImplementation((_id, data) =>
+        Promise.resolve({
+          ...mockAttendance,
+          ...(data as Partial<AttendanceLean>),
+        }),
+      );
+
+      const spoofedLocation = {
+        latitude: 12.9716,
+        longitude: 77.5946,
+        accuracyMeters: 12,
+        address: '<b>HQ</b>',
+        isWithinGeofence: false,
+        isGeofenceVerified: false,
+        isIpVerified: true,
+        distanceMeters: 9999,
+      } as unknown as CheckOutDto['location'];
+
+      const res = await service.checkOut(
+        actorUserId,
+        { location: spoofedLocation },
+        { ipAddress: '203.0.113.55', userAgent: 'Jest/1.0' },
+      );
+
+      expect(res.checkoutNeedsReview).toBe(false);
+      expect(res.checkoutReviewReason).toBeNull();
+      expect(res.checkOutLocation).toEqual({
+        latitude: 12.9716,
+        longitude: 77.5946,
+        accuracyMeters: 12,
+        address: 'HQ',
+        isWithinGeofence: true,
+        isGeofenceVerified: true,
+        isIpVerified: false,
+        distanceMeters: 0,
+      });
+    });
+
+    it('Non-blocking checkOut (IP_ONLY): succeeds when IP mismatches and flags for HR review with isIpVerified: false', async () => {
+      employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+      branchRepo.findById.mockResolvedValue({
+        ...mockBranch,
+        verificationMode: OfficeVerificationMode.IP_ONLY,
+      });
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+        ...mockAttendance,
+        workMode: WorkMode.OFFICE,
+        checkInTime: new Date(Date.now() - 4 * 60 * 60 * 1000),
+      });
+      attendanceRepo.checkOutSession.mockImplementation((_id, data) =>
+        Promise.resolve({
+          ...mockAttendance,
+          ...(data as Partial<AttendanceLean>),
+        }),
+      );
+
+      const failedIpOut = await service.checkOut(
+        actorUserId,
+        {},
+        { ipAddress: '203.0.113.55', userAgent: 'Desktop/Browser' },
+      );
+      expect(failedIpOut.checkoutNeedsReview).toBe(true);
+      expect(failedIpOut.checkoutReviewReason).toBe('IP_VERIFICATION_FAILED');
+      expect(failedIpOut.checkOutLocation?.isIpVerified).toBe(false);
+      expect(failedIpOut.checkOutLocation?.isGeofenceVerified).toBe(false);
+
+      const matchedIpOut = await service.checkOut(
+        actorUserId,
+        {},
+        { ipAddress: '192.168.1.100', userAgent: 'Desktop/Browser' },
+      );
+      expect(matchedIpOut.checkoutNeedsReview).toBe(false);
+      expect(matchedIpOut.checkoutReviewReason).toBeNull();
+      expect(matchedIpOut.checkOutLocation?.isIpVerified).toBe(true);
+    });
+
+    it('checkOut (WORK_FROM_HOME): strips untrusted verification flags and does not flag for HR review', async () => {
+      employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+      branchRepo.findById.mockResolvedValue(mockBranch);
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+        ...mockAttendance,
+        workMode: WorkMode.WORK_FROM_HOME,
+        checkInTime: new Date(Date.now() - 4 * 60 * 60 * 1000),
+      });
+      attendanceRepo.checkOutSession.mockImplementation((_id, data) =>
+        Promise.resolve({
+          ...mockAttendance,
+          workMode: WorkMode.WORK_FROM_HOME,
+          ...(data as Partial<AttendanceLean>),
+        }),
+      );
+
+      const spoofedRemoteLoc = {
+        latitude: 12.9716,
+        longitude: 77.5946,
+        accuracyMeters: 50,
+        isWithinGeofence: true,
+        isGeofenceVerified: true,
+        isIpVerified: true,
+        distanceMeters: 0,
+      } as unknown as CheckOutDto['location'];
+
+      const res = await service.checkOut(
+        actorUserId,
+        { location: spoofedRemoteLoc },
+        clientMetadata,
+      );
+
+      expect(res.checkoutNeedsReview).toBe(false);
+      expect(attendanceRepo.checkOutSession).toHaveBeenCalledWith(
+        mockAttendance._id,
+        expect.objectContaining({
+          checkoutNeedsReview: false,
+          checkoutReviewReason: null,
+          checkOutLocation: {
+            latitude: 12.9716,
+            longitude: 77.5946,
+            accuracyMeters: 50,
+            isWithinGeofence: false,
+            isGeofenceVerified: false,
+            isIpVerified: false,
+            distanceMeters: null,
+          },
+        }),
+        expect.anything(),
+      );
     });
   });
 
@@ -7848,6 +8370,83 @@ describe('AttendanceService', () => {
         expect.objectContaining({ actorId: unlinkedHrAdminId }),
         expect.anything(),
       );
+    });
+
+    it('Phase 1 (Fix 8): maps RegularizationType.ON_DUTY to WorkMode.ON_DUTY on both new and existing attendance records while preserving TIME_CORRECTION workMode', async () => {
+      const unlinkedHrAdminId = new Types.ObjectId();
+      const onDutyReg: AttendanceRegularizationLean = {
+        ...mockRegularization,
+        type: RegularizationType.ON_DUTY,
+        attendanceId: null,
+      };
+
+      regularizationRepo.findById.mockResolvedValue(onDutyReg);
+      employeeRepo.findByUserId.mockResolvedValue(null);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      authorizationService.hasPermission.mockResolvedValue(true);
+      regularizationRepo.updateStatus.mockResolvedValue({
+        ...onDutyReg,
+        status: RegularizationStatus.APPROVED,
+      });
+      shiftService.resolveShift.mockResolvedValue(mockShift);
+
+      // 1. No existing attendance record -> creates with workMode: ON_DUTY
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValue(null);
+      attendanceRepo.create.mockResolvedValue({
+        ...mockAttendance,
+        workMode: WorkMode.ON_DUTY,
+      });
+
+      await service.approveRegularization(
+        regularizationId,
+        unlinkedHrAdminId,
+        { reviewRemarks: 'Approved client site visit' },
+        clientMetadata,
+      );
+      expect(attendanceRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({ workMode: WorkMode.ON_DUTY }),
+        expect.anything(),
+      );
+
+      // 2. Existing attendance record -> updates workMode to ON_DUTY
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+        ...mockAttendance,
+        status: AttendanceStatus.INCOMPLETE,
+      });
+      attendanceRepo.updateById.mockResolvedValue({
+        ...mockAttendance,
+        status: AttendanceStatus.PRESENT,
+        workMode: WorkMode.ON_DUTY,
+      });
+
+      await service.approveRegularization(
+        regularizationId,
+        unlinkedHrAdminId,
+        { reviewRemarks: 'Approved client site visit' },
+        clientMetadata,
+      );
+      expect(attendanceRepo.updateById).toHaveBeenCalledWith(
+        mockAttendance._id,
+        expect.objectContaining({ workMode: WorkMode.ON_DUTY }),
+        expect.anything(),
+      );
+
+      // 3. TIME_CORRECTION does not overwrite workMode
+      attendanceRepo.updateById.mockClear();
+      regularizationRepo.findById.mockResolvedValue(mockRegularization);
+      regularizationRepo.updateStatus.mockResolvedValue({
+        ...mockRegularization,
+        status: RegularizationStatus.APPROVED,
+      });
+
+      await service.approveRegularization(
+        regularizationId,
+        unlinkedHrAdminId,
+        { reviewRemarks: 'Time correction' },
+        clientMetadata,
+      );
+      const updatePayload = attendanceRepo.updateById.mock.calls[0][1];
+      expect(updatePayload.workMode).toBeUndefined();
     });
 
     it('allows linked active HR Admin (non-reporting manager) with ATTENDANCE_APPROVE to approve, while rejecting unlinked manager-only and soft-deleted actors with 403', async () => {

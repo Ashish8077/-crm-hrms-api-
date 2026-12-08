@@ -1,3 +1,9 @@
+import {
+  normalizeClientIp,
+  parseTrustedProxyConfig,
+} from '../common/utils/ip-validation.util';
+import { resolveCorsOriginConfig } from '../common/utils/cors-origin.util';
+
 function parseBooleanEnv(raw: string | undefined, fallback: boolean): boolean {
   if (raw === undefined || raw.trim() === '') {
     return fallback;
@@ -8,31 +14,46 @@ function parseBooleanEnv(raw: string | undefined, fallback: boolean): boolean {
   return fallback;
 }
 
-function parseNonNegativeIntEnv(
-  raw: string | undefined,
-  fallback: number,
-): number {
-  if (raw === undefined || raw.trim() === '') {
-    return fallback;
-  }
-  const parsed = Number(raw);
-  return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
-}
-
 export default () => {
   const nodeEnv = process.env.NODE_ENV ?? 'development';
   const isProduction = nodeEnv === 'production';
+  const corsConfig = resolveCorsOriginConfig({
+    nodeEnv,
+    corsOriginRaw: process.env.CORS_ORIGIN,
+    corsDevOriginsRaw: process.env.CORS_DEV_ORIGINS,
+  });
+
+  const isDevelopment = nodeEnv === 'development';
+  const ipSimulationRequested = parseBooleanEnv(
+    process.env.ATTENDANCE_IP_SIMULATION_ENABLED,
+    false,
+  );
+  const ipSimulationEnabled = isDevelopment && ipSimulationRequested;
+  const simulatedIp = ipSimulationEnabled
+    ? normalizeClientIp(
+        process.env.ATTENDANCE_SIMULATED_IP?.trim() || '122.161.64.85',
+      )
+    : null;
 
   return {
     app: {
       nodeEnv,
       port: Number(process.env.PORT ?? 3000),
-      corsOrigin: process.env.CORS_ORIGIN,
-      trustProxy: parseNonNegativeIntEnv(process.env.TRUST_PROXY, 0),
+      corsOrigin: corsConfig.primaryOrigin,
+      corsAllowedOrigins: corsConfig.allowedOrigins,
+      trustProxy: parseTrustedProxyConfig(
+        process.env.TRUST_PROXY,
+        process.env.TRUSTED_PROXY_IPS,
+      ),
       swaggerEnabled: parseBooleanEnv(
         process.env.SWAGGER_ENABLED,
         !isProduction,
       ),
+    },
+
+    attendance: {
+      ipSimulationEnabled,
+      simulatedIp,
     },
 
     database: {

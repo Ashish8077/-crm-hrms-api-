@@ -43,6 +43,7 @@ import { ListRegularizationQueryDto } from './dto/list-regularization-query.dto'
 import { RegularizationStatus } from './constants/attendance.constant';
 import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
+import { extractClientIp } from '../../common/utils/ip-validation.util';
 
 @ApiTags('Attendance')
 @ApiBearerAuth('access-token')
@@ -60,7 +61,7 @@ export class AttendanceController {
   @ApiCreatedResponse({ description: 'Check-in recorded successfully.' })
   @RequirePermissions(PermissionKeys.ATTENDANCE_CREATE)
   async checkIn(@Body() dto: CheckInDto, @Req() request: AuthenticatedRequest) {
-    const ipAddress = request.ip ?? null;
+    const ipAddress = extractClientIp(request);
     const userAgent = request.headers['user-agent'] ?? null;
     const result = await this.attendanceService.checkIn(
       request.user.userId,
@@ -82,7 +83,7 @@ export class AttendanceController {
     @Body() dto: AdminManualAttendanceDto,
     @Req() request: AuthenticatedRequest,
   ) {
-    const ipAddress = request.ip ?? null;
+    const ipAddress = extractClientIp(request);
     const userAgent = request.headers['user-agent'] ?? null;
     const result = await this.attendanceService.recordManualAttendance(
       request.user.userId,
@@ -101,7 +102,7 @@ export class AttendanceController {
     @Body() dto: CheckOutDto,
     @Req() request: AuthenticatedRequest,
   ) {
-    const ipAddress = request.ip ?? null;
+    const ipAddress = extractClientIp(request);
     const userAgent = request.headers['user-agent'] ?? null;
     const result = await this.attendanceService.checkOut(
       request.user.userId,
@@ -119,7 +120,7 @@ export class AttendanceController {
     @Body() dto: StartBreakDto,
     @Req() request: AuthenticatedRequest,
   ) {
-    const ipAddress = request.ip ?? null;
+    const ipAddress = extractClientIp(request);
     const userAgent = request.headers['user-agent'] ?? null;
     const result = await this.attendanceService.startBreak(
       request.user.userId,
@@ -138,7 +139,7 @@ export class AttendanceController {
     @Body() dto: EndBreakDto,
     @Req() request: AuthenticatedRequest,
   ) {
-    const ipAddress = request.ip ?? null;
+    const ipAddress = extractClientIp(request);
     const userAgent = request.headers['user-agent'] ?? null;
     const result = await this.attendanceService.endBreak(
       request.user.userId,
@@ -229,7 +230,7 @@ export class AttendanceController {
     @Body() dto: CreateRegularizationDto,
     @Req() request: AuthenticatedRequest,
   ) {
-    const ipAddress = request.ip ?? null;
+    const ipAddress = extractClientIp(request);
     const userAgent = request.headers['user-agent'] ?? null;
     const result = await this.attendanceService.createRegularization(
       request.user.userId,
@@ -274,7 +275,7 @@ export class AttendanceController {
     @Body() dto: ReviewRegularizationDto,
     @Req() request: AuthenticatedRequest,
   ) {
-    const ipAddress = request.ip ?? null;
+    const ipAddress = extractClientIp(request);
     const userAgent = request.headers['user-agent'] ?? null;
     const result = await this.attendanceService.approveRegularization(
       id,
@@ -302,7 +303,7 @@ export class AttendanceController {
     @Body() dto: RejectRegularizationDto,
     @Req() request: AuthenticatedRequest,
   ) {
-    const ipAddress = request.ip ?? null;
+    const ipAddress = extractClientIp(request);
     const userAgent = request.headers['user-agent'] ?? null;
     const result = await this.attendanceService.rejectRegularization(
       id,
@@ -332,7 +333,7 @@ export class AttendanceController {
     @Body() dto: UpdateRegularizationStatusDto,
     @Req() request: AuthenticatedRequest,
   ) {
-    const ipAddress = request.ip ?? null;
+    const ipAddress = extractClientIp(request);
     const userAgent = request.headers['user-agent'] ?? null;
     const reviewRemarks =
       dto.comments ?? dto.notes ?? dto.reason ?? dto.reviewRemarks;

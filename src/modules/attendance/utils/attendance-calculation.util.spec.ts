@@ -828,6 +828,33 @@ describe('AttendanceCalculationUtil', () => {
         AttendanceCalculationUtil.isIpAllowed('not-an-ip', ['192.168.1.1']),
       ).toBe(false);
     });
+
+    it('should safely ignore malformed or out-of-range IPv4/IPv6 CIDR prefixes without throwing', () => {
+      expect(() =>
+        AttendanceCalculationUtil.isIpAllowed('192.168.1.10', [
+          '192.168.1.0/33',
+          '192.168.1.0/-1',
+          '192.168.1.0/24abc',
+          '10.0.0.0/24/1',
+          '2001:db8::/129',
+        ]),
+      ).not.toThrow();
+
+      expect(
+        AttendanceCalculationUtil.isIpAllowed('192.168.1.10', [
+          '192.168.1.0/33',
+          '2001:db8::/129',
+          '192.168.1.0/24abc',
+        ]),
+      ).toBe(false);
+
+      expect(
+        AttendanceCalculationUtil.isIpAllowed('192.168.1.10', [
+          '192.168.1.0/99',
+          '192.168.1.0/24',
+        ]),
+      ).toBe(true);
+    });
   });
 
   describe('parsePunchTimestamp', () => {

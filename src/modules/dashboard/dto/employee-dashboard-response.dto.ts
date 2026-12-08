@@ -1,7 +1,11 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { EmploymentStatus } from '../../employees/constants/employee.constant';
 import { OnboardingStatus } from '../../employees/constants/onboarding.constant';
-import { AttendanceStatus } from '../../attendance/constants/attendance.constant';
+import {
+  AttendanceStatus,
+  WorkMode,
+} from '../../attendance/constants/attendance.constant';
+import { OfficeVerificationMode } from '../../branches/constants/branch.constant';
 import {
   SalaryStructureBasis,
   SalaryStructureFrequency,
@@ -46,6 +50,27 @@ export class DashboardAttendanceSummaryDto {
 
   @ApiPropertyOptional({ example: '2026-11-30', nullable: true })
   attendanceDate!: string | null;
+
+  @ApiPropertyOptional({
+    enum: OfficeVerificationMode,
+    example: OfficeVerificationMode.IP_ONLY,
+    nullable: true,
+  })
+  officeVerificationMode?: OfficeVerificationMode | null;
+
+  @ApiPropertyOptional({
+    enum: WorkMode,
+    example: WorkMode.OFFICE,
+    nullable: true,
+  })
+  workMode?: WorkMode | null;
+
+  @ApiPropertyOptional({
+    enum: WorkMode,
+    example: WorkMode.WORK_FROM_HOME,
+    nullable: true,
+  })
+  approvedWorkMode?: WorkMode | null;
 }
 
 export class DashboardLeaveBalanceItemDto {

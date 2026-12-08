@@ -6,7 +6,8 @@ import { ConfigService } from '@nestjs/config';
 interface ValidatedEnv {
   NODE_ENV: string;
   COOKIE_SECURE?: boolean;
-  TRUST_PROXY?: number;
+  TRUST_PROXY?: string | boolean | number;
+  TRUSTED_PROXY_IPS?: string;
   SWAGGER_ENABLED?: boolean;
   SMTP_HOST?: string;
   SMTP_PORT?: number;
@@ -141,26 +142,28 @@ describe('envValidationSchema', () => {
       process.env = { ...origEnv };
     });
 
-    it('defaults COOKIE_SECURE=false, TRUST_PROXY=0, SWAGGER_ENABLED=true in development when omitted', () => {
+    it('defaults COOKIE_SECURE=false, trustProxy=false, SWAGGER_ENABLED=true in development when omitted', () => {
       const devEnv = { ...baseValidEnv, NODE_ENV: 'development' };
       const devValidation = envValidationSchema.validate(devEnv);
       expect(devValidation.error).toBeUndefined();
       const validated = devValidation.value as ValidatedEnv;
       expect(validated.COOKIE_SECURE).toBe(false);
-      expect(validated.TRUST_PROXY).toBe(0);
+      expect(validated.TRUST_PROXY).toBe('');
+      expect(validated.TRUSTED_PROXY_IPS).toBe('');
       expect(validated.SWAGGER_ENABLED).toBe(true);
 
       process.env = { ...devEnv } as unknown as NodeJS.ProcessEnv;
       delete process.env.COOKIE_SECURE;
       delete process.env.TRUST_PROXY;
+      delete process.env.TRUSTED_PROXY_IPS;
       delete process.env.SWAGGER_ENABLED;
       const loaded = configuration();
       expect(loaded.cookie.secure).toBe(false);
-      expect(loaded.app.trustProxy).toBe(0);
+      expect(loaded.app.trustProxy).toBe(false);
       expect(loaded.app.swaggerEnabled).toBe(true);
     });
 
-    it('defaults COOKIE_SECURE=true, TRUST_PROXY=0, SWAGGER_ENABLED=false in production when omitted', () => {
+    it('defaults COOKIE_SECURE=true, trustProxy=false, SWAGGER_ENABLED=false in production when omitted', () => {
       const prodEnv = {
         ...baseValidEnv,
         NODE_ENV: 'production',
@@ -172,20 +175,22 @@ describe('envValidationSchema', () => {
       expect(prodValidation.error).toBeUndefined();
       const validated = prodValidation.value as ValidatedEnv;
       expect(validated.COOKIE_SECURE).toBe(true);
-      expect(validated.TRUST_PROXY).toBe(0);
+      expect(validated.TRUST_PROXY).toBe('');
+      expect(validated.TRUSTED_PROXY_IPS).toBe('');
       expect(validated.SWAGGER_ENABLED).toBe(false);
 
       process.env = { ...prodEnv } as unknown as NodeJS.ProcessEnv;
       delete process.env.COOKIE_SECURE;
       delete process.env.TRUST_PROXY;
+      delete process.env.TRUSTED_PROXY_IPS;
       delete process.env.SWAGGER_ENABLED;
       const loaded = configuration();
       expect(loaded.cookie.secure).toBe(true);
-      expect(loaded.app.trustProxy).toBe(0);
+      expect(loaded.app.trustProxy).toBe(false);
       expect(loaded.app.swaggerEnabled).toBe(false);
     });
 
-    it('honors explicit COOKIE_SECURE, TRUST_PROXY, and SWAGGER_ENABLED values and rejects invalid ones', () => {
+    it('honors strict TRUST_PROXY / TRUSTED_PROXY_IPS values and rejects unsafe or invalid ones', () => {
       const explicitProd = {
         ...baseValidEnv,
         NODE_ENV: 'production',
@@ -193,25 +198,61 @@ describe('envValidationSchema', () => {
         SMTP_USER: 'apikey',
         SMTP_PASS: 'SG.valid',
         COOKIE_SECURE: 'false',
-        TRUST_PROXY: '1',
+        TRUST_PROXY: 'loopback',
+        TRUSTED_PROXY_IPS: '10.0.0.5, 172.16.0.0/12',
         SWAGGER_ENABLED: 'true',
       };
       const explicitValidation = envValidationSchema.validate(explicitProd);
       expect(explicitValidation.error).toBeUndefined();
       const validated = explicitValidation.value as ValidatedEnv;
       expect(validated.COOKIE_SECURE).toBe(false);
-      expect(validated.TRUST_PROXY).toBe(1);
+      expect(validated.TRUST_PROXY).toBe('loopback');
+      expect(validated.TRUSTED_PROXY_IPS).toBe('10.0.0.5, 172.16.0.0/12');
       expect(validated.SWAGGER_ENABLED).toBe(true);
 
       process.env = { ...explicitProd } as unknown as NodeJS.ProcessEnv;
       const loaded = configuration();
       expect(loaded.cookie.secure).toBe(false);
-      expect(loaded.app.trustProxy).toBe(1);
+      expect(loaded.app.trustProxy).toEqual([
+        'loopback',
+        '10.0.0.5',
+        '172.16.0.0/12',
+      ]);
       expect(loaded.app.swaggerEnabled).toBe(true);
 
+      process.env = {
+        ...baseValidEnv,
+        TRUSTED_PROXY_IPS: '10.1.0.0/16',
+      } as unknown as NodeJS.ProcessEnv;
+      delete process.env.TRUST_PROXY;
+      expect(envValidationSchema.validate(process.env).error).toBeUndefined();
+      expect(configuration().app.trustProxy).toEqual(['10.1.0.0/16']);
+
+      // Reject blind trust ("true"), numeric hop counts ("1", 1, -1), invalid CIDR, and contradiction
       expect(
         envValidationSchema.validate({ ...baseValidEnv, TRUST_PROXY: -1 })
           .error,
+      ).toBeDefined();
+      expect(
+        envValidationSchema.validate({ ...baseValidEnv, TRUST_PROXY: '1' })
+          .error,
+      ).toBeDefined();
+      expect(
+        envValidationSchema.validate({ ...baseValidEnv, TRUST_PROXY: 'true' })
+          .error,
+      ).toBeDefined();
+      expect(
+        envValidationSchema.validate({
+          ...baseValidEnv,
+          TRUSTED_PROXY_IPS: 'not-an-ip',
+        }).error,
+      ).toBeDefined();
+      expect(
+        envValidationSchema.validate({
+          ...baseValidEnv,
+          TRUST_PROXY: 'false',
+          TRUSTED_PROXY_IPS: '10.0.0.5',
+        }).error,
       ).toBeDefined();
       expect(
         envValidationSchema.validate({
@@ -261,6 +302,174 @@ describe('envValidationSchema', () => {
           }),
         ),
       ).toBe(false);
+    });
+  });
+
+  describe('CORS_ORIGIN and CORS_DEV_ORIGINS allowlist validation', () => {
+    const origEnv = { ...process.env };
+
+    afterEach(() => {
+      process.env = { ...origEnv };
+    });
+
+    it('allows primary CORS_ORIGIN plus CORS_DEV_ORIGINS in development', () => {
+      const devEnv = {
+        ...baseValidEnv,
+        NODE_ENV: 'development',
+        CORS_ORIGIN: 'http://localhost:3001',
+        CORS_DEV_ORIGINS: 'http://192.168.1.5:3001',
+      };
+
+      const validation = envValidationSchema.validate(devEnv);
+      expect(validation.error).toBeUndefined();
+
+      process.env = { ...devEnv } as unknown as NodeJS.ProcessEnv;
+      const loaded = configuration();
+      expect(loaded.app.corsOrigin).toBe('http://localhost:3001');
+      expect(loaded.app.corsAllowedOrigins).toEqual([
+        'http://localhost:3001',
+        'http://192.168.1.5:3001',
+      ]);
+    });
+
+    it('supports multiple exact HTTP/HTTPS origins and ignores CORS_DEV_ORIGINS in production', () => {
+      const prodEnv = {
+        ...baseValidEnv,
+        NODE_ENV: 'production',
+        CORS_ORIGIN: 'https://app.company.com, https://admin.company.com',
+        CORS_DEV_ORIGINS: 'http://192.168.1.5:3001',
+        SMTP_HOST: 'smtp.sendgrid.net',
+        SMTP_USER: 'apikey',
+        SMTP_PASS: 'SG.valid',
+      };
+
+      const validation = envValidationSchema.validate(prodEnv);
+      expect(validation.error).toBeUndefined();
+
+      process.env = { ...prodEnv } as unknown as NodeJS.ProcessEnv;
+      const loaded = configuration();
+      expect(loaded.app.corsOrigin).toBe('https://app.company.com');
+      expect(loaded.app.corsAllowedOrigins).toEqual([
+        'https://app.company.com',
+        'https://admin.company.com',
+      ]);
+    });
+
+    it('rejects wildcards, malformed URLs, paths, and unsupported protocols', () => {
+      for (const badOrigin of [
+        '*',
+        'https://*.company.com',
+        'not-a-url',
+        'http://localhost:3001/',
+        'http://localhost:3001/login',
+        'ws://localhost:3001',
+        'ftp://localhost:3001',
+      ]) {
+        expect(
+          envValidationSchema.validate({
+            ...baseValidEnv,
+            CORS_ORIGIN: badOrigin,
+          }).error,
+        ).toBeDefined();
+
+        expect(
+          envValidationSchema.validate({
+            ...baseValidEnv,
+            CORS_DEV_ORIGINS: badOrigin,
+          }).error,
+        ).toBeDefined();
+      }
+    });
+  });
+
+  describe('Development-only ATTENDANCE_IP_SIMULATION_ENABLED & ATTENDANCE_SIMULATED_IP', () => {
+    const origEnv = { ...process.env };
+
+    afterEach(() => {
+      process.env = { ...origEnv };
+    });
+
+    it('defaults ATTENDANCE_IP_SIMULATION_ENABLED=false across environments', () => {
+      const devResult = envValidationSchema.validate({
+        ...baseValidEnv,
+        NODE_ENV: 'development',
+      });
+      expect(devResult.error).toBeUndefined();
+
+      process.env = {
+        ...baseValidEnv,
+        NODE_ENV: 'development',
+      } as unknown as NodeJS.ProcessEnv;
+      delete process.env.ATTENDANCE_IP_SIMULATION_ENABLED;
+      expect(configuration().attendance).toEqual({
+        ipSimulationEnabled: false,
+        simulatedIp: null,
+      });
+    });
+
+    it('allows simulation in development with default 122.161.64.85 or valid override IP', () => {
+      const defaultSimEnv = {
+        ...baseValidEnv,
+        NODE_ENV: 'development',
+        ATTENDANCE_IP_SIMULATION_ENABLED: 'true',
+      };
+      expect(envValidationSchema.validate(defaultSimEnv).error).toBeUndefined();
+
+      process.env = { ...defaultSimEnv } as unknown as NodeJS.ProcessEnv;
+      delete process.env.ATTENDANCE_SIMULATED_IP;
+      expect(configuration().attendance).toEqual({
+        ipSimulationEnabled: true,
+        simulatedIp: '122.161.64.85',
+      });
+
+      process.env.ATTENDANCE_SIMULATED_IP = '::ffff:198.51.100.40';
+      expect(configuration().attendance).toEqual({
+        ipSimulationEnabled: true,
+        simulatedIp: '198.51.100.40',
+      });
+    });
+
+    it('rejects startup validation outside development and forces false at runtime', () => {
+      expect(
+        envValidationSchema.validate({
+          ...baseValidEnv,
+          NODE_ENV: 'production',
+          SMTP_HOST: 'smtp.sendgrid.net',
+          SMTP_USER: 'apikey',
+          SMTP_PASS: 'SG.valid',
+          ATTENDANCE_IP_SIMULATION_ENABLED: 'true',
+        }).error?.message,
+      ).toContain('cannot be enabled outside development');
+
+      expect(
+        envValidationSchema.validate({
+          ...baseValidEnv,
+          NODE_ENV: 'test',
+          ATTENDANCE_IP_SIMULATION_ENABLED: 'true',
+        }).error?.message,
+      ).toContain('cannot be enabled outside development');
+
+      process.env = {
+        ...baseValidEnv,
+        NODE_ENV: 'production',
+        ATTENDANCE_IP_SIMULATION_ENABLED: 'true',
+        ATTENDANCE_SIMULATED_IP: '122.161.64.85',
+      } as unknown as NodeJS.ProcessEnv;
+      expect(configuration().attendance).toEqual({
+        ipSimulationEnabled: false,
+        simulatedIp: null,
+      });
+    });
+
+    it('rejects invalid ATTENDANCE_SIMULATED_IP values', () => {
+      expect(
+        envValidationSchema.validate({
+          ...baseValidEnv,
+          NODE_ENV: 'development',
+          ATTENDANCE_IP_SIMULATION_ENABLED: 'true',
+          ATTENDANCE_SIMULATED_IP: 'not-an-ip',
+        }).error?.message,
+      ).toContain('ATTENDANCE_SIMULATED_IP');
     });
   });
 });

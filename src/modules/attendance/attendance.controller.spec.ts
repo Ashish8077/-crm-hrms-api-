@@ -362,4 +362,36 @@ describe('AttendanceController', () => {
       );
     });
   });
+
+  describe('client IP normalization', () => {
+    it('normalizes IPv4-mapped IPv6 and bracketed IPv6 request IPs before calling attendanceService', async () => {
+      (attendanceService.checkIn as jest.Mock).mockResolvedValue({
+        id: 'att-normalized',
+      });
+
+      await controller.checkIn({}, {
+        user: { userId },
+        ip: '::ffff:192.168.1.50',
+        headers: { 'user-agent': 'JestRunner/1.0' },
+      } as unknown as AuthenticatedRequest);
+
+      expect(attendanceService.checkIn).toHaveBeenCalledWith(
+        userId,
+        {},
+        { ipAddress: '192.168.1.50', userAgent: 'JestRunner/1.0' },
+      );
+
+      await controller.checkOut({}, {
+        user: { userId },
+        socket: { remoteAddress: '[::1]:43210' },
+        headers: { 'user-agent': 'JestRunner/1.0' },
+      } as unknown as AuthenticatedRequest);
+
+      expect(attendanceService.checkOut).toHaveBeenCalledWith(
+        userId,
+        {},
+        { ipAddress: '::1', userAgent: 'JestRunner/1.0' },
+      );
+    });
+  });
 });
