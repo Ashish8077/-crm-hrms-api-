@@ -45,11 +45,14 @@ export interface CheckInCreateInput {
   timezone?: string;
   ipAddress?: string | null;
   resolvedSource?: AttendanceSource;
+  workModeRequestId?: Types.ObjectId | string | null;
   geofenceResult?: {
     isWithinGeofence: boolean | null;
     isGeofenceVerified: boolean;
     isIpVerified: boolean;
     distanceMeters: number | null;
+    isSimulatedIp?: boolean;
+    simulatedIp?: string;
   } | null;
 }
 
@@ -69,6 +72,7 @@ export interface CreateAttendanceInput {
   checkInIp?: string;
   checkInLocation?: GeoLocation;
   checkInNotes?: string;
+  workModeRequestId?: Types.ObjectId | string | null;
   regularizationId?: Types.ObjectId | string | null;
 }
 
@@ -180,14 +184,26 @@ export interface AttendanceResponse {
   checkInNotes?: string;
   checkOutNotes?: string;
   regularizationId: string | null;
+  workModeRequestId?: string | null;
   createdAt?: string | Date;
   updatedAt?: string | Date;
+}
+
+export interface ApprovedWorkModeRequestSummary {
+  id: string;
+  requestType: 'WFH' | 'ON_DUTY';
+  startDate: string;
+  endDate: string;
+  purpose?: string | null;
+  destination?: string | null;
 }
 
 export interface TodayAttendanceStatusResponse {
   isCheckedIn: boolean;
   isOnBreak: boolean;
   officeVerificationMode?: OfficeVerificationMode | null;
+  approvedWorkMode?: WorkMode | null;
+  approvedWorkModeRequest?: ApprovedWorkModeRequestSummary | null;
   attendance: AttendanceResponse | null;
 }
 
@@ -257,6 +273,12 @@ export class AttendanceMapper {
           isGeofenceVerified: input.geofenceResult?.isGeofenceVerified ?? false,
           isIpVerified: input.geofenceResult?.isIpVerified ?? false,
           distanceMeters: input.geofenceResult?.distanceMeters ?? null,
+          ...(input.geofenceResult?.isSimulatedIp
+            ? {
+                isSimulatedIp: true,
+                simulatedIp: input.geofenceResult.simulatedIp,
+              }
+            : {}),
         }
       : input.geofenceResult
         ? {
@@ -264,6 +286,12 @@ export class AttendanceMapper {
             isGeofenceVerified: input.geofenceResult.isGeofenceVerified,
             isIpVerified: input.geofenceResult.isIpVerified,
             distanceMeters: input.geofenceResult.distanceMeters,
+            ...(input.geofenceResult.isSimulatedIp
+              ? {
+                  isSimulatedIp: true,
+                  simulatedIp: input.geofenceResult.simulatedIp,
+                }
+              : {}),
           }
         : undefined;
 
@@ -307,6 +335,9 @@ export class AttendanceMapper {
       checkInLocation,
       checkInNotes: sanitizedNotes,
       checkInDeviceInfo: input.dto.deviceInfo,
+      workModeRequestId: input.workModeRequestId
+        ? new Types.ObjectId(input.workModeRequestId.toString())
+        : null,
       regularizationId: null,
     };
   }
@@ -548,6 +579,9 @@ export class AttendanceMapper {
       regularizationId: doc.regularizationId
         ? doc.regularizationId.toString()
         : null,
+      ...(doc.workModeRequestId
+        ? { workModeRequestId: doc.workModeRequestId.toString() }
+        : {}),
       createdAt:
         AttendanceCalculationUtil.formatZonedISO(doc.createdAt) ?? undefined,
       updatedAt:
@@ -567,14 +601,26 @@ export class AttendanceMapper {
   static toTodayStatus(
     attendance: AttendanceLean | null,
     officeVerificationMode?: OfficeVerificationMode | null,
+    approvedWorkMode?: WorkMode | null,
+    approvedWorkModeRequest?: ApprovedWorkModeRequestSummary | null,
   ): TodayAttendanceStatusResponse {
     const modeField =
       officeVerificationMode !== undefined ? { officeVerificationMode } : {};
+    const approvedModeFields =
+      approvedWorkMode !== undefined
+        ? {
+            approvedWorkMode,
+            ...(approvedWorkModeRequest !== undefined
+              ? { approvedWorkModeRequest }
+              : {}),
+          }
+        : {};
     if (!attendance) {
       return {
         isCheckedIn: false,
         isOnBreak: false,
         ...modeField,
+        ...approvedModeFields,
         attendance: null,
       };
     }
@@ -585,6 +631,7 @@ export class AttendanceMapper {
         attendance.status === AttendanceStatus.ON_BREAK,
       isOnBreak: attendance.status === AttendanceStatus.ON_BREAK,
       ...modeField,
+      ...approvedModeFields,
       attendance: AttendanceMapper.toResponse(attendance),
     };
   }

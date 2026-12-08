@@ -8,13 +8,20 @@ import {
 } from './schemas/attendance-regularization.schema';
 import { AttendanceController } from './attendance.controller';
 import { ShiftController } from './shift.controller';
+import { WorkModeRequestsController } from './work-mode-requests.controller';
 import { AttendanceService } from './services/attendance.service';
 import { ShiftService } from './services/shift.service';
+import { WorkModeRequestService } from './services/work-mode-request.service';
 import { AttendanceFinalizationService } from './services/attendance-finalization.service';
 import { AttendanceFinalizationScheduler } from './schedulers/attendance-finalization.scheduler';
 import { AttendanceRepository } from './repositories/attendance.repository';
 import { ShiftRepository } from './repositories/shift.repository';
 import { AttendanceRegularizationRepository } from './repositories/attendance-regularization.repository';
+import { WorkModeRequestRepository } from './repositories/work-mode-request.repository';
+import {
+  WorkModeRequest,
+  WorkModeRequestSchema,
+} from './schemas/work-mode-request.schema';
 import { EmployeesModule } from '../employees/employees.module';
 import { BranchesModule } from '../branches/branches.module';
 import { AuditLogsModule } from '../audit-logs/audit-logs.module';
@@ -31,6 +38,10 @@ import { LeavesModule } from '../leaves/leaves.module';
         name: AttendanceRegularization.name,
         schema: AttendanceRegularizationSchema,
       },
+      {
+        name: WorkModeRequest.name,
+        schema: WorkModeRequestSchema,
+      },
     ]),
     EmployeesModule,
     BranchesModule,
@@ -39,24 +50,32 @@ import { LeavesModule } from '../leaves/leaves.module';
     WorkSchedulesModule,
     forwardRef(() => LeavesModule),
   ],
-  controllers: [AttendanceController, ShiftController],
+  controllers: [
+    AttendanceController,
+    ShiftController,
+    WorkModeRequestsController,
+  ],
   providers: [
     AttendanceService,
     ShiftService,
+    WorkModeRequestService,
     AttendanceFinalizationService,
     AttendanceFinalizationScheduler,
     AttendanceRepository,
     ShiftRepository,
     AttendanceRegularizationRepository,
+    WorkModeRequestRepository,
   ],
   exports: [
     AttendanceService,
     ShiftService,
+    WorkModeRequestService,
     AttendanceFinalizationService,
     AttendanceFinalizationScheduler,
     AttendanceRepository,
     ShiftRepository,
     AttendanceRegularizationRepository,
+    WorkModeRequestRepository,
     WorkSchedulesModule,
   ],
 })

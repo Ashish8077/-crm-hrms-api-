@@ -64,6 +64,13 @@ export class DashboardAttendanceSummaryDto {
     nullable: true,
   })
   workMode?: WorkMode | null;
+
+  @ApiPropertyOptional({
+    enum: WorkMode,
+    example: WorkMode.WORK_FROM_HOME,
+    nullable: true,
+  })
+  approvedWorkMode?: WorkMode | null;
 }
 
 export class DashboardLeaveBalanceItemDto {

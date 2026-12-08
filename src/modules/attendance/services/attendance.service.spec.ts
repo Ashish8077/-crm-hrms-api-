@@ -21,6 +21,7 @@ import {
   EmploymentType,
 } from '../../employees/constants/employee.constant';
 import { ShiftService } from './shift.service';
+import { WorkModeRequestService } from './work-mode-request.service';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { AuditAction } from '../../audit-logs/constants/audit-log.constant';
 import { AuthorizationService } from '../../authorization/authorization.service';
@@ -34,6 +35,8 @@ import {
   RegularizationStatus,
   RegularizationType,
   WorkMode,
+  WorkModeRequestStatus,
+  WorkModeRequestType,
 } from '../constants/attendance.constant';
 import { ShiftLean } from '../repositories/shift.repository';
 import { BranchRepository } from '../../branches/repositories/branch.repository';
@@ -85,6 +88,7 @@ describe('AttendanceService', () => {
   let employeeRepo: jest.Mocked<EmployeeRepository>;
   let branchRepo: jest.Mocked<BranchRepository>;
   let shiftService: jest.Mocked<ShiftService>;
+  let workModeRequestService: jest.Mocked<WorkModeRequestService>;
   let auditLogsService: jest.Mocked<AuditLogsService>;
   let authorizationService: jest.Mocked<AuthorizationService>;
   let leaveRequestRepo: jest.Mocked<LeaveRequestRepository>;
@@ -312,6 +316,15 @@ describe('AttendanceService', () => {
           },
         },
         {
+          provide: WorkModeRequestService,
+          useValue: {
+            findApprovedRequestForAttendance: jest.fn().mockResolvedValue(null),
+            findAnyApprovedRemoteForAttendanceDate: jest
+              .fn()
+              .mockResolvedValue(null),
+          },
+        },
+        {
           provide: AuditLogsService,
           useValue: {
             createAuditLog: jest.fn(),
@@ -352,6 +365,7 @@ describe('AttendanceService', () => {
     branchRepo = module.get(BranchRepository);
     branchRepo.findById.mockResolvedValue(mockBranch);
     shiftService = module.get(ShiftService);
+    workModeRequestService = module.get(WorkModeRequestService);
     auditLogsService = module.get(AuditLogsService);
     authorizationService = module.get(AuthorizationService);
     leaveRequestRepo = module.get(LeaveRequestRepository);
@@ -1583,40 +1597,111 @@ describe('AttendanceService', () => {
         });
       });
 
-      it('should reject WFH or ON_DUTY workMode with 403 FORBIDDEN when employee isRemoteAllowed is false', async () => {
+      it('should reject WFH or ON_DUTY workMode with 403 FORBIDDEN when no approved request covers attendance date (even if isRemoteAllowed is true)', async () => {
         employeeRepo.findByUserId.mockResolvedValue({
           ...mockEmployee,
-          isRemoteAllowed: false,
+          isRemoteAllowed: true,
         });
-
-        const dto: CheckInDto = {
-          workMode: WorkMode.WORK_FROM_HOME,
-        };
+        workModeRequestService.findApprovedRequestForAttendance.mockResolvedValue(
+          null,
+        );
 
         await expect(
-          service.checkIn(actorUserId, dto, clientMetadata),
+          service.checkIn(
+            actorUserId,
+            { workMode: WorkMode.WORK_FROM_HOME },
+            clientMetadata,
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+        });
+
+        await expect(
+          service.checkIn(
+            actorUserId,
+            { workMode: WorkMode.ON_DUTY },
+            clientMetadata,
+          ),
         ).rejects.toMatchObject({
           code: ErrorCode.FORBIDDEN,
           statusCode: HttpStatus.FORBIDDEN,
         });
       });
 
-      it('should allow WFH workMode when employee isRemoteAllowed is true, bypassing branch verification', async () => {
+      it('should allow WFH check-in when an approved WFH request exists for employee and date, bypassing office IP/GPS checks even when isRemoteAllowed is false', async () => {
+        const wfhReqId = new Types.ObjectId();
         employeeRepo.findByUserId.mockResolvedValue({
           ...mockEmployee,
-          isRemoteAllowed: true,
+          isRemoteAllowed: false,
         });
         branchRepo.findById.mockResolvedValue(mockBranch);
+        workModeRequestService.findApprovedRequestForAttendance.mockImplementation(
+          (_empId, _date, mode) =>
+            Promise.resolve(
+              mode === WorkMode.WORK_FROM_HOME
+                ? ({
+                    _id: wfhReqId,
+                    employeeId,
+                    requestType: WorkModeRequestType.WFH,
+                    startDate: '2026-10-15',
+                    endDate: '2026-10-15',
+                    status: WorkModeRequestStatus.APPROVED,
+                  } as never)
+                : null,
+            ),
+        );
 
-        const dto: CheckInDto = {
-          workMode: WorkMode.WORK_FROM_HOME,
-        };
-
-        const result = await service.checkIn(actorUserId, dto, clientMetadata);
+        const result = await service.checkIn(
+          actorUserId,
+          { workMode: WorkMode.WORK_FROM_HOME },
+          { ipAddress: '198.51.100.99', userAgent: 'Jest/1.0' },
+        );
         expect(result.status).toBe(AttendanceStatus.CHECKED_IN);
         expect(result.workMode).toBe(WorkMode.WORK_FROM_HOME);
+        expect(result.workModeRequestId).toBe(wfhReqId.toString());
         expect(result.checkInLocation?.isGeofenceVerified).toBe(false);
         expect(result.checkInLocation?.isIpVerified).toBe(false);
+      });
+
+      it('should reject WFH check-in when only ON_DUTY is approved, and allow ON_DUTY when an approved ON_DUTY request exists', async () => {
+        const onDutyReqId = new Types.ObjectId();
+        employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+        branchRepo.findById.mockResolvedValue(mockBranch);
+        workModeRequestService.findApprovedRequestForAttendance.mockImplementation(
+          (_empId, _date, mode) =>
+            Promise.resolve(
+              mode === WorkMode.ON_DUTY
+                ? ({
+                    _id: onDutyReqId,
+                    employeeId,
+                    requestType: WorkModeRequestType.ON_DUTY,
+                    startDate: '2026-10-15',
+                    endDate: '2026-10-15',
+                    status: WorkModeRequestStatus.APPROVED,
+                  } as never)
+                : null,
+            ),
+        );
+
+        await expect(
+          service.checkIn(
+            actorUserId,
+            { workMode: WorkMode.WORK_FROM_HOME },
+            clientMetadata,
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+        });
+
+        const result = await service.checkIn(
+          actorUserId,
+          { workMode: WorkMode.ON_DUTY },
+          { ipAddress: '198.51.100.99', userAgent: 'Jest/1.0' },
+        );
+        expect(result.workMode).toBe(WorkMode.ON_DUTY);
+        expect(result.workModeRequestId).toBe(onDutyReqId.toString());
       });
 
       it('should sanitize HTML tags from notes and trim whitespace', async () => {

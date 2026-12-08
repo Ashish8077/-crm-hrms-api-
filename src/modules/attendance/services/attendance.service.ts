@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { ClientSession, Connection, Types } from 'mongoose';
+import { ConfigService } from '@nestjs/config';
 import {
   AttendanceLean,
   AttendanceRepository,
@@ -33,6 +34,7 @@ import {
   EmploymentStatus,
 } from '../../employees/constants/employee.constant';
 import { ShiftService } from './shift.service';
+import { WorkModeRequestService } from './work-mode-request.service';
 import { WeeklyOffService } from '../../work-schedules/services/weekly-off.service';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import {
@@ -46,6 +48,7 @@ import {
   RegularizationStatus,
   RegularizationType,
   WorkMode,
+  mapRequestTypeToWorkMode,
 } from '../constants/attendance.constant';
 import { LeaveRequestRepository } from '../../leaves/repositories/leave-request.repository';
 import { HolidayRepository } from '../../leaves/repositories/holiday.repository';
@@ -58,6 +61,7 @@ import {
   AttendanceCalculationUtil,
   ShiftCalculationParams,
 } from '../utils/attendance-calculation.util';
+import { normalizeClientIp } from '../../../common/utils/ip-validation.util';
 import { GeoLocation } from '../schemas/attendance.schema';
 import { CheckInDto, GeoLocationDto } from '../dto/check-in.dto';
 import { AdminManualAttendanceDto } from '../dto/admin-manual-attendance.dto';
@@ -109,7 +113,60 @@ export class AttendanceService {
     @Optional()
     @Inject(forwardRef(() => HolidayRepository))
     private readonly holidayRepository?: HolidayRepository,
+    @Optional()
+    private readonly workModeRequestService?: WorkModeRequestService,
+    @Optional()
+    private readonly configService?: ConfigService,
   ) {}
+
+  /**
+   * Resolves the effective IP used ONLY for office IP allowlist verification.
+   * Simulation runs strictly in NODE_ENV=development when explicitly enabled via env.
+   * Actual detected client IP is preserved separately for persistence and audit logs.
+   */
+  private resolveAttendanceVerificationIp(
+    actualClientIp: string | null,
+    actionLabel: 'check-in' | 'check-out',
+  ): {
+    verificationIp: string | null;
+    actualClientIp: string | null;
+    isSimulated: boolean;
+    simulatedIp: string | null;
+  } {
+    const normalizedActualIp = normalizeClientIp(actualClientIp);
+    const nodeEnv =
+      this.configService?.get<string>('app.nodeEnv') ?? process.env.NODE_ENV;
+    const simulationEnabled =
+      this.configService?.get<boolean>('attendance.ipSimulationEnabled') ===
+      true;
+    const configuredSimulatedIp = normalizeClientIp(
+      this.configService?.get<string | null>('attendance.simulatedIp'),
+    );
+
+    if (
+      nodeEnv !== 'development' ||
+      !simulationEnabled ||
+      !configuredSimulatedIp
+    ) {
+      return {
+        verificationIp: normalizedActualIp,
+        actualClientIp: normalizedActualIp,
+        isSimulated: false,
+        simulatedIp: null,
+      };
+    }
+
+    this.logger.warn(
+      `[DEV ONLY] Attendance ${actionLabel} IP simulation active: actualClientIp=${normalizedActualIp ?? 'unknown'}, simulatedIp=${configuredSimulatedIp}`,
+    );
+
+    return {
+      verificationIp: configuredSimulatedIp,
+      actualClientIp: normalizedActualIp,
+      isSimulated: true,
+      simulatedIp: configuredSimulatedIp,
+    };
+  }
 
   private async authorizeRegularizationDecision(
     actorId: Types.ObjectId,
@@ -461,6 +518,7 @@ export class AttendanceService {
     checkOutLocation?: GeoLocation;
     checkoutNeedsReview: boolean;
     checkoutReviewReason: string | null;
+    ipVerificationAudit?: Record<string, unknown>;
   } {
     const safeCoords = this.sanitizeOptionalLocationCoords(location);
 
@@ -488,11 +546,6 @@ export class AttendanceService {
       const branchAllowedIps = (branch?.allowedIps ?? [])
         .map((ip) => ip.trim())
         .filter(Boolean);
-      const isIpMatched =
-        branchAllowedIps.length > 0
-          ? AttendanceCalculationUtil.isIpAllowed(ipAddress, branchAllowedIps)
-          : false;
-
       if (!branch || branchAllowedIps.length === 0) {
         return {
           checkOutLocation: {
@@ -507,6 +560,15 @@ export class AttendanceService {
         };
       }
 
+      const ipResolution = this.resolveAttendanceVerificationIp(
+        ipAddress,
+        'check-out',
+      );
+      const isIpMatched = AttendanceCalculationUtil.isIpAllowed(
+        ipResolution.verificationIp,
+        branchAllowedIps,
+      );
+
       return {
         checkOutLocation: {
           ...safeCoords,
@@ -514,9 +576,24 @@ export class AttendanceService {
           isGeofenceVerified: false,
           isIpVerified: isIpMatched,
           distanceMeters: null,
+          ...(ipResolution.isSimulated && ipResolution.simulatedIp
+            ? {
+                isSimulatedIp: true,
+                simulatedIp: ipResolution.simulatedIp,
+              }
+            : {}),
         },
         checkoutNeedsReview: !isIpMatched,
         checkoutReviewReason: isIpMatched ? null : 'IP_VERIFICATION_FAILED',
+        ...(ipResolution.isSimulated && ipResolution.simulatedIp
+          ? {
+              ipVerificationAudit: {
+                ipVerificationMode: 'DEVELOPMENT_SIMULATED',
+                actualClientIp: ipResolution.actualClientIp,
+                simulatedOfficeIp: ipResolution.simulatedIp,
+              },
+            }
+          : {}),
       };
     }
 
@@ -976,19 +1053,33 @@ export class AttendanceService {
           : (dto.attendanceType as WorkMode);
     }
 
-    // 3. Validate workMode authorization (Production Rule: cannot pass WFH/OD to bypass office geofencing)
+    // 3. Validate workMode authorization (WFH and ON_DUTY strictly require DB-verified approved request for employee & date)
     const isRemoteRequested =
       dto.workMode === WorkMode.WORK_FROM_HOME ||
       dto.workMode === WorkMode.ON_DUTY;
 
-    if (isRemoteRequested) {
-      if (!employee.isRemoteAllowed) {
+    let approvedWorkModeRequestId: Types.ObjectId | null = null;
+
+    if (isRemoteRequested && dto.workMode) {
+      const approvedRequest = this.workModeRequestService
+        ? await this.workModeRequestService.findApprovedRequestForAttendance(
+            employee._id,
+            attendanceDate,
+            dto.workMode,
+          )
+        : null;
+
+      if (!approvedRequest) {
+        const label =
+          dto.workMode === WorkMode.WORK_FROM_HOME ? 'WFH' : 'On Duty';
         throw new AppError(
           ErrorCode.FORBIDDEN,
-          `Remote work (${dto.workMode}) is not authorized for this employee. Please punch in with workMode OFFICE or obtain remote work approval.`,
+          `Cannot check in as ${label}: No approved ${label} request found for ${attendanceDate}.`,
           HttpStatus.FORBIDDEN,
         );
       }
+
+      approvedWorkModeRequestId = approvedRequest._id;
     }
 
     // 4. Source telemetry (audit only) & Network/Geofence Verification
@@ -1005,8 +1096,11 @@ export class AttendanceService {
           isGeofenceVerified: boolean;
           isIpVerified: boolean;
           distanceMeters: number | null;
+          isSimulatedIp?: boolean;
+          simulatedIp?: string;
         }
       | undefined;
+    let simulatedCheckInAuditDetails: Record<string, unknown> | undefined;
 
     if (!isRemoteRequested) {
       if (!branch) {
@@ -1030,16 +1124,31 @@ export class AttendanceService {
             HttpStatus.FORBIDDEN,
           );
         }
-        const isIpMatched = AttendanceCalculationUtil.isIpAllowed(
+        const ipResolution = this.resolveAttendanceVerificationIp(
           metadata.ipAddress,
+          'check-in',
+        );
+        const isIpMatched = AttendanceCalculationUtil.isIpAllowed(
+          ipResolution.verificationIp,
           branchAllowedIps,
         );
         if (!isIpMatched) {
+          const message = ipResolution.isSimulated
+            ? `Office punch-in restricted to office Wi-Fi network. Simulated IP (${ipResolution.verificationIp ?? 'unknown'}) is not authorized (actual IP: ${ipResolution.actualClientIp ?? 'unknown'}).`
+            : `Office punch-in restricted to office Wi-Fi network. Your IP (${ipResolution.verificationIp ?? 'unknown'}) is not authorized.`;
           throw new AppError(
             ErrorCode.FORBIDDEN,
-            `Office punch-in restricted to office Wi-Fi network. Your IP (${metadata.ipAddress ?? 'unknown'}) is not authorized.`,
+            message,
             HttpStatus.FORBIDDEN,
           );
+        }
+
+        if (ipResolution.isSimulated && ipResolution.simulatedIp) {
+          simulatedCheckInAuditDetails = {
+            ipVerificationMode: 'DEVELOPMENT_SIMULATED',
+            actualClientIp: ipResolution.actualClientIp,
+            simulatedOfficeIp: ipResolution.simulatedIp,
+          };
         }
 
         geofenceResult = {
@@ -1047,6 +1156,12 @@ export class AttendanceService {
           isGeofenceVerified: false,
           isIpVerified: true,
           distanceMeters: null,
+          ...(ipResolution.isSimulated && ipResolution.simulatedIp
+            ? {
+                isSimulatedIp: true,
+                simulatedIp: ipResolution.simulatedIp,
+              }
+            : {}),
         };
       } else {
         // GPS_ONLY: identical for both WEB and MOBILE requests
@@ -1176,8 +1291,9 @@ export class AttendanceService {
           lateMinutes,
           dto,
           timezone: branchTimezone,
-          ipAddress: metadata.ipAddress,
+          ipAddress: normalizeClientIp(metadata.ipAddress),
           resolvedSource,
+          workModeRequestId: approvedWorkModeRequestId,
           geofenceResult,
         });
 
@@ -1210,14 +1326,17 @@ export class AttendanceService {
             action: AuditAction.ATTENDANCE_CHECK_IN,
             targetId: saved._id,
             targetModel: AuditTargetModel.ATTENDANCE,
-            ipAddress: metadata.ipAddress,
+            ipAddress: normalizeClientIp(metadata.ipAddress),
             userAgent: metadata.userAgent,
             details: {
               attendanceDate,
+              workMode: createData.workMode,
+              workModeRequestId: approvedWorkModeRequestId,
               isLate,
               lateMinutes,
               isHalfDayLeave: isHalfDayCheckIn,
               leaveRequestId: existing?.leaveRequestId ?? null,
+              ...(simulatedCheckInAuditDetails ?? {}),
             },
           },
           s,
@@ -1673,7 +1792,7 @@ export class AttendanceService {
       dto.location,
       attendance.workMode,
       branch,
-      metadata.ipAddress,
+      normalizeClientIp(metadata.ipAddress),
     );
 
     const session = await this.connection.startSession();
@@ -1718,7 +1837,7 @@ export class AttendanceService {
           checkOutLocation: checkOutVerification.checkOutLocation,
           checkoutNeedsReview: checkOutVerification.checkoutNeedsReview,
           checkoutReviewReason: checkOutVerification.checkoutReviewReason,
-          ipAddress: metadata.ipAddress,
+          ipAddress: normalizeClientIp(metadata.ipAddress),
         });
 
         updated = await this.attendanceRepository.checkOutSession(
@@ -1741,7 +1860,7 @@ export class AttendanceService {
             action: AuditAction.ATTENDANCE_CHECK_OUT,
             targetId: attendance._id,
             targetModel: AuditTargetModel.ATTENDANCE,
-            ipAddress: metadata.ipAddress,
+            ipAddress: normalizeClientIp(metadata.ipAddress),
             userAgent: metadata.userAgent,
             details: {
               attendanceDate: attendance.attendanceDate,
@@ -1749,6 +1868,7 @@ export class AttendanceService {
               dayStatus,
               checkoutNeedsReview: checkOutVerification.checkoutNeedsReview,
               checkoutReviewReason: checkOutVerification.checkoutReviewReason,
+              ...(checkOutVerification.ipVerificationAudit ?? {}),
             },
           },
           s,
@@ -1963,7 +2083,35 @@ export class AttendanceService {
       ? resolveBranchVerificationMode(branch)
       : null;
 
-    return AttendanceMapper.toTodayStatus(attendance, officeVerificationMode);
+    if (!this.workModeRequestService) {
+      return AttendanceMapper.toTodayStatus(attendance, officeVerificationMode);
+    }
+
+    const approvedRemoteRequest =
+      await this.workModeRequestService.findAnyApprovedRemoteForAttendanceDate(
+        employee._id,
+        attendanceDate,
+      );
+    const approvedWorkMode = approvedRemoteRequest
+      ? mapRequestTypeToWorkMode(approvedRemoteRequest.requestType)
+      : null;
+    const approvedWorkModeRequest = approvedRemoteRequest
+      ? {
+          id: approvedRemoteRequest._id.toString(),
+          requestType: approvedRemoteRequest.requestType,
+          startDate: approvedRemoteRequest.startDate,
+          endDate: approvedRemoteRequest.endDate,
+          purpose: approvedRemoteRequest.purpose ?? null,
+          destination: approvedRemoteRequest.destination ?? null,
+        }
+      : null;
+
+    return AttendanceMapper.toTodayStatus(
+      attendance,
+      officeVerificationMode,
+      approvedWorkMode,
+      approvedWorkModeRequest,
+    );
   }
 
   /**

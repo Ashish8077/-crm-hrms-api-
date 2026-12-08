@@ -29,6 +29,7 @@ import { CreateShiftDto } from './dto/create-shift.dto';
 import { UpdateShiftDto } from './dto/update-shift.dto';
 import { AssignShiftDto } from './dto/assign-shift.dto';
 import { ListShiftsQueryDto } from './dto/list-shifts-query.dto';
+import { extractClientIp } from '../../common/utils/ip-validation.util';
 
 @ApiTags('Shifts')
 @ApiBearerAuth('access-token')
@@ -47,7 +48,7 @@ export class ShiftController {
     @Body() dto: CreateShiftDto,
     @Req() request: AuthenticatedRequest,
   ) {
-    const ipAddress = request.ip ?? null;
+    const ipAddress = extractClientIp(request);
     const userAgent = request.headers['user-agent'] ?? null;
     const result = await this.shiftService.create(dto, request.user.userId, {
       ipAddress,
@@ -96,7 +97,7 @@ export class ShiftController {
     @Body() dto: UpdateShiftDto,
     @Req() request: AuthenticatedRequest,
   ) {
-    const ipAddress = request.ip ?? null;
+    const ipAddress = extractClientIp(request);
     const userAgent = request.headers['user-agent'] ?? null;
     const result = await this.shiftService.update(
       id,
@@ -116,7 +117,7 @@ export class ShiftController {
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Req() request: AuthenticatedRequest,
   ) {
-    const ipAddress = request.ip ?? null;
+    const ipAddress = extractClientIp(request);
     const userAgent = request.headers['user-agent'] ?? null;
     await this.shiftService.delete(id, request.user.userId, {
       ipAddress,
@@ -134,7 +135,7 @@ export class ShiftController {
     @Body() dto: AssignShiftDto,
     @Req() request: AuthenticatedRequest,
   ) {
-    const ipAddress = request.ip ?? null;
+    const ipAddress = extractClientIp(request);
     const userAgent = request.headers['user-agent'] ?? null;
     await this.shiftService.assignShift(dto, request.user.userId, {
       ipAddress,

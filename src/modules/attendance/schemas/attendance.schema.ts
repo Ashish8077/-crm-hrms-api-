@@ -93,6 +93,12 @@ export class GeoLocation {
 
   @Prop({ type: Number, default: null })
   distanceMeters?: number | null;
+
+  @Prop({ type: Boolean })
+  isSimulatedIp?: boolean;
+
+  @Prop({ type: String, trim: true })
+  simulatedIp?: string;
 }
 
 @Schema({ _id: false })
@@ -237,6 +243,14 @@ export class Attendance {
     index: true,
   })
   leaveRequestId?: Types.ObjectId | null;
+
+  @Prop({
+    type: Types.ObjectId,
+    ref: 'WorkModeRequest',
+    default: null,
+    index: true,
+  })
+  workModeRequestId?: Types.ObjectId | null;
 
   @Prop({ type: Date, default: null, index: true })
   deletedAt!: Date | null;
