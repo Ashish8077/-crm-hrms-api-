@@ -35,7 +35,12 @@ import {
   AuditTargetModel,
 } from '../audit-logs/constants/audit-log.constant';
 import { DataScopeService } from '../dashboard/services/data-scope.service';
-import { DataScope } from '../dashboard/types/data-scope.types';
+import {
+  DataScope,
+  isCrmRecordInScope,
+  isOwnerIdAllowedInScope,
+  isUnrestrictedOrgScope,
+} from '../dashboard/types/data-scope.types';
 import { AuthorizationService } from '../authorization/authorization.service';
 import { PermissionKeys } from '../permissions/constants/permission.constant';
 import type { AuthenticatedUser } from '../auth/types/auth-request.type';
@@ -130,29 +135,7 @@ export class LeadsService {
   }
 
   private isLeadWithinScope(lead: LeadLean, scope: DataScope): boolean {
-    if (scope.ownerIds.length === 0) {
-      return false;
-    }
-
-    if (scope.scopeLevel === 'ORGANIZATION') {
-      if (!lead.ownerId) {
-        return true;
-      }
-      return scope.ownerIds.some(
-        (id) => id.toString() === lead.ownerId!.toString(),
-      );
-    }
-
-    if (lead.ownerId) {
-      return scope.ownerIds.some(
-        (id) => id.toString() === lead.ownerId!.toString(),
-      );
-    }
-
-    return Boolean(
-      lead.createdBy &&
-      scope.ownerIds.some((id) => id.toString() === lead.createdBy!.toString()),
-    );
+    return isCrmRecordInScope(lead, scope);
   }
 
   private assertLeadAccess(lead: LeadLean, scope: DataScope): void {
@@ -171,6 +154,10 @@ export class LeadsService {
   ): Promise<void> {
     await this.validateOwnerUser(targetOwnerId);
 
+    if (isUnrestrictedOrgScope(scope)) {
+      return;
+    }
+
     if (scope.ownerIds.length === 0) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
@@ -179,9 +166,7 @@ export class LeadsService {
       );
     }
 
-    const isAllowed = scope.ownerIds.some(
-      (id) => id.toString() === targetOwnerId.toString(),
-    );
+    const isAllowed = isOwnerIdAllowedInScope(targetOwnerId, scope);
 
     if (!isAllowed) {
       throw new AppError(
@@ -1569,6 +1554,7 @@ export class LeadsService {
     ownerId: Types.ObjectId | null | undefined,
     scope: DataScope,
   ): boolean {
+    if (isUnrestrictedOrgScope(scope)) return true;
     if (scope.ownerIds.length === 0) return false;
     if (scope.scopeLevel === 'ORGANIZATION') {
       if (!ownerId) return true;

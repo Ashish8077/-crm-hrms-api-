@@ -13,6 +13,8 @@ import {
   EmployeeRepository,
 } from './repositories/employee.repository';
 import { EmployeeOnboardingService } from './services/employee-onboarding.service';
+import { AuthorizationService } from '../authorization/authorization.service';
+import { EmploymentStatus } from './constants/employee.constant';
 import { StorageService } from '../storage/storage.service';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { AppError } from '../../common/errors/app-error';
@@ -35,6 +37,10 @@ describe('EmployeeDocumentsService', () => {
   let storageService: jest.Mocked<StorageService>;
   let auditLogsService: jest.Mocked<AuditLogsService>;
   let employeeOnboardingService: jest.Mocked<EmployeeOnboardingService>;
+  let authorizationService: {
+    resolveUserModuleAccess: jest.Mock;
+    resolveUserModuleAccessByUserId: jest.Mock;
+  };
 
   const mockSession = {
     withTransaction: jest
@@ -85,6 +91,7 @@ describe('EmployeeDocumentsService', () => {
     employeeRepo = {
       findById: jest.fn(),
       findByUserId: jest.fn(),
+      findSoftDeletedByUserId: jest.fn().mockResolvedValue(null),
     } as unknown as jest.Mocked<EmployeeRepository>;
 
     storageService = {
@@ -100,6 +107,19 @@ describe('EmployeeDocumentsService', () => {
     employeeOnboardingService = {
       syncDocumentSubmissionStatus: jest.fn().mockResolvedValue(null),
     } as unknown as jest.Mocked<EmployeeOnboardingService>;
+
+    authorizationService = {
+      resolveUserModuleAccess: jest.fn().mockResolvedValue({
+        hasCrmAccess: false,
+        hasHrmsAccess: true,
+        defaultRoute: '/hrms',
+      }),
+      resolveUserModuleAccessByUserId: jest.fn().mockResolvedValue({
+        hasCrmAccess: false,
+        hasHrmsAccess: true,
+        defaultRoute: '/hrms',
+      }),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -123,6 +143,10 @@ describe('EmployeeDocumentsService', () => {
         {
           provide: EmployeeOnboardingService,
           useValue: employeeOnboardingService,
+        },
+        {
+          provide: AuthorizationService,
+          useValue: authorizationService,
         },
         {
           provide: getConnectionToken(),
@@ -669,6 +693,7 @@ describe('EmployeeDocumentsService', () => {
       employeeCode: 'EMP-001',
       firstName: 'John',
       lastName: 'Doe',
+      employmentStatus: EmploymentStatus.ACTIVE,
     };
 
     it('should throw RESOURCE_NOT_FOUND if user has no linked employee profile', async () => {
@@ -730,6 +755,7 @@ describe('EmployeeDocumentsService', () => {
       _id: employeeId,
       userId,
       employeeCode: 'EMP-001',
+      employmentStatus: EmploymentStatus.ACTIVE,
     };
 
     it('should throw RESOURCE_NOT_FOUND if user has no linked employee profile', async () => {
@@ -861,6 +887,49 @@ describe('EmployeeDocumentsService', () => {
         ipAddress: clientMetadata.ipAddress,
         userAgent: clientMetadata.userAgent,
       });
+    });
+
+    it('denies CRM-only users (!hasHrmsAccess) and INACTIVE/soft-deleted employees on listOwnDocuments and getOwnDocumentDownloadUrl', async () => {
+      authorizationService.resolveUserModuleAccessByUserId.mockResolvedValueOnce(
+        {
+          hasCrmAccess: true,
+          hasHrmsAccess: false,
+          defaultRoute: '/crm',
+        },
+      );
+      await expect(
+        service.listOwnDocuments(userId, { page: 1, limit: 10 }),
+      ).rejects.toMatchObject({ statusCode: 403 });
+
+      authorizationService.resolveUserModuleAccessByUserId.mockResolvedValueOnce(
+        {
+          hasCrmAccess: true,
+          hasHrmsAccess: false,
+          defaultRoute: '/crm',
+        },
+      );
+      await expect(
+        service.getOwnDocumentDownloadUrl(userId, documentId, clientMetadata),
+      ).rejects.toMatchObject({ statusCode: 403 });
+
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValueOnce({
+        ...mockEmployee,
+        employmentStatus: 'inactive' as EmploymentStatus,
+      });
+      await expect(
+        service.listOwnDocuments(userId, { page: 1, limit: 10 }),
+      ).rejects.toMatchObject({ statusCode: 403 });
+
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValueOnce(null);
+      (employeeRepo.findSoftDeletedByUserId as jest.Mock).mockResolvedValueOnce(
+        {
+          ...mockEmployee,
+          deletedAt: new Date(),
+        },
+      );
+      await expect(
+        service.getOwnDocumentDownloadUrl(userId, documentId, clientMetadata),
+      ).rejects.toMatchObject({ statusCode: 403 });
     });
   });
 });

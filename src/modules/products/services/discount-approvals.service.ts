@@ -16,6 +16,7 @@ import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { AuthenticatedUser } from '../../auth/types/auth-request.type';
 import { DashboardCacheService } from '../../dashboard/services/dashboard-cache.service';
 import { DataScopeService } from '../../dashboard/services/data-scope.service';
+import { isUnrestrictedOrgScope } from '../../dashboard/types/data-scope.types';
 import { SystemRole } from '../../roles/constants/role.constant';
 import { RoleRepository } from '../../roles/repositories/role.repository';
 import { DiscountApprovalStatus } from '../constants/product.constant';
@@ -152,16 +153,23 @@ export class DiscountApprovalsService {
 
   private async resolveAllowedOwnerIds(caller: AuthenticatedUser): Promise<{
     scopeLevel: string;
+    isOrganizationUnrestricted: boolean;
     ownerIds: Types.ObjectId[];
     callerId: Types.ObjectId;
   }> {
     const callerId = new Types.ObjectId(caller.userId);
     if (!this.dataScopeService) {
-      return { scopeLevel: 'SELF', ownerIds: [callerId], callerId };
+      return {
+        scopeLevel: 'SELF',
+        isOrganizationUnrestricted: false,
+        ownerIds: [callerId],
+        callerId,
+      };
     }
     const scope = await this.dataScopeService.resolveCallerDataScope(caller);
     return {
       scopeLevel: scope.scopeLevel,
+      isOrganizationUnrestricted: isUnrestrictedOrgScope(scope),
       ownerIds: scope.ownerIds,
       callerId,
     };
@@ -172,11 +180,12 @@ export class DiscountApprovalsService {
     caller: AuthenticatedUser,
   ): Promise<{
     scopeLevel: string;
+    isOrganizationUnrestricted: boolean;
     ownerIds: Types.ObjectId[];
     callerId: Types.ObjectId;
   }> {
     const resolved = await this.resolveAllowedOwnerIds(caller);
-    if (resolved.scopeLevel === 'ORGANIZATION') {
+    if (resolved.isOrganizationUnrestricted) {
       return resolved;
     }
 
@@ -377,11 +386,11 @@ export class DiscountApprovalsService {
     visibility: ProductVisibilityContext,
   ): Promise<PaginatedResult<DiscountApprovalResponse>> {
     await this.discountApprovalRepository.markExpiredPending();
-    const { scopeLevel, ownerIds, callerId } =
+    const { isOrganizationUnrestricted, ownerIds, callerId } =
       await this.resolveAllowedOwnerIds(caller);
 
     const filter: Record<string, unknown> = {};
-    if (scopeLevel !== 'ORGANIZATION') {
+    if (!isOrganizationUnrestricted) {
       filter.$or = [
         { ownerId: { $in: ownerIds } },
         { requestedBy: { $in: ownerIds } },

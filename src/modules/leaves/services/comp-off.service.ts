@@ -36,6 +36,7 @@ import {
 } from '../../employees/constants/employee.constant';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
+import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import { LeaveCalculationUtil } from '../utils/leave-calculation.util';
 import { AttendanceCalculationUtil } from '../../attendance/utils/attendance-calculation.util';
@@ -713,68 +714,146 @@ export class CompOffService {
     actorId: Types.ObjectId,
     query: ListCompOffQueryDto,
   ): Promise<PaginatedResult<CompOffRecordLean>> {
-    const currentEmployee = await this.employeeRepo.findByUserId(actorId);
-    const hasOrgViewPermission =
-      (await this.authorizationService.hasPermission(
-        actorId,
-        PermissionKeys.COMP_OFF_VIEW,
-      )) ||
-      (await this.authorizationService.hasPermission(
-        actorId,
-        PermissionKeys.LEAVES_VIEW,
-      ));
-
+    const page = query.page || 1;
+    const limit = query.limit || 20;
     const filter: Record<string, unknown> = {};
     if (query.status) filter.status = query.status;
 
-    if (query.employeeId) {
-      const targetEmpId = new Types.ObjectId(query.employeeId);
-      const isSelf = currentEmployee?._id.toString() === targetEmpId.toString();
-
-      const targetEmployee = await this.employeeRepo.findById(targetEmpId);
-      const isReportingManager =
-        currentEmployee &&
-        targetEmployee?.reportingManagerId &&
-        targetEmployee.reportingManagerId.toString() ===
-          currentEmployee._id.toString();
-
-      if (!isSelf && !isReportingManager && !hasOrgViewPermission) {
+    if (query.scope === 'team') {
+      const hasTeamViewPermission =
+        await this.authorizationService.hasPermission(
+          actorId,
+          PermissionKeys.COMP_OFF_VIEW_TEAM,
+        );
+      if (!hasTeamViewPermission) {
         throw new AppError(
           ErrorCode.FORBIDDEN,
-          'Insufficient permissions to view comp-off records for this employee',
+          'Insufficient permissions to view team comp-off records',
           HttpStatus.FORBIDDEN,
         );
       }
 
-      filter.employeeId = targetEmpId;
-    } else {
-      if (hasOrgViewPermission) {
-        // HR with organization-wide permission can see all records
-      } else if (currentEmployee) {
-        // Team manager can see direct reports + self only
+      const currentEmployee = await this.employeeRepo.findByUserId(actorId);
+      if (!currentEmployee) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Linked employee profile required to view team comp-off records',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      if (query.employeeId) {
+        const targetEmpId = new Types.ObjectId(query.employeeId);
+        const isSelf =
+          currentEmployee._id.toString() === targetEmpId.toString();
+        const targetEmployee = await this.employeeRepo.findById(targetEmpId);
+        const isDirectReport = Boolean(
+          targetEmployee?.reportingManagerId &&
+          targetEmployee.reportingManagerId.toString() ===
+            currentEmployee._id.toString(),
+        );
+
+        if (isSelf || !isDirectReport) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Insufficient permissions to view comp-off records for this employee',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+
+        filter.employeeId = targetEmpId;
+      } else {
         const directReports = await this.employeeRepo.findByReportingManager(
           currentEmployee._id,
         );
-        const allowedIds = [
-          currentEmployee._id,
-          ...directReports.map((r: EmployeeLean) => r._id),
-        ];
-        filter.employeeId = { $in: allowedIds };
+        const directReportIds = directReports
+          .map((r: EmployeeLean) => r._id)
+          .filter((id) => id.toString() !== currentEmployee._id.toString());
+
+        if (directReportIds.length === 0) {
+          return {
+            data: [],
+            meta: buildPaginationMeta(0, page, limit),
+          };
+        }
+
+        filter.employeeId = { $in: directReportIds };
+      }
+    } else {
+      const hasOrgViewPermission =
+        (await this.authorizationService.hasPermission(
+          actorId,
+          PermissionKeys.COMP_OFF_VIEW,
+        )) ||
+        (await this.authorizationService.hasPermission(
+          actorId,
+          PermissionKeys.LEAVES_VIEW,
+        ));
+
+      if (query.scope === 'org') {
+        if (!hasOrgViewPermission) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Insufficient permissions to view organization comp-off records',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+
+        if (query.employeeId) {
+          filter.employeeId = new Types.ObjectId(query.employeeId);
+        }
       } else {
-        throw new AppError(
-          ErrorCode.FORBIDDEN,
-          'Insufficient permissions to view comp-off records',
-          HttpStatus.FORBIDDEN,
-        );
+        const currentEmployee = await this.employeeRepo.findByUserId(actorId);
+
+        if (query.employeeId) {
+          const targetEmpId = new Types.ObjectId(query.employeeId);
+          const isSelf =
+            currentEmployee?._id.toString() === targetEmpId.toString();
+
+          const targetEmployee = await this.employeeRepo.findById(targetEmpId);
+          const isReportingManager =
+            currentEmployee &&
+            targetEmployee?.reportingManagerId &&
+            targetEmployee.reportingManagerId.toString() ===
+              currentEmployee._id.toString();
+
+          if (!isSelf && !isReportingManager && !hasOrgViewPermission) {
+            throw new AppError(
+              ErrorCode.FORBIDDEN,
+              'Insufficient permissions to view comp-off records for this employee',
+              HttpStatus.FORBIDDEN,
+            );
+          }
+
+          filter.employeeId = targetEmpId;
+        } else {
+          if (hasOrgViewPermission) {
+            // HR with organization-wide permission can see all records
+          } else if (currentEmployee) {
+            // Team manager can see direct reports + self only (legacy default when scope omitted)
+            const directReports =
+              await this.employeeRepo.findByReportingManager(
+                currentEmployee._id,
+              );
+            const allowedIds = [
+              currentEmployee._id,
+              ...directReports.map((r: EmployeeLean) => r._id),
+            ];
+            filter.employeeId = { $in: allowedIds };
+          } else {
+            throw new AppError(
+              ErrorCode.FORBIDDEN,
+              'Insufficient permissions to view comp-off records',
+              HttpStatus.FORBIDDEN,
+            );
+          }
+        }
       }
     }
 
-    const result = await this.compOffRepo.findList(
-      filter,
-      query.page || 1,
-      query.limit || 20,
-      { createdAt: -1 },
-    );
+    const result = await this.compOffRepo.findList(filter, page, limit, {
+      createdAt: -1,
+    });
 
     return {
       ...result,

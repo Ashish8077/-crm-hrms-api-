@@ -15,8 +15,10 @@ import {
   REQUIRE_ANY_PERMISSION_KEY,
   REQUIRE_PERMISSIONS_KEY,
   RequireAnyPermission,
+  RequireHrmsSelfServiceAccess,
   RequirePermissions,
 } from '../../../common/decorators/require-permissions.decorator';
+import { AuthorizationService } from '../../authorization/authorization.service';
 
 describe('HrmsAccessGuard', () => {
   let guard: HrmsAccessGuard;
@@ -585,6 +587,109 @@ describe('HrmsAccessGuard', () => {
         ),
       ).resolves.toBe(true);
       expect(employeeRepo.findByUserId).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('ESS Self-Service (@RequireHrmsSelfServiceAccess) Enforcement (M2)', () => {
+    class EssController {
+      @RequireHrmsSelfServiceAccess()
+      selfServiceEndpoint() {
+        return true;
+      }
+    }
+
+    const createEssContext = (): ExecutionContext =>
+      ({
+        getHandler: () => EssController.prototype.selfServiceEndpoint,
+        getClass: () => EssController,
+        switchToHttp: () => ({
+          getRequest: () => ({
+            user: { userId: mockUserId, roleIds: [new Types.ObjectId()] },
+          }),
+        }),
+      }) as unknown as ExecutionContext;
+
+    it('rejects CRM-only users (!hasHrmsAccess) on ESS self-service routes even without @RequirePermissions', async () => {
+      const realReflector = new Reflector();
+      const mockAuthService = {
+        resolveUserModuleAccess: jest.fn().mockResolvedValue({
+          hasCrmAccess: true,
+          hasHrmsAccess: false,
+          defaultRoute: '/crm',
+        }),
+      } as unknown as AuthorizationService;
+      const essGuard = new HrmsAccessGuard(
+        realReflector,
+        employeeRepo,
+        mockAuthService,
+      );
+
+      await expect(
+        essGuard.canActivate(createEssContext()),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+      expect(employeeRepo.findByUserId).not.toHaveBeenCalled();
+    });
+
+    it('rejects soft-deleted and INACTIVE/unsupported status employees while allowing active, separated, and pending-approval ESS employees', async () => {
+      const realReflector = new Reflector();
+      const mockAuthService = {
+        resolveUserModuleAccess: jest.fn().mockResolvedValue({
+          hasCrmAccess: false,
+          hasHrmsAccess: true,
+          defaultRoute: '/hrms',
+        }),
+      } as unknown as AuthorizationService;
+      const essGuard = new HrmsAccessGuard(
+        realReflector,
+        employeeRepo,
+        mockAuthService,
+      );
+
+      // Soft-deleted -> 403
+      employeeRepo.findByUserId.mockResolvedValueOnce(null);
+      employeeRepo.findSoftDeletedByUserId.mockResolvedValueOnce({
+        ...baseEmployee,
+        deletedAt: new Date(),
+      } as any);
+      await expect(
+        essGuard.canActivate(createEssContext()),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      // Unsupported / INACTIVE status -> 403
+      employeeRepo.findByUserId.mockResolvedValueOnce({
+        ...baseEmployee,
+        employmentStatus: 'inactive' as EmploymentStatus,
+      } as any);
+      await expect(
+        essGuard.canActivate(createEssContext()),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      // Allowed ESS statuses -> true
+      for (const status of [
+        EmploymentStatus.ACTIVE,
+        EmploymentStatus.PROBATION,
+        EmploymentStatus.NOTICE_PERIOD,
+        EmploymentStatus.RESIGNED,
+        EmploymentStatus.TERMINATED,
+        EmploymentStatus.PENDING_APPROVAL,
+      ]) {
+        employeeRepo.findByUserId.mockResolvedValueOnce({
+          ...baseEmployee,
+          employmentStatus: status,
+        } as any);
+        await expect(essGuard.canActivate(createEssContext())).resolves.toBe(
+          true,
+        );
+      }
     });
   });
 });

@@ -635,6 +635,28 @@ export class EmployeeRepository {
   }
 
   /**
+   * Checks via the `ix_employees_manager_status_deleted` compound index whether
+   * the given manager employee currently has at least one active direct report.
+   */
+  async hasActiveDirectReports(
+    managerId: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<boolean> {
+    const targetManagerId =
+      typeof managerId === 'string' ? new Types.ObjectId(managerId) : managerId;
+    const query = this.employeeModel.exists({
+      reportingManagerId: targetManagerId,
+      employmentStatus: { $in: ActiveEmploymentStatuses },
+      deletedAt: null,
+    });
+    if (session) {
+      query.session(session);
+    }
+    const found = await query.exec();
+    return Boolean(found);
+  }
+
+  /**
    * Returns all non-deleted employee IDs belonging to a department.
    */
   async findIdsByDepartment(

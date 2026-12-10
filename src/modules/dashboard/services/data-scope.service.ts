@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { AuthenticatedUser } from '../../auth/types/auth-request.type';
@@ -11,7 +11,16 @@ import {
   EmployeeDocument,
 } from '../../employees/schemas/employee.schema';
 import { EmploymentStatus } from '../../employees/constants/employee.constant';
+import { AuthorizationService } from '../../authorization/authorization.service';
 import { DataScope } from '../types/data-scope.types';
+
+export interface ResolveCallerDataScopeOptions {
+  /**
+   * When true, ORGANIZATION callers populate `ownerIds` with all active user IDs.
+   * Keep false/omitted for read/analytics queries that do not enumerate reps.
+   */
+  includeOrgOwnerIds?: boolean;
+}
 
 @Injectable()
 export class DataScopeService {
@@ -24,60 +33,104 @@ export class DataScopeService {
     private readonly userModel: Model<UserDocument>,
     @InjectModel(Employee.name)
     private readonly employeeModel: Model<EmployeeDocument>,
+    @Optional()
+    private readonly authorizationService?: AuthorizationService,
   ) {}
 
-  /**
-   * Resolves the caller's RBAC scope and allowed user/owner IDs.
-   * CRITICAL GUARANTEE: An empty ownerIds list will NEVER result in unrestricted access.
-   */
-  async resolveCallerDataScope(caller: AuthenticatedUser): Promise<DataScope> {
-    const callerUserId = new Types.ObjectId(caller.userId);
+  private async resolveActiveRoleKeys(
+    roleIds: Types.ObjectId[],
+  ): Promise<Set<string>> {
+    if (!roleIds || roleIds.length === 0) {
+      return new Set<string>();
+    }
 
-    // 1. Resolve caller roles
+    if (this.authorizationService) {
+      const ctx =
+        await this.authorizationService.resolveUserAuthContext(roleIds);
+      return new Set<string>(ctx.roles.map((r) => r.key));
+    }
+
     const activeRoles = await this.roleModel
       .find({
-        _id: { $in: caller.roleIds },
+        _id: { $in: roleIds },
         isActive: true,
       })
       .lean()
       .exec();
 
-    const roleKeys = new Set<string>(activeRoles.map((r) => r.key));
+    return new Set<string>(activeRoles.map((r) => r.key));
+  }
+
+  private async buildOrganizationScope(
+    callerUserId: Types.ObjectId,
+    canViewFinancial: boolean,
+    canAccessHRData: boolean,
+    options?: ResolveCallerDataScopeOptions,
+  ): Promise<DataScope> {
+    if (!options?.includeOrgOwnerIds) {
+      return {
+        scopeLevel: 'ORGANIZATION',
+        ownerIds: [],
+        isOrganizationUnrestricted: true,
+        callerUserId,
+        canViewFinancial,
+        canAccessHRData,
+      };
+    }
+
+    const allActiveUsers = await this.userModel
+      .find({
+        status: UserStatus.ACTIVE,
+        deletedAt: null,
+      })
+      .select('_id')
+      .lean()
+      .exec();
+
+    const allUserIds = allActiveUsers.map((u) => new Types.ObjectId(u._id));
+
+    return {
+      scopeLevel: 'ORGANIZATION',
+      ownerIds: allUserIds,
+      isOrganizationUnrestricted: allUserIds.length > 0,
+      callerUserId,
+      canViewFinancial,
+      canAccessHRData,
+    };
+  }
+
+  /**
+   * Resolves the caller's RBAC scope and allowed user/owner IDs.
+   * CRITICAL GUARANTEE: An empty ownerIds list without `isOrganizationUnrestricted: true`
+   * will NEVER result in unrestricted access.
+   */
+  async resolveCallerDataScope(
+    caller: AuthenticatedUser,
+    options?: ResolveCallerDataScopeOptions,
+  ): Promise<DataScope> {
+    const callerUserId = new Types.ObjectId(caller.userId);
+
+    // 1. Resolve caller roles (reuses per-request auth context when available)
+    const roleKeys = await this.resolveActiveRoleKeys(caller.roleIds);
 
     const isSuperAdmin = roleKeys.has(SystemRole.SUPER_ADMIN);
     const isAdmin = roleKeys.has(SystemRole.ADMIN);
     const isSalesHead = roleKeys.has(SystemRole.SALES_HEAD);
     const isSalesManager = roleKeys.has(SystemRole.SALES_MANAGER);
+    const isSalesExecutive = roleKeys.has(SystemRole.SALES_EXECUTIVE);
     const isFinance = roleKeys.has(SystemRole.FINANCE);
     const isHr =
       roleKeys.has(SystemRole.HR) || roleKeys.has(SystemRole.HR_MANAGER);
 
-    // 2. Organization Scope: Super Admin, Admin, Finance, HR
-    if (isSuperAdmin || isAdmin || isFinance || isHr) {
-      const allActiveUsers = await this.userModel
-        .find({
-          status: UserStatus.ACTIVE,
-          deletedAt: null,
-        })
-        .select('_id')
-        .lean()
-        .exec();
-
-      const allUserIds = allActiveUsers.map((u) => new Types.ObjectId(u._id));
-
-      return {
-        scopeLevel: 'ORGANIZATION',
-        ownerIds: allUserIds, // if no active users, returns [] (safe)
-        callerUserId,
-        canViewFinancial: !isHr || isSuperAdmin || isAdmin || isFinance, // HR has CRM revenue hidden
-        canAccessHRData: true,
-      };
+    // 2. Full Organization Scope: Super Admin, Admin, Finance
+    if (isSuperAdmin || isAdmin || isFinance) {
+      return this.buildOrganizationScope(callerUserId, true, true, options);
     }
 
     // 3a. Sales Department Scope: Sales Head
-    // Resolves active users belonging to the Sales Head's department + reporting hierarchy.
-    // Falls back strictly to users holding Sales roles if no employee profile is bound.
-    // Never grants HR module access (canAccessHRData: false) or cross-department access.
+    // Evaluated BEFORE pure-HR fallback so multi-role HR + Sales Head retains
+    // SALES_DEPARTMENT CRM scope and Sales Head financial visibility without leaking
+    // organization-wide CRM records.
     if (isSalesHead) {
       const salesDeptUserIds =
         await this.resolveSalesDepartmentUserIds(callerUserId);
@@ -86,12 +139,12 @@ export class DataScopeService {
         scopeLevel: 'SALES_DEPARTMENT',
         ownerIds: salesDeptUserIds,
         callerUserId,
-        canViewFinancial: true, // Sales Head monitors department pipeline & revenue targets
-        canAccessHRData: false,
+        canViewFinancial: true,
+        canAccessHRData: isHr,
       };
     }
 
-    // 3b. Team Scope: Sales Manager (or any manager with active reporting subordinates)
+    // 3b. Team Scope: Sales Manager
     if (isSalesManager) {
       const subordinateIds = await this.resolveSubordinates(callerUserId, 3);
       const teamUserIds = Array.from(
@@ -106,11 +159,51 @@ export class DataScopeService {
         ownerIds: teamUserIds,
         callerUserId,
         canViewFinancial: true,
-        canAccessHRData: false,
+        canAccessHRData: isHr,
       };
     }
 
-    // Check if the user is a manager with subordinates even without the explicit Sales Manager role
+    // 3c. Explicit Sales Executive (including HR + Sales Executive):
+    // CRM scope must remain TEAM/SELF rather than escalating to HR's ORGANIZATION scope.
+    if (isSalesExecutive) {
+      const subordinateIds = await this.resolveSubordinates(callerUserId, 3);
+      if (subordinateIds.length > 0) {
+        const teamUserIds = Array.from(
+          new Set([
+            callerUserId.toString(),
+            ...subordinateIds.map((id) => id.toString()),
+          ]),
+        ).map((id) => new Types.ObjectId(id));
+
+        return {
+          scopeLevel: 'TEAM',
+          ownerIds: teamUserIds,
+          callerUserId,
+          canViewFinancial: true,
+          canAccessHRData: isHr,
+        };
+      }
+
+      return {
+        scopeLevel: 'SELF',
+        ownerIds: [callerUserId],
+        callerUserId,
+        canViewFinancial: true,
+        canAccessHRData: isHr,
+      };
+    }
+
+    // 4. Pure HR / HR Manager (no Super Admin / Admin / Finance / Sales hierarchy role)
+    if (isHr) {
+      return this.buildOrganizationScope(
+        callerUserId,
+        false, // HR has CRM financial amounts hidden
+        true,
+        options,
+      );
+    }
+
+    // 5. Manager with active reporting subordinates (even without Sales Manager role)
     const potentialSubordinates = await this.resolveSubordinates(
       callerUserId,
       3,
@@ -132,12 +225,12 @@ export class DataScopeService {
       };
     }
 
-    // 4. Self Scope: Sales Executive / General Employee
+    // 6. Self Scope: General Employee / fallback
     return {
       scopeLevel: 'SELF',
       ownerIds: [callerUserId],
       callerUserId,
-      canViewFinancial: true, // Can view own CRM financial metrics
+      canViewFinancial: true,
       canAccessHRData: false,
     };
   }
@@ -296,7 +389,9 @@ export class DataScopeService {
       roles: Array<{ key: string; name: string }>;
     }>
   > {
-    const scope = await this.resolveCallerDataScope(caller);
+    const scope = await this.resolveCallerDataScope(caller, {
+      includeOrgOwnerIds: true,
+    });
     if (scope.ownerIds.length === 0) {
       return [];
     }

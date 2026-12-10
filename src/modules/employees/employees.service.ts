@@ -28,6 +28,7 @@ import {
 import {
   ActiveEmploymentStatuses,
   EmploymentStatus,
+  EssSelfServiceAllowedStatuses,
 } from './constants/employee.constant';
 import { CreateEmployeeDto } from './dto/create-employee.dto';
 import { UpdateEmployeeDto } from './dto/update-employee.dto';
@@ -263,11 +264,52 @@ export class EmployeesService {
     return result!;
   }
 
+  private async assertEssSelfServiceAccess(
+    userId: Types.ObjectId,
+    roleIds?: Types.ObjectId[],
+  ): Promise<void> {
+    if (!this.authorizationService) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'HRMS authorization service unavailable.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const access = roleIds
+      ? await this.authorizationService.resolveUserModuleAccess(roleIds)
+      : await this.authorizationService.resolveUserModuleAccessByUserId(userId);
+
+    if (!access?.hasHrmsAccess) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'HRMS module access is required for employee self-service.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+  }
+
   async getOwnProfile(
     userId: Types.ObjectId,
+    roleIds?: Types.ObjectId[],
   ): Promise<OwnEmployeeProfileResponseDto> {
+    await this.assertEssSelfServiceAccess(userId, roleIds);
+
     const employee = await this.employeeRepository.findByUserId(userId);
     if (!employee) {
+      const deletedEmployee =
+        typeof this.employeeRepository.findSoftDeletedByUserId === 'function'
+          ? await this.employeeRepository.findSoftDeletedByUserId(userId)
+          : null;
+
+      if (deletedEmployee) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Employee self-service access is not permitted because your linked employee record has been deleted.',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
         'No linked employee profile found for user',
@@ -275,20 +317,37 @@ export class EmployeesService {
       );
     }
 
-    const [dept, designation, branch, manager] = await Promise.all([
-      employee.departmentId
-        ? this.departmentRepository.findById(employee.departmentId)
-        : Promise.resolve(null),
-      employee.designationId
-        ? this.designationRepository.findById(employee.designationId)
-        : Promise.resolve(null),
-      employee.branchId
-        ? this.branchRepository.findById(employee.branchId)
-        : Promise.resolve(null),
-      employee.reportingManagerId
-        ? this.employeeRepository.findById(employee.reportingManagerId)
-        : Promise.resolve(null),
-    ]);
+    if (!EssSelfServiceAllowedStatuses.includes(employee.employmentStatus)) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        `Employee self-service access is not permitted for employees with employment status '${String(employee.employmentStatus)}'.`,
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const canManageTeam = ActiveEmploymentStatuses.includes(
+      employee.employmentStatus,
+    );
+
+    const [dept, designation, branch, manager, hasDirectReports] =
+      await Promise.all([
+        employee.departmentId
+          ? this.departmentRepository.findById(employee.departmentId)
+          : Promise.resolve(null),
+        employee.designationId
+          ? this.designationRepository.findById(employee.designationId)
+          : Promise.resolve(null),
+        employee.branchId
+          ? this.branchRepository.findById(employee.branchId)
+          : Promise.resolve(null),
+        employee.reportingManagerId
+          ? this.employeeRepository.findById(employee.reportingManagerId)
+          : Promise.resolve(null),
+        canManageTeam &&
+        typeof this.employeeRepository.hasActiveDirectReports === 'function'
+          ? this.employeeRepository.hasActiveDirectReports(employee._id)
+          : Promise.resolve(false),
+      ]);
 
     const activeDept = dept && !dept.deletedAt ? dept : null;
     const activeDesignation =
@@ -338,6 +397,7 @@ export class EmployeesService {
       employmentType: employee.employmentType,
       employmentStatus: employee.employmentStatus,
       isRemoteAllowed: Boolean(employee.isRemoteAllowed),
+      hasDirectReports: Boolean(hasDirectReports),
       onboardingStatus: employee.onboardingStatus ?? null,
       emergencyContact: employee.emergencyContact
         ? {
@@ -631,15 +691,17 @@ export class EmployeesService {
       case EmployeeLookupPurpose.LEAVES: {
         const orgLeavePerms = [
           PermissionKeys.EMPLOYEES_VIEW,
-          PermissionKeys.LEAVE_BALANCES_VIEW_TEAM,
           PermissionKeys.LEAVE_BALANCES_ALLOCATE,
           PermissionKeys.LEAVE_BALANCES_ADJUST,
+          PermissionKeys.LEAVE_BALANCES_CARRY_FORWARD,
           PermissionKeys.LEAVE_REQUESTS_VIEW,
           PermissionKeys.LEAVES_VIEW,
           PermissionKeys.COMP_OFF_VIEW,
           PermissionKeys.LEAVE_CALENDAR_VIEW_ORGANIZATION,
         ];
         const teamLeavePerms = [
+          PermissionKeys.LEAVE_BALANCES_VIEW_TEAM,
+          PermissionKeys.LEAVE_BALANCES_VIEW_TEAM_TRANSACTIONS,
           PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
           PermissionKeys.LEAVE_REQUESTS_VIEW_PENDING_APPROVALS,
           PermissionKeys.LEAVE_CALENDAR_VIEW_TEAM,

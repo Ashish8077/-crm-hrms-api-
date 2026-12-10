@@ -5,7 +5,7 @@ import { Deal, DealDocumentType } from '../../deals/schemas/deal.schema';
 import { DealStage } from '../../deals/constants/deal-stage.constant';
 import { DealStatus } from '../../deals/constants/deal-status.constant';
 import { DEFAULT_CURRENCY } from '../../deals/constants/deal.constant';
-import { DataScope } from '../types/data-scope.types';
+import { DataScope, buildOwnerIdScopeFilter } from '../types/data-scope.types';
 import { PerformanceGranularity } from '../dto/performance-query.dto';
 
 @Injectable()
@@ -34,7 +34,7 @@ export class DealAnalyticsService {
     currencyFilter?: string,
   ) {
     const matchFilter: Record<string, unknown> = {
-      ownerId: { $in: scope.ownerIds },
+      ...buildOwnerIdScopeFilter(scope, 'ownerId'),
       deletedAt: null,
       ...this.buildDateFilter(startDate, endDate),
     };
@@ -164,7 +164,7 @@ export class DealAnalyticsService {
     currencyFilter?: string,
   ) {
     const matchFilter: Record<string, unknown> = {
-      ownerId: { $in: scope.ownerIds },
+      ...buildOwnerIdScopeFilter(scope, 'ownerId'),
       deletedAt: null,
       ...this.buildDateFilter(startDate, endDate),
     };
@@ -255,7 +255,7 @@ export class DealAnalyticsService {
     currencyFilter?: string,
   ) {
     const matchFilter: Record<string, unknown> = {
-      ownerId: { $in: scope.ownerIds },
+      ...buildOwnerIdScopeFilter(scope, 'ownerId'),
       deletedAt: null,
       ...this.buildDateFilter(startDate, endDate),
     };
@@ -402,7 +402,7 @@ export class DealAnalyticsService {
     );
 
     const matchFilter: Record<string, unknown> = {
-      ownerId: { $in: scope.ownerIds },
+      ...buildOwnerIdScopeFilter(scope, 'ownerId'),
       deletedAt: null,
       status: DealStatus.OPEN,
     };
@@ -508,7 +508,7 @@ export class DealAnalyticsService {
 
     return this.dealModel
       .countDocuments({
-        ownerId: { $in: scope.ownerIds },
+        ...buildOwnerIdScopeFilter(scope, 'ownerId'),
         status: DealStatus.OPEN,
         deletedAt: null,
         expectedCloseDate: { $gte: today, $lte: nextWeek },
@@ -524,7 +524,7 @@ export class DealAnalyticsService {
     const pipeline: PipelineStage[] = [
       {
         $match: {
-          ownerId: { $in: scope.ownerIds },
+          ...buildOwnerIdScopeFilter(scope, 'ownerId'),
           status: DealStatus.WON,
           deletedAt: null,
           ...this.buildDateFilter(startDate, endDate),

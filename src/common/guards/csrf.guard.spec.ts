@@ -10,10 +10,12 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
+import { Reflector } from '@nestjs/core';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import configuration from '../../config/configuration';
 import { CsrfGuard } from './csrf.guard';
+import { SkipCsrfForVerifiedWebhook } from '../decorators/public.decorator';
 
 @Controller('test-csrf')
 @UseGuards(CsrfGuard)
@@ -239,6 +241,39 @@ describe('CsrfGuard & CORS Origin Allowlist', () => {
       } finally {
         await app.close();
       }
+    });
+
+    it('rejects non-webhook routes missing Origin/Referer even if SkipCsrfForVerifiedWebhook metadata is misused', () => {
+      class SpoofedController {
+        @SkipCsrfForVerifiedWebhook()
+        postSpoofed(this: void) {
+          return true;
+        }
+      }
+
+      const guard = new CsrfGuard(
+        new ConfigService({
+          app: {
+            corsOrigin: 'http://localhost:3001',
+            corsAllowedOrigins: ['http://localhost:3001'],
+          },
+        }),
+        new Reflector(),
+      );
+
+      const ctx = {
+        getHandler: () => SpoofedController.prototype.postSpoofed,
+        getClass: () => SpoofedController,
+        switchToHttp: () => ({
+          getRequest: () => ({
+            method: 'POST',
+            path: '/api/quotes',
+            headers: {},
+          }),
+        }),
+      } as unknown as ExecutionContext;
+
+      expect(() => guard.canActivate(ctx)).toThrow(ForbiddenException);
     });
   });
 });

@@ -20,6 +20,7 @@ import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { AuthenticatedUser } from '../../auth/types/auth-request.type';
 import { DashboardCacheService } from '../../dashboard/services/dashboard-cache.service';
 import { DataScopeService } from '../../dashboard/services/data-scope.service';
+import { isUnrestrictedOrgScope } from '../../dashboard/types/data-scope.types';
 import { DealStatus } from '../../deals/constants/deal-status.constant';
 import { Deal, DealDocumentType } from '../../deals/schemas/deal.schema';
 import { PermissionKeys } from '../../permissions/constants/permission.constant';
@@ -1125,15 +1126,14 @@ export class ProductsService {
           canAccessHRData: false,
         };
 
-    const ownerFilter =
-      scope.scopeLevel === 'ORGANIZATION'
-        ? {}
-        : {
-            $or: [
-              { ownerId: { $in: scope.ownerIds } },
-              { ownerId: null, createdBy: { $in: scope.ownerIds } },
-            ],
-          };
+    const ownerFilter = isUnrestrictedOrgScope(scope)
+      ? {}
+      : {
+          $or: [
+            { ownerId: { $in: scope.ownerIds } },
+            { ownerId: null, createdBy: { $in: scope.ownerIds } },
+          ],
+        };
 
     const [deals, totalDeals, wonDeals, quotes, totalQuotes] =
       await Promise.all([
@@ -1171,7 +1171,7 @@ export class ProductsService {
                 deletedAt: null,
                 isLatestRevision: true,
                 'items.productId': id,
-                ...(scope.scopeLevel === 'ORGANIZATION'
+                ...(isUnrestrictedOrgScope(scope)
                   ? {}
                   : { ownerId: { $in: scope.ownerIds } }),
               })

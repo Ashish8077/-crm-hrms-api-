@@ -1840,5 +1840,191 @@ describe('CompOffService', () => {
         summary,
       );
     });
+
+    it('scope=team returns direct reports only and excludes manager own employeeId', async () => {
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.COMP_OFF_VIEW_TEAM),
+      );
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      // Even if self appeared in a corrupt lookup, self must be excluded from directReportIds
+      employeeRepo.findByReportingManager.mockResolvedValueOnce([
+        mockEmployee,
+        mockManager,
+      ]);
+      compOffRepo.findList.mockResolvedValueOnce({
+        data: [mockCompOffRecord],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 1,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const res = await service.listCompOff(managerUserId, {
+        page: 1,
+        limit: 20,
+        scope: 'team',
+      });
+
+      expect(compOffRepo.findList).toHaveBeenCalledWith(
+        expect.objectContaining({
+          employeeId: { $in: [employeeId] },
+        }),
+        1,
+        20,
+        { createdAt: -1 },
+      );
+      expect(res.data).toHaveLength(1);
+    });
+
+    it('scope=team returns empty list cleanly when manager has zero direct reports without querying org claims', async () => {
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.COMP_OFF_VIEW_TEAM),
+      );
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      employeeRepo.findByReportingManager.mockResolvedValueOnce([]);
+
+      const res = await service.listCompOff(managerUserId, {
+        page: 1,
+        limit: 20,
+        scope: 'team',
+      });
+
+      expect(compOffRepo.findList).not.toHaveBeenCalled();
+      expect(res.data).toEqual([]);
+      expect(res.meta.total).toBe(0);
+    });
+
+    it('scope=team remains restricted to direct reports even when caller also holds org COMP_OFF_VIEW and LEAVES_VIEW', async () => {
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(
+          perm === PermissionKeys.COMP_OFF_VIEW_TEAM ||
+            perm === PermissionKeys.COMP_OFF_VIEW ||
+            perm === PermissionKeys.LEAVES_VIEW,
+        ),
+      );
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      employeeRepo.findByReportingManager.mockResolvedValueOnce([mockEmployee]);
+      compOffRepo.findList.mockResolvedValueOnce({
+        data: [mockCompOffRecord],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 1,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      await service.listCompOff(managerUserId, {
+        page: 1,
+        limit: 20,
+        scope: 'team',
+      });
+
+      expect(compOffRepo.findList).toHaveBeenCalledWith(
+        expect.objectContaining({
+          employeeId: { $in: [employeeId] },
+        }),
+        1,
+        20,
+        { createdAt: -1 },
+      );
+
+      // Even with org perms, scope=team rejects querying own ID or unrelated employeeId
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      employeeRepo.findById.mockResolvedValueOnce(mockManager);
+      await expect(
+        service.listCompOff(managerUserId, {
+          scope: 'team',
+          employeeId: managerEmployeeId.toString(),
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permissions to view comp-off records for this employee',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      employeeRepo.findById.mockResolvedValueOnce({
+        ...mockEmployee,
+        _id: unrelatedEmpId,
+        reportingManagerId: unrelatedManagerId,
+      });
+      await expect(
+        service.listCompOff(managerUserId, {
+          scope: 'team',
+          employeeId: unrelatedEmpId.toString(),
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permissions to view comp-off records for this employee',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('scope=team rejects caller without COMP_OFF_VIEW_TEAM and scope=org rejects team-only manager', async () => {
+      // Caller has org COMP_OFF_VIEW only (lacks COMP_OFF_VIEW_TEAM) -> denied on scope=team
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.COMP_OFF_VIEW),
+      );
+      await expect(
+        service.listCompOff(managerUserId, { scope: 'team' }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permissions to view team comp-off records',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+
+      // Team-only manager (COMP_OFF_VIEW_TEAM without COMP_OFF_VIEW/LEAVES_VIEW) -> denied on scope=org
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.COMP_OFF_VIEW_TEAM),
+      );
+      await expect(
+        service.listCompOff(managerUserId, { scope: 'org' }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permissions to view organization comp-off records',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+
+      // Authorized HR with COMP_OFF_VIEW succeeds on scope=org
+      const hrUserId = new Types.ObjectId();
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.COMP_OFF_VIEW),
+      );
+      compOffRepo.findList.mockResolvedValueOnce({
+        data: [mockCompOffRecord],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 1,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+      const orgRes = await service.listCompOff(hrUserId, {
+        scope: 'org',
+        page: 1,
+        limit: 20,
+      });
+      expect(compOffRepo.findList).toHaveBeenLastCalledWith({}, 1, 20, {
+        createdAt: -1,
+      });
+      expect(orgRes.data).toHaveLength(1);
+    });
   });
 });

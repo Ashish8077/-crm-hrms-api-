@@ -1,4 +1,4 @@
-import { Injectable, HttpStatus, Logger } from '@nestjs/common';
+import { Injectable, HttpStatus, Logger, Optional } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { Types, Connection, ClientSession } from 'mongoose';
 import 'multer';
@@ -6,9 +6,14 @@ import {
   EmployeeDocumentLean,
   EmployeeDocumentRepository,
 } from './repositories/employee-document.repository';
-import { EmployeeRepository } from './repositories/employee.repository';
+import {
+  EmployeeRepository,
+  EmployeeLean,
+} from './repositories/employee.repository';
 import { StorageService } from '../storage/storage.service';
 import { EmployeeOnboardingService } from './services/employee-onboarding.service';
+import { AuthorizationService } from '../authorization/authorization.service';
+import { EssSelfServiceAllowedStatuses } from './constants/employee.constant';
 import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
 import { UploadEmployeeDocumentDto } from './dto/upload-employee-document.dto';
@@ -47,7 +52,65 @@ export class EmployeeDocumentsService {
     private readonly auditLogsService: AuditLogsService,
     private readonly employeeOnboardingService: EmployeeOnboardingService,
     @InjectConnection() private readonly connection: Connection,
+    @Optional() private readonly authorizationService?: AuthorizationService,
   ) {}
+
+  private async resolveEligibleEssEmployee(
+    userId: Types.ObjectId,
+    roleIds?: Types.ObjectId[],
+  ): Promise<EmployeeLean> {
+    if (!this.authorizationService) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'HRMS authorization service unavailable.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const access = roleIds
+      ? await this.authorizationService.resolveUserModuleAccess(roleIds)
+      : await this.authorizationService.resolveUserModuleAccessByUserId(userId);
+
+    if (!access?.hasHrmsAccess) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'HRMS module access is required for employee self-service.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const employee = await this.employeeRepository.findByUserId(userId);
+    if (!employee) {
+      const deletedEmployee =
+        typeof this.employeeRepository.findSoftDeletedByUserId === 'function'
+          ? await this.employeeRepository.findSoftDeletedByUserId(userId)
+          : null;
+
+      if (deletedEmployee) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Employee self-service access is not permitted because your linked employee record has been deleted.',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'No linked employee profile found for user',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    if (!EssSelfServiceAllowedStatuses.includes(employee.employmentStatus)) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        `Employee self-service access is not permitted for employees with employment status '${String(employee.employmentStatus)}'.`,
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    return employee;
+  }
 
   async uploadDocument(
     employeeId: Types.ObjectId,
@@ -241,15 +304,9 @@ export class EmployeeDocumentsService {
   async listOwnDocuments(
     userId: Types.ObjectId,
     query: ListEmployeeDocumentsQueryDto,
+    roleIds?: Types.ObjectId[],
   ): Promise<PaginatedResult<EmployeeDocumentResponse>> {
-    const employee = await this.employeeRepository.findByUserId(userId);
-    if (!employee) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'No linked employee profile found for user',
-        HttpStatus.NOT_FOUND,
-      );
-    }
+    const employee = await this.resolveEligibleEssEmployee(userId, roleIds);
 
     const result = await this.employeeDocumentRepository.findList(
       employee._id,
@@ -277,15 +334,9 @@ export class EmployeeDocumentsService {
     userId: Types.ObjectId,
     documentId: Types.ObjectId,
     metadata: ClientMetadata,
+    roleIds?: Types.ObjectId[],
   ): Promise<{ url: string }> {
-    const employee = await this.employeeRepository.findByUserId(userId);
-    if (!employee) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'No linked employee profile found for user',
-        HttpStatus.NOT_FOUND,
-      );
-    }
+    const employee = await this.resolveEligibleEssEmployee(userId, roleIds);
 
     const doc = await this.employeeDocumentRepository.findById(documentId);
 

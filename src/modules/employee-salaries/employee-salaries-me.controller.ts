@@ -10,6 +10,7 @@ import { EmployeeSalariesService } from './services/employee-salaries.service';
 import { OwnEmployeeSalaryResponseDto } from './dto/employee-salary-response.dto';
 import { EmployeeSalaryMapper } from './mappers/employee-salary.mapper';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
+import { RequireHrmsSelfServiceAccess } from '../../common/decorators/require-permissions.decorator';
 
 @ApiTags('Employees')
 @ApiBearerAuth('access-token')
@@ -23,6 +24,7 @@ export class EmployeeSalariesMeController {
   ) {}
 
   @Get()
+  @RequireHrmsSelfServiceAccess()
   @ApiOperation({
     summary:
       'Get currently effective salary assignment for the authenticated employee',

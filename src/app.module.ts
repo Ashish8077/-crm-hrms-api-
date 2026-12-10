@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { ScheduleModule } from '@nestjs/schedule';
 import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
@@ -47,6 +47,7 @@ import { CsrfGuard } from './common/guards/csrf.guard';
 import { JwtAuthGuard } from './modules/auth/guards/jwt-auth.guard';
 import { PermissionsGuard } from './modules/authorization/guards/permissions.guard';
 import { HrmsAccessGuard } from './modules/employees/guards/hrms-access.guard';
+import { RequestAuthContextMiddleware } from './modules/authorization/authorization-request-context';
 
 @Module({
   imports: [
@@ -132,4 +133,8 @@ import { HrmsAccessGuard } from './modules/employees/guards/hrms-access.guard';
     },
   ],
 })
-export class AppModule {}
+export class AppModule implements NestModule {
+  configure(consumer: MiddlewareConsumer): void {
+    consumer.apply(RequestAuthContextMiddleware).forRoutes('*');
+  }
+}

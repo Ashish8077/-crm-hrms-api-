@@ -13,6 +13,10 @@ import {
   CRM_PERMISSION_KEYS,
   HRMS_MODULES,
 } from '../permissions/constants/permission.constant';
+import {
+  getRequestAuthStore,
+  RequestAuthStore,
+} from './authorization-request-context';
 
 export interface UserModuleAccess {
   hasCrmAccess: boolean;
@@ -42,6 +46,46 @@ export class AuthorizationService {
     private readonly permissionRepository: PermissionRepository,
   ) {}
 
+  private toRoleIdsCacheKey(roleIds: Types.ObjectId[]): string {
+    return Array.from(new Set(roleIds.map((id) => id.toString())))
+      .sort()
+      .join(',');
+  }
+
+  private async verifyPermissionKeysExistInRequest(
+    uniqueKeys: string[],
+    mode: 'all' | 'any',
+    store: RequestAuthStore,
+  ): Promise<boolean> {
+    const uncachedKeys: string[] = [];
+    for (const key of uniqueKeys) {
+      if (!store.activePermissionKeysCache.has(key)) {
+        uncachedKeys.push(key);
+      }
+    }
+
+    if (uncachedKeys.length > 0) {
+      const lookupPromise = this.permissionRepository
+        .findActiveByKeys(uncachedKeys)
+        .then((found) => new Set(found.map((p) => p.key)));
+
+      for (const key of uncachedKeys) {
+        store.activePermissionKeysCache.set(
+          key,
+          lookupPromise.then((foundSet) => foundSet.has(key)),
+        );
+      }
+    }
+
+    const results = await Promise.all(
+      uniqueKeys.map(
+        (key) =>
+          store.activePermissionKeysCache.get(key) ?? Promise.resolve(false),
+      ),
+    );
+    return mode === 'all' ? results.every(Boolean) : results.some(Boolean);
+  }
+
   /**
    * Evaluates if the user's roles grant all required permissions in batch.
    */
@@ -61,6 +105,23 @@ export class AuthorizationService {
     const uniquePermissionKeys = Array.from(new Set(requiredPermissionKeys));
     if (!uniquePermissionKeys.length) {
       return true;
+    }
+
+    const store = getRequestAuthStore();
+    if (store) {
+      const authCtx = await this.resolveUserAuthContext(roleIds);
+      if (!authCtx.roles.length) {
+        return false;
+      }
+      if (authCtx.permissions.includes('*')) {
+        return this.verifyPermissionKeysExistInRequest(
+          uniquePermissionKeys,
+          'all',
+          store,
+        );
+      }
+      const grantedSet = new Set(authCtx.permissions);
+      return uniquePermissionKeys.every((key) => grantedSet.has(key));
     }
 
     const uniqueRoleIds = Array.from(
@@ -129,6 +190,23 @@ export class AuthorizationService {
     }
 
     const uniqueKeys = Array.from(new Set(candidatePermissionKeys));
+    const store = getRequestAuthStore();
+    if (store) {
+      const authCtx = await this.resolveUserAuthContext(roleIds);
+      if (!authCtx.roles.length) {
+        return false;
+      }
+      if (authCtx.permissions.includes('*')) {
+        return this.verifyPermissionKeysExistInRequest(
+          uniqueKeys,
+          'any',
+          store,
+        );
+      }
+      const grantedSet = new Set(authCtx.permissions);
+      return uniqueKeys.some((key) => grantedSet.has(key));
+    }
+
     const uniqueRoleIds = Array.from(
       new Set(roleIds.map((id) => id.toString())),
     ).map((idStr) => new Types.ObjectId(idStr));
@@ -212,6 +290,16 @@ export class AuthorizationService {
       return this.hasPermissions(userOrRoleIds, [requiredPermissionKey]);
     }
 
+    const store = getRequestAuthStore();
+    const userIdStr = userOrRoleIds.toString();
+    const cachedRoleIds = store?.userRoleIdsByUserId.get(userIdStr);
+    if (cachedRoleIds) {
+      if (!cachedRoleIds.length) {
+        return false;
+      }
+      return this.hasPermissions(cachedRoleIds, [requiredPermissionKey]);
+    }
+
     const user = await this.userRepository.findById(userOrRoleIds);
     if (
       !user ||
@@ -219,7 +307,14 @@ export class AuthorizationService {
       user.deletedAt ||
       !user.roleIds?.length
     ) {
+      if (store) {
+        store.userRoleIdsByUserId.set(userIdStr, []);
+      }
       return false;
+    }
+
+    if (store) {
+      store.userRoleIdsByUserId.set(userIdStr, user.roleIds);
     }
 
     return this.hasPermissions(user.roleIds, [requiredPermissionKey]);
@@ -286,6 +381,49 @@ export class AuthorizationService {
   }
 
   /**
+   * Resolves CRM and HRMS module access for an authenticated user ID,
+   * reusing the per-request user role cache when available.
+   */
+  async resolveUserModuleAccessByUserId(
+    userId: Types.ObjectId,
+  ): Promise<UserModuleAccess> {
+    const emptyAccess: UserModuleAccess = {
+      hasCrmAccess: false,
+      hasHrmsAccess: false,
+      defaultRoute: null,
+    };
+
+    const store = getRequestAuthStore();
+    const userIdStr = userId.toString();
+    const cachedRoleIds = store?.userRoleIdsByUserId.get(userIdStr);
+    if (cachedRoleIds) {
+      if (!cachedRoleIds.length) {
+        return emptyAccess;
+      }
+      return this.resolveUserModuleAccess(cachedRoleIds);
+    }
+
+    const user = await this.userRepository.findById(userId);
+    if (
+      !user ||
+      user.status !== UserStatus.ACTIVE ||
+      user.deletedAt ||
+      !user.roleIds?.length
+    ) {
+      if (store) {
+        store.userRoleIdsByUserId.set(userIdStr, []);
+      }
+      return emptyAccess;
+    }
+
+    if (store) {
+      store.userRoleIdsByUserId.set(userIdStr, user.roleIds);
+    }
+
+    return this.resolveUserModuleAccess(user.roleIds);
+  }
+
+  /**
    * Resolves a user's active role summaries, effective permission keys, and
    * CRM/HRMS module access summary in a single pass with zero extra queries.
    */
@@ -302,6 +440,36 @@ export class AuthorizationService {
     if (!roleIds || roleIds.length === 0) {
       return { roles: [], permissions: [], access: emptyAccess };
     }
+
+    const store = !session ? getRequestAuthStore() : undefined;
+    if (store) {
+      const cacheKey = this.toRoleIdsCacheKey(roleIds);
+      const cached = store.authContextByRoleIdsKey.get(cacheKey);
+      if (cached) {
+        return cached;
+      }
+      const pending = this.computeUserAuthContext(roleIds, session).catch(
+        (err) => {
+          store.authContextByRoleIdsKey.delete(cacheKey);
+          throw err;
+        },
+      );
+      store.authContextByRoleIdsKey.set(cacheKey, pending);
+      return pending;
+    }
+
+    return this.computeUserAuthContext(roleIds, session);
+  }
+
+  private async computeUserAuthContext(
+    roleIds: Types.ObjectId[],
+    session?: ClientSession,
+  ): Promise<UserAuthContext> {
+    const emptyAccess: UserModuleAccess = {
+      hasCrmAccess: false,
+      hasHrmsAccess: false,
+      defaultRoute: null,
+    };
 
     const uniqueRoleIds = Array.from(
       new Set(roleIds.map((id) => id.toString())),

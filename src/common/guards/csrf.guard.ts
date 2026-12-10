@@ -3,17 +3,26 @@ import {
   ExecutionContext,
   ForbiddenException,
   Injectable,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Reflector } from '@nestjs/core';
 import { Request } from 'express';
 import {
   parseExactHttpOrigin,
   parseExactOriginList,
 } from '../utils/cors-origin.util';
+import { SKIP_CSRF_FOR_VERIFIED_WEBHOOK_KEY } from '../decorators/public.decorator';
+
+const QUOTATION_EMAIL_WEBHOOK_PATH_REGEX =
+  /^\/(?:api\/(?:v\d+\/)?)?quotes\/webhooks\/email-delivery$/;
 
 @Injectable()
 export class CsrfGuard implements CanActivate {
-  constructor(private readonly configService: ConfigService) {}
+  constructor(
+    private readonly configService: ConfigService,
+    @Optional() private readonly reflector?: Reflector,
+  ) {}
 
   canActivate(context: ExecutionContext): boolean {
     const request = context.switchToHttp().getRequest<Request>();
@@ -21,6 +30,11 @@ export class CsrfGuard implements CanActivate {
 
     // Skip CSRF validation for safe methods
     if (['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+      return true;
+    }
+
+    // Narrow exception: server-to-server quotation email-delivery webhook authenticated by HMAC signature
+    if (this.isVerifiedEmailDeliveryWebhook(context, request, method)) {
       return true;
     }
 
@@ -32,6 +46,53 @@ export class CsrfGuard implements CanActivate {
     }
 
     return true;
+  }
+
+  private isVerifiedEmailDeliveryWebhook(
+    context: ExecutionContext,
+    request: Request,
+    method: string,
+  ): boolean {
+    if (method !== 'POST' || !this.reflector) {
+      return false;
+    }
+
+    const handler =
+      typeof context.getHandler === 'function' ? context.getHandler() : null;
+    const targetClass =
+      typeof context.getClass === 'function' ? context.getClass() : null;
+
+    if (!handler) {
+      return false;
+    }
+
+    const hasSkipMetadata =
+      this.reflector.getAllAndOverride<boolean>(
+        SKIP_CSRF_FOR_VERIFIED_WEBHOOK_KEY,
+        targetClass ? [handler, targetClass] : [handler],
+      ) === true;
+
+    if (!hasSkipMetadata) {
+      return false;
+    }
+
+    const routeGuards = Reflect.getMetadata('__guards__', handler) as unknown;
+    const hasWebhookGuard =
+      Array.isArray(routeGuards) &&
+      routeGuards.some(
+        (guard) =>
+          (guard as { name?: string })?.name === 'QuotationWebhookGuard' ||
+          (guard as { constructor?: { name?: string } })?.constructor?.name ===
+            'QuotationWebhookGuard',
+      );
+
+    if (!hasWebhookGuard) {
+      return false;
+    }
+
+    const rawPath = request.path || request.originalUrl || request.url || '';
+    const normalizedPath = rawPath.split('?')[0].replace(/\/+$/, '');
+    return QUOTATION_EMAIL_WEBHOOK_PATH_REGEX.test(normalizedPath);
   }
 
   private getAllowedOrigins(): string[] {

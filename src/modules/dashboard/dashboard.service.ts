@@ -14,7 +14,11 @@ import {
   Employee,
   EmployeeDocument,
 } from '../employees/schemas/employee.schema';
-import { DataScope } from './types/data-scope.types';
+import {
+  DataScope,
+  buildOwnerIdScopeFilter,
+  isOwnerIdAllowedInScope,
+} from './types/data-scope.types';
 import { DashboardCacheService } from './services/dashboard-cache.service';
 import { LeadAnalyticsService } from './services/lead-analytics.service';
 import { DealAnalyticsService } from './services/deal-analytics.service';
@@ -338,7 +342,7 @@ export class DashboardService {
     const pipeline: PipelineStage[] = [
       {
         $match: {
-          ownerId: { $in: scope.ownerIds },
+          ...buildOwnerIdScopeFilter(scope, 'ownerId'),
           status: LeadStatus.WON,
           deletedAt: null,
           ...(startDate || endDate ? { createdAt: dateFilter } : {}),
@@ -364,8 +368,8 @@ export class DashboardService {
   async getRepDashboard(scope: DataScope, targetUserIdStr: string) {
     const targetUserId = new Types.ObjectId(targetUserIdStr);
 
-    // Data Scope Enforcement: Target must be in permitted ownerIds
-    const isPermitted = scope.ownerIds.some((id) => id.equals(targetUserId));
+    // Data Scope Enforcement: Target must be in permitted ownerIds or unrestricted ORG scope
+    const isPermitted = isOwnerIdAllowedInScope(targetUserId, scope);
     if (!isPermitted) {
       throw new ForbiddenException(
         'Target user is outside of your authorized data scope.',
@@ -402,6 +406,8 @@ export class DashboardService {
             this.dealAnalyticsService.getWonDealsByOwnerForRep(targetUserId),
             this.activityAnalyticsService.getActivityKpis({
               ...scope,
+              scopeLevel: 'SELF',
+              isOrganizationUnrestricted: false,
               ownerIds: [targetUserId],
             }),
             this.quotaService.getRepQuotaAttainment(targetUserId, year),
@@ -621,11 +627,11 @@ export class DashboardService {
     // Base query filter
     const filter: Record<string, unknown> = { deletedAt: null };
     if (entity === 'leads' || entity === 'deals') {
-      filter.ownerId = { $in: scope.ownerIds };
+      Object.assign(filter, buildOwnerIdScopeFilter(scope, 'ownerId'));
     } else if (entity === 'activities') {
-      filter.performedBy = { $in: scope.ownerIds };
+      Object.assign(filter, buildOwnerIdScopeFilter(scope, 'performedBy'));
     } else if (entity === 'tasks') {
-      filter.assignedTo = { $in: scope.ownerIds };
+      Object.assign(filter, buildOwnerIdScopeFilter(scope, 'assignedTo'));
     }
 
     if (dto.startDate || dto.endDate) {

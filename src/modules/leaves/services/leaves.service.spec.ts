@@ -7285,6 +7285,64 @@ describe('LeavesService', () => {
         );
       });
 
+      it('8f. Auth - Team-Only Permission (H2): allows direct report and denies non-report employee for leave_balances.view_team / view_team_transactions', async () => {
+        const teamManagerUserId = new Types.ObjectId();
+        const teamManagerEmployeeId = new Types.ObjectId();
+        const otherManagerId = new Types.ObjectId();
+        const teamManagerEmployee: EmployeeLean = {
+          ...mockEmployee,
+          _id: teamManagerEmployeeId,
+          userId: teamManagerUserId,
+        };
+        const directReportEmployee: EmployeeLean = {
+          ...mockEmployee,
+          _id: new Types.ObjectId(),
+          reportingManagerId: teamManagerEmployeeId,
+        };
+        const nonReportEmployee: EmployeeLean = {
+          ...mockEmployee,
+          _id: new Types.ObjectId(),
+          reportingManagerId: otherManagerId,
+        };
+
+        authorizationService.hasPermission.mockImplementation((_actor, perm) =>
+          Promise.resolve(
+            perm === PermissionKeys.LEAVE_BALANCES_VIEW_TEAM ||
+              perm === PermissionKeys.LEAVE_BALANCES_VIEW_TEAM_TRANSACTIONS,
+          ),
+        );
+
+        employeeRepo.findById.mockResolvedValueOnce(directReportEmployee);
+        employeeRepo.findByUserId.mockResolvedValueOnce(teamManagerEmployee);
+        leaveTransactionRepo.findList.mockResolvedValueOnce({
+          data: [],
+          meta: {
+            total: 0,
+            page: 1,
+            limit: 20,
+            totalPages: 0,
+            hasNextPage: false,
+            hasPreviousPage: false,
+          },
+        });
+
+        await expect(
+          service.getTransactions(
+            teamManagerUserId,
+            directReportEmployee._id,
+            {},
+          ),
+        ).resolves.toMatchObject({ data: [] });
+
+        employeeRepo.findById.mockResolvedValueOnce(nonReportEmployee);
+        employeeRepo.findByUserId.mockResolvedValueOnce(teamManagerEmployee);
+
+        await expect(
+          service.getTransactions(teamManagerUserId, nonReportEmployee._id, {}),
+        ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+        expect(leaveTransactionRepo.findList).toHaveBeenCalledTimes(1);
+      });
+
       // -------------------------------------------------------------------------
       // 9. Employee Not Found / Invalid ID
       // -------------------------------------------------------------------------
@@ -7547,6 +7605,84 @@ describe('LeavesService', () => {
         );
 
         expect(balances).toEqual([]);
+      });
+
+      it('H2: restricts leave_balances.view_team strictly to direct reports while preserving HR org-wide balance access', async () => {
+        const teamManagerEmpId = new Types.ObjectId();
+        const teamManagerUserId = new Types.ObjectId();
+        const directReportEmp: EmployeeLean = {
+          ...mockEmployee,
+          _id: new Types.ObjectId(),
+          reportingManagerId: teamManagerEmpId,
+        };
+        const nonReportEmp: EmployeeLean = {
+          ...mockEmployee,
+          _id: new Types.ObjectId(),
+          reportingManagerId: new Types.ObjectId(),
+        };
+
+        // 1. Manager with only leave_balances.view_team -> direct report allowed
+        authorizationService.hasPermission.mockImplementation((_a, perm) =>
+          Promise.resolve(perm === PermissionKeys.LEAVE_BALANCES_VIEW_TEAM),
+        );
+        employeeRepo.findById.mockResolvedValueOnce(directReportEmp);
+        employeeRepo.findByUserId.mockResolvedValueOnce({
+          ...mockEmployee,
+          _id: teamManagerEmpId,
+          userId: teamManagerUserId,
+        });
+        leaveBalanceRepo.findAllByEmployeeAndYear.mockResolvedValueOnce([
+          mockBalance,
+        ]);
+
+        await expect(
+          service.getEmployeeBalances(
+            teamManagerUserId,
+            directReportEmp._id,
+            2026,
+          ),
+        ).resolves.toHaveLength(1);
+
+        // 2. Manager with only leave_balances.view_team -> non-report denied (403)
+        employeeRepo.findById.mockResolvedValueOnce(nonReportEmp);
+        employeeRepo.findByUserId.mockResolvedValueOnce({
+          ...mockEmployee,
+          _id: teamManagerEmpId,
+          userId: teamManagerUserId,
+        });
+
+        await expect(
+          service.getEmployeeBalances(
+            teamManagerUserId,
+            nonReportEmp._id,
+            2026,
+          ),
+        ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+        // 3. Manager with leave_balances.view_team but no linked employee profile -> denied (403)
+        employeeRepo.findById.mockResolvedValueOnce(nonReportEmp);
+        employeeRepo.findByUserId.mockResolvedValueOnce(null);
+
+        await expect(
+          service.getEmployeeBalances(
+            teamManagerUserId,
+            nonReportEmp._id,
+            2026,
+          ),
+        ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+        // 4. HR with explicit org-wide permission (leave_balances.allocate / leaves.view) -> allowed org-wide
+        authorizationService.hasPermission.mockImplementation((_a, perm) =>
+          Promise.resolve(perm === PermissionKeys.LEAVE_BALANCES_ALLOCATE),
+        );
+        employeeRepo.findById.mockResolvedValueOnce(nonReportEmp);
+        leaveBalanceRepo.findAllByEmployeeAndYear.mockResolvedValueOnce([
+          mockBalance,
+        ]);
+
+        await expect(
+          service.getEmployeeBalances(actorUserId, nonReportEmp._id, 2026),
+        ).resolves.toHaveLength(1);
       });
     });
   });

@@ -2,6 +2,7 @@ import { SetMetadata } from '@nestjs/common';
 
 export const REQUIRE_PERMISSIONS_KEY = 'require_permissions';
 export const REQUIRE_ANY_PERMISSION_KEY = 'require_any_permission';
+export const REQUIRE_HRMS_SELF_SERVICE_KEY = 'require_hrms_self_service';
 
 /**
  * Decorator to enforce ALL listed RBAC permissions on a route (AND semantics).
@@ -17,3 +18,10 @@ export const RequirePermissions = (...permissions: string[]) =>
  */
 export const RequireAnyPermission = (...permissions: string[]) =>
   SetMetadata(REQUIRE_ANY_PERMISSION_KEY, permissions);
+
+/**
+ * Decorator to enforce HRMS module access and employee lifecycle checks on
+ * employee self-service routes that do not require an administrative permission key.
+ */
+export const RequireHrmsSelfServiceAccess = () =>
+  SetMetadata(REQUIRE_HRMS_SELF_SERVICE_KEY, true);

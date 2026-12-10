@@ -35,6 +35,7 @@ import {
 } from './constants/onboarding.constant';
 import { InvitationTokenRepository } from './repositories/invitation-token.repository';
 import { InvitationEmailService } from './services/invitation-email.service';
+import { AuthorizationService } from '../authorization/authorization.service';
 
 interface MockInvitationTokenRepository {
   create: jest.Mock;
@@ -68,6 +69,8 @@ interface MockEmployeeRepository {
   updateStatus: jest.Mock;
   softDelete: jest.Mock;
   findByUserId: jest.Mock;
+  findSoftDeletedByUserId?: jest.Mock;
+  hasActiveDirectReports: jest.Mock;
   clearReportingManagerForDirectReports: jest.Mock;
   updateOnboardingStatusIfEligible: jest.Mock;
   getNextEmployeeCode?: jest.Mock;
@@ -195,6 +198,8 @@ describe('EmployeesService', () => {
       }),
       updateById: jest.fn(),
       findByUserId: jest.fn(),
+      findSoftDeletedByUserId: jest.fn().mockResolvedValue(null),
+      hasActiveDirectReports: jest.fn().mockResolvedValue(false),
       updateStatus: jest.fn(),
       softDelete: jest.fn(),
       clearReportingManagerForDirectReports: jest.fn().mockResolvedValue(0),
@@ -271,6 +276,94 @@ describe('EmployeesService', () => {
         { provide: AuditLogsService, useValue: auditLogsService },
         { provide: InvitationTokenRepository, useValue: invitationTokenRepo },
         { provide: InvitationEmailService, useValue: invitationEmailService },
+        {
+          provide: AuthorizationService,
+          useValue: {
+            resolveUserAuthContext: jest
+              .fn()
+              .mockImplementation(
+                async (effectiveRoleIds: Types.ObjectId[]) => {
+                  type MockRoleDoc = {
+                    _id: Types.ObjectId;
+                    key: string;
+                    name?: string;
+                    permissionIds?: Types.ObjectId[];
+                  };
+                  type MockPermDoc = { _id: Types.ObjectId; key: string };
+
+                  if (!effectiveRoleIds || effectiveRoleIds.length === 0) {
+                    return {
+                      roles: [],
+                      permissions: [],
+                      access: {
+                        hasCrmAccess: false,
+                        hasHrmsAccess: false,
+                        defaultRoute: null,
+                      },
+                    };
+                  }
+                  const typedRoleRepo = roleRepo as unknown as {
+                    findActiveByIds?: (
+                      ids: Types.ObjectId[],
+                    ) => Promise<MockRoleDoc[]>;
+                  };
+                  const typedPermRepo = permissionRepo as unknown as {
+                    findActiveByIds?: (
+                      ids: Types.ObjectId[],
+                    ) => Promise<MockPermDoc[]>;
+                  };
+                  const roles: MockRoleDoc[] =
+                    (await typedRoleRepo.findActiveByIds?.(effectiveRoleIds)) ??
+                    [];
+                  const isSuperAdmin = roles.some(
+                    (r) => r.key === (SystemRole.SUPER_ADMIN as string),
+                  );
+                  if (isSuperAdmin) {
+                    return {
+                      roles: roles.map((r) => ({
+                        id: r._id.toString(),
+                        key: r.key,
+                        name: r.name ?? r.key,
+                      })),
+                      permissions: ['*'],
+                      access: {
+                        hasCrmAccess: true,
+                        hasHrmsAccess: true,
+                        defaultRoute: null,
+                      },
+                    };
+                  }
+                  const permIds = roles.flatMap((r) => r.permissionIds ?? []);
+                  const perms: MockPermDoc[] = permIds.length
+                    ? ((await typedPermRepo.findActiveByIds?.(permIds)) ?? [])
+                    : [];
+                  return {
+                    roles: roles.map((r) => ({
+                      id: r._id.toString(),
+                      key: r.key,
+                      name: r.name ?? r.key,
+                    })),
+                    permissions: perms.map((p) => p.key),
+                    access: {
+                      hasCrmAccess: false,
+                      hasHrmsAccess: true,
+                      defaultRoute: '/hrms',
+                    },
+                  };
+                },
+              ),
+            resolveUserModuleAccess: jest.fn().mockResolvedValue({
+              hasCrmAccess: false,
+              hasHrmsAccess: true,
+              defaultRoute: '/hrms',
+            }),
+            resolveUserModuleAccessByUserId: jest.fn().mockResolvedValue({
+              hasCrmAccess: false,
+              hasHrmsAccess: true,
+              defaultRoute: '/hrms',
+            }),
+          },
+        },
         { provide: getConnectionToken(), useValue: mockConnection },
       ],
     }).compile();
@@ -2059,6 +2152,7 @@ describe('EmployeesService', () => {
           employmentType: EmploymentType.FULL_TIME,
           employmentStatus: EmploymentStatus.ACTIVE,
           isRemoteAllowed: false,
+          hasDirectReports: false,
           onboardingStatus: OnboardingStatus.COMPLETED,
           emergencyContact: {
             name: 'Jane Doe',
@@ -2072,6 +2166,33 @@ describe('EmployeesService', () => {
         expect(record.bankDetails).toBeUndefined();
         expect(record.salary).toBeUndefined();
         expect(record.deletedAt).toBeUndefined();
+      });
+
+      it('returns hasDirectReports=true when active employee manages direct reports and false when offboarded', async () => {
+        employeeRepo.findByUserId.mockResolvedValueOnce(baseEmployee);
+        departmentRepo.findById.mockResolvedValueOnce(null);
+        designationRepo.findById.mockResolvedValueOnce(null);
+        branchRepo.findById.mockResolvedValueOnce(null);
+        employeeRepo.findById.mockResolvedValueOnce(null);
+        employeeRepo.hasActiveDirectReports.mockResolvedValueOnce(true);
+
+        const activeProfile = await service.getOwnProfile(actorUserId);
+        expect(activeProfile.hasDirectReports).toBe(true);
+        expect(employeeRepo.hasActiveDirectReports).toHaveBeenCalledWith(empId);
+
+        employeeRepo.hasActiveDirectReports.mockClear();
+        employeeRepo.findByUserId.mockResolvedValueOnce({
+          ...baseEmployee,
+          employmentStatus: EmploymentStatus.RESIGNED,
+        });
+        departmentRepo.findById.mockResolvedValueOnce(null);
+        designationRepo.findById.mockResolvedValueOnce(null);
+        branchRepo.findById.mockResolvedValueOnce(null);
+        employeeRepo.findById.mockResolvedValueOnce(null);
+
+        const resignedProfile = await service.getOwnProfile(actorUserId);
+        expect(resignedProfile.hasDirectReports).toBe(false);
+        expect(employeeRepo.hasActiveDirectReports).not.toHaveBeenCalled();
       });
 
       it('throws 404 RESOURCE_NOT_FOUND when user has no linked employee profile', async () => {
@@ -2169,6 +2290,45 @@ describe('EmployeesService', () => {
           expect(profile.id).toBe(empId.toString());
         },
       );
+
+      it('denies CRM-only user (!hasHrmsAccess) with 403 FORBIDDEN on getOwnProfile', async () => {
+        const authSvc = service['authorizationService'] as unknown as {
+          resolveUserModuleAccessByUserId: jest.Mock;
+        };
+        authSvc.resolveUserModuleAccessByUserId.mockResolvedValueOnce({
+          hasCrmAccess: true,
+          hasHrmsAccess: false,
+          defaultRoute: '/crm',
+        });
+        employeeRepo.findByUserId.mockResolvedValue(baseEmployee);
+
+        await expect(service.getOwnProfile(actorUserId)).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+        });
+      });
+
+      it('denies soft-deleted and INACTIVE/unsupported employment status on getOwnProfile with 403 FORBIDDEN', async () => {
+        employeeRepo.findByUserId.mockResolvedValueOnce(null);
+        employeeRepo.findSoftDeletedByUserId = jest
+          .fn()
+          .mockResolvedValueOnce({ ...baseEmployee, deletedAt: new Date() });
+
+        await expect(service.getOwnProfile(actorUserId)).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+        });
+
+        employeeRepo.findByUserId.mockResolvedValueOnce({
+          ...baseEmployee,
+          employmentStatus: 'inactive' as EmploymentStatus,
+        });
+
+        await expect(service.getOwnProfile(actorUserId)).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+        });
+      });
     });
 
     describe('getEmploymentStatusSummary (HR Dashboard)', () => {
@@ -2739,6 +2899,30 @@ describe('EmployeesService', () => {
 
       const managerEmpId = new Types.ObjectId();
       mockActorPerms(['leave_requests.view_team']);
+      employeeRepo.findByUserId.mockResolvedValueOnce({
+        _id: managerEmpId,
+      });
+      employeeRepo.findLookup!.mockResolvedValueOnce({
+        data: [{ ...sampleDoc, workEmail: undefined }],
+        meta: { page: 1, limit: 25, total: 1, totalPages: 1 },
+      });
+
+      await service.lookupForActor(actorId, [roleId], {
+        purpose: 'leaves' as never,
+      });
+      expect(employeeRepo.findLookup).toHaveBeenLastCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          includeWorkEmail: false,
+          reportingManagerId: managerEmpId,
+        }),
+      );
+
+      // H2: leave_balances.view_team and view_team_transactions must also be strictly team-scoped
+      mockActorPerms([
+        'leave_balances.view_team',
+        'leave_balances.view_team_transactions',
+      ]);
       employeeRepo.findByUserId.mockResolvedValueOnce({
         _id: managerEmpId,
       });

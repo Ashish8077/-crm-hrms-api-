@@ -39,7 +39,13 @@ import {
   StorageOperationType,
 } from '../storage/schemas/failed-storage-operation.schema';
 import { DataScopeService } from '../dashboard/services/data-scope.service';
-import { DataScope } from '../dashboard/types/data-scope.types';
+import {
+  DataScope,
+  buildCrmRecordScopeCondition,
+  isCrmRecordInScope,
+  isOwnerIdAllowedInScope,
+  isUnrestrictedOrgScope,
+} from '../dashboard/types/data-scope.types';
 import { DashboardCacheService } from '../dashboard/services/dashboard-cache.service';
 import { TaskAutomationService } from '../tasks/services/task-automation.service';
 import { AuthorizationService } from '../authorization/authorization.service';
@@ -274,26 +280,11 @@ export class DealsService {
     scope: DataScope,
     usesRealScope: boolean,
   ): boolean {
-    if (scope.ownerIds.length === 0) {
-      return false;
+    if (!usesRealScope && scope.scopeLevel === 'ORGANIZATION') {
+      return true;
     }
 
-    const ownerStr = deal.ownerId ? deal.ownerId.toString() : null;
-    const createdByStr = deal.createdBy ? deal.createdBy.toString() : null;
-
-    if (scope.scopeLevel === 'ORGANIZATION') {
-      if (!usesRealScope || !ownerStr) return true;
-      return scope.ownerIds.some((id) => id.toString() === ownerStr);
-    }
-
-    if (ownerStr) {
-      return scope.ownerIds.some((id) => id.toString() === ownerStr);
-    }
-
-    return Boolean(
-      createdByStr &&
-      scope.ownerIds.some((id) => id.toString() === createdByStr),
-    );
+    return isCrmRecordInScope(deal, scope);
   }
 
   private async verifyDealAccess(
@@ -358,7 +349,10 @@ export class DealsService {
   ): Promise<void> {
     await this.validateOwnerUser(targetOwnerId);
 
-    if (!usesRealScope && scope.scopeLevel === 'ORGANIZATION') {
+    if (
+      isUnrestrictedOrgScope(scope) ||
+      (!usesRealScope && scope.scopeLevel === 'ORGANIZATION')
+    ) {
       return;
     }
 
@@ -370,7 +364,7 @@ export class DealsService {
       );
     }
 
-    const isAllowed = scope.ownerIds.some((id) => id.equals(targetOwnerId));
+    const isAllowed = isOwnerIdAllowedInScope(targetOwnerId, scope);
     if (!isAllowed) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
@@ -743,17 +737,7 @@ export class DealsService {
           : Promise.resolve(true),
       ]);
 
-    const ownerScopeMatch =
-      scope.ownerIds.length === 0
-        ? { ownerId: { $in: [] } }
-        : scope.scopeLevel === 'ORGANIZATION'
-          ? { $or: [{ ownerId: { $in: scope.ownerIds } }, { ownerId: null }] }
-          : {
-              $or: [
-                { ownerId: { $in: scope.ownerIds } },
-                { ownerId: null, createdBy: { $in: scope.ownerIds } },
-              ],
-            };
+    const ownerScopeMatch = buildCrmRecordScopeCondition(scope);
 
     const [company, contact, lead, quotations, tasks] = await Promise.all([
       canCompanies && existing.companyId

@@ -114,7 +114,6 @@ export class EmailOutboxProcessorService implements OnModuleInit {
       // If tied to a quotation, generate PDF attachment
       if (record.quotationId) {
         const quotation = await this.quotationRepository.findById(
-          record.companyId,
           record.quotationId,
         );
         if (quotation) {
