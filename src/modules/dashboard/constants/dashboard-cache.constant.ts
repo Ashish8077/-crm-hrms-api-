@@ -1,5 +1,5 @@
 import * as crypto from 'crypto';
-import { DataScope } from '../types/data-scope.types';
+import { DataScope, isUnrestrictedOrgScope } from '../types/data-scope.types';
 
 export const DASHBOARD_CACHE_TTLS = {
   KPIS: 300, // 5 min
@@ -25,15 +25,19 @@ export function buildDashboardCacheKey(
   queryParams?: Record<string, unknown>,
   epoch = '0',
 ): string {
-  // 1. Sort ownerIds before hashing for consistency
-  const sortedIds = scope.ownerIds
-    .map((id) => id.toString())
-    .sort()
-    .join(',');
+  // 1. Sort ownerIds before hashing for consistency (skip sorting thousands of IDs on unrestricted ORG)
+  const scopeSource = isUnrestrictedOrgScope(scope)
+    ? `ORG_UNRESTRICTED:${scope.canViewFinancial ? 'fin1' : 'fin0'}`
+    : `${
+        scope.ownerIds
+          .map((id) => id.toString())
+          .sort()
+          .join(',') || 'EMPTY_SCOPE'
+      }:${scope.canViewFinancial ? 'fin1' : 'fin0'}`;
 
   const scopeHash = crypto
     .createHash('sha256')
-    .update(sortedIds || 'EMPTY_SCOPE')
+    .update(scopeSource)
     .digest('hex')
     .slice(0, 8);
 

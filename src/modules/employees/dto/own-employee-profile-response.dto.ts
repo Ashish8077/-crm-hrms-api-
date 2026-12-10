@@ -89,6 +89,13 @@ export class OwnEmployeeProfileResponseDto {
   @ApiPropertyOptional({ example: false, default: false })
   isRemoteAllowed?: boolean;
 
+  @ApiProperty({
+    example: false,
+    description:
+      'Whether the employee currently manages at least one active, non-deleted direct report',
+  })
+  hasDirectReports!: boolean;
+
   @ApiPropertyOptional({
     enum: OnboardingStatus,
     example: OnboardingStatus.COMPLETED,

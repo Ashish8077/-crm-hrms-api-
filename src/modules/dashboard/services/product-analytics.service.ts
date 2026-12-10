@@ -1,9 +1,10 @@
-import { ForbiddenException, Injectable } from '@nestjs/common';
+import { ForbiddenException, Injectable, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import type { Response } from 'express';
 import { Model, Types } from 'mongoose';
 import { buildCsvDocument } from '../../../common/utils/csv-export.util';
 import { AuthenticatedUser } from '../../auth/types/auth-request.type';
+import { AuthorizationService } from '../../authorization/authorization.service';
 import { Deal, DealDocumentType } from '../../deals/schemas/deal.schema';
 import { DealStatus } from '../../deals/constants/deal-status.constant';
 import {
@@ -40,7 +41,12 @@ import { Role, RoleDocument } from '../../roles/schemas/role.schema';
 import { UserStatus } from '../../users/constants/user-status.constant';
 import { User, UserDocument } from '../../users/schemas/user.schema';
 import { ProductsDashboardQueryDto } from '../dto/products-dashboard-query.dto';
-import { DataScope, ScopeLevel } from '../types/data-scope.types';
+import {
+  DataScope,
+  ScopeLevel,
+  isOwnerIdAllowedInScope,
+  isUnrestrictedOrgScope,
+} from '../types/data-scope.types';
 
 export type ProductsDashboardRoleView =
   'PERSONAL' | 'TEAM' | 'DEPARTMENT' | 'ORGANIZATION' | 'RESTRICTED';
@@ -263,6 +269,8 @@ export class ProductAnalyticsService {
     private readonly roleModel: Model<RoleDocument>,
     @InjectModel(Permission.name)
     private readonly permissionModel: Model<PermissionDocument>,
+    @Optional()
+    private readonly authorizationService?: AuthorizationService,
   ) {}
 
   async resolveFieldPermissions(
@@ -274,6 +282,30 @@ export class ProductAnalyticsService {
         canViewMargin: false,
         canViewFloorPrice: false,
         canApproveDiscount: false,
+      };
+    }
+
+    if (this.authorizationService) {
+      const authContext =
+        await this.authorizationService.resolveUserAuthContext(caller.roleIds);
+      if (
+        authContext.roles.some(
+          (r) => r.key === (SystemRole.SUPER_ADMIN as string),
+        )
+      ) {
+        return {
+          canViewCost: true,
+          canViewMargin: true,
+          canViewFloorPrice: true,
+          canApproveDiscount: true,
+        };
+      }
+      const held = new Set(authContext.permissions);
+      return {
+        canViewCost: held.has(PermissionKeys.PRODUCTS_COST_VIEW),
+        canViewMargin: held.has(PermissionKeys.PRODUCTS_MARGIN_VIEW),
+        canViewFloorPrice: held.has(PermissionKeys.PRODUCTS_FLOOR_PRICE_VIEW),
+        canApproveDiscount: held.has(PermissionKeys.PRODUCTS_DISCOUNT_APPROVE),
       };
     }
 
@@ -363,10 +395,7 @@ export class ProductAnalyticsService {
   ): Promise<ProductsDashboardResponse> {
     if (query.ownerId) {
       const requestedOwner = new Types.ObjectId(query.ownerId);
-      if (
-        scope.scopeLevel !== 'ORGANIZATION' &&
-        !scope.ownerIds.some((id) => id.equals(requestedOwner))
-      ) {
+      if (!isOwnerIdAllowedInScope(requestedOwner, scope)) {
         throw new ForbiddenException(
           'Requested ownerId filter is outside your authorized DataScope.',
         );
@@ -434,7 +463,7 @@ export class ProductAnalyticsService {
       : scope.ownerIds;
 
     const dealScopeFilter: Record<string, unknown> =
-      scope.scopeLevel === 'ORGANIZATION' && !query.ownerId
+      isUnrestrictedOrgScope(scope) && !query.ownerId
         ? {}
         : {
             $or: [
@@ -444,7 +473,7 @@ export class ProductAnalyticsService {
           };
 
     const ownerScopeFilter: Record<string, unknown> =
-      scope.scopeLevel === 'ORGANIZATION' && !query.ownerId
+      isUnrestrictedOrgScope(scope) && !query.ownerId
         ? {}
         : { ownerId: { $in: effectiveOwnerIds } };
 
@@ -486,7 +515,7 @@ export class ProductAnalyticsService {
         .exec(),
       this.discountApprovalModel
         .find({
-          ...(scope.scopeLevel === 'ORGANIZATION' && !query.ownerId
+          ...(isUnrestrictedOrgScope(scope) && !query.ownerId
             ? {}
             : {
                 $or: [

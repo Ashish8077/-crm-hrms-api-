@@ -131,6 +131,7 @@ describe('DashboardController', () => {
     expect(res.data.scopeLevel).toBe('ORGANIZATION');
     expect(mockDataScopeService.resolveCallerDataScope).toHaveBeenCalledWith(
       mockReq.user,
+      { includeOrgOwnerIds: true },
     );
     expect(
       mockDashboardService.getContactsCompaniesDashboard,
@@ -146,5 +147,42 @@ describe('DashboardController', () => {
       mockDataScope,
       query,
     );
+  });
+
+  it('setQuota: allows any target user for ORGANIZATION with isOrganizationUnrestricted: true even when ownerIds is empty', async () => {
+    mockDataScopeService.resolveCallerDataScope.mockResolvedValueOnce({
+      scopeLevel: 'ORGANIZATION',
+      ownerIds: [],
+      isOrganizationUnrestricted: true,
+      callerUserId: mockReq.user.userId,
+      canViewFinancial: true,
+      canAccessHRData: true,
+    });
+    const anyTargetUserId = new Types.ObjectId().toString();
+    const res = await controller.setQuota(
+      { userId: anyTargetUserId, year: 2026, quotaAmount: 500000 },
+      mockReq,
+    );
+    expect(res.success).toBe(true);
+    expect(mockDashboardService.setQuota).toHaveBeenCalled();
+  });
+
+  it('setQuota: rejects out-of-scope target user for ORGANIZATION with isOrganizationUnrestricted: false', async () => {
+    mockDataScopeService.resolveCallerDataScope.mockResolvedValueOnce({
+      scopeLevel: 'ORGANIZATION',
+      ownerIds: [mockReq.user.userId],
+      isOrganizationUnrestricted: false,
+      callerUserId: mockReq.user.userId,
+      canViewFinancial: true,
+      canAccessHRData: false,
+    });
+    const outOfScopeUserId = new Types.ObjectId().toString();
+    await expect(
+      controller.setQuota(
+        { userId: outOfScopeUserId, year: 2026, quotaAmount: 500000 },
+        mockReq,
+      ),
+    ).rejects.toMatchObject({ statusCode: 403 });
+    expect(mockDashboardService.setQuota).not.toHaveBeenCalled();
   });
 });

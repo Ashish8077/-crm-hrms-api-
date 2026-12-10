@@ -355,7 +355,6 @@ describe('Employee Onboarding End-to-End HTTP Flow (8-Step Journey)', () => {
     );
     expect(getInitialRes.body.data.incompleteSections).toEqual([
       'profile',
-      'bank_details',
       'documents',
     ]);
     expect(getInitialRes.body.data.bankDetails).toBeNull();
@@ -383,10 +382,7 @@ describe('Employee Onboarding End-to-End HTTP Flow (8-Step Journey)', () => {
     expect(profileRes.body.data.onboardingChecklist.profileCompleted).toBe(
       true,
     );
-    expect(profileRes.body.data.incompleteSections).toEqual([
-      'bank_details',
-      'documents',
-    ]);
+    expect(profileRes.body.data.incompleteSections).toEqual(['documents']);
     expect(profileRes.body.data.onboardingStatus).toBe(
       OnboardingStatus.IN_PROGRESS,
     );
@@ -639,5 +635,92 @@ describe('Employee Onboarding End-to-End HTTP Flow (8-Step Journey)', () => {
       .expect(HttpStatus.CONFLICT);
 
     expect(duplicateApproveRes.body.success).toBe(false);
+  });
+
+  it('Completes and approves onboarding without bank details, rejects invalid bank details, and allows employee to add bank details afterward', async () => {
+    // Step 1: Complete profile without submitting bank details
+    const profileRes = await request(app.getHttpServer())
+      .patch('/api/v1/employees/me/onboarding/profile')
+      .send({
+        dateOfBirth: '1996-03-10',
+        gender: Gender.FEMALE,
+        phoneNumber: '+91 9876543219',
+        address: '789 Optional Bank Avenue, Pune',
+      })
+      .expect(HttpStatus.OK);
+
+    expect(profileRes.body.data.onboardingChecklist.bankDetailsSubmitted).toBe(
+      false,
+    );
+    expect(profileRes.body.data.incompleteSections).toEqual(['documents']);
+
+    // Step 2: Upload mandatory ID_PROOF without bank details -> COMPLETED
+    jest.spyOn(fileSigUtil, 'validateFileContent').mockReturnValue({
+      isValid: true,
+      detectedMime: 'application/pdf',
+    });
+    jest.spyOn(fileSigUtil, 'getTrustedExtension').mockReturnValue('pdf');
+
+    const idUploadRes = await request(app.getHttpServer())
+      .post('/api/v1/employees/me/onboarding/documents')
+      .field('category', EmployeeDocumentCategory.ID_PROOF)
+      .attach('file', Buffer.from('%PDF-1.4 ID Proof'), {
+        filename: 'id_without_bank.pdf',
+        contentType: 'application/pdf',
+      })
+      .expect(HttpStatus.CREATED);
+
+    expect(idUploadRes.body.data.onboardingStatus).toBe(
+      OnboardingStatus.COMPLETED,
+    );
+    expect(idUploadRes.body.data.incompleteSections).toEqual([]);
+    expect(idUploadRes.body.data.onboardingChecklist.bankDetailsSubmitted).toBe(
+      false,
+    );
+
+    // Step 3: HR approves onboarding even with bankDetailsSubmitted = false
+    const approveRes = await request(app.getHttpServer())
+      .patch(`/api/v1/employees/${employeeId.toString()}/onboarding/approve`)
+      .send({
+        employmentStatus: AllowedOnboardingApprovalStatus.ACTIVE,
+        remarks: 'Approved without bank details',
+      })
+      .expect(HttpStatus.OK);
+
+    expect(approveRes.body.data.employmentStatus).toBe(EmploymentStatus.ACTIVE);
+    expect(approveRes.body.data.onboardingChecklist.bankDetailsSubmitted).toBe(
+      false,
+    );
+
+    // Step 4: Invalid bank details submitted afterward are still rejected (400 Bad Request)
+    await request(app.getHttpServer())
+      .patch('/api/v1/employees/me/onboarding/bank-details')
+      .send({
+        accountHolderName: 'J',
+        accountNumber: '123',
+        ifscCode: 'INVALID',
+        bankName: '',
+      })
+      .expect(HttpStatus.BAD_REQUEST);
+
+    // Step 5: Valid bank details submitted afterward by the approved employee succeed and mask account number
+    const bankLaterRes = await request(app.getHttpServer())
+      .patch('/api/v1/employees/me/onboarding/bank-details')
+      .send({
+        accountHolderName: 'John Doe',
+        accountNumber: '112233445566',
+        ifscCode: 'HDFC0001234',
+        bankName: 'HDFC Bank',
+        branchName: 'MG Road',
+      })
+      .expect(HttpStatus.OK);
+
+    expect(bankLaterRes.body.success).toBe(true);
+    expect(bankLaterRes.body.data.bankDetails.accountNumber).toBe(
+      '********5566',
+    );
+    expect(
+      bankLaterRes.body.data.onboardingChecklist.bankDetailsSubmitted,
+    ).toBe(true);
   });
 });

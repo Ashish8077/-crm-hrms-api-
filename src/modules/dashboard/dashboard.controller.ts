@@ -30,6 +30,7 @@ import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 import { DataScopeService } from './services/data-scope.service';
+import { isOwnerIdAllowedInScope } from './types/data-scope.types';
 import { DashboardService } from './dashboard.service';
 import { ProductAnalyticsService } from './services/product-analytics.service';
 import {
@@ -140,7 +141,9 @@ export class DashboardController {
     @Query() query: LeaderboardQueryDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const scope = await this.dataScopeService.resolveCallerDataScope(req.user);
+    const scope = await this.dataScopeService.resolveCallerDataScope(req.user, {
+      includeOrgOwnerIds: true,
+    });
     const data = await this.dashboardService.getLeaderboard(scope, query);
     return { success: true, data };
   }
@@ -180,7 +183,9 @@ export class DashboardController {
     @Query() query: QuotaQueryDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const scope = await this.dataScopeService.resolveCallerDataScope(req.user);
+    const scope = await this.dataScopeService.resolveCallerDataScope(req.user, {
+      includeOrgOwnerIds: true,
+    });
     const data = await this.dashboardService.getQuota(scope, query);
     return { success: true, data };
   }
@@ -195,10 +200,7 @@ export class DashboardController {
   async setQuota(@Body() dto: SetQuotaDto, @Req() req: AuthenticatedRequest) {
     const scope = await this.dataScopeService.resolveCallerDataScope(req.user);
     const targetUserId = new Types.ObjectId(dto.userId);
-    if (
-      scope.scopeLevel !== 'ORGANIZATION' &&
-      !scope.ownerIds.some((id) => id.equals(targetUserId))
-    ) {
+    if (!isOwnerIdAllowedInScope(targetUserId, scope)) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
         'Cannot manage sales target outside your authorized data scope',
@@ -314,7 +316,9 @@ export class DashboardController {
     PermissionKeys.REPORTS_VIEW,
   )
   async getContactsCompaniesDashboard(@Req() req: AuthenticatedRequest) {
-    const scope = await this.dataScopeService.resolveCallerDataScope(req.user);
+    const scope = await this.dataScopeService.resolveCallerDataScope(req.user, {
+      includeOrgOwnerIds: true,
+    });
     const data =
       await this.dashboardService.getContactsCompaniesDashboard(scope);
     return { success: true, data };
@@ -339,7 +343,9 @@ export class DashboardController {
     @Query() query: SalesDashboardQueryDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const scope = await this.dataScopeService.resolveCallerDataScope(req.user);
+    const scope = await this.dataScopeService.resolveCallerDataScope(req.user, {
+      includeOrgOwnerIds: true,
+    });
     const data = await this.dashboardService.getSalesDashboard(scope, query);
     return { success: true, data };
   }
@@ -358,7 +364,9 @@ export class DashboardController {
     @Query() query: ProductsDashboardQueryDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const scope = await this.dataScopeService.resolveCallerDataScope(req.user);
+    const scope = await this.dataScopeService.resolveCallerDataScope(req.user, {
+      includeOrgOwnerIds: true,
+    });
     const fieldPerms = this.productAnalyticsService
       ? await this.productAnalyticsService.resolveFieldPermissions(req.user)
       : {
@@ -389,7 +397,9 @@ export class DashboardController {
     @Req() req: AuthenticatedRequest,
     @Res() res: Response,
   ) {
-    const scope = await this.dataScopeService.resolveCallerDataScope(req.user);
+    const scope = await this.dataScopeService.resolveCallerDataScope(req.user, {
+      includeOrgOwnerIds: true,
+    });
     const fieldPerms = this.productAnalyticsService
       ? await this.productAnalyticsService.resolveFieldPermissions(req.user)
       : {

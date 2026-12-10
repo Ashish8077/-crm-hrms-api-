@@ -1,12 +1,16 @@
+/* eslint-disable @typescript-eslint/unbound-method */
 import { HttpStatus } from '@nestjs/common';
+import { getModelToken } from '@nestjs/mongoose';
 import { Test, TestingModule } from '@nestjs/testing';
 import { Types } from 'mongoose';
 import { AppError } from '../../../common/errors/app-error';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { AuthenticatedUser } from '../../auth/types/auth-request.type';
 import { DataScopeService } from '../../dashboard/services/data-scope.service';
+import { Deal } from '../../deals/schemas/deal.schema';
 import { PermissionKeys } from '../../permissions/constants/permission.constant';
 import { PermissionRepository } from '../../permissions/repositories/permission.repository';
+import { Quotation } from '../../quotations/schemas/quotation.schema';
 import { SystemRole } from '../../roles/constants/role.constant';
 import { RoleRepository } from '../../roles/repositories/role.repository';
 import { BillingCycle } from '../constants/billing-cycle.constant';
@@ -404,5 +408,219 @@ describe('Products & CPQ Security, Field Masking & Discount Approvals RBAC', () 
     ).rejects.toMatchObject({ statusCode: HttpStatus.BAD_REQUEST });
 
     expect(DiscountApprovalStatus.APPROVED).toBe('APPROVED');
+  });
+
+  it('5. DiscountApprovals & Product usage enforce isOrganizationUnrestricted rather than raw ORGANIZATION scopeLevel', async () => {
+    const outsiderDoc = {
+      _id: new Types.ObjectId(),
+      requestNumber: 'DSC-2026-9999',
+      productId: prodId,
+      ownerId: otherExecId,
+      requestedBy: otherExecId,
+      assignedApproverId: headId,
+      escalatedTo: null,
+      quantity: 1,
+      unitPriceSnapshot: 10000,
+      costPriceSnapshot: 4000,
+      floorPriceSnapshot: 7000,
+      requestedDiscountPercent: 20,
+      requestedUnitPrice: 8000,
+      commercialImpact: 2000,
+      requiredTier: DiscountApprovalTier.SALES_MANAGER,
+      status: DiscountApprovalRequestStatus.PENDING,
+      requestReason: 'Volume deal',
+      expiresAt: new Date(Date.now() + 86400000),
+      createdAt: new Date(),
+    };
+
+    approvalRepo.findById.mockResolvedValue(outsiderDoc as never);
+
+    const baseVis = {
+      canViewCost: true,
+      canViewMargin: true,
+      canViewFloorPrice: true,
+      canApproveDiscount: true,
+      canManagePricing: true,
+      canViewAnalytics: true,
+      canExport: true,
+      canOverridePrice: true,
+      isSuperAdmin: false,
+    };
+
+    // Restricted ORGANIZATION (isOrganizationUnrestricted: false, empty ownerIds) must deny out-of-scope request
+    dataScopeService.resolveCallerDataScope.mockResolvedValueOnce({
+      scopeLevel: 'ORGANIZATION',
+      ownerIds: [],
+      isOrganizationUnrestricted: false,
+      callerUserId: execId,
+      canViewFinancial: true,
+      canAccessHRData: false,
+    });
+    await expect(
+      discountService.getRequestById(
+        outsiderDoc._id,
+        { userId: execId, sessionId: new Types.ObjectId(), roleIds: [] },
+        baseVis,
+      ),
+    ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+    // Restricted ORGANIZATION in listRequests must include ownership $or filter
+    dataScopeService.resolveCallerDataScope.mockResolvedValueOnce({
+      scopeLevel: 'ORGANIZATION',
+      ownerIds: [],
+      isOrganizationUnrestricted: false,
+      callerUserId: execId,
+      canViewFinancial: true,
+      canAccessHRData: false,
+    });
+    await discountService.listRequests(
+      {},
+      { userId: execId, sessionId: new Types.ObjectId(), roleIds: [] },
+      baseVis,
+    );
+    expect(approvalRepo.findAll).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        $or: expect.any(Array) as unknown[],
+      }),
+      0,
+      20,
+    );
+
+    // Explicitly unrestricted ORGANIZATION omits ownership $or filter and allows access
+    dataScopeService.resolveCallerDataScope.mockResolvedValueOnce({
+      scopeLevel: 'ORGANIZATION',
+      ownerIds: [],
+      isOrganizationUnrestricted: true,
+      callerUserId: headId,
+      canViewFinancial: true,
+      canAccessHRData: true,
+    });
+    const allowed = await discountService.getRequestById(
+      outsiderDoc._id,
+      { userId: headId, sessionId: new Types.ObjectId(), roleIds: [] },
+      baseVis,
+    );
+    expect(allowed.requestNumber).toBe('DSC-2026-9999');
+
+    dataScopeService.resolveCallerDataScope.mockResolvedValueOnce({
+      scopeLevel: 'ORGANIZATION',
+      ownerIds: [],
+      isOrganizationUnrestricted: true,
+      callerUserId: headId,
+      canViewFinancial: true,
+      canAccessHRData: true,
+    });
+    await discountService.listRequests(
+      {},
+      { userId: headId, sessionId: new Types.ObjectId(), roleIds: [] },
+      baseVis,
+    );
+    expect(approvalRepo.findAll).toHaveBeenLastCalledWith({}, 0, 20);
+  });
+
+  it('6. ProductsService.getProductUsageSummary omits owner filter ONLY when isOrganizationUnrestricted: true', async () => {
+    const dealFindChain = {
+      select: jest.fn().mockReturnThis(),
+      sort: jest.fn().mockReturnThis(),
+      limit: jest.fn().mockReturnThis(),
+      lean: jest.fn().mockReturnThis(),
+      exec: jest.fn().mockResolvedValue([]),
+    };
+    const quoteFindChain = {
+      select: jest.fn().mockReturnThis(),
+      sort: jest.fn().mockReturnThis(),
+      limit: jest.fn().mockReturnThis(),
+      lean: jest.fn().mockReturnThis(),
+      exec: jest.fn().mockResolvedValue([]),
+    };
+    const mockDealModel = {
+      find: jest.fn(() => dealFindChain),
+      countDocuments: jest
+        .fn()
+        .mockReturnValue({ exec: jest.fn().mockResolvedValue(0) }),
+    };
+    const mockQuotationModel = {
+      find: jest.fn(() => quoteFindChain),
+      countDocuments: jest
+        .fn()
+        .mockReturnValue({ exec: jest.fn().mockResolvedValue(0) }),
+    };
+    const mockScopedDataScope = { resolveCallerDataScope: jest.fn() };
+
+    const scopedModule: TestingModule = await Test.createTestingModule({
+      providers: [
+        ProductsService,
+        PriceCalculatorService,
+        { provide: ProductRepository, useValue: productRepo },
+        { provide: ProductCategoryRepository, useValue: {} },
+        { provide: RoleRepository, useValue: roleRepo },
+        { provide: PermissionRepository, useValue: permRepo },
+        { provide: AuditLogsService, useValue: { createAuditLog: jest.fn() } },
+        { provide: DataScopeService, useValue: mockScopedDataScope },
+        { provide: getModelToken(Deal.name), useValue: mockDealModel },
+        {
+          provide: getModelToken(Quotation.name),
+          useValue: mockQuotationModel,
+        },
+      ],
+    }).compile();
+
+    const scopedProductsService = scopedModule.get(ProductsService);
+    const caller: AuthenticatedUser = {
+      userId: execId,
+      sessionId: new Types.ObjectId(),
+      roleIds: [],
+    };
+
+    mockScopedDataScope.resolveCallerDataScope.mockResolvedValueOnce({
+      scopeLevel: 'ORGANIZATION',
+      ownerIds: [],
+      isOrganizationUnrestricted: false,
+      callerUserId: execId,
+      canViewFinancial: true,
+      canAccessHRData: false,
+    });
+    await scopedProductsService.getProductUsage(prodId, caller);
+
+    expect(mockDealModel.find).toHaveBeenCalledWith(
+      expect.objectContaining({
+        deletedAt: null,
+        'products.productId': prodId,
+        $or: [
+          { ownerId: { $in: [] } },
+          { ownerId: null, createdBy: { $in: [] } },
+        ],
+      }),
+    );
+    expect(mockQuotationModel.find).toHaveBeenCalledWith(
+      expect.objectContaining({
+        deletedAt: null,
+        'items.productId': prodId,
+        ownerId: { $in: [] },
+      }),
+    );
+
+    mockDealModel.find.mockClear();
+    mockQuotationModel.find.mockClear();
+
+    mockScopedDataScope.resolveCallerDataScope.mockResolvedValueOnce({
+      scopeLevel: 'ORGANIZATION',
+      ownerIds: [],
+      isOrganizationUnrestricted: true,
+      callerUserId: headId,
+      canViewFinancial: true,
+      canAccessHRData: true,
+    });
+    await scopedProductsService.getProductUsage(prodId, caller);
+
+    expect(mockDealModel.find).toHaveBeenCalledWith({
+      deletedAt: null,
+      'products.productId': prodId,
+    });
+    expect(mockQuotationModel.find).toHaveBeenCalledWith({
+      deletedAt: null,
+      isLatestRevision: true,
+      'items.productId': prodId,
+    });
   });
 });

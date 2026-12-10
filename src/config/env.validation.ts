@@ -95,6 +95,18 @@ export const envValidationSchema = Joi.object({
   APP_NAME: Joi.string().optional().allow(''),
   ATTENDANCE_IP_SIMULATION_ENABLED: Joi.boolean().default(false),
   ATTENDANCE_SIMULATED_IP: Joi.string().allow('').default('122.161.64.85'),
+  QUOTATION_EMAIL_WEBHOOK_SECRET: Joi.string()
+    .allow('')
+    .optional()
+    .custom((value: string, helpers) => {
+      if (value && value.trim().length > 0 && value.trim().length < 16) {
+        return helpers.message({
+          custom:
+            'QUOTATION_EMAIL_WEBHOOK_SECRET must be at least 16 characters when provided.',
+        });
+      }
+      return value;
+    }),
 }).custom(
   (
     value: {

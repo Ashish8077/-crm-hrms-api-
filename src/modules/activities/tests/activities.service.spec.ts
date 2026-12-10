@@ -24,6 +24,7 @@ import { EmployeeRepository } from '../../employees/repositories/employee.reposi
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { AppError } from '../../../common/errors/app-error';
 import { AuthenticatedUser } from '../../auth/types/auth-request.type';
+import { DataScopeService } from '../../dashboard/services/data-scope.service';
 import { SystemRole } from '../../roles/constants/role.constant';
 import { TaskStatus } from '../../tasks/constants/task-status.constant';
 import { TaskPriority } from '../../tasks/constants/task-priority.constant';
@@ -318,6 +319,77 @@ describe('ActivitiesService', () => {
           repUser,
         ),
       ).rejects.toThrow(AppError);
+    });
+  });
+
+  describe('DataScope ORGANIZATION unrestricted vs restricted', () => {
+    it('allows checkMeetingConflicts only when isOrganizationUnrestricted: true and denies restricted ORGANIZATION', async () => {
+      const mockScopeService = {
+        resolveCallerDataScope: jest.fn(),
+      };
+      const scopedModule: TestingModule = await Test.createTestingModule({
+        providers: [
+          ActivitiesService,
+          {
+            provide: CrmActivityRepository,
+            useValue: {
+              findMeetingConflicts: jest.fn().mockResolvedValue([]),
+            },
+          },
+          { provide: TasksService, useValue: {} },
+          { provide: TaskRepository, useValue: {} },
+          { provide: LeadRepository, useValue: {} },
+          { provide: ContactRepository, useValue: {} },
+          { provide: CompanyRepository, useValue: {} },
+          { provide: DealRepository, useValue: {} },
+          { provide: UserRepository, useValue: {} },
+          { provide: RoleRepository, useValue: {} },
+          { provide: EmployeeRepository, useValue: {} },
+          { provide: AuditLogsService, useValue: {} },
+          { provide: getConnectionToken(), useValue: mockConnection },
+          { provide: DataScopeService, useValue: mockScopeService },
+        ],
+      }).compile();
+
+      const scopedService = scopedModule.get(ActivitiesService);
+      const targetOtherUser = new Types.ObjectId().toString();
+      const start = new Date().toISOString();
+      const end = new Date(Date.now() + 3600000).toISOString();
+
+      mockScopeService.resolveCallerDataScope.mockResolvedValueOnce({
+        scopeLevel: 'ORGANIZATION',
+        ownerIds: [],
+        isOrganizationUnrestricted: false,
+        callerUserId: salesRepId,
+        canViewFinancial: true,
+        canAccessHRData: false,
+      });
+      await expect(
+        scopedService.checkMeetingConflicts(
+          start,
+          end,
+          repUser,
+          undefined,
+          targetOtherUser,
+        ),
+      ).rejects.toThrow(AppError);
+
+      mockScopeService.resolveCallerDataScope.mockResolvedValueOnce({
+        scopeLevel: 'ORGANIZATION',
+        ownerIds: [],
+        isOrganizationUnrestricted: true,
+        callerUserId: adminUserId,
+        canViewFinancial: true,
+        canAccessHRData: true,
+      });
+      const res = await scopedService.checkMeetingConflicts(
+        start,
+        end,
+        { ...repUser, userId: adminUserId },
+        undefined,
+        targetOtherUser,
+      );
+      expect(res.hasConflict).toBe(false);
     });
   });
 });

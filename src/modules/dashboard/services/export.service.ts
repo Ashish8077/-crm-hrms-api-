@@ -15,7 +15,7 @@ import {
   FINANCIAL_FIELDS,
   AllowedEntity,
 } from '../constants/dashboard-allowlist.constant';
-import { DataScope } from '../types/data-scope.types';
+import { DataScope, buildOwnerIdScopeFilter } from '../types/data-scope.types';
 import { ExportQueryDto } from '../dto/export-query.dto';
 
 @Injectable()
@@ -95,11 +95,11 @@ export class ExportService {
     // Build query filter
     const filter: Record<string, unknown> = { deletedAt: null };
     if (entity === 'leads' || entity === 'deals') {
-      filter.ownerId = { $in: scope.ownerIds };
+      Object.assign(filter, buildOwnerIdScopeFilter(scope, 'ownerId'));
     } else if (entity === 'activities') {
-      filter.performedBy = { $in: scope.ownerIds };
+      Object.assign(filter, buildOwnerIdScopeFilter(scope, 'performedBy'));
     } else if (entity === 'tasks') {
-      filter.assignedTo = { $in: scope.ownerIds };
+      Object.assign(filter, buildOwnerIdScopeFilter(scope, 'assignedTo'));
     }
 
     if (dto.startDate || dto.endDate) {

@@ -814,12 +814,24 @@ export class LeavesService {
       );
     }
 
-    const hasViewPermission = await this.authorizationService.hasPermission(
-      actorId,
-      PermissionKeys.LEAVE_BALANCES_VIEW_TEAM,
-    );
+    // Only explicit organization-wide HR/admin permissions grant unrestricted balance reads.
+    // Team-scoped permission (leave_balances.view_team) must remain restricted to direct reports.
+    const orgBalanceViewPerms = [
+      PermissionKeys.LEAVES_VIEW,
+      PermissionKeys.LEAVE_REQUESTS_VIEW,
+      PermissionKeys.LEAVE_BALANCES_ALLOCATE,
+      PermissionKeys.LEAVE_BALANCES_ADJUST,
+      PermissionKeys.LEAVE_BALANCES_CARRY_FORWARD,
+      PermissionKeys.EMPLOYEES_VIEW,
+    ];
 
-    let isAuthorized = hasViewPermission;
+    let isAuthorized = false;
+    for (const perm of orgBalanceViewPerms) {
+      if (await this.authorizationService.hasPermission(actorId, perm)) {
+        isAuthorized = true;
+        break;
+      }
+    }
 
     if (!isAuthorized) {
       const currentEmployee = await this.employeeRepo.findByUserId(actorId);
@@ -1281,17 +1293,24 @@ export class LeavesService {
       );
     }
 
-    const hasViewPermission =
-      (await this.authorizationService.hasPermission(
-        actorId,
-        PermissionKeys.LEAVE_BALANCES_VIEW_TEAM_TRANSACTIONS,
-      )) ||
-      (await this.authorizationService.hasPermission(
-        actorId,
-        PermissionKeys.LEAVE_BALANCES_VIEW_TEAM,
-      ));
+    // Only explicit organization-wide HR/admin permissions grant unrestricted ledger reads.
+    // Team-scoped permissions (leave_balances.view_team / view_team_transactions) remain direct-report scoped.
+    const orgTransactionViewPerms = [
+      PermissionKeys.LEAVES_VIEW,
+      PermissionKeys.LEAVE_REQUESTS_VIEW,
+      PermissionKeys.LEAVE_BALANCES_ALLOCATE,
+      PermissionKeys.LEAVE_BALANCES_ADJUST,
+      PermissionKeys.LEAVE_BALANCES_CARRY_FORWARD,
+      PermissionKeys.EMPLOYEES_VIEW,
+    ];
 
-    let isAuthorized = hasViewPermission;
+    let isAuthorized = false;
+    for (const perm of orgTransactionViewPerms) {
+      if (await this.authorizationService.hasPermission(actorId, perm)) {
+        isAuthorized = true;
+        break;
+      }
+    }
 
     if (!isAuthorized) {
       const currentEmployee = await this.employeeRepo.findByUserId(actorId);

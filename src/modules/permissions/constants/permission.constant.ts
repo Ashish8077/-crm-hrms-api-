@@ -892,12 +892,9 @@ export const PermissionKeys = {
 } as const;
 
 /**
- * Individual permissions that grant suite access based on actual endpoint ownership.
- * Specifically, `reports.view` and `reports.export` protect the CRM Analytics & Reports dashboard (/analytics).
- * We check granular keys rather than adding the generic 'reports' module to CRM_MODULES to prevent
- * unintentional grant of CRM access should other generic reports be added in the future.
+ * Individual permissions outside `CRM_MODULES` that explicitly grant CRM suite access.
+ * Generic shared-core keys (`reports.view`, `reports.export`) are intentionally excluded
+ * so holding generic reports alone never unlocks the CRM workspace; CRM users receive
+ * `hasCrmAccess` via explicit CRM modules (`leads`, `deals`, `sales.reports`, etc.).
  */
-export const CRM_PERMISSION_KEYS: ReadonlySet<string> = new Set<string>([
-  PermissionKeys.REPORTS_VIEW,
-  PermissionKeys.REPORTS_EXPORT,
-]);
+export const CRM_PERMISSION_KEYS: ReadonlySet<string> = new Set<string>([]);

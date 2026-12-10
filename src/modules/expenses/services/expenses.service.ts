@@ -983,29 +983,48 @@ export class ExpensesService {
       !actingEmployee ||
       ActiveEmploymentStatuses.includes(actingEmployee.employmentStatus);
 
-    const [
-      hasOrgView,
-      hasHrApprove,
-      hasReimburse,
-      hasManagerApprove,
-      hasOwnView,
-    ] = await Promise.all([
-      this.authorizationService.hasPermissions(roleIds, [
-        PermissionKeys.EXPENSES_VIEW,
-      ]),
-      this.authorizationService.hasPermissions(roleIds, [
-        PermissionKeys.EXPENSES_HR_APPROVE,
-      ]),
-      this.authorizationService.hasPermissions(roleIds, [
-        PermissionKeys.EXPENSES_REIMBURSE,
-      ]),
-      this.authorizationService.hasPermissions(roleIds, [
-        PermissionKeys.EXPENSES_MANAGER_APPROVE,
-      ]),
-      this.authorizationService.hasPermissions(roleIds, [
-        PermissionKeys.EXPENSES_VIEW_OWN,
-      ]),
-    ]);
+    let hasOrgView = false;
+    let hasHrApprove = false;
+    let hasReimburse = false;
+    let hasManagerApprove = false;
+    let hasOwnView = false;
+
+    if (
+      typeof this.authorizationService.resolveUserAuthContext === 'function'
+    ) {
+      const authCtx =
+        await this.authorizationService.resolveUserAuthContext(roleIds);
+      const isSuperAdmin = authCtx.permissions.includes('*');
+      const permSet = new Set(authCtx.permissions);
+      hasOrgView = isSuperAdmin || permSet.has(PermissionKeys.EXPENSES_VIEW);
+      hasHrApprove =
+        isSuperAdmin || permSet.has(PermissionKeys.EXPENSES_HR_APPROVE);
+      hasReimburse =
+        isSuperAdmin || permSet.has(PermissionKeys.EXPENSES_REIMBURSE);
+      hasManagerApprove =
+        isSuperAdmin || permSet.has(PermissionKeys.EXPENSES_MANAGER_APPROVE);
+      hasOwnView =
+        isSuperAdmin || permSet.has(PermissionKeys.EXPENSES_VIEW_OWN);
+    } else {
+      [hasOrgView, hasHrApprove, hasReimburse, hasManagerApprove, hasOwnView] =
+        await Promise.all([
+          this.authorizationService.hasPermissions(roleIds, [
+            PermissionKeys.EXPENSES_VIEW,
+          ]),
+          this.authorizationService.hasPermissions(roleIds, [
+            PermissionKeys.EXPENSES_HR_APPROVE,
+          ]),
+          this.authorizationService.hasPermissions(roleIds, [
+            PermissionKeys.EXPENSES_REIMBURSE,
+          ]),
+          this.authorizationService.hasPermissions(roleIds, [
+            PermissionKeys.EXPENSES_MANAGER_APPROVE,
+          ]),
+          this.authorizationService.hasPermissions(roleIds, [
+            PermissionKeys.EXPENSES_VIEW_OWN,
+          ]),
+        ]);
+    }
 
     if (isOperational && (hasOrgView || hasHrApprove || hasReimburse)) {
       return;

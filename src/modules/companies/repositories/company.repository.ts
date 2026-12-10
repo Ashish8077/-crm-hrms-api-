@@ -8,7 +8,10 @@ import { CompanyNote } from '../schemas/company-note.schema';
 import { CompanyDocument } from '../schemas/company-document.schema';
 import { ListCompaniesQueryDto } from '../dto/list-companies-query.dto';
 import { ExportCompaniesQueryDto } from '../dto/export-companies-query.dto';
-import { DataScope } from '../../dashboard/types/data-scope.types';
+import {
+  DataScope,
+  buildCrmRecordScopeCondition,
+} from '../../dashboard/types/data-scope.types';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import { escapeRegExp } from '../../../common/utils/regex.util';
 import {
@@ -64,29 +67,7 @@ export class CompanyRepository {
   }
 
   private buildScopeCondition(scope?: DataScope): Record<string, unknown> {
-    if (!scope) {
-      return {};
-    }
-
-    // CRITICAL GUARANTEE: an empty ownerIds list NEVER yields unrestricted access.
-    if (scope.ownerIds.length === 0) {
-      return { ownerId: { $in: [] } };
-    }
-
-    if (scope.scopeLevel === 'ORGANIZATION') {
-      return {
-        $or: [{ ownerId: { $in: scope.ownerIds } }, { ownerId: null }],
-      };
-    }
-
-    // SALES_DEPARTMENT, TEAM, and SELF: access own/team/department records plus
-    // unassigned records created within the same scope.
-    return {
-      $or: [
-        { ownerId: { $in: scope.ownerIds } },
-        { ownerId: null, createdBy: { $in: scope.ownerIds } },
-      ],
-    };
+    return buildCrmRecordScopeCondition(scope);
   }
 
   private buildFilterQuery(

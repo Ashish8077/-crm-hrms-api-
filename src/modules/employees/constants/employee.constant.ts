@@ -25,3 +25,15 @@ export const ActiveEmploymentStatuses = [
   EmploymentStatus.PROBATION,
   EmploymentStatus.NOTICE_PERIOD,
 ];
+
+/**
+ * Employment statuses allowed to access read-only ESS identity, documents,
+ * salary assignment, and dashboard metadata when the caller holds HRMS access.
+ * Rejects unsupported/inactive states such as 'inactive' or 'suspended'.
+ */
+export const EssSelfServiceAllowedStatuses = [
+  ...ActiveEmploymentStatuses,
+  EmploymentStatus.RESIGNED,
+  EmploymentStatus.TERMINATED,
+  EmploymentStatus.PENDING_APPROVAL,
+];

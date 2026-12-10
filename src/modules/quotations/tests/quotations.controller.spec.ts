@@ -15,19 +15,18 @@ describe('QuotationsController', () => {
   let controller: QuotationsController;
   let service: jest.Mocked<QuotationsService>;
 
-  const companyId = new Types.ObjectId();
   const userId = new Types.ObjectId();
   const quoteId = new Types.ObjectId();
+  const spoofedOtherCompanyId = new Types.ObjectId();
 
   const mockAuthenticatedReq = {
     user: {
       userId,
-      companyId,
       sessionId: new Types.ObjectId(),
       roleIds: [new Types.ObjectId()],
     },
     headers: {
-      'x-company-id': companyId.toString(),
+      'x-company-id': spoofedOtherCompanyId.toString(),
     },
   } as unknown as AuthenticatedRequest;
 
@@ -127,7 +126,7 @@ describe('QuotationsController', () => {
   });
 
   describe('CRUD Endpoints', () => {
-    it('create should call service.create with authenticated user and company', async () => {
+    it('create should pass authenticated caller to service without trusting x-company-id', async () => {
       const dto: CreateQuotationDto = {
         contactId: new Types.ObjectId().toString(),
         buyerState: 'DL',
@@ -135,29 +134,62 @@ describe('QuotationsController', () => {
         items: [],
       };
       const result = await controller.create(dto, mockAuthenticatedReq);
-      expect(service.create).toHaveBeenCalled();
+      expect(service.create).toHaveBeenCalledWith(
+        dto,
+        mockAuthenticatedReq.user,
+        true,
+      );
       expect(result.id).toBe(quoteId.toString());
     });
 
-    it('findById should call service.findById', async () => {
+    it('findAll and findSummary should pass authenticated caller rather than x-company-id', async () => {
+      await controller.findAll(
+        { companyId: spoofedOtherCompanyId.toString() },
+        mockAuthenticatedReq,
+      );
+      expect(service.findAll).toHaveBeenCalledWith(
+        { companyId: spoofedOtherCompanyId.toString() },
+        mockAuthenticatedReq.user,
+        true,
+      );
+
+      await controller.findSummary(mockAuthenticatedReq);
+      expect(service.findSummary).toHaveBeenCalledWith(
+        mockAuthenticatedReq.user,
+      );
+    });
+
+    it('findById should call service.findById with id and authenticated caller', async () => {
       const result = await controller.findById(quoteId, mockAuthenticatedReq);
-      expect(service.findById).toHaveBeenCalled();
+      expect(service.findById).toHaveBeenCalledWith(
+        quoteId,
+        mockAuthenticatedReq.user,
+        true,
+      );
       expect(result.id).toBe(quoteId.toString());
     });
 
-    it('convertToOrder should call service.convertToOrder', async () => {
+    it('convertToOrder should call service.convertToOrder with id and authenticated caller', async () => {
       const result = await controller.convertToOrder(
         quoteId,
         {},
         mockAuthenticatedReq,
       );
-      expect(service.convertToOrder).toHaveBeenCalled();
+      expect(service.convertToOrder).toHaveBeenCalledWith(
+        quoteId,
+        {},
+        mockAuthenticatedReq.user,
+        true,
+      );
       expect(result.quotation).toBeDefined();
     });
 
-    it('softDelete should call service.softDelete', async () => {
+    it('softDelete should call service.softDelete with id and authenticated caller', async () => {
       const result = await controller.softDelete(quoteId, mockAuthenticatedReq);
-      expect(service.softDelete).toHaveBeenCalled();
+      expect(service.softDelete).toHaveBeenCalledWith(
+        quoteId,
+        mockAuthenticatedReq.user,
+      );
       expect(result.message).toBe('Deleted');
     });
   });

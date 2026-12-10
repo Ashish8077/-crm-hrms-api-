@@ -826,6 +826,16 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
       };
       const mockSession = createMockSession();
 
+      const dataScopeMock = {
+        resolveCallerDataScope: jest.fn().mockResolvedValue({
+          scopeLevel: 'ORGANIZATION',
+          isOrganizationUnrestricted: true,
+          ownerIds: [],
+          callerUserId: actorId,
+          canViewFinancial: true,
+        }),
+      };
+
       const quotationsService = new QuotationsService(
         {
           startSession: jest.fn().mockResolvedValue(mockSession),
@@ -847,13 +857,19 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
         {} as never,
         {} as never,
         cacheMock as never,
+        dataScopeMock as never,
       );
 
+      const caller = {
+        userId: actorId,
+        sessionId: new Types.ObjectId(),
+        roleIds: [],
+      };
+
       await quotationsService.updateStatus(
-        companyId,
         quoteId,
         { status: QuotationStatus.ACCEPTED },
-        actorId,
+        caller,
         true,
       );
 
@@ -879,10 +895,9 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
 
       // Second call hits idempotency guard because deal is already WON
       await quotationsService.updateStatus(
-        companyId,
         quoteId,
         { status: QuotationStatus.ACCEPTED },
-        actorId,
+        caller,
         true,
       );
       expect(dealRepoMock.closeDeal).toHaveBeenCalledTimes(1);

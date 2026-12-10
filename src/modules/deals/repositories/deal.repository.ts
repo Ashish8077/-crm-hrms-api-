@@ -17,7 +17,11 @@ import {
   fromMinorUnits,
   toMinorUnits,
 } from '../constants/deal.constant';
-import { DataScope } from '../../dashboard/types/data-scope.types';
+import {
+  DataScope,
+  buildCrmRecordScopeCondition,
+  isOwnerIdAllowedInScope,
+} from '../../dashboard/types/data-scope.types';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import {
   calculateSkip,
@@ -48,22 +52,7 @@ export class DealRepository {
       return { ownerId: scoped };
     }
 
-    if (scoped.ownerIds.length === 0) {
-      return { ownerId: { $in: [] } };
-    }
-
-    if (scoped.scopeLevel === 'ORGANIZATION') {
-      return {
-        $or: [{ ownerId: { $in: scoped.ownerIds } }, { ownerId: null }],
-      };
-    }
-
-    return {
-      $or: [
-        { ownerId: { $in: scoped.ownerIds } },
-        { ownerId: null, createdBy: { $in: scoped.ownerIds } },
-      ],
-    };
+    return buildCrmRecordScopeCondition(scoped);
   }
 
   async create(
@@ -103,16 +92,14 @@ export class DealRepository {
     const andConditions: Record<string, unknown>[] = [{ deletedAt: null }];
 
     const scopeCond = this.buildScopeCondition(scoped);
-    if (scopeCond) {
+    if (scopeCond && Object.keys(scopeCond).length > 0) {
       andConditions.push(scopeCond);
     }
 
     if (dto.ownerId) {
       const requestedOwnerId = new Types.ObjectId(dto.ownerId);
       if (scoped && !(scoped instanceof Types.ObjectId)) {
-        const isAllowed = scoped.ownerIds.some((id) =>
-          id.equals(requestedOwnerId),
-        );
+        const isAllowed = isOwnerIdAllowedInScope(requestedOwnerId, scoped);
         if (!isAllowed) {
           andConditions.push({ ownerId: { $in: [] } });
         } else {
@@ -551,7 +538,7 @@ export class DealRepository {
       { pipeline, deletedAt: null },
     ];
     const scopeCond = this.buildScopeCondition(scoped);
-    if (scopeCond) {
+    if (scopeCond && Object.keys(scopeCond).length > 0) {
       andConditions.push(scopeCond);
     }
 
@@ -615,14 +602,14 @@ export class DealRepository {
     }
 
     const scopeCond = this.buildScopeCondition(scoped);
-    if (scopeCond) {
+    if (scopeCond && Object.keys(scopeCond).length > 0) {
       andConditions.push(scopeCond);
     }
 
     if (queryDto.ownerId) {
       const reqOwner = new Types.ObjectId(queryDto.ownerId);
       if (scoped && !(scoped instanceof Types.ObjectId)) {
-        const isAllowed = scoped.ownerIds.some((id) => id.equals(reqOwner));
+        const isAllowed = isOwnerIdAllowedInScope(reqOwner, scoped);
         andConditions.push(
           isAllowed ? { ownerId: reqOwner } : { ownerId: { $in: [] } },
         );

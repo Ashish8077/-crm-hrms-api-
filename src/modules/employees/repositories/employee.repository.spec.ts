@@ -860,4 +860,45 @@ describe('EmployeeRepository - updateOnboardingStatusIfEligible', () => {
       });
     });
   });
+
+  describe('hasActiveDirectReports', () => {
+    it('returns true when an active non-deleted direct report exists using index-aligned filter', async () => {
+      const managerId = new Types.ObjectId();
+      const mockQuery = {
+        session: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue({ _id: new Types.ObjectId() }),
+      };
+      (mockEmployeeModel as unknown as { exists: jest.Mock }).exists = jest
+        .fn()
+        .mockReturnValue(mockQuery);
+
+      const hasReports = await repository.hasActiveDirectReports(managerId);
+
+      expect(hasReports).toBe(true);
+      expect(
+        (mockEmployeeModel as unknown as { exists: jest.Mock }).exists,
+      ).toHaveBeenCalledWith({
+        reportingManagerId: managerId,
+        employmentStatus: { $in: ActiveEmploymentStatuses },
+        deletedAt: null,
+      });
+    });
+
+    it('returns false when no active direct report exists', async () => {
+      const managerId = new Types.ObjectId();
+      const mockQuery = {
+        session: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue(null),
+      };
+      (mockEmployeeModel as unknown as { exists: jest.Mock }).exists = jest
+        .fn()
+        .mockReturnValue(mockQuery);
+
+      const hasReports = await repository.hasActiveDirectReports(
+        managerId.toString(),
+      );
+
+      expect(hasReports).toBe(false);
+    });
+  });
 });

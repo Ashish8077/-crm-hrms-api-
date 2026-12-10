@@ -7,7 +7,11 @@ import { ErrorCode } from '../../common/errors/error-codes';
 import { PaginatedResult } from '../../common/pagination/types/pagination.types';
 import { buildCsvDocument } from '../../common/utils/csv-export.util';
 import { DataScopeService } from '../dashboard/services/data-scope.service';
-import { DataScope } from '../dashboard/types/data-scope.types';
+import {
+  DataScope,
+  isOwnerIdAllowedInScope,
+  isUnrestrictedOrgScope,
+} from '../dashboard/types/data-scope.types';
 import {
   CrmActivityLean,
   CrmActivityRepository,
@@ -94,11 +98,11 @@ export class ActivitiesService {
   ): Promise<Record<string, unknown>> {
     if (this.dataScopeService) {
       const scope = await this.dataScopeService.resolveCallerDataScope(user);
+      if (isUnrestrictedOrgScope(scope)) {
+        return {};
+      }
       if (scope.ownerIds.length === 0) {
         return { performedBy: { $in: [] } };
-      }
-      if (scope.scopeLevel === 'ORGANIZATION') {
-        return {};
       }
       return { performedBy: { $in: scope.ownerIds } };
     }
@@ -116,15 +120,15 @@ export class ActivitiesService {
   ): Promise<void> {
     if (this.dataScopeService) {
       const scope = await this.dataScopeService.resolveCallerDataScope(user);
+      if (isUnrestrictedOrgScope(scope)) {
+        return;
+      }
       if (scope.ownerIds.length === 0) {
         throw new AppError(
           ErrorCode.FORBIDDEN,
           'You do not have access to this activity record',
           HttpStatus.FORBIDDEN,
         );
-      }
-      if (scope.scopeLevel === 'ORGANIZATION') {
-        return;
       }
       if (
         activity.performedBy &&
@@ -218,7 +222,7 @@ export class ActivitiesService {
     },
     scope: DataScope,
   ): boolean {
-    if (scope.scopeLevel === 'ORGANIZATION') return true;
+    if (isUnrestrictedOrgScope(scope)) return true;
     if (scope.ownerIds.length === 0) return false;
 
     const primaryOwner =
@@ -950,11 +954,7 @@ export class ActivitiesService {
     let checkUserId = user.userId;
     if (targetUserId && Types.ObjectId.isValid(targetUserId)) {
       const candidate = new Types.ObjectId(targetUserId);
-      if (
-        scopeCtx &&
-        scopeCtx.scope.scopeLevel !== 'ORGANIZATION' &&
-        !scopeCtx.scope.ownerIds.some((id) => id.equals(candidate))
-      ) {
+      if (scopeCtx && !isOwnerIdAllowedInScope(candidate, scopeCtx.scope)) {
         throw new AppError(
           ErrorCode.FORBIDDEN,
           'Cannot inspect meeting availability outside your authorized scope',

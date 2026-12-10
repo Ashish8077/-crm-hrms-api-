@@ -19,7 +19,10 @@ import {
   SalaryStructureFrequency,
 } from '../salary-structures/constants/salary-structure.constant';
 import { EmployeeSalaryStatus } from '../employee-salaries/constants/employee-salary.constant';
-import { REQUIRE_PERMISSIONS_KEY } from '../../common/decorators/require-permissions.decorator';
+import {
+  REQUIRE_HRMS_SELF_SERVICE_KEY,
+  REQUIRE_PERMISSIONS_KEY,
+} from '../../common/decorators/require-permissions.decorator';
 import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
@@ -222,6 +225,9 @@ describe('ESS Phase 1: Foundation Integration Tests', () => {
         handler,
       );
       expect(permissions).toBeUndefined();
+      expect(
+        reflector.get<boolean>(REQUIRE_HRMS_SELF_SERVICE_KEY, handler),
+      ).toBe(true);
     });
 
     it.each([

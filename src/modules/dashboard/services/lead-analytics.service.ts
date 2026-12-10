@@ -3,7 +3,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, PipelineStage } from 'mongoose';
 import { Lead, LeadDocumentType } from '../../leads/schemas/lead.schema';
 import { LeadStatus } from '../../leads/constants/lead-status.constant';
-import { DataScope } from '../types/data-scope.types';
+import { DataScope, buildOwnerIdScopeFilter } from '../types/data-scope.types';
 
 @Injectable()
 export class LeadAnalyticsService {
@@ -32,7 +32,7 @@ export class LeadAnalyticsService {
     const pipeline: PipelineStage[] = [
       {
         $match: {
-          ownerId: { $in: scope.ownerIds },
+          ...buildOwnerIdScopeFilter(scope, 'ownerId'),
           deletedAt: null,
           ...this.buildDateFilter(startDate, endDate),
         },
@@ -91,7 +91,7 @@ export class LeadAnalyticsService {
     const pipeline: PipelineStage[] = [
       {
         $match: {
-          ownerId: { $in: scope.ownerIds },
+          ...buildOwnerIdScopeFilter(scope, 'ownerId'),
           deletedAt: null,
           ...this.buildDateFilter(startDate, endDate),
         },
@@ -155,7 +155,7 @@ export class LeadAnalyticsService {
     const sourcePipeline: PipelineStage[] = [
       {
         $match: {
-          ownerId: { $in: scope.ownerIds },
+          ...buildOwnerIdScopeFilter(scope, 'ownerId'),
           deletedAt: null,
           ...this.buildDateFilter(startDate, endDate),
         },
@@ -212,7 +212,7 @@ export class LeadAnalyticsService {
     const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
     return this.leadModel
       .countDocuments({
-        ownerId: { $in: scope.ownerIds },
+        ...buildOwnerIdScopeFilter(scope, 'ownerId'),
         status: { $in: [LeadStatus.NEW, LeadStatus.CONTACTED] },
         deletedAt: null,
         $or: [{ updatedAt: { $lte: sevenDaysAgo } }, { score: { $gte: 50 } }],

@@ -11,7 +11,7 @@ import {
   TaskStatus,
   TERMINAL_TASK_STATUSES,
 } from '../../tasks/constants/task-status.constant';
-import { DataScope } from '../types/data-scope.types';
+import { DataScope, buildOwnerIdScopeFilter } from '../types/data-scope.types';
 
 @Injectable()
 export class ActivityAnalyticsService {
@@ -41,7 +41,7 @@ export class ActivityAnalyticsService {
     activityType?: string,
   ) {
     const matchFilter: Record<string, unknown> = {
-      performedBy: { $in: scope.ownerIds },
+      ...buildOwnerIdScopeFilter(scope, 'performedBy'),
       deletedAt: null,
       ...this.buildDateFilter(startDate, endDate),
     };
@@ -76,28 +76,29 @@ export class ActivityAnalyticsService {
 
     // Tasks metrics
     const now = new Date();
+    const assignedScopeFilter = buildOwnerIdScopeFilter(scope, 'assignedTo');
     const tasksOverdue = await this.taskModel.countDocuments({
-      assignedTo: { $in: scope.ownerIds },
+      ...assignedScopeFilter,
       deletedAt: null,
       dueDate: { $lt: now },
       status: { $nin: TERMINAL_TASK_STATUSES },
     });
 
     const tasksCompleted = await this.taskModel.countDocuments({
-      assignedTo: { $in: scope.ownerIds },
+      ...assignedScopeFilter,
       deletedAt: null,
       status: TaskStatus.COMPLETED,
     });
 
     const tasksCompletedOnTime = await this.taskModel.countDocuments({
-      assignedTo: { $in: scope.ownerIds },
+      ...assignedScopeFilter,
       deletedAt: null,
       status: TaskStatus.COMPLETED,
       $expr: { $lte: ['$completedAt', '$dueDate'] },
     });
 
     const totalTasks = await this.taskModel.countDocuments({
-      assignedTo: { $in: scope.ownerIds },
+      ...assignedScopeFilter,
       deletedAt: null,
     });
 
@@ -119,7 +120,7 @@ export class ActivityAnalyticsService {
     const now = new Date();
     return this.taskModel
       .countDocuments({
-        assignedTo: { $in: scope.ownerIds },
+        ...buildOwnerIdScopeFilter(scope, 'assignedTo'),
         deletedAt: null,
         dueDate: { $lt: now },
         status: { $nin: TERMINAL_TASK_STATUSES },
@@ -135,7 +136,7 @@ export class ActivityAnalyticsService {
 
     return this.taskModel
       .countDocuments({
-        assignedTo: { $in: scope.ownerIds },
+        ...buildOwnerIdScopeFilter(scope, 'assignedTo'),
         deletedAt: null,
         dueDate: { $gte: todayStart, $lte: todayEnd },
         status: { $nin: TERMINAL_TASK_STATUSES },
@@ -151,7 +152,7 @@ export class ActivityAnalyticsService {
 
     return this.activityModel
       .countDocuments({
-        performedBy: { $in: scope.ownerIds },
+        ...buildOwnerIdScopeFilter(scope, 'performedBy'),
         deletedAt: null,
         type: { $in: [ActivityType.CALL, ActivityType.MEETING] },
         activityDate: { $gte: todayStart, $lte: todayEnd },
@@ -162,7 +163,7 @@ export class ActivityAnalyticsService {
   async getRecentActivities(scope: DataScope, limit = 5) {
     return this.activityModel
       .find({
-        performedBy: { $in: scope.ownerIds },
+        ...buildOwnerIdScopeFilter(scope, 'performedBy'),
         deletedAt: null,
       })
       .sort({ activityDate: -1 })
@@ -182,7 +183,7 @@ export class ActivityAnalyticsService {
     const pipeline: PipelineStage[] = [
       {
         $match: {
-          performedBy: { $in: scope.ownerIds },
+          ...buildOwnerIdScopeFilter(scope, 'performedBy'),
           deletedAt: null,
           ...this.buildDateFilter(startDate, endDate),
         },

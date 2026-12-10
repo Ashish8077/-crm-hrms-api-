@@ -201,11 +201,7 @@ describe('EmployeeOnboardingService', () => {
       expect(result.employeeCode).toBe('EMP-0001');
       expect(result.onboardingStatus).toBe(OnboardingStatus.IN_PROGRESS);
       expect(result.onboardingChecklist.accountActivated).toBe(true);
-      expect(result.incompleteSections).toEqual([
-        'profile',
-        'bank_details',
-        'documents',
-      ]);
+      expect(result.incompleteSections).toEqual(['profile', 'documents']);
     });
 
     it('rejects CRM-only users with FORBIDDEN (403)', async () => {
@@ -1037,14 +1033,14 @@ describe('EmployeeOnboardingService', () => {
   });
 
   describe('Automatic Onboarding Completion', () => {
-    it('sets onboardingStatus = COMPLETED when all four conditions are met', async () => {
-      // Employee already completed profile and bank details
+    it('sets onboardingStatus = COMPLETED when mandatory conditions (accountActivated, profileCompleted, documentsSubmitted) are met without bank details', async () => {
+      // Employee already completed profile, bank details NOT submitted yet
       const almostCompleteEmployee = {
         ...baseEmployee,
         onboardingChecklist: {
           accountActivated: true,
           profileCompleted: true,
-          bankDetailsSubmitted: true,
+          bankDetailsSubmitted: false,
           documentsSubmitted: false,
           verifiedAt: null,
           verifiedBy: null,
@@ -1881,12 +1877,48 @@ describe('EmployeeOnboardingService', () => {
       );
     });
 
+    it('approves onboarding cleanly even when optional bankDetailsSubmitted is false', async () => {
+      const readyWithoutBank = {
+        ...readyEmployee,
+        bankDetails: null,
+        onboardingChecklist: {
+          ...readyEmployee.onboardingChecklist,
+          bankDetailsSubmitted: false,
+        },
+      };
+      employeeRepo.findById.mockResolvedValueOnce(readyWithoutBank as any);
+      userRepo.findById.mockResolvedValueOnce({
+        _id: mockUserId,
+        status: UserStatus.ACTIVE,
+        deletedAt: null,
+      } as any);
+      employeeRepo.approveOnboarding.mockResolvedValueOnce({
+        ...readyWithoutBank,
+        employmentStatus: EmploymentStatus.ACTIVE,
+        onboardingChecklist: {
+          ...readyWithoutBank.onboardingChecklist,
+          verifiedAt: new Date(),
+          verifiedBy: actorId,
+        },
+      } as any);
+
+      const result = await service.approveOnboarding(
+        mockEmployeeId,
+        { employmentStatus: AllowedOnboardingApprovalStatus.ACTIVE },
+        actorId,
+        clientMetadata,
+      );
+
+      expect(result.employmentStatus).toBe(EmploymentStatus.ACTIVE);
+      expect(employeeRepo.approveOnboarding).toHaveBeenCalled();
+    });
+
     it('rejects if any mandatory checklist milestone is incomplete', async () => {
       const incompleteChecklist = {
         ...readyEmployee,
         onboardingChecklist: {
           ...readyEmployee.onboardingChecklist,
-          bankDetailsSubmitted: false,
+          documentsSubmitted: false,
         },
       };
       employeeRepo.findById.mockResolvedValueOnce(incompleteChecklist as any);
@@ -1901,7 +1933,7 @@ describe('EmployeeOnboardingService', () => {
       ).rejects.toThrow(
         new AppError(
           ErrorCode.VALIDATION_ERROR,
-          'Cannot approve onboarding: all mandatory onboarding milestones (accountActivated, profileCompleted, bankDetailsSubmitted, documentsSubmitted) must be completed.',
+          'Cannot approve onboarding: all mandatory onboarding milestones (accountActivated, profileCompleted, documentsSubmitted) must be completed.',
           HttpStatus.BAD_REQUEST,
         ),
       );
