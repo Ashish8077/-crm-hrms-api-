@@ -1,8 +1,4 @@
-import {
-  HttpStatus,
-  Injectable,
-  Logger,
-} from '@nestjs/common';
+import { HttpStatus, Injectable, Logger, Optional } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { ClientSession, Connection, Types } from 'mongoose';
 import { createHash, randomBytes } from 'crypto';
@@ -20,17 +16,37 @@ import { PriceCalculatorService } from '../../products/services/price-calculator
 import { DealsService } from '../../deals/deals.service';
 import { DealRepository } from '../../deals/repositories/deal.repository';
 import { DealStage } from '../../deals/constants/deal-stage.constant';
+import { DealStatus } from '../../deals/constants/deal-status.constant';
+import { DEAL_CACHE_KEYS } from '../../deals/constants/deal.constant';
+import { DashboardCacheService } from '../../dashboard/services/dashboard-cache.service';
+import { DataScopeService } from '../../dashboard/services/data-scope.service';
+import {
+  DataScope,
+  isCrmRecordInScope,
+  isOwnerIdAllowedInScope,
+} from '../../dashboard/types/data-scope.types';
+import type { AuthenticatedUser } from '../../auth/types/auth-request.type';
 import { StorageService } from '../../storage/storage.service';
 import { RedisService } from '../../../common/redis/redis.service';
-import { QuotationRepository, QuotationLean } from '../repositories/quotation.repository';
+import {
+  QuotationRepository,
+  QuotationLean,
+} from '../repositories/quotation.repository';
 import { QuotationSequenceRepository } from '../repositories/quotation-sequence.repository';
-import { SalesOrderRepository } from '../repositories/sales-order.repository';
+import {
+  SalesOrderRepository,
+  SalesOrderLean,
+} from '../repositories/sales-order.repository';
 import { SalesOrderSequenceRepository } from '../repositories/sales-order-sequence.repository';
 import { EmailOutboxRepository } from '../repositories/email-outbox.repository';
 import { QuotationActivityLogRepository } from '../repositories/quotation-activity-log.repository';
 import { PdfGeneratorService } from './pdf-generator.service';
 import { EmailOutboxProcessorService } from './email-outbox-processor.service';
-import { QuotationMapper, QuotationResponse, PublicPortalQuotationResponse } from '../mappers/quotation.mapper';
+import {
+  QuotationMapper,
+  QuotationResponse,
+  PublicPortalQuotationResponse,
+} from '../mappers/quotation.mapper';
 import {
   ApprovalTierLevel,
   CustomerResponseAction,
@@ -79,7 +95,45 @@ export class QuotationsService {
     private readonly storageService: StorageService,
     private readonly pdfGeneratorService: PdfGeneratorService,
     private readonly emailOutboxProcessorService: EmailOutboxProcessorService,
+    @Optional() private readonly dashboardCacheService?: DashboardCacheService,
+    @Optional() private readonly dataScopeService?: DataScopeService,
   ) {}
+
+  private async resolveCallerScope(
+    caller: AuthenticatedUser,
+  ): Promise<DataScope> {
+    if (!this.dataScopeService) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Authorization data scope unavailable',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+    return this.dataScopeService.resolveCallerDataScope(caller);
+  }
+
+  private assertQuotationAccess(quote: QuotationLean, scope: DataScope): void {
+    if (!isCrmRecordInScope(quote, scope)) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'You do not have access to this quotation within your data scope',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+  }
+
+  private assertTargetOwnerInScope(
+    targetOwnerId: Types.ObjectId,
+    scope: DataScope,
+  ): void {
+    if (!isOwnerIdAllowedInScope(targetOwnerId, scope)) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Target owner is outside of your authorized data scope',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+  }
 
   // ─────────────────────────────────────────────────────────────────────────────
   // Helper: Admin/Manager Permission Check
@@ -101,10 +155,17 @@ export class QuotationsService {
   // ─────────────────────────────────────────────────────────────────────────────
   async create(
     dto: CreateQuotationDto,
-    actorId: Types.ObjectId,
-    companyId: Types.ObjectId,
+    caller: AuthenticatedUser,
     callerIsAdminOrManager: boolean,
   ): Promise<QuotationResponse> {
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.resolveCallerScope(caller);
+
+    const ownerId = dto.ownerId ? new Types.ObjectId(dto.ownerId) : actorId;
+    if (dto.ownerId) {
+      this.assertTargetOwnerInScope(ownerId, scope);
+    }
+
     const currency = validateCurrency(dto.currency || 'INR');
     const quoteDate = new Date();
     const expiryDate = new Date(dto.expiryDate);
@@ -123,6 +184,7 @@ export class QuotationsService {
 
     // Validate Deal if provided
     let dealId: Types.ObjectId | null = null;
+    let dealCompanyId: Types.ObjectId | null = null;
     if (dto.dealId) {
       dealId = new Types.ObjectId(dto.dealId);
       const deal = await this.dealRepository.findById(dealId);
@@ -133,7 +195,21 @@ export class QuotationsService {
           HttpStatus.NOT_FOUND,
         );
       }
+      if (!isCrmRecordInScope(deal, scope)) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'You do not have access to the associated deal within your data scope',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+      if (deal.companyId) {
+        dealCompanyId = new Types.ObjectId(deal.companyId);
+      }
     }
+
+    const companyId = dto.companyId
+      ? new Types.ObjectId(dto.companyId)
+      : (dealCompanyId ?? actorId);
 
     // Process line items & CPQ calculations
     const processedItems: QuotationItem[] = [];
@@ -211,7 +287,11 @@ export class QuotationsService {
         if (cycle === 'MONTHLY') {
           totalMrrMinor += calc.netLineTotalMinor;
           totalArrMinor += calc.netLineTotalMinor * 12;
-        } else if (cycle === 'ANNUAL' || cycle === 'YEARLY') {
+        } else if (
+          cycle === 'ANNUALLY' ||
+          cycle === 'ANNUAL' ||
+          cycle === 'YEARLY'
+        ) {
           totalMrrMinor += Math.round(calc.netLineTotalMinor / 12);
           totalArrMinor += calc.netLineTotalMinor;
         } else if (cycle === 'QUARTERLY') {
@@ -229,12 +309,15 @@ export class QuotationsService {
     );
 
     // Sequence & IDs
-    const quoteNumber = await this.quotationSequenceRepository.getNextSequence(companyId);
+    const quoteNumber =
+      await this.quotationSequenceRepository.getNextSequence(companyId);
     const quoteId = new Types.ObjectId();
 
     // Generate secure customer portal token
     const portalTokenRaw = randomBytes(32).toString('hex');
-    const portalTokenHash = createHash('sha256').update(portalTokenRaw).digest('hex');
+    const portalTokenHash = createHash('sha256')
+      .update(portalTokenRaw)
+      .digest('hex');
 
     const quoteDoc = {
       _id: quoteId,
@@ -246,7 +329,7 @@ export class QuotationsService {
       isLatestRevision: true,
       companyId,
       contactId: new Types.ObjectId(dto.contactId),
-      ownerId: dto.ownerId ? new Types.ObjectId(dto.ownerId) : actorId,
+      ownerId,
       dealId,
       leadId: dto.leadId ? new Types.ObjectId(dto.leadId) : null,
       status: QuotationStatus.DRAFT,
@@ -255,7 +338,8 @@ export class QuotationsService {
           ? QuotationApprovalStatus.NOT_SUBMITTED
           : QuotationApprovalStatus.NOT_REQUIRED,
       requiredApprovalTiers,
-      currentApprovalTier: requiredApprovalTiers.length > 0 ? requiredApprovalTiers[0] : 1,
+      currentApprovalTier:
+        requiredApprovalTiers.length > 0 ? requiredApprovalTiers[0] : 1,
       quoteDate,
       expiryDate,
       items: processedItems,
@@ -283,7 +367,7 @@ export class QuotationsService {
       updatedBy: actorId,
     };
 
-    const created = await this.quotationRepository.create(quoteDoc as any);
+    const created = await this.quotationRepository.create(quoteDoc);
 
     // Activity Log
     await this.activityLogRepository.logActivity(
@@ -306,19 +390,26 @@ export class QuotationsService {
       userAgent: null,
     });
 
-    const populated = await this.quotationRepository.findById(companyId, quoteId);
-    return QuotationMapper.toResponse(populated || created, callerIsAdminOrManager);
+    const populated = await this.quotationRepository.findById(quoteId);
+    return QuotationMapper.toResponse(
+      populated || created,
+      callerIsAdminOrManager,
+    );
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
   // 2. Find All Quotations (Paginated)
   // ─────────────────────────────────────────────────────────────────────────────
   async findAll(
-    companyId: Types.ObjectId,
     query: ListQuotationsQueryDto,
+    caller: AuthenticatedUser,
     callerIsAdminOrManager: boolean,
   ) {
-    const result = await this.quotationRepository.findAllWithPagination(companyId, query);
+    const scope = await this.resolveCallerScope(caller);
+    const result = await this.quotationRepository.findAllWithPagination(
+      query,
+      scope,
+    );
     return {
       data: QuotationMapper.toResponseList(result.data, callerIsAdminOrManager),
       meta: result.meta,
@@ -329,33 +420,36 @@ export class QuotationsService {
   // 3. Find Expired Quotations
   // ─────────────────────────────────────────────────────────────────────────────
   async findExpired(
-    companyId: Types.ObjectId,
     query: ListQuotationsQueryDto,
+    caller: AuthenticatedUser,
     callerIsAdminOrManager: boolean,
   ) {
-    const expiredQuery: ListQuotationsQueryDto = {
-      ...query,
-      status: QuotationStatus.EXPIRED,
+    const scope = await this.resolveCallerScope(caller);
+    const result = await this.quotationRepository.findExpired(query, scope);
+    return {
+      data: QuotationMapper.toResponseList(result.data, callerIsAdminOrManager),
+      meta: result.meta,
     };
-    return this.findAll(companyId, expiredQuery, callerIsAdminOrManager);
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
   // 4. Find Summary Dashboard Metrics ($facet)
   // ─────────────────────────────────────────────────────────────────────────────
-  async findSummary(companyId: Types.ObjectId) {
-    return this.quotationRepository.getSummary(companyId);
+  async findSummary(caller: AuthenticatedUser) {
+    const scope = await this.resolveCallerScope(caller);
+    return this.quotationRepository.getSummary(scope);
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
   // 5. Find Single Quotation by ID
   // ─────────────────────────────────────────────────────────────────────────────
   async findById(
-    companyId: Types.ObjectId,
     id: Types.ObjectId,
+    caller: AuthenticatedUser,
     callerIsAdminOrManager: boolean,
   ): Promise<QuotationResponse> {
-    const quote = await this.quotationRepository.findById(companyId, id);
+    const scope = await this.resolveCallerScope(caller);
+    const quote = await this.quotationRepository.findById(id);
     if (!quote) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
@@ -363,6 +457,7 @@ export class QuotationsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertQuotationAccess(quote, scope);
     return QuotationMapper.toResponse(quote, callerIsAdminOrManager);
   }
 
@@ -370,13 +465,14 @@ export class QuotationsService {
   // 6. Update Quotation
   // ─────────────────────────────────────────────────────────────────────────────
   async update(
-    companyId: Types.ObjectId,
     id: Types.ObjectId,
     dto: UpdateQuotationDto,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     callerIsAdminOrManager: boolean,
   ): Promise<QuotationResponse> {
-    const quote = await this.quotationRepository.findById(companyId, id);
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.resolveCallerScope(caller);
+    const quote = await this.quotationRepository.findById(id);
     if (!quote) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
@@ -384,6 +480,7 @@ export class QuotationsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertQuotationAccess(quote, scope);
 
     if (
       quote.status !== QuotationStatus.DRAFT &&
@@ -401,11 +498,40 @@ export class QuotationsService {
     };
 
     if (dto.title !== undefined) updateData.title = dto.title;
-    if (dto.contactId !== undefined) updateData.contactId = new Types.ObjectId(dto.contactId);
-    if (dto.dealId !== undefined) updateData.dealId = dto.dealId ? new Types.ObjectId(dto.dealId) : null;
-    if (dto.leadId !== undefined) updateData.leadId = dto.leadId ? new Types.ObjectId(dto.leadId) : null;
-    if (dto.ownerId !== undefined) updateData.ownerId = new Types.ObjectId(dto.ownerId);
-    if (dto.termsAndConditions !== undefined) updateData.termsAndConditions = dto.termsAndConditions;
+    if (dto.contactId !== undefined)
+      updateData.contactId = new Types.ObjectId(dto.contactId);
+    if (dto.dealId !== undefined) {
+      if (dto.dealId) {
+        const linkedDealId = new Types.ObjectId(dto.dealId);
+        const linkedDeal = await this.dealRepository.findById(linkedDealId);
+        if (!linkedDeal) {
+          throw new AppError(
+            ErrorCode.RESOURCE_NOT_FOUND,
+            'Associated deal not found',
+            HttpStatus.NOT_FOUND,
+          );
+        }
+        if (!isCrmRecordInScope(linkedDeal, scope)) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'You do not have access to the associated deal within your data scope',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+        updateData.dealId = linkedDealId;
+      } else {
+        updateData.dealId = null;
+      }
+    }
+    if (dto.leadId !== undefined)
+      updateData.leadId = dto.leadId ? new Types.ObjectId(dto.leadId) : null;
+    if (dto.ownerId !== undefined) {
+      const targetOwnerId = new Types.ObjectId(dto.ownerId);
+      this.assertTargetOwnerInScope(targetOwnerId, scope);
+      updateData.ownerId = targetOwnerId;
+    }
+    if (dto.termsAndConditions !== undefined)
+      updateData.termsAndConditions = dto.termsAndConditions;
     if (dto.notes !== undefined) updateData.notes = dto.notes;
 
     if (dto.expiryDate !== undefined) {
@@ -423,9 +549,15 @@ export class QuotationsService {
 
     // Recalculate if items or states changed
     if (dto.items || dto.buyerState || dto.sellerState || dto.currency) {
-      const currency = validateCurrency(dto.currency || quote.currency || 'INR');
-      const sellerState = (dto.sellerState || quote.sellerState || 'DL').trim().toUpperCase();
-      const buyerState = (dto.buyerState || quote.buyerState).trim().toUpperCase();
+      const currency = validateCurrency(
+        dto.currency || quote.currency || 'INR',
+      );
+      const sellerState = (dto.sellerState || quote.sellerState || 'DL')
+        .trim()
+        .toUpperCase();
+      const buyerState = (dto.buyerState || quote.buyerState)
+        .trim()
+        .toUpperCase();
       const isInterState = sellerState !== buyerState;
 
       const itemsToProcess = dto.items || quote.items;
@@ -447,7 +579,7 @@ export class QuotationsService {
         if (!product) {
           throw new AppError(
             ErrorCode.RESOURCE_NOT_FOUND,
-            `Product not found: ${itemDto.productId}`,
+            `Product not found: ${itemDto.productId.toString()}`,
             HttpStatus.NOT_FOUND,
           );
         }
@@ -456,13 +588,17 @@ export class QuotationsService {
         const costPriceMinor = Math.round(Number(product.costPrice || 0) * 100);
         const taxRatePercent = Number(product.taxRate ?? 18);
         const discountPercent =
-          'discountPercent' in itemDto && (itemDto as any).discountPercent !== undefined
-            ? Number((itemDto as any).discountPercent)
-            : Number(((itemDto as any).discountBasisPoints ?? 0) / 100);
+          'discountPercent' in itemDto && itemDto.discountPercent !== undefined
+            ? Number(itemDto.discountPercent)
+            : 'discountBasisPoints' in itemDto
+              ? Number((itemDto.discountBasisPoints ?? 0) / 100)
+              : 0;
         const qty =
-          'quantity' in itemDto && (itemDto as any).quantity !== undefined
-            ? Number((itemDto as any).quantity)
-            : Number(((itemDto as any).quantityScaled ?? 1000) / 1000);
+          'quantity' in itemDto && itemDto.quantity !== undefined
+            ? Number(itemDto.quantity)
+            : 'quantityScaled' in itemDto
+              ? Number((itemDto.quantityScaled ?? 1000) / 1000)
+              : 1;
 
         const calc = calculateLineTaxes(
           unitPriceMinor,
@@ -474,7 +610,7 @@ export class QuotationsService {
         );
 
         processedItems.push({
-          _id: (itemDto as any)._id || new Types.ObjectId(),
+          _id: '_id' in itemDto ? itemDto._id : new Types.ObjectId(),
           productId,
           name: product.name,
           sku: product.sku,
@@ -508,9 +644,16 @@ export class QuotationsService {
           if (cycle === 'MONTHLY') {
             totalMrrMinor += calc.netLineTotalMinor;
             totalArrMinor += calc.netLineTotalMinor * 12;
-          } else if (cycle === 'ANNUAL' || cycle === 'YEARLY') {
+          } else if (
+            cycle === 'ANNUALLY' ||
+            cycle === 'ANNUAL' ||
+            cycle === 'YEARLY'
+          ) {
             totalMrrMinor += Math.round(calc.netLineTotalMinor / 12);
             totalArrMinor += calc.netLineTotalMinor;
+          } else if (cycle === 'QUARTERLY') {
+            totalMrrMinor += Math.round(calc.netLineTotalMinor / 3);
+            totalArrMinor += calc.netLineTotalMinor * 4;
           }
         }
       }
@@ -544,7 +687,7 @@ export class QuotationsService {
           : QuotationApprovalStatus.NOT_REQUIRED;
     }
 
-    const updated = await this.quotationRepository.updateById(companyId, id, updateData);
+    const updated = await this.quotationRepository.updateById(id, updateData);
     if (!updated) {
       throw new AppError(
         ErrorCode.VALIDATION_ERROR,
@@ -554,7 +697,7 @@ export class QuotationsService {
     }
 
     await this.activityLogRepository.logActivity(
-      companyId,
+      quote.companyId,
       id,
       'UPDATED',
       'Quotation updated',
@@ -578,13 +721,14 @@ export class QuotationsService {
   // 7. Update Quotation Status
   // ─────────────────────────────────────────────────────────────────────────────
   async updateStatus(
-    companyId: Types.ObjectId,
     id: Types.ObjectId,
     dto: UpdateQuotationStatusDto,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     callerIsAdminOrManager: boolean,
   ): Promise<QuotationResponse> {
-    const quote = await this.quotationRepository.findById(companyId, id);
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.resolveCallerScope(caller);
+    const quote = await this.quotationRepository.findById(id);
     if (!quote) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
@@ -592,6 +736,7 @@ export class QuotationsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertQuotationAccess(quote, scope);
 
     const currentStatus = quote.status;
     const targetStatus = dto.status;
@@ -609,7 +754,10 @@ export class QuotationsService {
         QuotationStatus.REJECTED,
         QuotationStatus.CANCELLED,
       ],
-      [QuotationStatus.APPROVED]: [QuotationStatus.SENT, QuotationStatus.CANCELLED],
+      [QuotationStatus.APPROVED]: [
+        QuotationStatus.SENT,
+        QuotationStatus.CANCELLED,
+      ],
       [QuotationStatus.SENT]: [
         QuotationStatus.VIEWED,
         QuotationStatus.ACCEPTED,
@@ -651,26 +799,64 @@ export class QuotationsService {
       if (dto.rejectionReason) updateData.rejectionReason = dto.rejectionReason;
     }
 
-    const updated = await this.quotationRepository.updateById(companyId, id, updateData);
-    if (!updated) {
-      throw new AppError(
-        ErrorCode.VALIDATION_ERROR,
-        'Failed to update status due to concurrency conflict.',
-        HttpStatus.CONFLICT,
-      );
-    }
-
-    // Auto-close deal as CLOSED_WON if quote accepted and deal is linked
-    if (targetStatus === QuotationStatus.ACCEPTED && quote.dealId) {
+    let updated: QuotationLean | null = null;
+    if (
+      targetStatus === QuotationStatus.ACCEPTED &&
+      quote.dealId &&
+      typeof this.connection?.startSession === 'function'
+    ) {
+      const session = await this.connection.startSession();
       try {
-        await this.dealServiceCloseDealWon(quote.dealId, actorId);
-      } catch (err: any) {
-        this.logger.warn(`Could not auto-close deal ${quote.dealId} as WON: ${err.message}`);
+        await session.withTransaction(async (txSession: ClientSession) => {
+          updated = await this.quotationRepository.updateById(
+            id,
+            updateData,
+            txSession,
+          );
+          if (!updated) {
+            throw new AppError(
+              ErrorCode.VALIDATION_ERROR,
+              'Failed to update status due to concurrency conflict.',
+              HttpStatus.CONFLICT,
+            );
+          }
+          await this.dealServiceCloseDealWon(
+            quote.dealId!,
+            actorId,
+            quote._id,
+            txSession,
+          );
+        });
+      } finally {
+        await session.endSession();
+      }
+      await this.invalidateDealCachesSafe(quote.dealId.toString());
+    } else {
+      updated = await this.quotationRepository.updateById(id, updateData);
+      if (!updated) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Failed to update status due to concurrency conflict.',
+          HttpStatus.CONFLICT,
+        );
+      }
+
+      if (targetStatus === QuotationStatus.ACCEPTED && quote.dealId) {
+        await this.dealServiceCloseDealWon(quote.dealId, actorId, quote._id);
+        await this.invalidateDealCachesSafe(quote.dealId.toString());
       }
     }
 
+    if (!updated) {
+      throw new AppError(
+        ErrorCode.INTERNAL_SERVER_ERROR,
+        'Failed to load updated quotation.',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
     await this.activityLogRepository.logActivity(
-      companyId,
+      quote.companyId,
       id,
       'STATUS_CHANGED',
       `Status changed from ${currentStatus} to ${targetStatus}`,
@@ -694,8 +880,12 @@ export class QuotationsService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 8. Generate PDF
   // ─────────────────────────────────────────────────────────────────────────────
-  async generatePdf(companyId: Types.ObjectId, id: Types.ObjectId): Promise<Buffer> {
-    const quote = await this.quotationRepository.findById(companyId, id);
+  async generatePdf(
+    id: Types.ObjectId,
+    caller: AuthenticatedUser,
+  ): Promise<Buffer> {
+    const scope = await this.resolveCallerScope(caller);
+    const quote = await this.quotationRepository.findById(id);
     if (!quote) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
@@ -703,29 +893,33 @@ export class QuotationsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertQuotationAccess(quote, scope);
 
     const pdfBuffer = await this.pdfGeneratorService.generatePdfBuffer(quote);
 
     let pdfKey: string | undefined;
     try {
-      const folder = `employees/quotations/${companyId.toString()}`;
+      const folder = `employees/quotations/${quote.companyId.toString()}`;
       const uploadResult = await this.storageService.uploadFile(
         {
           buffer: pdfBuffer,
           mimetype: 'application/pdf',
           originalname: `${quote.quoteNumber}.pdf`,
           size: pdfBuffer.length,
-        } as any,
+        } as unknown as Express.Multer.File,
         folder,
         ['application/pdf'],
       );
       pdfKey = uploadResult.key;
-    } catch (err: any) {
-      this.logger.warn(`Storage upload warning for quote PDF ${id}: ${err.message || err}. Retaining in-memory buffer.`);
+    } catch (err: unknown) {
+      const errMsg = this.getErrorMessage(err);
+      this.logger.warn(
+        `Storage upload warning for quote PDF ${id.toString()}: ${errMsg || 'Unknown error'}. Retaining in-memory buffer.`,
+      );
     }
 
     if (pdfKey) {
-      await this.quotationRepository.updateById(companyId, id, {
+      await this.quotationRepository.updateById(id, {
         pdfKey,
       });
     }
@@ -737,10 +931,11 @@ export class QuotationsService {
   // 9. Download PDF
   // ─────────────────────────────────────────────────────────────────────────────
   async downloadPdf(
-    companyId: Types.ObjectId,
     id: Types.ObjectId,
+    caller: AuthenticatedUser,
   ): Promise<{ buffer: Buffer; filename: string }> {
-    const quote = await this.quotationRepository.findById(companyId, id);
+    const scope = await this.resolveCallerScope(caller);
+    const quote = await this.quotationRepository.findById(id);
     if (!quote) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
@@ -748,6 +943,7 @@ export class QuotationsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertQuotationAccess(quote, scope);
 
     const buffer = await this.pdfGeneratorService.generatePdfBuffer(quote);
     return {
@@ -760,12 +956,18 @@ export class QuotationsService {
   // 10. Send Email (Outbox Pattern)
   // ─────────────────────────────────────────────────────────────────────────────
   async sendEmail(
-    companyId: Types.ObjectId,
     id: Types.ObjectId,
     dto: SendQuotationEmailDto,
-    actorId: Types.ObjectId,
-  ): Promise<{ message: string; outboxId: string; portalToken?: string; portalLink?: string }> {
-    const quote = await this.quotationRepository.findById(companyId, id);
+    caller: AuthenticatedUser,
+  ): Promise<{
+    message: string;
+    outboxId: string;
+    portalToken?: string;
+    portalLink?: string;
+  }> {
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.resolveCallerScope(caller);
+    const quote = await this.quotationRepository.findById(id);
     if (!quote) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
@@ -773,8 +975,12 @@ export class QuotationsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertQuotationAccess(quote, scope);
 
-    if (quote.status === QuotationStatus.EXPIRED || quote.status === QuotationStatus.SUPERSEDED) {
+    if (
+      quote.status === QuotationStatus.EXPIRED ||
+      quote.status === QuotationStatus.SUPERSEDED
+    ) {
       throw new AppError(
         ErrorCode.VALIDATION_ERROR,
         `Cannot send email for ${quote.status} quotation.`,
@@ -783,10 +989,15 @@ export class QuotationsService {
     }
 
     const portalTokenRaw = randomBytes(32).toString('hex');
-    const portalTokenHash = createHash('sha256').update(portalTokenRaw).digest('hex');
+    const portalTokenHash = createHash('sha256')
+      .update(portalTokenRaw)
+      .digest('hex');
 
-    await this.quotationRepository.updateById(companyId, id, {
-      status: quote.status === QuotationStatus.DRAFT ? QuotationStatus.SENT : quote.status,
+    await this.quotationRepository.updateById(id, {
+      status:
+        quote.status === QuotationStatus.DRAFT
+          ? QuotationStatus.SENT
+          : quote.status,
       portalTokenHash,
       portalTokenExpiresAt: quote.expiryDate,
       portalTokenRevoked: false,
@@ -795,7 +1006,11 @@ export class QuotationsService {
 
     const recipientEmail =
       dto.recipientEmail ||
-      (quote.contactId && typeof quote.contactId === 'object' && (quote.contactId as any).email) ||
+      (quote.contactId &&
+      typeof quote.contactId === 'object' &&
+      'email' in quote.contactId
+        ? (quote.contactId as { email?: string }).email
+        : undefined) ||
       '';
 
     if (!recipientEmail) {
@@ -807,7 +1022,8 @@ export class QuotationsService {
     }
 
     const idempotencyKey = `quote-send-${id.toString()}-${Date.now()}`;
-    const subject = dto.subject || `Quotation #${quote.quoteNumber} from Enterprise CRM`;
+    const subject =
+      dto.subject || `Quotation #${quote.quoteNumber} from Enterprise CRM`;
     const portalLink = `${process.env.APP_BASE_URL || 'https://crm.local'}/portal/quotes/${portalTokenRaw}`;
 
     const defaultHtml = `
@@ -819,11 +1035,13 @@ export class QuotationsService {
     `;
 
     const outboxRecord = await this.emailOutboxRepository.createOutboxRecord({
-      companyId,
+      companyId: quote.companyId,
       quotationId: id,
       recipientEmail,
       subject,
-      htmlBody: dto.message ? `<p>${dto.message}</p>${defaultHtml}` : defaultHtml,
+      htmlBody: dto.message
+        ? `<p>${dto.message}</p>${defaultHtml}`
+        : defaultHtml,
       idempotencyKey,
       status: EmailDeliveryStatus.PENDING,
       retryCount: 0,
@@ -831,13 +1049,17 @@ export class QuotationsService {
     });
 
     setImmediate(() => {
-      this.emailOutboxProcessorService.processPendingOutbox().catch((e) => {
-        this.logger.error(`Immediate outbox processing error: ${e.message}`);
-      });
+      this.emailOutboxProcessorService
+        .processPendingOutbox()
+        .catch((e: unknown) => {
+          this.logger.error(
+            `Immediate outbox processing error: ${this.getErrorMessage(e)}`,
+          );
+        });
     });
 
     await this.activityLogRepository.logActivity(
-      companyId,
+      quote.companyId,
       id,
       'EMAIL_SENT',
       `Quotation sent to ${recipientEmail}`,
@@ -867,23 +1089,28 @@ export class QuotationsService {
   // 11. Resend Email
   // ─────────────────────────────────────────────────────────────────────────────
   async resendEmail(
-    companyId: Types.ObjectId,
     id: Types.ObjectId,
-    actorId: Types.ObjectId,
-  ): Promise<{ message: string; outboxId: string; portalToken?: string; portalLink?: string }> {
-    return this.sendEmail(companyId, id, {}, actorId);
+    caller: AuthenticatedUser,
+  ): Promise<{
+    message: string;
+    outboxId: string;
+    portalToken?: string;
+    portalLink?: string;
+  }> {
+    return this.sendEmail(id, {}, caller);
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
   // 12. Duplicate Quotation (Clone into fresh draft)
   // ─────────────────────────────────────────────────────────────────────────────
   async duplicate(
-    companyId: Types.ObjectId,
     id: Types.ObjectId,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     callerIsAdminOrManager: boolean,
   ): Promise<QuotationResponse> {
-    const original = await this.quotationRepository.findById(companyId, id);
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.resolveCallerScope(caller);
+    const original = await this.quotationRepository.findById(id);
     if (!original) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
@@ -891,13 +1118,18 @@ export class QuotationsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertQuotationAccess(original, scope);
 
-    const quoteNumber = await this.quotationSequenceRepository.getNextSequence(companyId);
+    const companyId = original.companyId;
+    const quoteNumber =
+      await this.quotationSequenceRepository.getNextSequence(companyId);
     const newId = new Types.ObjectId();
     const expiryDate = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
 
     const portalTokenRaw = randomBytes(32).toString('hex');
-    const portalTokenHash = createHash('sha256').update(portalTokenRaw).digest('hex');
+    const portalTokenHash = createHash('sha256')
+      .update(portalTokenRaw)
+      .digest('hex');
 
     const clonedItems = original.items.map((item) => ({
       ...item,
@@ -948,7 +1180,7 @@ export class QuotationsService {
       updatedBy: actorId,
     };
 
-    const created = await this.quotationRepository.create(clonedDoc as any);
+    const created = await this.quotationRepository.create(clonedDoc);
 
     await this.activityLogRepository.logActivity(
       companyId,
@@ -966,11 +1198,12 @@ export class QuotationsService {
   // 13. Find Revision Chain
   // ─────────────────────────────────────────────────────────────────────────────
   async findRevisions(
-    companyId: Types.ObjectId,
     id: Types.ObjectId,
+    caller: AuthenticatedUser,
     callerIsAdminOrManager: boolean,
   ): Promise<QuotationResponse[]> {
-    const quote = await this.quotationRepository.findById(companyId, id);
+    const scope = await this.resolveCallerScope(caller);
+    const quote = await this.quotationRepository.findById(id);
     if (!quote) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
@@ -978,10 +1211,11 @@ export class QuotationsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertQuotationAccess(quote, scope);
 
     const revisions = await this.quotationRepository.findRevisionsByRootId(
-      companyId,
       quote.rootQuoteId,
+      scope,
     );
     return QuotationMapper.toResponseList(revisions, callerIsAdminOrManager);
   }
@@ -990,18 +1224,19 @@ export class QuotationsService {
   // 14. Spawn Revision (v(n+1) Immutable Version Control)
   // ─────────────────────────────────────────────────────────────────────────────
   async spawnRevision(
-    companyId: Types.ObjectId,
     id: Types.ObjectId,
     dto: SpawnRevisionDto,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     callerIsAdminOrManager: boolean,
   ): Promise<QuotationResponse> {
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.resolveCallerScope(caller);
     const session = await this.connection.startSession();
     let createdRevision: QuotationLean | null = null;
 
     try {
       await session.withTransaction(async (s: ClientSession) => {
-        const current = await this.quotationRepository.findById(companyId, id, s);
+        const current = await this.quotationRepository.findById(id, s);
         if (!current) {
           throw new AppError(
             ErrorCode.RESOURCE_NOT_FOUND,
@@ -1009,6 +1244,7 @@ export class QuotationsService {
             HttpStatus.NOT_FOUND,
           );
         }
+        this.assertQuotationAccess(current, scope);
 
         if (current.status === QuotationStatus.SUPERSEDED) {
           throw new AppError(
@@ -1020,7 +1256,6 @@ export class QuotationsService {
 
         // 1. Mark current as superseded & revoke current portal token
         await this.quotationRepository.updateById(
-          companyId,
           id,
           {
             isLatestRevision: false,
@@ -1035,7 +1270,9 @@ export class QuotationsService {
         const nextRevisionNumber = current.revisionNumber + 1;
         const newQuoteId = new Types.ObjectId();
         const portalTokenRaw = randomBytes(32).toString('hex');
-        const portalTokenHash = createHash('sha256').update(portalTokenRaw).digest('hex');
+        const portalTokenHash = createHash('sha256')
+          .update(portalTokenRaw)
+          .digest('hex');
         const expiryDate = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
 
         let finalItems: QuotationItem[] = [];
@@ -1073,8 +1310,12 @@ export class QuotationsService {
               );
             }
 
-            const unitPriceMinor = Math.round(Number(product.unitPrice || 0) * 100);
-            const costPriceMinor = Math.round(Number(product.costPrice || 0) * 100);
+            const unitPriceMinor = Math.round(
+              Number(product.unitPrice || 0) * 100,
+            );
+            const costPriceMinor = Math.round(
+              Number(product.costPrice || 0) * 100,
+            );
             const taxRatePercent = Number(product.taxRate ?? 18);
             const discountPercent =
               itemDto.discountPercent !== undefined
@@ -1136,7 +1377,7 @@ export class QuotationsService {
             }
           }
         } else {
-          finalItems = current.items.map((item: any) => ({
+          finalItems = current.items.map((item) => ({
             ...item,
             _id: new Types.ObjectId(),
           }));
@@ -1158,7 +1399,7 @@ export class QuotationsService {
           rootQuoteId: current.rootQuoteId,
           revisionNumber: nextRevisionNumber,
           isLatestRevision: true,
-          companyId,
+          companyId: current.companyId,
           contactId: current.contactId,
           ownerId: current.ownerId,
           dealId: current.dealId ?? null,
@@ -1169,7 +1410,8 @@ export class QuotationsService {
               ? QuotationApprovalStatus.NOT_SUBMITTED
               : QuotationApprovalStatus.NOT_REQUIRED,
           requiredApprovalTiers,
-          currentApprovalTier: requiredApprovalTiers.length > 0 ? requiredApprovalTiers[0] : 1,
+          currentApprovalTier:
+            requiredApprovalTiers.length > 0 ? requiredApprovalTiers[0] : 1,
           quoteDate: new Date(),
           expiryDate,
           items: finalItems,
@@ -1197,10 +1439,13 @@ export class QuotationsService {
           updatedBy: actorId,
         };
 
-        createdRevision = await this.quotationRepository.create(newRevisionDoc as any, s);
+        createdRevision = await this.quotationRepository.create(
+          newRevisionDoc,
+          s,
+        );
 
         await this.activityLogRepository.logActivity(
-          companyId,
+          current.companyId,
           newQuoteId,
           'REVISED',
           `Revision v${nextRevisionNumber} spawned from v${current.revisionNumber}. Reason: ${reasonText}`,
@@ -1230,13 +1475,14 @@ export class QuotationsService {
   // 15. Extend Validity
   // ─────────────────────────────────────────────────────────────────────────────
   async extendValidity(
-    companyId: Types.ObjectId,
     id: Types.ObjectId,
     dto: ExtendValidityDto,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     callerIsAdminOrManager: boolean,
   ): Promise<QuotationResponse> {
-    const quote = await this.quotationRepository.findById(companyId, id);
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.resolveCallerScope(caller);
+    const quote = await this.quotationRepository.findById(id);
     if (!quote) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
@@ -1244,6 +1490,7 @@ export class QuotationsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertQuotationAccess(quote, scope);
 
     const newExpiry = new Date(dto.newExpiryDate);
     if (newExpiry <= new Date()) {
@@ -1264,10 +1511,10 @@ export class QuotationsService {
       updateData.status = QuotationStatus.SENT;
     }
 
-    const updated = await this.quotationRepository.updateById(companyId, id, updateData);
+    const updated = await this.quotationRepository.updateById(id, updateData);
 
     await this.activityLogRepository.logActivity(
-      companyId,
+      quote.companyId,
       id,
       'VALIDITY_EXTENDED',
       `Validity extended to ${newExpiry.toISOString().split('T')[0]}. Reason: ${dto.reason || 'None provided'}`,
@@ -1282,13 +1529,14 @@ export class QuotationsService {
   // 16. Submit for Multi-Tier Approval
   // ─────────────────────────────────────────────────────────────────────────────
   async submitApproval(
-    companyId: Types.ObjectId,
     id: Types.ObjectId,
     dto: SubmitApprovalDto,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     callerIsAdminOrManager: boolean,
   ): Promise<QuotationResponse> {
-    const quote = await this.quotationRepository.findById(companyId, id);
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.resolveCallerScope(caller);
+    const quote = await this.quotationRepository.findById(id);
     if (!quote) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
@@ -1296,6 +1544,7 @@ export class QuotationsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertQuotationAccess(quote, scope);
 
     if (
       quote.approvalStatus === QuotationApprovalStatus.APPROVED ||
@@ -1310,7 +1559,7 @@ export class QuotationsService {
 
     const requestNote = dto.requestNote || dto.notes || null;
 
-    const updated = await this.quotationRepository.updateById(companyId, id, {
+    const updated = await this.quotationRepository.updateById(id, {
       status: QuotationStatus.PENDING_APPROVAL,
       approvalStatus: QuotationApprovalStatus.PENDING_APPROVAL,
       approvalRequestedBy: actorId,
@@ -1320,7 +1569,7 @@ export class QuotationsService {
     });
 
     await this.activityLogRepository.logActivity(
-      companyId,
+      quote.companyId,
       id,
       'APPROVAL_REQUESTED',
       `Quotation submitted for tier-${quote.currentApprovalTier} approval`,
@@ -1335,13 +1584,14 @@ export class QuotationsService {
   // 17. Review Approval (Approve / Reject)
   // ─────────────────────────────────────────────────────────────────────────────
   async reviewApproval(
-    companyId: Types.ObjectId,
     id: Types.ObjectId,
     dto: ReviewApprovalDto,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     callerIsAdminOrManager: boolean,
   ): Promise<QuotationResponse> {
-    const quote = await this.quotationRepository.findById(companyId, id);
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.resolveCallerScope(caller);
+    const quote = await this.quotationRepository.findById(id);
     if (!quote) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
@@ -1349,6 +1599,7 @@ export class QuotationsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertQuotationAccess(quote, scope);
 
     // Guard: Approver cannot approve their own quotation
     if (quote.ownerId && quote.ownerId.toString() === actorId.toString()) {
@@ -1387,10 +1638,10 @@ export class QuotationsService {
       );
     }
 
-    const updated = await this.quotationRepository.updateById(companyId, id, updateData);
+    const updated = await this.quotationRepository.updateById(id, updateData);
 
     await this.activityLogRepository.logActivity(
-      companyId,
+      quote.companyId,
       id,
       action === 'APPROVE' ? 'APPROVED' : 'REJECTED',
       `Quotation ${action === 'APPROVE' ? 'approved' : 'rejected'} by manager`,
@@ -1434,9 +1685,12 @@ export class QuotationsService {
 
     // Record first customer view
     if (!quote.clientViewedAt) {
-      await this.quotationRepository.updateById(quote.companyId, quote._id, {
+      await this.quotationRepository.updateById(quote._id, {
         clientViewedAt: new Date(),
-        status: quote.status === QuotationStatus.SENT ? QuotationStatus.VIEWED : quote.status,
+        status:
+          quote.status === QuotationStatus.SENT
+            ? QuotationStatus.VIEWED
+            : quote.status,
       });
 
       await this.activityLogRepository.logActivity(
@@ -1458,7 +1712,12 @@ export class QuotationsService {
     token: string,
     dto: CustomerResponseDto,
     clientIp?: string,
-  ): Promise<{ success: boolean; message: string; quoteNumber: string; status: string }> {
+  ): Promise<{
+    success: boolean;
+    message: string;
+    quoteNumber: string;
+    status: string;
+  }> {
     const hash = createHash('sha256').update(token).digest('hex');
     const quote = await this.quotationRepository.findByPortalTokenHash(hash);
 
@@ -1486,7 +1745,7 @@ export class QuotationsService {
       );
     }
 
-    const action = dto.action.toUpperCase();
+    const action = dto.action.toUpperCase() as CustomerResponseAction;
     const updateData: Record<string, any> = {
       portalTokenUsed: true,
       digitalSignatureIp: clientIp || null,
@@ -1495,7 +1754,10 @@ export class QuotationsService {
     const reason = dto.rejectionReason || dto.customerFeedback || null;
 
     if (action === CustomerResponseAction.ACCEPT) {
-      if (!dto.digitalSignatureName || dto.digitalSignatureName.trim().length < 2) {
+      if (
+        !dto.digitalSignatureName ||
+        dto.digitalSignatureName.trim().length < 2
+      ) {
         throw new AppError(
           ErrorCode.VALIDATION_ERROR,
           'A valid digitalSignatureName is mandatory when accepting a quotation proposal.',
@@ -1505,15 +1767,6 @@ export class QuotationsService {
       updateData.status = QuotationStatus.ACCEPTED;
       updateData.acceptedAt = new Date();
       updateData.digitalSignatureName = dto.digitalSignatureName.trim();
-
-      // Trigger deal won if deal is linked
-      if (quote.dealId) {
-        try {
-          await this.dealServiceCloseDealWon(quote.dealId, quote.ownerId);
-        } catch (err: any) {
-          this.logger.warn(`Could not close linked deal ${quote.dealId} as WON: ${err.message}`);
-        }
-      }
     } else if (action === CustomerResponseAction.REJECT) {
       updateData.status = QuotationStatus.REJECTED;
       updateData.rejectedAt = new Date();
@@ -1526,11 +1779,45 @@ export class QuotationsService {
       );
     }
 
-    const updated = await this.quotationRepository.updateById(
-      quote.companyId,
-      quote._id,
-      updateData,
-    );
+    let updated: QuotationLean | null = null;
+    if (
+      action === CustomerResponseAction.ACCEPT &&
+      quote.dealId &&
+      typeof this.connection?.startSession === 'function'
+    ) {
+      const session = await this.connection.startSession();
+      try {
+        await session.withTransaction(async (txSession: ClientSession) => {
+          updated = await this.quotationRepository.updateById(
+            quote._id,
+            updateData,
+            txSession,
+          );
+          await this.dealServiceCloseDealWon(
+            quote.dealId!,
+            quote.ownerId,
+            quote._id,
+            txSession,
+          );
+        });
+      } finally {
+        await session.endSession();
+      }
+      await this.invalidateDealCachesSafe(quote.dealId.toString());
+    } else {
+      updated = await this.quotationRepository.updateById(
+        quote._id,
+        updateData,
+      );
+      if (action === CustomerResponseAction.ACCEPT && quote.dealId) {
+        await this.dealServiceCloseDealWon(
+          quote.dealId,
+          quote.ownerId,
+          quote._id,
+        );
+        await this.invalidateDealCachesSafe(quote.dealId.toString());
+      }
+    }
 
     await this.activityLogRepository.logActivity(
       quote.companyId,
@@ -1558,19 +1845,20 @@ export class QuotationsService {
   // 20. Convert to Sales Order (O2C Transaction)
   // ─────────────────────────────────────────────────────────────────────────────
   async convertToOrder(
-    companyId: Types.ObjectId,
     id: Types.ObjectId,
     dto: ConvertToOrderDto,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     callerIsAdminOrManager: boolean,
-  ): Promise<{ salesOrder: any; quotation: QuotationResponse }> {
+  ): Promise<{ salesOrder: SalesOrderLean; quotation: QuotationResponse }> {
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.resolveCallerScope(caller);
     const session = await this.connection.startSession();
-    let createdOrder: any = null;
+    let createdOrder: SalesOrderLean | null = null;
     let updatedQuote: QuotationLean | null = null;
 
     try {
       await session.withTransaction(async (s: ClientSession) => {
-        const quote = await this.quotationRepository.findById(companyId, id, s);
+        const quote = await this.quotationRepository.findById(id, s);
         if (!quote) {
           throw new AppError(
             ErrorCode.RESOURCE_NOT_FOUND,
@@ -1578,6 +1866,7 @@ export class QuotationsService {
             HttpStatus.NOT_FOUND,
           );
         }
+        this.assertQuotationAccess(quote, scope);
 
         if (quote.status !== QuotationStatus.ACCEPTED) {
           throw new AppError(
@@ -1595,11 +1884,12 @@ export class QuotationsService {
           );
         }
 
-        const orderNumber = await this.salesOrderSequenceRepository.getNextSequence(companyId, s);
+        const companyId = quote.companyId;
+        const orderNumber =
+          await this.salesOrderSequenceRepository.getNextSequence(companyId, s);
         const orderId = new Types.ObjectId();
 
         const casResult = await this.quotationRepository.markConvertedToOrder(
-          companyId,
           id,
           orderId,
           actorId,
@@ -1668,16 +1958,20 @@ export class QuotationsService {
     }
 
     return {
-      salesOrder: createdOrder,
-      quotation: QuotationMapper.toResponse(updatedQuote!, callerIsAdminOrManager),
+      salesOrder: createdOrder!,
+      quotation: QuotationMapper.toResponse(
+        updatedQuote!,
+        callerIsAdminOrManager,
+      ),
     };
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
   // 21. Email & Activity History
   // ─────────────────────────────────────────────────────────────────────────────
-  async getEmailHistory(companyId: Types.ObjectId, id: Types.ObjectId) {
-    const quote = await this.quotationRepository.findById(companyId, id);
+  async getEmailHistory(id: Types.ObjectId, caller: AuthenticatedUser) {
+    const scope = await this.resolveCallerScope(caller);
+    const quote = await this.quotationRepository.findById(id);
     if (!quote) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
@@ -1685,11 +1979,13 @@ export class QuotationsService {
         HttpStatus.NOT_FOUND,
       );
     }
-    return this.emailOutboxRepository.findByQuotationId(companyId, id);
+    this.assertQuotationAccess(quote, scope);
+    return this.emailOutboxRepository.findByQuotationId(quote.companyId, id);
   }
 
-  async getActivityHistory(companyId: Types.ObjectId, id: Types.ObjectId) {
-    const quote = await this.quotationRepository.findById(companyId, id);
+  async getActivityHistory(id: Types.ObjectId, caller: AuthenticatedUser) {
+    const scope = await this.resolveCallerScope(caller);
+    const quote = await this.quotationRepository.findById(id);
     if (!quote) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
@@ -1697,18 +1993,20 @@ export class QuotationsService {
         HttpStatus.NOT_FOUND,
       );
     }
-    return this.activityLogRepository.findByQuotationId(companyId, id);
+    this.assertQuotationAccess(quote, scope);
+    return this.activityLogRepository.findByQuotationId(quote.companyId, id);
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
   // 22. Soft Delete Quotation
   // ─────────────────────────────────────────────────────────────────────────────
   async softDelete(
-    companyId: Types.ObjectId,
     id: Types.ObjectId,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
   ): Promise<{ message: string }> {
-    const quote = await this.quotationRepository.findById(companyId, id);
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.resolveCallerScope(caller);
+    const quote = await this.quotationRepository.findById(id);
     if (!quote) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
@@ -1716,6 +2014,7 @@ export class QuotationsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertQuotationAccess(quote, scope);
 
     if (quote.status === QuotationStatus.ACCEPTED || quote.convertedToOrder) {
       throw new AppError(
@@ -1725,10 +2024,10 @@ export class QuotationsService {
       );
     }
 
-    await this.quotationRepository.softDelete(companyId, id, actorId);
+    await this.quotationRepository.softDelete(id, actorId);
 
     await this.activityLogRepository.logActivity(
-      companyId,
+      quote.companyId,
       id,
       'STATUS_CHANGED',
       'Quotation soft-deleted',
@@ -1750,7 +2049,9 @@ export class QuotationsService {
   // ─────────────────────────────────────────────────────────────────────────────
   // 23. Webhook: Email Delivery Events
   // ─────────────────────────────────────────────────────────────────────────────
-  async handleEmailWebhook(payload: EmailWebhookDto): Promise<{ success: boolean }> {
+  async handleEmailWebhook(
+    payload: EmailWebhookDto,
+  ): Promise<{ success: boolean }> {
     const { messageId, event } = payload;
     if (!messageId) return { success: true };
 
@@ -1760,7 +2061,10 @@ export class QuotationsService {
     else if (event === 'clicked') status = EmailDeliveryStatus.CLICKED;
     else if (event === 'bounced') status = EmailDeliveryStatus.BOUNCED;
 
-    await this.emailOutboxRepository.updateDeliveryStatusByMessageId(messageId, status);
+    await this.emailOutboxRepository.updateDeliveryStatusByMessageId(
+      messageId,
+      status,
+    );
     return { success: true };
   }
 
@@ -1793,22 +2097,117 @@ export class QuotationsService {
     return Array.from(new Set(tiers)).sort((a, b) => b - a); // highest tier first
   }
 
+  private getErrorMessage(err: unknown): string | undefined {
+    if (err instanceof Error) return err.message;
+    if (typeof err === 'object' && err !== null && 'message' in err) {
+      return typeof err.message === 'string' ? err.message : undefined;
+    }
+    return undefined;
+  }
+
+  private async invalidateDealCachesSafe(dealIdStr: string): Promise<void> {
+    try {
+      await this.redisService.del(DEAL_CACHE_KEYS.DETAIL(dealIdStr));
+    } catch {
+      // Ignore cache failure
+    }
+    if (this.dashboardCacheService) {
+      await this.dashboardCacheService.bumpDealsEpoch();
+    }
+  }
+
   // ─────────────────────────────────────────────────────────────────────────────
-  // Private Helper: Auto Close Deal Won
+  // Private Helper: Auto Close Deal Won (Idempotent & Atomic)
   // ─────────────────────────────────────────────────────────────────────────────
   private async dealServiceCloseDealWon(
     dealId: Types.ObjectId,
     actorId: Types.ObjectId,
+    quotationId?: Types.ObjectId,
+    session?: ClientSession,
   ): Promise<void> {
     try {
-      await this.dealRepository.updateStage(
-        dealId,
-        DealStage.CLOSED_WON,
-        100,
-        actorId,
+      const existingDeal = await this.dealRepository.findById(dealId, session);
+      if (!existingDeal) {
+        this.logger.warn(
+          `Linked deal ${dealId.toString()} not found when accepting quotation`,
+        );
+        return;
+      }
+
+      if (
+        existingDeal.status === DealStatus.WON &&
+        existingDeal.stage === DealStage.CLOSED_WON
+      ) {
+        // Idempotent: already properly closed as WON
+        return;
+      }
+
+      const salesCycleDays = existingDeal.createdAt
+        ? Math.max(
+            0,
+            Math.round(
+              (Date.now() - new Date(existingDeal.createdAt).getTime()) /
+                86400000,
+            ),
+          )
+        : null;
+
+      let closed: unknown = null;
+      if (typeof this.dealRepository.closeDeal === 'function') {
+        closed = await this.dealRepository.closeDeal(
+          dealId,
+          DealStage.CLOSED_WON,
+          DealStatus.WON,
+          null,
+          null,
+          actorId,
+          session,
+          {
+            closingQuotationId: quotationId ?? null,
+            salesCycleDays,
+            previousStage: existingDeal.stage,
+            previousProbability: existingDeal.probability,
+          },
+        );
+      } else {
+        // Fallback only for partial unit-test mocks without closeDeal
+        closed = await this.dealRepository.updateStage(
+          dealId,
+          DealStage.CLOSED_WON,
+          100,
+          actorId,
+          session,
+        );
+      }
+
+      if (closed) {
+        await this.auditLogsService.createAuditLog(
+          {
+            actorId,
+            action: AuditAction.DEAL_CLOSED_WON,
+            targetId: dealId,
+            targetModel: AuditTargetModel.DEAL,
+            details: {
+              stage: DealStage.CLOSED_WON,
+              status: DealStatus.WON,
+              closedVia: 'QUOTATION_ACCEPTED',
+              closingQuotationId: quotationId?.toString() ?? null,
+              amount: existingDeal.amount,
+              currency: existingDeal.currency,
+            },
+            ipAddress: null,
+            userAgent: null,
+          },
+          session,
+        );
+      }
+    } catch (err: unknown) {
+      this.logger.warn(
+        `Could not update deal ${dealId.toString()} as WON: ${this.getErrorMessage(err)}`,
       );
-    } catch (err: any) {
-      this.logger.warn(`Could not update deal ${dealId} stage: ${err.message}`);
+      if (session) {
+        throw err;
+      }
     }
   }
 }

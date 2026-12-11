@@ -1,8 +1,12 @@
-import * as net from 'net';
 import {
   ATTENDANCE_CONSTANTS,
   AttendanceStatus,
 } from '../constants/attendance.constant';
+import { isIpAllowed as checkIpAllowed } from '../../../common/utils/ip-validation.util';
+import {
+  WeeklyOffCalculationUtil,
+  WeeklyOffRuleItem,
+} from '../../work-schedules/utils/weekly-off-calculation.util';
 
 export interface ShiftCalculationParams {
   startTime: string; // HH:mm
@@ -160,6 +164,15 @@ export class AttendanceCalculationUtil {
   }
 
   /**
+   * Computes the previous calendar date string (YYYY-MM-DD) for a given date string.
+   */
+  static getPreviousDateString(dateString: string): string {
+    const [year, month, day] = dateString.split('-').map(Number);
+    const prevDate = new Date(Date.UTC(year, month - 1, day - 1, 0, 0, 0, 0));
+    return this.getAttendanceDateString(prevDate, 'UTC');
+  }
+
+  /**
    * Calculates calendar day difference between two YYYY-MM-DD date strings (dateStr1 - dateStr2).
    * E.g., ('2026-10-27', '2026-10-15') returns 12.
    */
@@ -175,12 +188,17 @@ export class AttendanceCalculationUtil {
   }
 
   /**
-   * Determines whether a given YYYY-MM-DD date string represents a weekly off (Sunday = 0).
+   * Determines whether a given YYYY-MM-DD date string represents a weekly off.
+   * If custom rule items are provided, evaluates using WeeklyOffCalculationUtil.
+   * Otherwise falls back to default Sunday (dayOfWeek === 0).
    */
-  static isWeeklyOff(dateString: string): boolean {
+  static isWeeklyOff(dateString: string, rules?: WeeklyOffRuleItem[]): boolean {
+    if (rules && rules.length > 0) {
+      return WeeklyOffCalculationUtil.isDateWeeklyOff(dateString, rules);
+    }
     const [year, month, day] = dateString.split('-').map(Number);
     const dayOfWeek = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
-    return dayOfWeek === 0; // Sunday
+    return dayOfWeek === 0; // Default Sunday
   }
 
   /**
@@ -543,42 +561,7 @@ export class AttendanceCalculationUtil {
     clientIp?: string | null,
     allowedIps: string[] = [],
   ): boolean {
-    if (!clientIp || !allowedIps || !allowedIps.length) {
-      return false;
-    }
-
-    const cleanIp = clientIp.replace(/^::ffff:/, '').trim();
-    if (!net.isIPv4(cleanIp) && !net.isIPv6(cleanIp)) {
-      return false;
-    }
-
-    const blockList = new net.BlockList();
-
-    for (const entry of allowedIps) {
-      const cleanEntry = entry.replace(/^::ffff:/, '').trim();
-      if (!cleanEntry) continue;
-
-      if (cleanEntry.includes('/')) {
-        const [subnet, prefixStr] = cleanEntry.split('/');
-        const prefix = parseInt(prefixStr, 10);
-        if (isNaN(prefix)) continue;
-
-        if (net.isIPv4(subnet)) {
-          blockList.addSubnet(subnet, prefix, 'ipv4');
-        } else if (net.isIPv6(subnet)) {
-          blockList.addSubnet(subnet, prefix, 'ipv6');
-        }
-      } else {
-        if (net.isIPv4(cleanEntry)) {
-          blockList.addAddress(cleanEntry, 'ipv4');
-        } else if (net.isIPv6(cleanEntry)) {
-          blockList.addAddress(cleanEntry, 'ipv6');
-        }
-      }
-    }
-
-    const clientIpType = net.isIPv6(cleanIp) ? 'ipv6' : 'ipv4';
-    return blockList.check(cleanIp, clientIpType);
+    return checkIpAllowed(clientIp, allowedIps);
   }
 }
 

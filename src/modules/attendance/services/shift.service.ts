@@ -4,6 +4,8 @@ import { ClientSession, Connection, Types } from 'mongoose';
 import { ShiftLean, ShiftRepository } from '../repositories/shift.repository';
 import { EmployeeRepository } from '../../employees/repositories/employee.repository';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
+import { AuthorizationService } from '../../authorization/authorization.service';
+import { PermissionKeys } from '../../permissions/constants/permission.constant';
 import {
   AuditAction,
   AuditTargetModel,
@@ -13,6 +15,7 @@ import { UpdateShiftDto } from '../dto/update-shift.dto';
 import { AssignShiftDto } from '../dto/assign-shift.dto';
 import { ShiftMapper, ShiftResponse } from '../mappers/shift.mapper';
 import { ATTENDANCE_CONSTANTS } from '../constants/attendance.constant';
+import { ActiveEmploymentStatuses } from '../../employees/constants/employee.constant';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
 import { ClientMetadata } from '../../../common/types/client-metadata.type';
@@ -31,8 +34,48 @@ export class ShiftService {
     private readonly shiftRepository: ShiftRepository,
     private readonly employeeRepository: EmployeeRepository,
     private readonly auditLogsService: AuditLogsService,
+    private readonly authorizationService: AuthorizationService,
     @InjectConnection() private readonly connection: Connection,
   ) {}
+
+  private async assertActorHasPermission(
+    actorId: Types.ObjectId,
+    permissionKey: string,
+    errorMessage: string,
+  ): Promise<void> {
+    const allowed = await this.authorizationService.hasPermission(
+      actorId,
+      permissionKey,
+    );
+    if (!allowed) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        errorMessage,
+        HttpStatus.FORBIDDEN,
+      );
+    }
+  }
+
+  private isMongoDuplicateKeyError(error: unknown): boolean {
+    if (typeof error !== 'object' || error === null) {
+      return false;
+    }
+    const err = error as Record<string, unknown>;
+    if (err.code === 11000) return true;
+    if (typeof err.message === 'string' && err.message.includes('E11000')) {
+      return true;
+    }
+    if (err.cause && typeof err.cause === 'object') {
+      const cause = err.cause as Record<string, unknown>;
+      if (
+        cause.code === 11000 ||
+        (typeof cause.message === 'string' && cause.message.includes('E11000'))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   private parseTimeToMinutes(time: string): number {
     const [hours, minutes] = time.split(':').map(Number);
@@ -135,6 +178,12 @@ export class ShiftService {
     actorId: Types.ObjectId,
     metadata: ClientMetadata,
   ): Promise<ShiftResponse> {
+    await this.assertActorHasPermission(
+      actorId,
+      PermissionKeys.ATTENDANCE_EDIT,
+      'Insufficient permissions to create shifts',
+    );
+
     const isOvernight = dto.isOvernight ?? false;
     const breakDurationMinutes =
       dto.breakDurationMinutes ??
@@ -205,6 +254,11 @@ export class ShiftService {
           session,
         );
       });
+    } catch (error: unknown) {
+      if (this.isMongoDuplicateKeyError(error)) {
+        this.throwDuplicateKeyAppError(error, dto.code);
+      }
+      throw error;
     } finally {
       await session.endSession();
     }
@@ -212,12 +266,32 @@ export class ShiftService {
     return ShiftMapper.toResponse(createdShift!);
   }
 
-  async list(filter?: { isActive?: boolean }): Promise<ShiftResponse[]> {
+  async list(
+    filter?: { isActive?: boolean },
+    actorId?: Types.ObjectId,
+  ): Promise<ShiftResponse[]> {
+    if (actorId) {
+      await this.assertActorHasPermission(
+        actorId,
+        PermissionKeys.ATTENDANCE_VIEW,
+        'Insufficient permissions to view shift configurations',
+      );
+    }
     const shifts = await this.shiftRepository.findAll(filter);
     return ShiftMapper.toResponseList(shifts);
   }
 
-  async getById(id: Types.ObjectId): Promise<ShiftResponse> {
+  async getById(
+    id: Types.ObjectId,
+    actorId?: Types.ObjectId,
+  ): Promise<ShiftResponse> {
+    if (actorId) {
+      await this.assertActorHasPermission(
+        actorId,
+        PermissionKeys.ATTENDANCE_VIEW,
+        'Insufficient permissions to view shift configurations',
+      );
+    }
     const shift = await this.shiftRepository.findById(id);
     if (!shift) {
       throw new AppError(
@@ -235,6 +309,12 @@ export class ShiftService {
     actorId: Types.ObjectId,
     metadata: ClientMetadata,
   ): Promise<ShiftResponse> {
+    await this.assertActorHasPermission(
+      actorId,
+      PermissionKeys.ATTENDANCE_EDIT,
+      'Insufficient permissions to update shifts',
+    );
+
     const existing = await this.shiftRepository.findById(id);
     if (!existing) {
       throw new AppError(
@@ -345,6 +425,11 @@ export class ShiftService {
           s,
         );
       });
+    } catch (error: unknown) {
+      if (this.isMongoDuplicateKeyError(error)) {
+        this.throwDuplicateKeyAppError(error, dto.code ?? existing.code);
+      }
+      throw error;
     } finally {
       await session.endSession();
     }
@@ -365,6 +450,12 @@ export class ShiftService {
     actorId: Types.ObjectId,
     metadata: ClientMetadata,
   ): Promise<void> {
+    await this.assertActorHasPermission(
+      actorId,
+      PermissionKeys.ATTENDANCE_EDIT,
+      'Insufficient permissions to delete shifts',
+    );
+
     const existing = await this.shiftRepository.findById(id);
     if (!existing) {
       throw new AppError(
@@ -419,6 +510,12 @@ export class ShiftService {
     actorId: Types.ObjectId,
     metadata: ClientMetadata,
   ): Promise<void> {
+    await this.assertActorHasPermission(
+      actorId,
+      PermissionKeys.ATTENDANCE_EDIT,
+      'Insufficient permissions to assign employee shifts',
+    );
+
     const employeeId = new Types.ObjectId(dto.employeeId);
     const shiftId = dto.shiftId ? new Types.ObjectId(dto.shiftId) : null;
 
@@ -432,6 +529,18 @@ export class ShiftService {
         ErrorCode.RESOURCE_NOT_FOUND,
         'Employee not found',
         HttpStatus.NOT_FOUND,
+      );
+    }
+
+    if (
+      shiftId &&
+      employee.employmentStatus &&
+      !ActiveEmploymentStatuses.includes(employee.employmentStatus)
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Cannot assign shift to employee with employment status '${employee.employmentStatus}'. Only active, probation, or notice-period employees can be assigned a shift.`,
+        HttpStatus.BAD_REQUEST,
       );
     }
 
@@ -534,6 +643,40 @@ export class ShiftService {
       ErrorCode.VALIDATION_ERROR,
       'No applicable shift found for employee attendance. Please assign a shift or configure an active company default shift.',
       HttpStatus.UNPROCESSABLE_ENTITY,
+    );
+  }
+
+  private extractErrorMessage(error: unknown): string {
+    if (error instanceof Error) {
+      return error.message;
+    }
+    if (typeof error === 'string') {
+      return error;
+    }
+    if (
+      typeof error === 'object' &&
+      error !== null &&
+      'message' in error &&
+      typeof (error as { message?: unknown }).message === 'string'
+    ) {
+      return (error as { message: string }).message;
+    }
+    return '';
+  }
+
+  private throwDuplicateKeyAppError(error: unknown, code: string): never {
+    const msg = this.extractErrorMessage(error);
+    if (msg.includes('isDefault') || msg.includes('single_default')) {
+      throw new AppError(
+        ErrorCode.CONCURRENT_MODIFICATION,
+        'Another concurrent update already modified the organization default shift. Please retry.',
+        HttpStatus.CONFLICT,
+      );
+    }
+    throw new AppError(
+      ErrorCode.RESOURCE_ALREADY_EXISTS,
+      `Shift with code '${code}' already exists`,
+      HttpStatus.CONFLICT,
     );
   }
 }

@@ -55,14 +55,32 @@ export class EmployeeDocumentRepository {
 
   async findList(
     employeeId: Types.ObjectId | string,
-    queryDto: PaginationQueryDto,
+    queryDto: PaginationQueryDto & {
+      category?: EmployeeDocumentCategory;
+      allowedCategories?: ReadonlyArray<EmployeeDocumentCategory>;
+    },
   ): Promise<PaginatedResult<EmployeeDocumentLean>> {
-    const { page = 1, limit = 20 } = queryDto;
+    const { page = 1, limit = 20, category, allowedCategories } = queryDto;
 
-    const filter = {
-      employeeId: new Types.ObjectId(employeeId),
+    const filter: Record<string, unknown> = {
+      employeeId:
+        typeof employeeId === 'string'
+          ? new Types.ObjectId(employeeId)
+          : employeeId,
       deletedAt: null,
     };
+
+    if (category) {
+      if (allowedCategories && !allowedCategories.includes(category)) {
+        return {
+          data: [],
+          meta: buildPaginationMeta(0, page, limit),
+        };
+      }
+      filter.category = category;
+    } else if (allowedCategories) {
+      filter.category = { $in: allowedCategories };
+    }
 
     const skip = (page - 1) * limit;
 
@@ -102,5 +120,73 @@ export class EmployeeDocumentRepository {
       query.session(session);
     }
     return query.lean().exec();
+  }
+
+  async findActiveByEmployeeId(
+    employeeId: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<EmployeeDocumentLean[]> {
+    const query = this.documentModel.find({
+      employeeId:
+        typeof employeeId === 'string'
+          ? new Types.ObjectId(employeeId)
+          : employeeId,
+      deletedAt: null,
+    });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean().exec();
+  }
+
+  async findActiveByCategory(
+    employeeId: Types.ObjectId | string,
+    category: EmployeeDocumentCategory,
+    session?: ClientSession,
+  ): Promise<EmployeeDocumentLean[]> {
+    const query = this.documentModel.find({
+      employeeId:
+        typeof employeeId === 'string'
+          ? new Types.ObjectId(employeeId)
+          : employeeId,
+      category,
+      deletedAt: null,
+    });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean().exec();
+  }
+
+  async softDeleteByCategory(
+    employeeId: Types.ObjectId | string,
+    category: EmployeeDocumentCategory,
+    deletedBy: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<number> {
+    const query = this.documentModel.updateMany(
+      {
+        employeeId:
+          typeof employeeId === 'string'
+            ? new Types.ObjectId(employeeId)
+            : employeeId,
+        category,
+        deletedAt: null,
+      },
+      {
+        $set: {
+          deletedAt: new Date(),
+          deletedBy:
+            typeof deletedBy === 'string'
+              ? new Types.ObjectId(deletedBy)
+              : deletedBy,
+        },
+      },
+    );
+    if (session) {
+      query.session(session);
+    }
+    const res = await query.exec();
+    return res.modifiedCount;
   }
 }

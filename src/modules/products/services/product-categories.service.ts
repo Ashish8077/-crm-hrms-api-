@@ -1,4 +1,4 @@
-import { HttpStatus, Injectable, Logger } from '@nestjs/common';
+import { HttpStatus, Injectable, Logger, Optional } from '@nestjs/common';
 import { Types } from 'mongoose';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
@@ -7,11 +7,13 @@ import {
   buildPaginationMeta,
 } from '../../../common/pagination/pagination.util';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
+import { escapeRegExp } from '../../../common/utils/regex.util';
 import {
   AuditAction,
   AuditTargetModel,
 } from '../../audit-logs/constants/audit-log.constant';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
+import { DashboardCacheService } from '../../dashboard/services/dashboard-cache.service';
 import { CreateProductCategoryDto } from '../dto/create-product-category.dto';
 import { ListProductCategoriesQueryDto } from '../dto/list-product-categories-query.dto';
 import { UpdateProductCategoryDto } from '../dto/update-product-category.dto';
@@ -31,6 +33,7 @@ export class ProductCategoriesService {
     private readonly categoryRepository: ProductCategoryRepository,
     private readonly productRepository: ProductRepository,
     private readonly auditLogsService: AuditLogsService,
+    @Optional() private readonly dashboardCacheService?: DashboardCacheService,
   ) {}
 
   async create(
@@ -105,7 +108,7 @@ export class ProductCategoriesService {
     }
 
     if (queryDto.search) {
-      const regex = new RegExp(queryDto.search.trim(), 'i');
+      const regex = new RegExp(escapeRegExp(queryDto.search.trim()), 'i');
       filter.$or = [{ name: regex }, { description: regex }, { code: regex }];
     }
 

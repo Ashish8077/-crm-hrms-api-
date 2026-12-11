@@ -1,6 +1,14 @@
-import { HttpStatus, Injectable, Logger } from '@nestjs/common';
+import {
+  HttpStatus,
+  Inject,
+  Injectable,
+  Logger,
+  Optional,
+  forwardRef,
+} from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { ClientSession, Connection, Types } from 'mongoose';
+import { ConfigService } from '@nestjs/config';
 import {
   AttendanceLean,
   AttendanceRepository,
@@ -15,8 +23,19 @@ import {
   EmployeeRepository,
 } from '../../employees/repositories/employee.repository';
 import { BranchRepository } from '../../branches/repositories/branch.repository';
-import { ActiveEmploymentStatuses } from '../../employees/constants/employee.constant';
+import { Branch } from '../../branches/schemas/branch.schema';
+import {
+  BRANCH_VERIFICATION_CONSTANTS,
+  OfficeVerificationMode,
+  resolveBranchVerificationMode,
+} from '../../branches/constants/branch.constant';
+import {
+  ActiveEmploymentStatuses,
+  EmploymentStatus,
+} from '../../employees/constants/employee.constant';
 import { ShiftService } from './shift.service';
+import { WorkModeRequestService } from './work-mode-request.service';
+import { WeeklyOffService } from '../../work-schedules/services/weekly-off.service';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import {
   AuditAction,
@@ -27,13 +46,24 @@ import {
   AttendanceSource,
   AttendanceStatus,
   RegularizationStatus,
+  RegularizationType,
   WorkMode,
+  mapRequestTypeToWorkMode,
 } from '../constants/attendance.constant';
+import { LeaveRequestRepository } from '../../leaves/repositories/leave-request.repository';
+import { HolidayRepository } from '../../leaves/repositories/holiday.repository';
+import {
+  HalfDaySession,
+  HolidayType,
+  LeaveRequestStatus,
+} from '../../leaves/constants/leaves.constant';
 import {
   AttendanceCalculationUtil,
   ShiftCalculationParams,
 } from '../utils/attendance-calculation.util';
-import { CheckInDto } from '../dto/check-in.dto';
+import { normalizeClientIp } from '../../../common/utils/ip-validation.util';
+import { GeoLocation } from '../schemas/attendance.schema';
+import { CheckInDto, GeoLocationDto } from '../dto/check-in.dto';
 import { AdminManualAttendanceDto } from '../dto/admin-manual-attendance.dto';
 import { CheckOutDto } from '../dto/check-out.dto';
 import { StartBreakDto } from '../dto/start-break.dto';
@@ -59,6 +89,7 @@ import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
 import { ClientMetadata } from '../../../common/types/client-metadata.type';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
+import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
 import { AuthorizationService } from '../../authorization/authorization.service';
 import { PermissionKeys } from '../../permissions/constants/permission.constant';
 
@@ -75,7 +106,147 @@ export class AttendanceService {
     private readonly auditLogsService: AuditLogsService,
     private readonly authorizationService: AuthorizationService,
     @InjectConnection() private readonly connection: Connection,
+    @Optional() private readonly weeklyOffService?: WeeklyOffService,
+    @Optional()
+    @Inject(forwardRef(() => LeaveRequestRepository))
+    private readonly leaveRequestRepository?: LeaveRequestRepository,
+    @Optional()
+    @Inject(forwardRef(() => HolidayRepository))
+    private readonly holidayRepository?: HolidayRepository,
+    @Optional()
+    private readonly workModeRequestService?: WorkModeRequestService,
+    @Optional()
+    private readonly configService?: ConfigService,
   ) {}
+
+  /**
+   * Resolves the effective IP used ONLY for office IP allowlist verification.
+   * Simulation runs strictly in NODE_ENV=development when explicitly enabled via env.
+   * Actual detected client IP is preserved separately for persistence and audit logs.
+   */
+  private resolveAttendanceVerificationIp(
+    actualClientIp: string | null,
+    actionLabel: 'check-in' | 'check-out',
+  ): {
+    verificationIp: string | null;
+    actualClientIp: string | null;
+    isSimulated: boolean;
+    simulatedIp: string | null;
+  } {
+    const normalizedActualIp = normalizeClientIp(actualClientIp);
+    const nodeEnv =
+      this.configService?.get<string>('app.nodeEnv') ?? process.env.NODE_ENV;
+    const simulationEnabled =
+      this.configService?.get<boolean>('attendance.ipSimulationEnabled') ===
+      true;
+    const configuredSimulatedIp = normalizeClientIp(
+      this.configService?.get<string | null>('attendance.simulatedIp'),
+    );
+
+    if (
+      nodeEnv !== 'development' ||
+      !simulationEnabled ||
+      !configuredSimulatedIp
+    ) {
+      return {
+        verificationIp: normalizedActualIp,
+        actualClientIp: normalizedActualIp,
+        isSimulated: false,
+        simulatedIp: null,
+      };
+    }
+
+    this.logger.warn(
+      `[DEV ONLY] Attendance ${actionLabel} IP simulation active: actualClientIp=${normalizedActualIp ?? 'unknown'}, simulatedIp=${configuredSimulatedIp}`,
+    );
+
+    return {
+      verificationIp: configuredSimulatedIp,
+      actualClientIp: normalizedActualIp,
+      isSimulated: true,
+      simulatedIp: configuredSimulatedIp,
+    };
+  }
+
+  private async authorizeRegularizationDecision(
+    actorId: Types.ObjectId,
+    targetEmployeeId: Types.ObjectId,
+    action: 'approve' | 'reject',
+  ): Promise<EmployeeLean> {
+    const approverEmployee =
+      await this.employeeRepository.findByUserId(actorId);
+
+    if (!approverEmployee) {
+      const deletedEmployee =
+        typeof this.employeeRepository.findSoftDeletedByUserId === 'function'
+          ? await this.employeeRepository.findSoftDeletedByUserId(actorId)
+          : null;
+      if (deletedEmployee) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Operational HRMS access is not permitted because your linked employee record has been deleted.',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    }
+
+    if (
+      approverEmployee &&
+      targetEmployeeId.toString() === approverEmployee._id.toString()
+    ) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        action === 'approve'
+          ? 'Self-approval of regularization requests is strictly prohibited'
+          : 'Self-review of regularization requests is strictly prohibited',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const requestedEmployee =
+      await this.employeeRepository.findById(targetEmployeeId);
+    if (!requestedEmployee) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        action === 'approve'
+          ? 'Employee associated with regularization request not found'
+          : 'Employee not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    const isApproverOperational =
+      !approverEmployee ||
+      ActiveEmploymentStatuses.includes(approverEmployee.employmentStatus);
+
+    const isReportingManager = Boolean(
+      approverEmployee &&
+      ActiveEmploymentStatuses.includes(approverEmployee.employmentStatus) &&
+      requestedEmployee.reportingManagerId &&
+      requestedEmployee.reportingManagerId.toString() ===
+        approverEmployee._id.toString(),
+    );
+
+    const hasApprovePermission = await this.authorizationService.hasPermission(
+      actorId,
+      PermissionKeys.ATTENDANCE_APPROVE,
+    );
+
+    const canApproveByPermission =
+      isApproverOperational && hasApprovePermission;
+
+    if (!isReportingManager && !canApproveByPermission) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        action === 'approve'
+          ? 'You are not authorized to approve this employee regularization request'
+          : 'You are not authorized to reject this employee regularization request',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    return requestedEmployee;
+  }
 
   /**
    * Helper to resolve the authenticated user's Employee record.
@@ -95,23 +266,496 @@ export class AttendanceService {
   }
 
   /**
+   * Authoritative source of truth for resolving an employee's branch and local timezone.
+   * Falls back to ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE if branch or branch timezone is unset.
+   */
+  private async resolveEmployeeBranchAndTimezone(
+    employee: EmployeeLean,
+  ): Promise<{ branch: Branch | null; timezone: string }> {
+    const branch = employee.branchId
+      ? await this.branchRepository.findById(employee.branchId)
+      : null;
+    const timezone = branch?.timezone || ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE;
+    return { branch, timezone };
+  }
+
+  /**
+   * Canonical helper to resolve an employee's local attendance date string (YYYY-MM-DD)
+   * in their authoritative branch timezone.
+   */
+  private async resolveAttendanceDateForEmployee(
+    employee: EmployeeLean,
+    date: Date = new Date(),
+  ): Promise<{
+    attendanceDate: string;
+    timezone: string;
+    branch: Branch | null;
+  }> {
+    const { branch, timezone } =
+      await this.resolveEmployeeBranchAndTimezone(employee);
+    const attendanceDate = AttendanceCalculationUtil.getAttendanceDateString(
+      date,
+      timezone,
+    );
+    return { attendanceDate, timezone, branch };
+  }
+
+  private sanitizeLocationAddress(address?: string): string | undefined {
+    if (typeof address !== 'string') return undefined;
+    const cleaned = address
+      .replace(/<[^>]*>/g, '')
+      .trim()
+      .slice(0, 200);
+    return cleaned || undefined;
+  }
+
+  private isValidCoordinatePair(
+    latitude: unknown,
+    longitude: unknown,
+  ): boolean {
+    return (
+      typeof latitude === 'number' &&
+      Number.isFinite(latitude) &&
+      latitude >= -90 &&
+      latitude <= 90 &&
+      typeof longitude === 'number' &&
+      Number.isFinite(longitude) &&
+      longitude >= -180 &&
+      longitude <= 180
+    );
+  }
+
+  /**
+   * Validates GPS coordinates/accuracy and verifies distance against branch geofence.
+   * Fails closed if branch coordinates or radius are missing/invalid.
+   */
+  private verifyOfficeGpsLocation(
+    location: GeoLocationDto | undefined,
+    branch: Branch | null,
+    isIpMatched: boolean,
+    actionLabel: 'punch in' | 'punch out',
+  ): GeoLocation {
+    const clientLatitude = location?.latitude;
+    const clientLongitude = location?.longitude;
+    if (
+      !location ||
+      typeof clientLatitude !== 'number' ||
+      typeof clientLongitude !== 'number' ||
+      !this.isValidCoordinatePair(clientLatitude, clientLongitude)
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Valid GPS coordinates (latitude and longitude) are required to ${actionLabel}.`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (
+      typeof location.accuracyMeters !== 'number' ||
+      !Number.isFinite(location.accuracyMeters) ||
+      location.accuracyMeters < 0
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Valid GPS accuracyMeters is required when GPS verification is active.',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    // Reject weak/cell-tower GPS locks (prevents false jumps & cheap spoofing)
+    if (location.accuracyMeters > 100) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `GPS signal is too weak (accuracy: ${Math.round(location.accuracyMeters)}m). Step near a window and retry.`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const branchLatitude = branch?.latitude;
+    const branchLongitude = branch?.longitude;
+    if (
+      !branch ||
+      typeof branchLatitude !== 'number' ||
+      typeof branchLongitude !== 'number' ||
+      !this.isValidCoordinatePair(branchLatitude, branchLongitude)
+    ) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Branch geofence coordinates are not configured for GPS verification.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const allowedRadius =
+      branch.radiusMeters ??
+      BRANCH_VERIFICATION_CONSTANTS.DEFAULT_RADIUS_METERS;
+    if (
+      typeof allowedRadius !== 'number' ||
+      !Number.isFinite(allowedRadius) ||
+      allowedRadius < BRANCH_VERIFICATION_CONSTANTS.MIN_RADIUS_METERS ||
+      allowedRadius > BRANCH_VERIFICATION_CONSTANTS.MAX_RADIUS_METERS
+    ) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Branch geofence radius is not configured for GPS verification.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const distance = AttendanceCalculationUtil.calculateHaversineDistance(
+      clientLatitude,
+      clientLongitude,
+      branchLatitude,
+      branchLongitude,
+    );
+
+    if (distance > allowedRadius) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        `You are ${distance}m away from ${branch.name}. Must be within ${allowedRadius}m to ${actionLabel}.`,
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const address = this.sanitizeLocationAddress(location.address);
+    return {
+      latitude: clientLatitude,
+      longitude: clientLongitude,
+      accuracyMeters: location.accuracyMeters,
+      ...(address ? { address } : {}),
+      isWithinGeofence: true,
+      isGeofenceVerified: true,
+      isIpVerified: isIpMatched,
+      distanceMeters: distance,
+    };
+  }
+
+  /**
+   * Validates optional remote location fields and builds an explicit unverified GeoLocation payload.
+   */
+  private validateOptionalRemoteLocation(
+    location: GeoLocationDto,
+  ): GeoLocation {
+    const hasLat = location.latitude !== undefined;
+    const hasLng = location.longitude !== undefined;
+    if (
+      (hasLat || hasLng) &&
+      !this.isValidCoordinatePair(location.latitude, location.longitude)
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'GPS coordinates must include valid latitude (-90 to 90) and longitude (-180 to 180).',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (
+      location.accuracyMeters !== undefined &&
+      (typeof location.accuracyMeters !== 'number' ||
+        !Number.isFinite(location.accuracyMeters) ||
+        location.accuracyMeters < 0)
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'accuracyMeters must be a valid non-negative number.',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const address = this.sanitizeLocationAddress(location.address);
+    return {
+      ...(hasLat ? { latitude: location.latitude } : {}),
+      ...(hasLng ? { longitude: location.longitude } : {}),
+      ...(location.accuracyMeters !== undefined
+        ? { accuracyMeters: location.accuracyMeters }
+        : {}),
+      ...(address ? { address } : {}),
+      isWithinGeofence: false,
+      isGeofenceVerified: false,
+      isIpVerified: false,
+      distanceMeters: null,
+    };
+  }
+
+  private sanitizeOptionalLocationCoords(location?: GeoLocationDto): {
+    latitude?: number;
+    longitude?: number;
+    accuracyMeters?: number;
+    address?: string;
+  } {
+    if (!location) return {};
+    const hasValidCoords = this.isValidCoordinatePair(
+      location.latitude,
+      location.longitude,
+    );
+    const hasValidAccuracy =
+      typeof location.accuracyMeters === 'number' &&
+      Number.isFinite(location.accuracyMeters) &&
+      location.accuracyMeters >= 0;
+    const address = this.sanitizeLocationAddress(location.address);
+    return {
+      ...(hasValidCoords
+        ? {
+            latitude: location.latitude,
+            longitude: location.longitude,
+          }
+        : {}),
+      ...(hasValidAccuracy ? { accuracyMeters: location.accuracyMeters } : {}),
+      ...(address ? { address } : {}),
+    };
+  }
+
+  /**
+   * Evaluates check-out verification without blocking check-out.
+   * Failed or incomplete verifications are marked unverified and flagged for HR review.
+   */
+  private evaluateCheckOutVerification(
+    location: GeoLocationDto | undefined,
+    workMode: WorkMode,
+    branch: Branch | null,
+    ipAddress: string | null,
+  ): {
+    checkOutLocation?: GeoLocation;
+    checkoutNeedsReview: boolean;
+    checkoutReviewReason: string | null;
+    ipVerificationAudit?: Record<string, unknown>;
+  } {
+    const safeCoords = this.sanitizeOptionalLocationCoords(location);
+
+    if (workMode !== WorkMode.OFFICE) {
+      return {
+        ...(location !== undefined
+          ? {
+              checkOutLocation: {
+                ...safeCoords,
+                isWithinGeofence: false,
+                isGeofenceVerified: false,
+                isIpVerified: false,
+                distanceMeters: null,
+              },
+            }
+          : {}),
+        checkoutNeedsReview: false,
+        checkoutReviewReason: null,
+      };
+    }
+
+    const verificationMode = resolveBranchVerificationMode(branch);
+
+    if (verificationMode === OfficeVerificationMode.IP_ONLY) {
+      const branchAllowedIps = (branch?.allowedIps ?? [])
+        .map((ip) => ip.trim())
+        .filter(Boolean);
+      if (!branch || branchAllowedIps.length === 0) {
+        return {
+          checkOutLocation: {
+            ...safeCoords,
+            isWithinGeofence: false,
+            isGeofenceVerified: false,
+            isIpVerified: false,
+            distanceMeters: null,
+          },
+          checkoutNeedsReview: true,
+          checkoutReviewReason: 'BRANCH_IP_CONFIG_MISSING',
+        };
+      }
+
+      const ipResolution = this.resolveAttendanceVerificationIp(
+        ipAddress,
+        'check-out',
+      );
+      const isIpMatched = AttendanceCalculationUtil.isIpAllowed(
+        ipResolution.verificationIp,
+        branchAllowedIps,
+      );
+
+      return {
+        checkOutLocation: {
+          ...safeCoords,
+          isWithinGeofence: false,
+          isGeofenceVerified: false,
+          isIpVerified: isIpMatched,
+          distanceMeters: null,
+          ...(ipResolution.isSimulated && ipResolution.simulatedIp
+            ? {
+                isSimulatedIp: true,
+                simulatedIp: ipResolution.simulatedIp,
+              }
+            : {}),
+        },
+        checkoutNeedsReview: !isIpMatched,
+        checkoutReviewReason: isIpMatched ? null : 'IP_VERIFICATION_FAILED',
+        ...(ipResolution.isSimulated && ipResolution.simulatedIp
+          ? {
+              ipVerificationAudit: {
+                ipVerificationMode: 'DEVELOPMENT_SIMULATED',
+                actualClientIp: ipResolution.actualClientIp,
+                simulatedOfficeIp: ipResolution.simulatedIp,
+              },
+            }
+          : {}),
+      };
+    }
+
+    // GPS_ONLY checkout verification (never blocks checkout)
+    const branchLat = branch?.latitude;
+    const branchLng = branch?.longitude;
+    const allowedRadius =
+      branch?.radiusMeters ??
+      BRANCH_VERIFICATION_CONSTANTS.DEFAULT_RADIUS_METERS;
+    const hasValidBranchGeo =
+      Boolean(branch) &&
+      typeof branchLat === 'number' &&
+      typeof branchLng === 'number' &&
+      this.isValidCoordinatePair(branchLat, branchLng) &&
+      typeof allowedRadius === 'number' &&
+      Number.isFinite(allowedRadius) &&
+      allowedRadius >= BRANCH_VERIFICATION_CONSTANTS.MIN_RADIUS_METERS &&
+      allowedRadius <= BRANCH_VERIFICATION_CONSTANTS.MAX_RADIUS_METERS;
+
+    if (!hasValidBranchGeo || branchLat == null || branchLng == null) {
+      return {
+        checkOutLocation: {
+          ...safeCoords,
+          isWithinGeofence: false,
+          isGeofenceVerified: false,
+          isIpVerified: false,
+          distanceMeters: null,
+        },
+        checkoutNeedsReview: true,
+        checkoutReviewReason: 'BRANCH_COORDS_MISSING',
+      };
+    }
+
+    const clientLat = location?.latitude;
+    const clientLng = location?.longitude;
+    if (
+      !location ||
+      typeof clientLat !== 'number' ||
+      typeof clientLng !== 'number' ||
+      !this.isValidCoordinatePair(clientLat, clientLng)
+    ) {
+      return {
+        checkOutLocation: {
+          ...safeCoords,
+          isWithinGeofence: false,
+          isGeofenceVerified: false,
+          isIpVerified: false,
+          distanceMeters: null,
+        },
+        checkoutNeedsReview: true,
+        checkoutReviewReason: 'LOCATION_UNAVAILABLE',
+      };
+    }
+
+    const distance = AttendanceCalculationUtil.calculateHaversineDistance(
+      clientLat,
+      clientLng,
+      branchLat,
+      branchLng,
+    );
+
+    const hasAcceptableAccuracy =
+      typeof location.accuracyMeters === 'number' &&
+      Number.isFinite(location.accuracyMeters) &&
+      location.accuracyMeters >= 0 &&
+      location.accuracyMeters <= 100;
+
+    if (!hasAcceptableAccuracy) {
+      return {
+        checkOutLocation: {
+          ...safeCoords,
+          isWithinGeofence: false,
+          isGeofenceVerified: false,
+          isIpVerified: false,
+          distanceMeters: distance,
+        },
+        checkoutNeedsReview: true,
+        checkoutReviewReason: 'INACCURATE_GPS',
+      };
+    }
+
+    const isWithinGeofence = distance <= allowedRadius;
+    return {
+      checkOutLocation: {
+        ...safeCoords,
+        isWithinGeofence,
+        isGeofenceVerified: isWithinGeofence,
+        isIpVerified: false,
+        distanceMeters: distance,
+      },
+      checkoutNeedsReview: !isWithinGeofence,
+      checkoutReviewReason: isWithinGeofence ? null : 'OUTSIDE_GEOFENCE',
+    };
+  }
+
+  /**
+   * Resolves the authoritative effective employment end date for an employee
+   * taking into account status-specific lifecycle fields without assuming a fixed precedence.
+   */
+  private getAuthoritativeEffectiveEndDate(
+    employee:
+      | EmployeeLean
+      | (EmployeeLean & {
+          lastWorkingDate?: Date;
+          resignationDate?: Date;
+          terminationDate?: Date;
+        }),
+  ): Date | undefined {
+    const emp = employee as {
+      employmentStatus?: EmploymentStatus;
+      lastWorkingDate?: Date;
+      resignationDate?: Date;
+      terminationDate?: Date;
+    };
+
+    if (emp.employmentStatus === EmploymentStatus.TERMINATED) {
+      // In termination, both terminationDate and lastWorkingDate represent authoritative bounds.
+      // An employee cannot work past either their termination date or their last working date.
+      if (emp.lastWorkingDate && emp.terminationDate) {
+        return emp.lastWorkingDate < emp.terminationDate
+          ? emp.lastWorkingDate
+          : emp.terminationDate;
+      }
+      return emp.terminationDate ?? emp.lastWorkingDate ?? emp.resignationDate;
+    }
+
+    if (
+      emp.employmentStatus === EmploymentStatus.RESIGNED ||
+      emp.employmentStatus === EmploymentStatus.NOTICE_PERIOD
+    ) {
+      // In resignation/notice period, lastWorkingDate defines the completion of the notice period.
+      // If lastWorkingDate is not explicitly set, fallback to resignationDate, then terminationDate.
+      return emp.lastWorkingDate ?? emp.resignationDate ?? emp.terminationDate;
+    }
+
+    // For any other status (ACTIVE, PROBATION, etc.)
+    return emp.lastWorkingDate ?? emp.terminationDate ?? emp.resignationDate;
+  }
+
+  /**
    * Centralized business rule verifying an employee's employment eligibility
    * for recording attendance operations (check-in, check-out, break start/end, regularization).
    */
   private validateAttendanceEligibility(
     employee: EmployeeLean,
-    currentDate: Date = new Date(),
+    currentDate: Date | string = new Date(),
+    timezone: string = ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
+    options?: { isHistoricalAdminEntry?: boolean },
   ): void {
-    const attendanceDateStr = AttendanceCalculationUtil.getAttendanceDateString(
-      currentDate,
-      ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
-    );
+    const attendanceDateStr =
+      typeof currentDate === 'string'
+        ? currentDate
+        : AttendanceCalculationUtil.getAttendanceDateString(
+            currentDate,
+            timezone,
+          );
 
     // 1. Effective start date: cannot record attendance before dateOfJoining
     if (employee.dateOfJoining) {
       const joiningDateStr = AttendanceCalculationUtil.getAttendanceDateString(
         employee.dateOfJoining,
-        ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
+        timezone,
       );
       if (attendanceDateStr < joiningDateStr) {
         throw new AppError(
@@ -122,22 +766,13 @@ export class AttendanceService {
       }
     }
 
-    // 2. Effective end date: if lastWorkingDate, resignationDate, or terminationDate is defined
-    const effectiveEndDate =
-      (
-        employee as {
-          lastWorkingDate?: Date;
-          resignationDate?: Date;
-          terminationDate?: Date;
-        }
-      ).lastWorkingDate ??
-      (employee as { resignationDate?: Date }).resignationDate ??
-      (employee as { terminationDate?: Date }).terminationDate;
+    // 2. Effective end date: resolved authoritatively without assuming static field precedence
+    const effectiveEndDate = this.getAuthoritativeEffectiveEndDate(employee);
 
     if (effectiveEndDate) {
       const endDateStr = AttendanceCalculationUtil.getAttendanceDateString(
         effectiveEndDate,
-        ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
+        timezone,
       );
       if (attendanceDateStr > endDateStr) {
         throw new AppError(
@@ -150,6 +785,16 @@ export class AttendanceService {
 
     // 3. Status rule: ACTIVE, PROBATION, NOTICE_PERIOD are allowed; TERMINATED, RESIGNED are rejected
     if (!ActiveEmploymentStatuses.includes(employee.employmentStatus)) {
+      const isSeparated =
+        employee.employmentStatus === EmploymentStatus.TERMINATED ||
+        employee.employmentStatus === EmploymentStatus.RESIGNED;
+
+      if (options?.isHistoricalAdminEntry && isSeparated && effectiveEndDate) {
+        // Authorized Admin/HR historical entry within validated legitimate employment period
+        // (between dateOfJoining and authoritative effectiveEndDate) for separated employees.
+        return;
+      }
+
       throw new AppError(
         ErrorCode.FORBIDDEN,
         'Employee is not eligible to record attendance',
@@ -199,7 +844,8 @@ export class AttendanceService {
     currentDate: Date = new Date(),
   ): Promise<EmployeeLean> {
     const employee = await this.getEmployeeForUser(userId);
-    this.validateAttendanceEligibility(employee, currentDate);
+    const { timezone } = await this.resolveEmployeeBranchAndTimezone(employee);
+    this.validateAttendanceEligibility(employee, currentDate, timezone);
     return employee;
   }
 
@@ -247,30 +893,74 @@ export class AttendanceService {
     const now = new Date();
     const employee = await this.getEligibleEmployeeForAttendance(actorId, now);
 
-    // Resolve employee branch to determine local branch timezone for canonical date string
-    const branch = employee.branchId
-      ? await this.branchRepository.findById(employee.branchId)
-      : null;
-    const branchTimezone =
-      branch?.timezone || ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE;
+    // Layer 1: Authoritative branch timezone and canonical attendance date string
+    const {
+      attendanceDate: calendarAttendanceDate,
+      timezone: branchTimezone,
+      branch,
+    } = await this.resolveAttendanceDateForEmployee(employee, now);
 
-    // Layer 1: Canonical "YYYY-MM-DD" date string resolved in employee's branch timezone
-    const attendanceDate = AttendanceCalculationUtil.getAttendanceDateString(
-      now,
-      branchTimezone,
-    );
-
-    // 1. Fast pre-check for existing record today (avoids unnecessary shift/geofence computation)
-    const existing = await this.attendanceRepository.findByEmployeeAndDate(
+    let attendanceDate = calendarAttendanceDate;
+    let existing = await this.attendanceRepository.findByEmployeeAndDate(
       employee._id,
       attendanceDate,
     );
+
+    let isHalfDayCheckIn = false;
+    let halfDaySessionToWork: HalfDaySession | null = null;
+
     if (existing) {
-      throw new AppError(
-        ErrorCode.RESOURCE_ALREADY_EXISTS,
-        `Already checked in for today (${attendanceDate})`,
-        HttpStatus.CONFLICT,
-      );
+      if (existing.checkInTime !== null) {
+        throw new AppError(
+          ErrorCode.RESOURCE_ALREADY_EXISTS,
+          `Already checked in for today (${attendanceDate})`,
+          HttpStatus.CONFLICT,
+        );
+      }
+
+      // Record exists with checkInTime === null (e.g. pre-created by approved leave)
+      if (existing.leaveRequestId && this.leaveRequestRepository) {
+        const leaveRequest = await this.leaveRequestRepository.findById(
+          existing.leaveRequestId,
+        );
+
+        if (
+          leaveRequest &&
+          leaveRequest.status === LeaveRequestStatus.APPROVED
+        ) {
+          if (!leaveRequest.isHalfDay) {
+            throw new AppError(
+              ErrorCode.RESOURCE_ALREADY_EXISTS,
+              `Cannot check in: You have an approved full-day leave for today (${attendanceDate}). If you reported to work, your leave must first be cancelled via the leave cancellation workflow.`,
+              HttpStatus.CONFLICT,
+            );
+          }
+          isHalfDayCheckIn = true;
+          halfDaySessionToWork = leaveRequest.halfDaySession;
+        } else if (
+          leaveRequest &&
+          leaveRequest.status !== LeaveRequestStatus.CANCELLED &&
+          leaveRequest.status !== LeaveRequestStatus.REJECTED
+        ) {
+          if (!leaveRequest.isHalfDay) {
+            throw new AppError(
+              ErrorCode.RESOURCE_ALREADY_EXISTS,
+              `Cannot check in: You have an active leave request for today (${attendanceDate}) in status ${leaveRequest.status}.`,
+              HttpStatus.CONFLICT,
+            );
+          }
+          isHalfDayCheckIn = true;
+          halfDaySessionToWork = leaveRequest.halfDaySession;
+        }
+      } else if (existing.status === AttendanceStatus.ON_LEAVE) {
+        throw new AppError(
+          ErrorCode.RESOURCE_ALREADY_EXISTS,
+          `Cannot check in: You have an approved full-day leave for today (${attendanceDate}). If you reported to work, your leave must first be cancelled via the leave cancellation workflow.`,
+          HttpStatus.CONFLICT,
+        );
+      } else if (existing.status === AttendanceStatus.HALF_DAY) {
+        isHalfDayCheckIn = true;
+      }
     }
 
     const activeSession =
@@ -283,156 +973,13 @@ export class AttendanceService {
       );
     }
 
-    // 2. Resolve shift via strict 4-Step Hierarchy:
-    // Production Rule: Completely ignore client-supplied dto.shiftId during employee self-punch.
-    // An employee cannot select their own shift from Postman/app to dodge late marking.
+    // Resolve shift
     const shift = await this.shiftService.resolveShift(employee.shiftId, null, {
       employeeId: employee._id,
-      attendanceDate,
+      attendanceDate: calendarAttendanceDate,
       isAdminOverride: false,
     });
 
-    // Normalize legacy attendanceType to workMode if workMode was not specified
-    if (!dto.workMode && dto.attendanceType) {
-      dto.workMode =
-        dto.attendanceType === 'REGULAR'
-          ? WorkMode.OFFICE
-          : (dto.attendanceType as WorkMode);
-    }
-
-    // 3. Validate workMode authorization (Production Rule: cannot pass WFH/OD to bypass office geofencing)
-    const isRemoteRequested =
-      dto.workMode === WorkMode.WORK_FROM_HOME ||
-      dto.workMode === WorkMode.ON_DUTY;
-
-    if (isRemoteRequested) {
-      if (!employee.isRemoteAllowed) {
-        throw new AppError(
-          ErrorCode.FORBIDDEN,
-          `Remote work (${dto.workMode}) is not authorized for this employee. Please punch in with workMode OFFICE or obtain remote work approval.`,
-          HttpStatus.FORBIDDEN,
-        );
-      }
-    }
-
-    // 4. Source & Network/Geofence Verification
-    // Production Rule: Avoid Desktop GPS Trap (desktops lack GPS chips; navigator.geolocation is 2-10km off).
-    // WEB punches enforce office Wi-Fi / static IP whitelist; MOBILE punches enforce GPS geofencing.
-    const isMobileDevice =
-      Boolean(dto.deviceInfo?.deviceId) ||
-      /Mobile|Android|iPhone|iPad/i.test(metadata.userAgent || '') ||
-      dto.source === AttendanceSource.MOBILE;
-    const resolvedSource = isMobileDevice
-      ? AttendanceSource.MOBILE
-      : AttendanceSource.WEB;
-
-    let geofenceResult:
-      | {
-          isWithinGeofence: boolean | null;
-          isGeofenceVerified: boolean;
-          isIpVerified: boolean;
-          distanceMeters: number | null;
-        }
-      | undefined;
-
-    if (!isRemoteRequested) {
-      if (!branch) {
-        throw new AppError(
-          ErrorCode.RESOURCE_NOT_FOUND,
-          'No office branch assigned to this employee.',
-          HttpStatus.UNPROCESSABLE_ENTITY,
-        );
-      }
-
-      const branchAllowedIps = branch.allowedIps ?? [];
-      const isIpMatched = AttendanceCalculationUtil.isIpAllowed(
-        metadata.ipAddress,
-        branchAllowedIps,
-      );
-
-      // CASE 2A: WEB PUNCH -> Enforce Office Wi-Fi / Static IP Whitelist
-      if (resolvedSource === AttendanceSource.WEB) {
-        const enforceIp = branch.enforceIpCheck !== false;
-
-        if (enforceIp && branchAllowedIps.length > 0 && !isIpMatched) {
-          throw new AppError(
-            ErrorCode.FORBIDDEN,
-            `Web punch-in restricted to office Wi-Fi network. Your IP (${metadata.ipAddress ?? 'unknown'}) is not authorized.`,
-            HttpStatus.FORBIDDEN,
-          );
-        }
-
-        geofenceResult = {
-          isWithinGeofence: false,
-          isGeofenceVerified: false,
-          isIpVerified: enforceIp ? isIpMatched : true,
-          distanceMeters: null,
-        };
-      } else {
-        // CASE 2B: MOBILE PUNCH -> Enforce GPS Geofence
-        if (
-          !dto.location ||
-          typeof dto.location.latitude !== 'number' ||
-          typeof dto.location.longitude !== 'number'
-        ) {
-          throw new AppError(
-            ErrorCode.VALIDATION_ERROR,
-            'GPS coordinates (latitude and longitude) are required for mobile punch-in.',
-            HttpStatus.BAD_REQUEST,
-          );
-        }
-
-        // Reject weak/cell-tower GPS locks (prevents false jumps & cheap spoofing)
-        if (dto.location.accuracyMeters && dto.location.accuracyMeters > 100) {
-          throw new AppError(
-            ErrorCode.VALIDATION_ERROR,
-            `GPS signal is too weak (accuracy: ${Math.round(dto.location.accuracyMeters)}m). Step near a window and retry.`,
-            HttpStatus.BAD_REQUEST,
-          );
-        }
-
-        if (branch.latitude != null && branch.longitude != null) {
-          const allowedRadius = branch.radiusMeters ?? 150;
-          const distance = AttendanceCalculationUtil.calculateHaversineDistance(
-            dto.location.latitude,
-            dto.location.longitude,
-            branch.latitude,
-            branch.longitude,
-          );
-
-          if (distance > allowedRadius) {
-            throw new AppError(
-              ErrorCode.FORBIDDEN,
-              `You are ${distance}m away from ${branch.name}. Must be within ${allowedRadius}m to punch in.`,
-              HttpStatus.FORBIDDEN,
-            );
-          }
-
-          geofenceResult = {
-            isWithinGeofence: true,
-            isGeofenceVerified: true,
-            isIpVerified: isIpMatched,
-            distanceMeters: distance,
-          };
-        } else {
-          geofenceResult = {
-            isWithinGeofence: true,
-            isGeofenceVerified: true,
-            isIpVerified: isIpMatched,
-            distanceMeters: null,
-          };
-        }
-      }
-    } else {
-      geofenceResult = {
-        isWithinGeofence: false,
-        isGeofenceVerified: false,
-        isIpVerified: false,
-        distanceMeters: null,
-      };
-    }
-
-    // 5. Snapshot shift and compute late marking
     const shiftParams: ShiftCalculationParams = {
       startTime: shift.startTime,
       endTime: shift.endTime,
@@ -443,11 +990,292 @@ export class AttendanceService {
       overtimeThresholdMinutes: shift.overtimeThresholdMinutes,
     };
 
+    // Overnight Shift Anchor Resolution:
+    // If shift is overnight and today's record has not been punched in (or does not exist),
+    // check whether `now` falls in yesterday's overnight shift window.
+    if (shift && shift.isOvernight) {
+      const [y, m, d] = calendarAttendanceDate.split('-').map(Number);
+      const yesterdayDate = AttendanceCalculationUtil.getAttendanceDateString(
+        new Date(Date.UTC(y, m - 1, d - 1, 0, 0, 0, 0)),
+        'UTC',
+      );
+      const yesterdayShiftWindow = AttendanceCalculationUtil.getShiftWindow(
+        yesterdayDate,
+        shiftParams,
+        branchTimezone,
+      );
+
+      // Check if `now` is within yesterday's overnight window (yesterday shiftStart -> today shiftEnd + buffer)
+      const bufferMs = (shift.overtimeThresholdMinutes || 120) * 60 * 1000;
+      if (
+        now.getTime() >= yesterdayShiftWindow.shiftStart.getTime() &&
+        now.getTime() <= yesterdayShiftWindow.shiftEnd.getTime() + bufferMs
+      ) {
+        const yesterdayRecord =
+          await this.attendanceRepository.findByEmployeeAndDate(
+            employee._id,
+            yesterdayDate,
+          );
+
+        // Scenario 1: Yesterday's overnight shift has an unpunched record (e.g. pre-created approved FIRST_HALF leave)
+        if (yesterdayRecord && yesterdayRecord.checkInTime === null) {
+          attendanceDate = yesterdayDate;
+          existing = yesterdayRecord;
+          if (existing.leaveRequestId && this.leaveRequestRepository) {
+            const leaveRequest = await this.leaveRequestRepository.findById(
+              existing.leaveRequestId,
+            );
+            if (
+              leaveRequest &&
+              leaveRequest.status === LeaveRequestStatus.APPROVED &&
+              leaveRequest.isHalfDay
+            ) {
+              isHalfDayCheckIn = true;
+              halfDaySessionToWork = leaveRequest.halfDaySession;
+            }
+          }
+        } else if (
+          !yesterdayRecord &&
+          (!existing || existing.checkInTime === null)
+        ) {
+          // Scenario 2: No record exists for yesterday, and current punch is in yesterday's overnight window past midnight
+          attendanceDate = yesterdayDate;
+          existing = null;
+        }
+      }
+    }
+
+    // Normalize legacy attendanceType to workMode if workMode was not specified
+    if (!dto.workMode && dto.attendanceType) {
+      dto.workMode =
+        dto.attendanceType === 'REGULAR'
+          ? WorkMode.OFFICE
+          : (dto.attendanceType as WorkMode);
+    }
+
+    // 3. Validate workMode authorization (WFH and ON_DUTY strictly require DB-verified approved request for employee & date)
+    const isRemoteRequested =
+      dto.workMode === WorkMode.WORK_FROM_HOME ||
+      dto.workMode === WorkMode.ON_DUTY;
+
+    let approvedWorkModeRequestId: Types.ObjectId | null = null;
+
+    if (isRemoteRequested && dto.workMode) {
+      const approvedRequest = this.workModeRequestService
+        ? await this.workModeRequestService.findApprovedRequestForAttendance(
+            employee._id,
+            attendanceDate,
+            dto.workMode,
+          )
+        : null;
+
+      if (!approvedRequest) {
+        const label =
+          dto.workMode === WorkMode.WORK_FROM_HOME ? 'WFH' : 'On Duty';
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          `Cannot check in as ${label}: No approved ${label} request found for ${attendanceDate}.`,
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      approvedWorkModeRequestId = approvedRequest._id;
+    }
+
+    // 4. Source telemetry (audit only) & Network/Geofence Verification
+    const resolvedSource =
+      dto.source === AttendanceSource.MOBILE ||
+      Boolean(dto.deviceInfo?.deviceId) ||
+      /Mobile|Android|iPhone|iPad/i.test(metadata.userAgent || '')
+        ? AttendanceSource.MOBILE
+        : AttendanceSource.WEB;
+
+    let geofenceResult:
+      | {
+          isWithinGeofence: boolean | null;
+          isGeofenceVerified: boolean;
+          isIpVerified: boolean;
+          distanceMeters: number | null;
+          isSimulatedIp?: boolean;
+          simulatedIp?: string;
+        }
+      | undefined;
+    let simulatedCheckInAuditDetails: Record<string, unknown> | undefined;
+
+    if (!isRemoteRequested) {
+      if (!branch) {
+        throw new AppError(
+          ErrorCode.RESOURCE_NOT_FOUND,
+          'No office branch assigned to this employee.',
+          HttpStatus.UNPROCESSABLE_ENTITY,
+        );
+      }
+
+      const verificationMode = resolveBranchVerificationMode(branch);
+
+      if (verificationMode === OfficeVerificationMode.IP_ONLY) {
+        const branchAllowedIps = (branch.allowedIps ?? [])
+          .map((ip) => ip.trim())
+          .filter(Boolean);
+        if (branchAllowedIps.length === 0) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Office IP verification is enabled for this branch, but no allowed IP addresses are configured.',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+        const ipResolution = this.resolveAttendanceVerificationIp(
+          metadata.ipAddress,
+          'check-in',
+        );
+        const isIpMatched = AttendanceCalculationUtil.isIpAllowed(
+          ipResolution.verificationIp,
+          branchAllowedIps,
+        );
+        if (!isIpMatched) {
+          const message = ipResolution.isSimulated
+            ? `Office punch-in restricted to office Wi-Fi network. Simulated IP (${ipResolution.verificationIp ?? 'unknown'}) is not authorized (actual IP: ${ipResolution.actualClientIp ?? 'unknown'}).`
+            : `Office punch-in restricted to office Wi-Fi network. Your IP (${ipResolution.verificationIp ?? 'unknown'}) is not authorized.`;
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            message,
+            HttpStatus.FORBIDDEN,
+          );
+        }
+
+        if (ipResolution.isSimulated && ipResolution.simulatedIp) {
+          simulatedCheckInAuditDetails = {
+            ipVerificationMode: 'DEVELOPMENT_SIMULATED',
+            actualClientIp: ipResolution.actualClientIp,
+            simulatedOfficeIp: ipResolution.simulatedIp,
+          };
+        }
+
+        geofenceResult = {
+          isWithinGeofence: false,
+          isGeofenceVerified: false,
+          isIpVerified: true,
+          distanceMeters: null,
+          ...(ipResolution.isSimulated && ipResolution.simulatedIp
+            ? {
+                isSimulatedIp: true,
+                simulatedIp: ipResolution.simulatedIp,
+              }
+            : {}),
+        };
+      } else {
+        // GPS_ONLY: identical for both WEB and MOBILE requests
+        const verifiedOfficeLocation = this.verifyOfficeGpsLocation(
+          dto.location,
+          branch,
+          false,
+          'punch in',
+        );
+        geofenceResult = {
+          isWithinGeofence: verifiedOfficeLocation.isWithinGeofence ?? false,
+          isGeofenceVerified:
+            verifiedOfficeLocation.isGeofenceVerified ?? false,
+          isIpVerified: false,
+          distanceMeters: verifiedOfficeLocation.distanceMeters ?? null,
+        };
+      }
+    } else {
+      if (dto.location !== undefined) {
+        this.validateOptionalRemoteLocation(dto.location);
+      }
+      geofenceResult = {
+        isWithinGeofence: false,
+        isGeofenceVerified: false,
+        isIpVerified: false,
+        distanceMeters: null,
+      };
+    }
+
+    // 5. Snapshot shift and compute late marking (respecting branch timezone and half-day sessions)
     const shiftWindow = AttendanceCalculationUtil.getShiftWindow(
       attendanceDate,
       shiftParams,
+      branchTimezone,
     );
-    const lateCalc = AttendanceCalculationUtil.calculateLate(now, shiftWindow);
+
+    let isLate = false;
+    let lateMinutes = 0;
+
+    if (isHalfDayCheckIn) {
+      const shiftDurationMs =
+        shiftWindow.shiftEnd.getTime() - shiftWindow.shiftStart.getTime();
+      const shiftMidpoint = new Date(
+        shiftWindow.shiftStart.getTime() + shiftDurationMs / 2,
+      );
+
+      if (halfDaySessionToWork === HalfDaySession.FIRST_HALF) {
+        // Leave was for FIRST_HALF -> Employee is expected to work the SECOND_HALF!
+        if (now.getTime() < shiftMidpoint.getTime()) {
+          throw new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            `Cannot check in during your approved first-half leave period. You are eligible to check in for the second-half session starting at ${shiftMidpoint.toISOString()}.`,
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+        // Punching in for the second-half working session: grace period starts at shiftMidpoint
+        const secondHalfGraceEnd = new Date(
+          shiftMidpoint.getTime() + shift.gracePeriodMinutes * 60 * 1000,
+        );
+        if (now.getTime() > secondHalfGraceEnd.getTime()) {
+          isLate = true;
+          lateMinutes = Math.max(
+            0,
+            Math.round((now.getTime() - shiftMidpoint.getTime()) / (60 * 1000)),
+          );
+        }
+      } else if (halfDaySessionToWork === HalfDaySession.SECOND_HALF) {
+        // Leave was for SECOND_HALF -> Employee is expected to work the FIRST_HALF!
+        if (now.getTime() >= shiftMidpoint.getTime()) {
+          throw new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            `Cannot check in during your approved second-half leave period. Your working session for the first half ended at ${shiftMidpoint.toISOString()}.`,
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+        // Punching in for the first-half working session: standard late from shiftStart
+        const lateCalc = AttendanceCalculationUtil.calculateLate(
+          now,
+          shiftWindow,
+        );
+        isLate = lateCalc.isLate;
+        lateMinutes = lateCalc.lateMinutes;
+      } else {
+        // Unspecified half-day session:
+        if (now.getTime() >= shiftMidpoint.getTime()) {
+          const secondHalfGraceEnd = new Date(
+            shiftMidpoint.getTime() + shift.gracePeriodMinutes * 60 * 1000,
+          );
+          if (now.getTime() > secondHalfGraceEnd.getTime()) {
+            isLate = true;
+            lateMinutes = Math.max(
+              0,
+              Math.round(
+                (now.getTime() - shiftMidpoint.getTime()) / (60 * 1000),
+              ),
+            );
+          }
+        } else {
+          const lateCalc = AttendanceCalculationUtil.calculateLate(
+            now,
+            shiftWindow,
+          );
+          isLate = lateCalc.isLate;
+          lateMinutes = lateCalc.lateMinutes;
+        }
+      }
+    } else {
+      const lateCalc = AttendanceCalculationUtil.calculateLate(
+        now,
+        shiftWindow,
+      );
+      isLate = lateCalc.isLate;
+      lateMinutes = lateCalc.lateMinutes;
+    }
 
     const session = await this.connection.startSession();
     let saved: AttendanceLean;
@@ -459,15 +1287,38 @@ export class AttendanceService {
           attendanceDate,
           shift,
           checkInTime: now,
-          isLate: lateCalc.isLate,
-          lateMinutes: lateCalc.lateMinutes,
+          isLate,
+          lateMinutes,
           dto,
-          ipAddress: metadata.ipAddress,
+          timezone: branchTimezone,
+          ipAddress: normalizeClientIp(metadata.ipAddress),
           resolvedSource,
+          workModeRequestId: approvedWorkModeRequestId,
           geofenceResult,
         });
 
-        saved = await this.attendanceRepository.create(createData, s);
+        if (existing) {
+          const updated =
+            await this.attendanceRepository.updateCheckInForExistingLeave(
+              existing._id,
+              {
+                ...createData,
+                leaveRequestId: existing.leaveRequestId, // preserve approved leave reference
+              },
+              s,
+            );
+
+          if (!updated) {
+            throw new AppError(
+              ErrorCode.RESOURCE_ALREADY_EXISTS,
+              `Already checked in for today (${attendanceDate})`,
+              HttpStatus.CONFLICT,
+            );
+          }
+          saved = updated;
+        } else {
+          saved = await this.attendanceRepository.create(createData, s);
+        }
 
         await this.auditLogsService.createAuditLog(
           {
@@ -475,12 +1326,17 @@ export class AttendanceService {
             action: AuditAction.ATTENDANCE_CHECK_IN,
             targetId: saved._id,
             targetModel: AuditTargetModel.ATTENDANCE,
-            ipAddress: metadata.ipAddress,
+            ipAddress: normalizeClientIp(metadata.ipAddress),
             userAgent: metadata.userAgent,
             details: {
               attendanceDate,
-              isLate: lateCalc.isLate,
-              lateMinutes: lateCalc.lateMinutes,
+              workMode: createData.workMode,
+              workModeRequestId: approvedWorkModeRequestId,
+              isLate,
+              lateMinutes,
+              isHalfDayLeave: isHalfDayCheckIn,
+              leaveRequestId: existing?.leaveRequestId ?? null,
+              ...(simulatedCheckInAuditDetails ?? {}),
             },
           },
           s,
@@ -512,15 +1368,10 @@ export class AttendanceService {
     dto: AdminManualAttendanceDto,
     metadata: ClientMetadata,
   ): Promise<AttendanceResponse> {
-    const hasAdminPermission =
-      (await this.authorizationService.hasPermission(
-        actorId,
-        PermissionKeys.ATTENDANCE_CREATE,
-      )) ||
-      (await this.authorizationService.hasPermission(
-        actorId,
-        PermissionKeys.ATTENDANCE_EDIT,
-      ));
+    const hasAdminPermission = await this.authorizationService.hasPermission(
+      actorId,
+      PermissionKeys.ATTENDANCE_EDIT,
+    );
 
     if (!hasAdminPermission) {
       throw new AppError(
@@ -541,9 +1392,13 @@ export class AttendanceService {
       );
     }
 
+    const { timezone: branchTimezone } =
+      await this.resolveEmployeeBranchAndTimezone(targetEmployee);
     this.validateAttendanceEligibility(
       targetEmployee,
-      new Date(dto.attendanceDate),
+      dto.attendanceDate,
+      branchTimezone,
+      { isHistoricalAdminEntry: true },
     );
 
     const existing = await this.attendanceRepository.findByEmployeeAndDate(
@@ -572,6 +1427,7 @@ export class AttendanceService {
     const checkInTime = AttendanceCalculationUtil.parsePunchTimestamp(
       dto.checkInTime,
       dto.attendanceDate,
+      branchTimezone,
     );
     if (!checkInTime) {
       throw new AppError(
@@ -581,10 +1437,17 @@ export class AttendanceService {
       );
     }
 
-    const checkOutTime = dto.checkOutTime
+    const isTimeOnlyCheckOut =
+      typeof dto.checkOutTime === 'string' &&
+      /^\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM))?$/i.test(
+        dto.checkOutTime.trim(),
+      );
+
+    let checkOutTime = dto.checkOutTime
       ? AttendanceCalculationUtil.parsePunchTimestamp(
           dto.checkOutTime,
           dto.attendanceDate,
+          branchTimezone,
         )
       : null;
     if (dto.checkOutTime && !checkOutTime) {
@@ -592,6 +1455,21 @@ export class AttendanceService {
         ErrorCode.VALIDATION_ERROR,
         'checkOutTime is an invalid date string',
         HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    // For overnight shifts (e.g. 22:00 -> 06:00), time-only check-out values earlier
+    // than check-in belong to the next calendar day.
+    if (
+      shift.isOvernight &&
+      checkOutTime &&
+      isTimeOnlyCheckOut &&
+      checkOutTime.getTime() <= checkInTime.getTime()
+    ) {
+      checkOutTime = AttendanceCalculationUtil.parsePunchTimestamp(
+        dto.checkOutTime,
+        AttendanceCalculationUtil.getNextDateString(dto.attendanceDate),
+        branchTimezone,
       );
     }
 
@@ -616,6 +1494,7 @@ export class AttendanceService {
     const shiftWindow = AttendanceCalculationUtil.getShiftWindow(
       dto.attendanceDate,
       shiftParams,
+      branchTimezone,
     );
     const lateCalc = AttendanceCalculationUtil.calculateLate(
       checkInTime,
@@ -672,6 +1551,7 @@ export class AttendanceService {
             source: AttendanceSource.ADMIN_MANUAL,
             notes: dto.notes,
           },
+          timezone: branchTimezone,
           ipAddress: metadata.ipAddress,
         });
 
@@ -730,23 +1610,93 @@ export class AttendanceService {
     metadata: ClientMetadata,
   ): Promise<AttendanceResponse> {
     const now = new Date();
-    const employee = await this.getEligibleEmployeeForAttendance(actorId, now);
-    const attendanceDate = AttendanceCalculationUtil.getAttendanceDateString(
-      now,
-      ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
-    );
+    const employee = await this.getEmployeeForUser(actorId);
+    const {
+      attendanceDate,
+      timezone: branchTimezone,
+      branch,
+    } = await this.resolveAttendanceDateForEmployee(employee, now);
 
     const attendance = await this.resolveActiveOrTodayAttendance(
       employee._id,
       attendanceDate,
     );
 
-    if (!attendance) {
-      throw new AppError(
-        ErrorCode.VALIDATION_ERROR,
-        `No active attendance check-in found for today (${attendanceDate})`,
-        HttpStatus.BAD_REQUEST,
+    const isEmployeeActive = ActiveEmploymentStatuses.includes(
+      employee.employmentStatus,
+    );
+
+    if (isEmployeeActive) {
+      if (!attendance) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          `No active attendance check-in found for today (${attendanceDate})`,
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+
+      this.validateAttendanceEligibility(
+        employee,
+        attendance.attendanceDate,
+        branchTimezone,
       );
+    } else {
+      // Inactive employee (TERMINATED or RESIGNED):
+      // Only allowed to check out if closing an existing, legitimate, active session.
+      // Critical guards:
+      // 1. An active session must actually exist (CHECKED_IN or ON_BREAK).
+      // 2. The session must belong to that employee.
+      // 3. Employee was eligible when they checked in (on/after joining date and on/before effective end date).
+      // 4. Session state must be CHECKED_IN or ON_BREAK (cannot checkout twice or from completed status).
+      if (
+        !attendance ||
+        (attendance.status !== AttendanceStatus.CHECKED_IN &&
+          attendance.status !== AttendanceStatus.ON_BREAK)
+      ) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Employee is not eligible to record attendance',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      if (attendance.employeeId.toString() !== employee._id.toString()) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Attendance session does not belong to the employee',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      if (employee.dateOfJoining) {
+        const joiningDateStr =
+          AttendanceCalculationUtil.getAttendanceDateString(
+            employee.dateOfJoining,
+            branchTimezone,
+          );
+        if (attendance.attendanceDate < joiningDateStr) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Employee is not eligible to record attendance before joining date',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+      }
+
+      const effectiveEndDate = this.getAuthoritativeEffectiveEndDate(employee);
+      if (effectiveEndDate) {
+        const endDateStr = AttendanceCalculationUtil.getAttendanceDateString(
+          effectiveEndDate,
+          branchTimezone,
+        );
+        if (attendance.attendanceDate > endDateStr) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Employee is not eligible to record attendance after effective end date',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+      }
     }
 
     if (
@@ -816,6 +1766,7 @@ export class AttendanceService {
     const shiftWindow = AttendanceCalculationUtil.getShiftWindow(
       attendance.attendanceDate,
       shiftParams,
+      branchTimezone,
     );
     const earlyCalc = AttendanceCalculationUtil.calculateEarlyDeparture(
       now,
@@ -837,14 +1788,45 @@ export class AttendanceService {
       shiftParams.minWorkMinutesForHalfDay,
     );
 
+    const checkOutVerification = this.evaluateCheckOutVerification(
+      dto.location,
+      attendance.workMode,
+      branch,
+      normalizeClientIp(metadata.ipAddress),
+    );
+
     const session = await this.connection.startSession();
     let updated: AttendanceLean | null = null;
 
     try {
       await session.withTransaction(async (s: ClientSession) => {
+        let finalDayStatus = dayStatus;
+        // Status safety: If attendance record was linked to an active approved half-day leave, status can never become full-day PRESENT.
+        // If leave was cancelled or rejected, it must not downgrade a full working day's attendance to HALF_DAY.
+        if (
+          attendance.leaveRequestId &&
+          finalDayStatus === AttendanceStatus.PRESENT
+        ) {
+          if (this.leaveRequestRepository) {
+            const leaveRequest = await this.leaveRequestRepository.findById(
+              attendance.leaveRequestId,
+              s,
+            );
+            if (
+              leaveRequest &&
+              leaveRequest.status === LeaveRequestStatus.APPROVED &&
+              leaveRequest.isHalfDay
+            ) {
+              finalDayStatus = AttendanceStatus.HALF_DAY;
+            }
+          } else {
+            finalDayStatus = AttendanceStatus.HALF_DAY;
+          }
+        }
+
         const updateData = AttendanceMapper.toCheckOutUpdateData({
           checkOutTime: now,
-          status: dayStatus,
+          status: finalDayStatus,
           breaks: updatedBreaks,
           totalBreakMinutes,
           totalWorkMinutes: workCalc.totalWorkMinutes,
@@ -852,7 +1834,10 @@ export class AttendanceService {
           isEarlyDeparture: earlyCalc.isEarlyDeparture,
           earlyDepartureMinutes: earlyCalc.earlyDepartureMinutes,
           dto,
-          ipAddress: metadata.ipAddress,
+          checkOutLocation: checkOutVerification.checkOutLocation,
+          checkoutNeedsReview: checkOutVerification.checkoutNeedsReview,
+          checkoutReviewReason: checkOutVerification.checkoutReviewReason,
+          ipAddress: normalizeClientIp(metadata.ipAddress),
         });
 
         updated = await this.attendanceRepository.checkOutSession(
@@ -875,12 +1860,15 @@ export class AttendanceService {
             action: AuditAction.ATTENDANCE_CHECK_OUT,
             targetId: attendance._id,
             targetModel: AuditTargetModel.ATTENDANCE,
-            ipAddress: metadata.ipAddress,
+            ipAddress: normalizeClientIp(metadata.ipAddress),
             userAgent: metadata.userAgent,
             details: {
               attendanceDate: attendance.attendanceDate,
               totalWorkMinutes: workCalc.totalWorkMinutes,
               dayStatus,
+              checkoutNeedsReview: checkOutVerification.checkoutNeedsReview,
+              checkoutReviewReason: checkOutVerification.checkoutReviewReason,
+              ...(checkOutVerification.ipVerificationAudit ?? {}),
             },
           },
           s,
@@ -903,9 +1891,9 @@ export class AttendanceService {
   ): Promise<AttendanceResponse> {
     const now = new Date();
     const employee = await this.getEligibleEmployeeForAttendance(actorId, now);
-    const attendanceDate = AttendanceCalculationUtil.getAttendanceDateString(
+    const { attendanceDate } = await this.resolveAttendanceDateForEmployee(
+      employee,
       now,
-      ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
     );
 
     const attendance = await this.resolveActiveOrTodayAttendance(
@@ -999,9 +1987,9 @@ export class AttendanceService {
   ): Promise<AttendanceResponse> {
     const now = new Date();
     const employee = await this.getEligibleEmployeeForAttendance(actorId, now);
-    const attendanceDate = AttendanceCalculationUtil.getAttendanceDateString(
+    const { attendanceDate } = await this.resolveAttendanceDateForEmployee(
+      employee,
       now,
-      ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
     );
 
     const attendance = await this.resolveActiveOrTodayAttendance(
@@ -1083,17 +2071,47 @@ export class AttendanceService {
   ): Promise<TodayAttendanceStatusResponse> {
     const now = new Date();
     const employee = await this.getEligibleEmployeeForAttendance(actorId, now);
-    const attendanceDate = AttendanceCalculationUtil.getAttendanceDateString(
-      now,
-      ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
-    );
+    const { attendanceDate, branch } =
+      await this.resolveAttendanceDateForEmployee(employee, now);
 
     const attendance = await this.resolveActiveOrTodayAttendance(
       employee._id,
       attendanceDate,
     );
 
-    return AttendanceMapper.toTodayStatus(attendance);
+    const officeVerificationMode = branch
+      ? resolveBranchVerificationMode(branch)
+      : null;
+
+    if (!this.workModeRequestService) {
+      return AttendanceMapper.toTodayStatus(attendance, officeVerificationMode);
+    }
+
+    const approvedRemoteRequest =
+      await this.workModeRequestService.findAnyApprovedRemoteForAttendanceDate(
+        employee._id,
+        attendanceDate,
+      );
+    const approvedWorkMode = approvedRemoteRequest
+      ? mapRequestTypeToWorkMode(approvedRemoteRequest.requestType)
+      : null;
+    const approvedWorkModeRequest = approvedRemoteRequest
+      ? {
+          id: approvedRemoteRequest._id.toString(),
+          requestType: approvedRemoteRequest.requestType,
+          startDate: approvedRemoteRequest.startDate,
+          endDate: approvedRemoteRequest.endDate,
+          purpose: approvedRemoteRequest.purpose ?? null,
+          destination: approvedRemoteRequest.destination ?? null,
+        }
+      : null;
+
+    return AttendanceMapper.toTodayStatus(
+      attendance,
+      officeVerificationMode,
+      approvedWorkMode,
+      approvedWorkModeRequest,
+    );
   }
 
   /**
@@ -1217,14 +2235,8 @@ export class AttendanceService {
   ): Promise<AttendanceRegularizationResponse> {
     const employee = await this.getEligibleEmployeeForAttendance(actorId);
     const now = new Date();
-    const branch = employee.branchId
-      ? await this.branchRepository.findById(employee.branchId)
-      : null;
-    const timeZone = branch?.timezone || ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE;
-    const todayStr = AttendanceCalculationUtil.getAttendanceDateString(
-      now,
-      timeZone,
-    );
+    const { attendanceDate: todayStr, timezone: timeZone } =
+      await this.resolveAttendanceDateForEmployee(employee, now);
 
     // ─── Guard 1: The Future Date Block ───
     if (dto.attendanceDate > todayStr) {
@@ -1278,16 +2290,65 @@ export class AttendanceService {
     }
 
     // ─── Guard 5: Roster & Holiday Check ───
-    // Regularization is strictly allowed on scheduled working days, not on Weekly Offs (Sunday) or Company Holidays
+    // Regularization is strictly allowed on scheduled working days, not on Weekly Offs or Company Holidays
     const isWeeklyOff =
-      AttendanceCalculationUtil.isWeeklyOff(dto.attendanceDate) ||
+      (this.weeklyOffService
+        ? await this.weeklyOffService.isWeeklyOff(
+            dto.attendanceDate,
+            employee.branchId,
+          )
+        : AttendanceCalculationUtil.isWeeklyOff(dto.attendanceDate)) ||
       attendance?.status === AttendanceStatus.WEEK_OFF;
-    const isHoliday = attendance?.status === AttendanceStatus.HOLIDAY;
-    const isOnLeave = attendance?.status === AttendanceStatus.ON_LEAVE;
+
+    // Check holidays via HolidayRepository (authoritative for both branch-specific and org-wide holidays)
+    let holidayName: string | null = null;
+    let isHoliday = attendance?.status === AttendanceStatus.HOLIDAY;
+
+    if (this.holidayRepository) {
+      const applicableHolidays =
+        await this.holidayRepository.findApplicableHolidays(
+          dto.attendanceDate,
+          dto.attendanceDate,
+          employee.branchId,
+        );
+
+      const mandatoryHoliday = applicableHolidays.find(
+        (h) =>
+          h.isActive &&
+          !h.deletedAt &&
+          (h.type === HolidayType.PUBLIC ||
+            h.type === HolidayType.COMPANY ||
+            h.type === HolidayType.REGIONAL),
+      );
+
+      if (mandatoryHoliday) {
+        isHoliday = true;
+        holidayName = mandatoryHoliday.name;
+      }
+    }
+
+    // Check approved leave via LeaveRequestRepository (authoritative even if attendance record is missing)
+    let isOnLeave = attendance?.status === AttendanceStatus.ON_LEAVE;
+    if (!isOnLeave && this.leaveRequestRepository) {
+      const overlappingLeaves =
+        await this.leaveRequestRepository.findOverlappingRequests(
+          employee._id,
+          dto.attendanceDate,
+          dto.attendanceDate,
+        );
+      const approvedFullDay = overlappingLeaves.find(
+        (l) => l.status === LeaveRequestStatus.APPROVED && !l.isHalfDay,
+      );
+      if (approvedFullDay) {
+        isOnLeave = true;
+      }
+    }
 
     if (isWeeklyOff || isHoliday || isOnLeave) {
       const reasonType = isHoliday
-        ? 'company holiday'
+        ? holidayName
+          ? `company holiday (${holidayName})`
+          : 'company holiday'
         : isOnLeave
           ? 'approved leave'
           : 'weekly off';
@@ -1650,18 +2711,61 @@ export class AttendanceService {
     actorId: Types.ObjectId,
     query: ListRegularizationQueryDto,
   ): Promise<PaginatedResult<AttendanceRegularizationResponse>> {
-    const currentEmployee = await this.getEmployeeForUser(actorId);
+    const currentEmployee = await this.employeeRepository.findByUserId(actorId);
     const hasApprovePermission = await this.authorizationService.hasPermission(
       actorId,
       PermissionKeys.ATTENDANCE_APPROVE,
     );
+    const hasViewPermission = await this.authorizationService.hasPermission(
+      actorId,
+      PermissionKeys.ATTENDANCE_VIEW,
+    );
+    const hasBroadAccess = hasApprovePermission || hasViewPermission;
 
     const filter: Record<string, unknown> = {};
 
     if (query.employeeId) {
-      filter.employeeId = new Types.ObjectId(query.employeeId);
-    } else if (!hasApprovePermission) {
-      // Regular employees can only see their own requests by default
+      const targetEmployeeId = new Types.ObjectId(query.employeeId);
+      const isSelf =
+        currentEmployee?._id.toString() === targetEmployeeId.toString();
+
+      if (!isSelf && !hasBroadAccess) {
+        const targetEmployee =
+          await this.employeeRepository.findById(targetEmployeeId);
+        if (!targetEmployee) {
+          throw new AppError(
+            ErrorCode.RESOURCE_NOT_FOUND,
+            'Target employee not found',
+            HttpStatus.NOT_FOUND,
+          );
+        }
+
+        const isReportingManager = Boolean(
+          currentEmployee &&
+          targetEmployee.reportingManagerId &&
+          targetEmployee.reportingManagerId.toString() ===
+            currentEmployee._id.toString(),
+        );
+
+        if (!isReportingManager) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Insufficient permission to view employee regularization requests',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+      }
+
+      filter.employeeId = targetEmployeeId;
+    } else if (!hasBroadAccess) {
+      if (!currentEmployee) {
+        throw new AppError(
+          ErrorCode.RESOURCE_NOT_FOUND,
+          'Employee profile not found for authenticated user',
+          HttpStatus.NOT_FOUND,
+        );
+      }
+      // Regular employees can only see their own requests
       filter.employeeId = currentEmployee._id;
     }
 
@@ -1682,10 +2786,29 @@ export class AttendanceService {
       query.limit || 20,
     );
 
+    const employeeMap = await this.fetchEmployeeSummaryMap(result.data);
+
     return {
-      data: AttendanceRegularizationMapper.toResponseList(result.data),
+      data: AttendanceRegularizationMapper.toResponseList(
+        result.data,
+        employeeMap,
+      ),
       meta: result.meta,
     };
+  }
+
+  private async fetchEmployeeSummaryMap(
+    records: ReadonlyArray<{ employeeId: Types.ObjectId }>,
+  ) {
+    if (
+      records.length === 0 ||
+      typeof this.employeeRepository.findSummariesByIds !== 'function'
+    ) {
+      return undefined;
+    }
+    return this.employeeRepository.findSummariesByIds(
+      records.map((r) => r.employeeId),
+    );
   }
 
   /**
@@ -1717,48 +2840,11 @@ export class AttendanceService {
       );
     }
 
-    const approverEmployee = await this.getEmployeeForUser(actorId);
-
-    // INVARIANT: Self-approval prohibited
-    if (
-      regularization.employeeId.toString() === approverEmployee._id.toString()
-    ) {
-      throw new AppError(
-        ErrorCode.FORBIDDEN,
-        'Self-approval of regularization requests is strictly prohibited',
-        HttpStatus.FORBIDDEN,
-      );
-    }
-
-    // Verify manager relationship or approval permission
-    const requestedEmployee = await this.employeeRepository.findById(
-      regularization.employeeId,
-    );
-    if (!requestedEmployee) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Employee associated with regularization request not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
-
-    const isReportingManager =
-      requestedEmployee.reportingManagerId &&
-      requestedEmployee.reportingManagerId.toString() ===
-        approverEmployee._id.toString();
-
-    const hasApprovePermission = await this.authorizationService.hasPermission(
+    const requestedEmployee = await this.authorizeRegularizationDecision(
       actorId,
-      PermissionKeys.ATTENDANCE_APPROVE,
+      regularization.employeeId,
+      'approve',
     );
-
-    if (!isReportingManager && !hasApprovePermission) {
-      throw new AppError(
-        ErrorCode.FORBIDDEN,
-        'You are not authorized to approve this employee regularization request',
-        HttpStatus.FORBIDDEN,
-      );
-    }
 
     const effectiveRemarks = ReviewRegularizationDto.resolveRemarks(dto);
 
@@ -1851,11 +2937,8 @@ export class AttendanceService {
           );
         }
 
-        const branch = requestedEmployee.branchId
-          ? await this.branchRepository.findById(requestedEmployee.branchId)
-          : null;
-        const timeZone =
-          branch?.timezone || ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE;
+        const { timezone: timeZone } =
+          await this.resolveEmployeeBranchAndTimezone(requestedEmployee);
 
         const shiftWindow = AttendanceCalculationUtil.getShiftWindow(
           regularization.attendanceDate,
@@ -1912,12 +2995,18 @@ export class AttendanceService {
             shiftParams,
           );
 
+        const regularizedWorkMode =
+          regularization.type === RegularizationType.ON_DUTY
+            ? WorkMode.ON_DUTY
+            : undefined;
+
         if (attendance) {
           // Update existing attendance record through mapper
           const updateData = AttendanceMapper.toRegularizedUpdateData({
             checkInTime: effectiveCheckIn,
             checkOutTime: effectiveCheckOut,
             status: calculatedStatus,
+            workMode: regularizedWorkMode,
             totalBreakMinutes,
             totalWorkMinutes: workCalc.totalWorkMinutes,
             overtimeMinutes: workCalc.overtimeMinutes,
@@ -1942,6 +3031,7 @@ export class AttendanceService {
             checkInTime: effectiveCheckIn,
             checkOutTime: effectiveCheckOut,
             status: calculatedStatus,
+            workMode: regularizedWorkMode,
             totalBreakMinutes,
             totalWorkMinutes: workCalc.totalWorkMinutes,
             overtimeMinutes: workCalc.overtimeMinutes,
@@ -2052,47 +3142,11 @@ export class AttendanceService {
       );
     }
 
-    const approverEmployee = await this.getEmployeeForUser(actorId);
-
-    // INVARIANT: Self-review prohibited
-    if (
-      regularization.employeeId.toString() === approverEmployee._id.toString()
-    ) {
-      throw new AppError(
-        ErrorCode.FORBIDDEN,
-        'Self-review of regularization requests is strictly prohibited',
-        HttpStatus.FORBIDDEN,
-      );
-    }
-
-    const requestedEmployee = await this.employeeRepository.findById(
-      regularization.employeeId,
-    );
-    if (!requestedEmployee) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Employee not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
-
-    const isReportingManager =
-      requestedEmployee.reportingManagerId &&
-      requestedEmployee.reportingManagerId.toString() ===
-        approverEmployee._id.toString();
-
-    const hasApprovePermission = await this.authorizationService.hasPermission(
+    await this.authorizeRegularizationDecision(
       actorId,
-      PermissionKeys.ATTENDANCE_APPROVE,
+      regularization.employeeId,
+      'reject',
     );
-
-    if (!isReportingManager && !hasApprovePermission) {
-      throw new AppError(
-        ErrorCode.FORBIDDEN,
-        'You are not authorized to reject this employee regularization request',
-        HttpStatus.FORBIDDEN,
-      );
-    }
 
     const session = await this.connection.startSession();
     let updatedReg: AttendanceRegularizationLean | null = null;
@@ -2174,13 +3228,56 @@ export class AttendanceService {
 
   /**
    * Reports and general attendance listing.
+   * Requires broad `attendance.view` permission and enforces `departmentId` filtering via employee lookup.
    */
   async listReports(
+    actorId: Types.ObjectId,
     query: ListAttendanceQueryDto,
   ): Promise<PaginatedResult<AttendanceResponse>> {
+    const hasOrgViewPermission = await this.authorizationService.hasPermission(
+      actorId,
+      PermissionKeys.ATTENDANCE_VIEW,
+    );
+    if (!hasOrgViewPermission) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Insufficient permissions to view attendance reports',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const page = query.page || 1;
+    const limit = query.limit || 20;
     const filter: Record<string, unknown> = {};
 
-    if (query.employeeId) {
+    if (query.departmentId) {
+      const deptEmployeeIds = await this.employeeRepository.findIdsByDepartment(
+        new Types.ObjectId(query.departmentId),
+      );
+
+      if (deptEmployeeIds.length === 0) {
+        return {
+          data: [],
+          meta: buildPaginationMeta(0, page, limit),
+        };
+      }
+
+      if (query.employeeId) {
+        const targetIdStr = new Types.ObjectId(query.employeeId).toString();
+        const belongsToDept = deptEmployeeIds.some(
+          (id) => id.toString() === targetIdStr,
+        );
+        if (!belongsToDept) {
+          return {
+            data: [],
+            meta: buildPaginationMeta(0, page, limit),
+          };
+        }
+        filter.employeeId = new Types.ObjectId(query.employeeId);
+      } else {
+        filter.employeeId = { $in: deptEmployeeIds };
+      }
+    } else if (query.employeeId) {
       filter.employeeId = new Types.ObjectId(query.employeeId);
     }
 
@@ -2210,13 +3307,459 @@ export class AttendanceService {
 
     const result = await this.attendanceRepository.findList(
       filter,
-      query.page || 1,
-      query.limit || 20,
+      page,
+      limit,
     );
 
+    const employeeMap = await this.fetchEmployeeSummaryMap(result.data);
+
     return {
-      data: AttendanceMapper.toResponseList(result.data),
+      data: AttendanceMapper.toResponseList(result.data, employeeMap),
       meta: result.meta,
+    };
+  }
+
+  /**
+   * Resolves timezone strings for all branches referenced by the given employees in minimal queries.
+   */
+  private async resolveBranchTimezonesForEmployees(
+    employees: EmployeeLean[],
+  ): Promise<Map<string, string>> {
+    const timezoneMap = new Map<string, string>([
+      ['default', ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE],
+    ]);
+
+    const uniqueBranchIds: Types.ObjectId[] = [];
+    const seenKeys = new Set<string>();
+    for (const emp of employees) {
+      if (!emp.branchId) continue;
+      const bKey = emp.branchId.toString();
+      if (!seenKeys.has(bKey)) {
+        seenKeys.add(bKey);
+        uniqueBranchIds.push(emp.branchId);
+      }
+    }
+
+    if (uniqueBranchIds.length === 0) {
+      return timezoneMap;
+    }
+
+    if (typeof this.branchRepository.findByIds === 'function') {
+      const branches = await this.branchRepository.findByIds(uniqueBranchIds);
+      if (Array.isArray(branches)) {
+        for (const branch of branches) {
+          timezoneMap.set(
+            branch._id.toString(),
+            branch.timezone?.trim() || ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
+          );
+        }
+      }
+    }
+
+    // Fallback for any branch not loaded above (or unit test mocks providing only findById)
+    const missingBranchIds = uniqueBranchIds.filter(
+      (bId) => !timezoneMap.has(bId.toString()),
+    );
+    if (missingBranchIds.length > 0) {
+      await Promise.all(
+        missingBranchIds.map(async (bId) => {
+          const branch = await this.branchRepository.findById(bId);
+          timezoneMap.set(
+            bId.toString(),
+            branch?.timezone?.trim() || ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
+          );
+        }),
+      );
+    }
+
+    return timezoneMap;
+  }
+
+  /**
+   * Resolves applicable shifts once per distinct employee shift assignment (including default shift fallback).
+   */
+  private async resolveShiftsForEmployees(
+    employees: EmployeeLean[],
+  ): Promise<Map<string, ShiftSnapshotSource | null>> {
+    const shiftCache = new Map<string, ShiftSnapshotSource | null>();
+    const uniqueShiftAssignments = new Map<
+      string,
+      Types.ObjectId | null | undefined
+    >();
+
+    for (const emp of employees) {
+      const shiftKey = emp.shiftId ? emp.shiftId.toString() : 'default';
+      if (!uniqueShiftAssignments.has(shiftKey)) {
+        uniqueShiftAssignments.set(shiftKey, emp.shiftId ?? null);
+      }
+    }
+
+    await Promise.all(
+      Array.from(uniqueShiftAssignments.entries()).map(
+        async ([shiftKey, shiftId]) => {
+          try {
+            const resolved = await this.shiftService.resolveShift(shiftId);
+            shiftCache.set(shiftKey, resolved ?? null);
+          } catch {
+            shiftCache.set(shiftKey, null);
+          }
+        },
+      ),
+    );
+
+    return shiftCache;
+  }
+
+  /**
+   * Evaluates an employee's applicable attendance date, tenure bounds, and whether
+   * their local current time has reached shift start + configured grace period.
+   */
+  private evaluateEmployeeShiftSummaryContext(
+    emp: EmployeeLean,
+    timezone: string,
+    shift: ShiftSnapshotSource | null,
+    now: Date,
+    targetDate?: string,
+  ): {
+    empDate: string;
+    isWithinTenure: boolean;
+    shiftGraceReached: boolean;
+  } {
+    const localDate =
+      targetDate ??
+      AttendanceCalculationUtil.getAttendanceDateString(now, timezone);
+
+    let empDate = localDate;
+    let shiftGraceReached = false;
+
+    if (shift) {
+      const shiftParams: ShiftCalculationParams = {
+        startTime: shift.startTime,
+        endTime: shift.endTime,
+        isOvernight: shift.isOvernight,
+        gracePeriodMinutes: shift.gracePeriodMinutes,
+        minWorkMinutesForFullDay: shift.minWorkMinutesForFullDay,
+        minWorkMinutesForHalfDay: shift.minWorkMinutesForHalfDay,
+        overtimeThresholdMinutes: shift.overtimeThresholdMinutes,
+      };
+
+      if (targetDate !== undefined) {
+        empDate = targetDate;
+        const shiftWindow = AttendanceCalculationUtil.getShiftWindow(
+          empDate,
+          shiftParams,
+          timezone,
+        );
+        shiftGraceReached =
+          now.getTime() >= shiftWindow.gracePeriodEnd.getTime();
+      } else if (shift.isOvernight) {
+        const prevDate =
+          AttendanceCalculationUtil.getPreviousDateString(localDate);
+        const prevWindow = AttendanceCalculationUtil.getShiftWindow(
+          prevDate,
+          shiftParams,
+          timezone,
+        );
+
+        if (
+          now.getTime() >= prevWindow.shiftStart.getTime() &&
+          now.getTime() <= prevWindow.shiftEnd.getTime()
+        ) {
+          empDate = prevDate;
+          shiftGraceReached =
+            now.getTime() >= prevWindow.gracePeriodEnd.getTime();
+        } else {
+          empDate = localDate;
+          const todayWindow = AttendanceCalculationUtil.getShiftWindow(
+            localDate,
+            shiftParams,
+            timezone,
+          );
+          shiftGraceReached =
+            now.getTime() >= todayWindow.gracePeriodEnd.getTime();
+        }
+      } else {
+        empDate = localDate;
+        const todayWindow = AttendanceCalculationUtil.getShiftWindow(
+          localDate,
+          shiftParams,
+          timezone,
+        );
+        shiftGraceReached =
+          now.getTime() >= todayWindow.gracePeriodEnd.getTime();
+      }
+    }
+
+    let isWithinTenure = true;
+    if (emp.dateOfJoining) {
+      const joiningDateStr = AttendanceCalculationUtil.getAttendanceDateString(
+        emp.dateOfJoining,
+        timezone,
+      );
+      if (empDate < joiningDateStr) {
+        isWithinTenure = false;
+      }
+    }
+
+    if (isWithinTenure) {
+      const effectiveEndDate = this.getAuthoritativeEffectiveEndDate(emp);
+      if (effectiveEndDate) {
+        const endDateStr = AttendanceCalculationUtil.getAttendanceDateString(
+          effectiveEndDate,
+          timezone,
+        );
+        if (empDate > endDateStr) {
+          isWithinTenure = false;
+        }
+      }
+    }
+
+    return { empDate, isWithinTenure, shiftGraceReached };
+  }
+
+  /**
+   * Aggregates organization-wide daily attendance summary for the HR Dashboard.
+   * Resolves branch timezones, shift start + grace period (including overnight shifts),
+   * weekly offs, branch holidays, and approved leaves without double counting.
+   */
+  async getTodayOrgAttendanceSummary(
+    targetDate?: string,
+    referenceNow?: Date,
+  ): Promise<{
+    attendanceDate: string;
+    present: number;
+    currentlyCheckedIn: number;
+    onBreak: number;
+    onLeave: number;
+    absentFinalized: number;
+    notCheckedIn: number;
+  }> {
+    const now = referenceNow ?? new Date();
+    const attendanceDate =
+      targetDate ??
+      AttendanceCalculationUtil.getAttendanceDateString(
+        now,
+        ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
+      );
+
+    const activeEmployees =
+      await this.employeeRepository.findEligibleForFinalization();
+
+    const [branchTimezoneMap, shiftMap] = await Promise.all([
+      this.resolveBranchTimezonesForEmployees(activeEmployees),
+      this.resolveShiftsForEmployees(activeEmployees),
+    ]);
+
+    const evaluatedEmployees = activeEmployees.map((emp) => {
+      const empIdStr = emp._id.toString();
+      const bKey = emp.branchId ? emp.branchId.toString() : 'default';
+      const timezone =
+        branchTimezoneMap.get(bKey) ?? ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE;
+      const shiftKey = emp.shiftId ? emp.shiftId.toString() : 'default';
+      const shift = shiftMap.get(shiftKey) ?? null;
+
+      const context = this.evaluateEmployeeShiftSummaryContext(
+        emp,
+        timezone,
+        shift,
+        now,
+        targetDate,
+      );
+
+      return {
+        emp,
+        empIdStr,
+        ...context,
+      };
+    });
+
+    const uniqueDates = new Set<string>([attendanceDate]);
+    const expectedDateByEmpId = new Map<string, string>();
+    for (const item of evaluatedEmployees) {
+      uniqueDates.add(item.empDate);
+      expectedDateByEmpId.set(item.empIdStr, item.empDate);
+    }
+
+    let currentlyCheckedIn = 0;
+    let onBreak = 0;
+    let present = 0;
+    let absentFinalized = 0;
+    let onLeave = 0;
+
+    const countedEmployeeIds = new Set<string>();
+    const punchedForEmpDate = new Set<string>();
+    const leaveMapByDate = new Map<string, Set<string>>();
+
+    const hasBatchStatusMethod =
+      typeof this.attendanceRepository.findDailyStatusesByDates === 'function';
+
+    if (hasBatchStatusMethod) {
+      const datesToQuery = Array.from(uniqueDates);
+      const [attendanceRecords, leaveEntries] = await Promise.all([
+        this.attendanceRepository.findDailyStatusesByDates(datesToQuery),
+        Promise.all(
+          datesToQuery.map(async (d) => {
+            const set = this.leaveRequestRepository
+              ? await this.leaveRequestRepository.findApprovedLeaveEmployeeIds(
+                  d,
+                )
+              : new Set<string>();
+            return [d, set] as const;
+          }),
+        ),
+      ]);
+
+      for (const [d, set] of leaveEntries) {
+        leaveMapByDate.set(d, set);
+      }
+
+      for (const rec of attendanceRecords) {
+        const eid = rec.employeeId.toString();
+        const expectedDate = expectedDateByEmpId.get(eid);
+        const matchesApplicableDate =
+          expectedDate !== undefined
+            ? rec.attendanceDate === expectedDate
+            : rec.attendanceDate === attendanceDate;
+
+        if (!matchesApplicableDate) {
+          continue;
+        }
+
+        punchedForEmpDate.add(eid);
+
+        if (countedEmployeeIds.has(eid)) {
+          continue;
+        }
+
+        if (rec.status === AttendanceStatus.CHECKED_IN) {
+          currentlyCheckedIn++;
+          countedEmployeeIds.add(eid);
+        } else if (rec.status === AttendanceStatus.ON_BREAK) {
+          onBreak++;
+          countedEmployeeIds.add(eid);
+        } else if (
+          rec.status === AttendanceStatus.PRESENT ||
+          rec.status === AttendanceStatus.LATE ||
+          rec.status === AttendanceStatus.HALF_DAY
+        ) {
+          present++;
+          countedEmployeeIds.add(eid);
+        } else if (rec.status === AttendanceStatus.ABSENT) {
+          absentFinalized++;
+          countedEmployeeIds.add(eid);
+        }
+      }
+
+      for (const item of evaluatedEmployees) {
+        const leaveSet = leaveMapByDate.get(item.empDate);
+        if (
+          leaveSet?.has(item.empIdStr) &&
+          !countedEmployeeIds.has(item.empIdStr)
+        ) {
+          onLeave++;
+          countedEmployeeIds.add(item.empIdStr);
+        }
+      }
+
+      const orgLeaveSet = leaveMapByDate.get(attendanceDate);
+      if (orgLeaveSet) {
+        for (const eid of orgLeaveSet) {
+          if (!expectedDateByEmpId.has(eid) && !countedEmployeeIds.has(eid)) {
+            onLeave++;
+            countedEmployeeIds.add(eid);
+          }
+        }
+      }
+    } else {
+      const [statusMap, punchedEmployeeIds, onLeaveEmployeeIds] =
+        await Promise.all([
+          this.attendanceRepository.getDailyStatusCounts(attendanceDate),
+          this.attendanceRepository.findPunchedEmployeeIds(attendanceDate),
+          this.leaveRequestRepository
+            ? this.leaveRequestRepository.findApprovedLeaveEmployeeIds(
+                attendanceDate,
+              )
+            : Promise.resolve(new Set<string>()),
+        ]);
+
+      currentlyCheckedIn = statusMap.get(AttendanceStatus.CHECKED_IN) || 0;
+      onBreak = statusMap.get(AttendanceStatus.ON_BREAK) || 0;
+      present =
+        (statusMap.get(AttendanceStatus.PRESENT) || 0) +
+        (statusMap.get(AttendanceStatus.LATE) || 0) +
+        (statusMap.get(AttendanceStatus.HALF_DAY) || 0);
+      absentFinalized = statusMap.get(AttendanceStatus.ABSENT) || 0;
+      onLeave = onLeaveEmployeeIds.size;
+
+      for (const id of punchedEmployeeIds) {
+        punchedForEmpDate.add(id);
+      }
+      for (const id of onLeaveEmployeeIds) {
+        countedEmployeeIds.add(id);
+      }
+      leaveMapByDate.set(attendanceDate, onLeaveEmployeeIds);
+    }
+
+    // Cache branch + date non-working evaluation (weekly off / holiday) to avoid repeated queries
+    const branchNonWorkingCache = new Map<string, boolean>();
+
+    let notCheckedIn = 0;
+    for (const item of evaluatedEmployees) {
+      if (!item.isWithinTenure || !item.shiftGraceReached) {
+        continue;
+      }
+
+      if (
+        countedEmployeeIds.has(item.empIdStr) ||
+        punchedForEmpDate.has(item.empIdStr)
+      ) {
+        continue;
+      }
+
+      const leaveSet = leaveMapByDate.get(item.empDate);
+      if (leaveSet?.has(item.empIdStr)) {
+        continue;
+      }
+
+      const bKey = `${item.emp.branchId ? item.emp.branchId.toString() : 'default'}:${item.empDate}`;
+      let isNonWorking = branchNonWorkingCache.get(bKey);
+      if (isNonWorking === undefined) {
+        const isWeeklyOff = this.weeklyOffService
+          ? await this.weeklyOffService.isWeeklyOff(
+              item.empDate,
+              item.emp.branchId,
+            )
+          : AttendanceCalculationUtil.isWeeklyOff(item.empDate);
+
+        let isHoliday = false;
+        if (this.holidayRepository) {
+          const holidays = await this.holidayRepository.findApplicableHolidays(
+            item.empDate,
+            item.empDate,
+            item.emp.branchId,
+          );
+          isHoliday = holidays.some((h) => h.isActive && !h.deletedAt);
+        }
+
+        isNonWorking = isWeeklyOff || isHoliday;
+        branchNonWorkingCache.set(bKey, isNonWorking);
+      }
+
+      if (isNonWorking) {
+        continue;
+      }
+
+      notCheckedIn++;
+    }
+
+    return {
+      attendanceDate,
+      present,
+      currentlyCheckedIn,
+      onBreak,
+      onLeave,
+      absentFinalized,
+      notCheckedIn,
     };
   }
 }

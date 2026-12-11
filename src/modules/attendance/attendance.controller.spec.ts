@@ -4,6 +4,11 @@ import { Types } from 'mongoose';
 import { AttendanceController } from './attendance.controller';
 import { AttendanceService } from './services/attendance.service';
 import {
+  REQUIRE_ANY_PERMISSION_KEY,
+  REQUIRE_PERMISSIONS_KEY,
+} from '../../common/decorators/require-permissions.decorator';
+import { PermissionKeys } from '../permissions/constants/permission.constant';
+import {
   AttendanceSource,
   AttendanceStatus,
   BreakType,
@@ -309,6 +314,84 @@ describe('AttendanceController', () => {
           mockRequest,
         ),
       ).rejects.toThrow('Invalid target status');
+    });
+  });
+
+  describe('ESS vs HR permission metadata', () => {
+    it('allows attendance.create OR attendance.view for own status, calendar, summary, and regularizations while keeping reports restricted to attendance.view', () => {
+      for (const method of [
+        AttendanceController.prototype.getTodayStatus,
+        AttendanceController.prototype.getCalendar,
+        AttendanceController.prototype.getSummary,
+        AttendanceController.prototype.listRegularizations,
+      ]) {
+        const anyPerms = Reflect.getMetadata(
+          REQUIRE_ANY_PERMISSION_KEY,
+          method,
+        ) as string[];
+        expect(anyPerms).toEqual([
+          PermissionKeys.ATTENDANCE_VIEW,
+          PermissionKeys.ATTENDANCE_CREATE,
+        ]);
+      }
+
+      const reportPerms = Reflect.getMetadata(
+        REQUIRE_PERMISSIONS_KEY,
+        AttendanceController.prototype.listReports,
+      ) as string[];
+      expect(reportPerms).toEqual([PermissionKeys.ATTENDANCE_VIEW]);
+
+      const manualPerms = Reflect.getMetadata(
+        REQUIRE_PERMISSIONS_KEY,
+        AttendanceController.prototype.recordManualAttendance,
+      ) as string[];
+      expect(manualPerms).toEqual([PermissionKeys.ATTENDANCE_EDIT]);
+    });
+
+    it('listReports delegates authenticated userId and query to attendanceService', async () => {
+      (attendanceService.listReports as jest.Mock).mockResolvedValue({
+        data: [],
+        meta: { total: 0, page: 1, limit: 20, totalPages: 0 },
+      });
+
+      await controller.listReports({ page: 1, limit: 20 }, mockRequest);
+
+      expect(attendanceService.listReports).toHaveBeenCalledWith(
+        userId,
+        expect.objectContaining({ page: 1, limit: 20 }),
+      );
+    });
+  });
+
+  describe('client IP normalization', () => {
+    it('normalizes IPv4-mapped IPv6 and bracketed IPv6 request IPs before calling attendanceService', async () => {
+      (attendanceService.checkIn as jest.Mock).mockResolvedValue({
+        id: 'att-normalized',
+      });
+
+      await controller.checkIn({}, {
+        user: { userId },
+        ip: '::ffff:192.168.1.50',
+        headers: { 'user-agent': 'JestRunner/1.0' },
+      } as unknown as AuthenticatedRequest);
+
+      expect(attendanceService.checkIn).toHaveBeenCalledWith(
+        userId,
+        {},
+        { ipAddress: '192.168.1.50', userAgent: 'JestRunner/1.0' },
+      );
+
+      await controller.checkOut({}, {
+        user: { userId },
+        socket: { remoteAddress: '[::1]:43210' },
+        headers: { 'user-agent': 'JestRunner/1.0' },
+      } as unknown as AuthenticatedRequest);
+
+      expect(attendanceService.checkOut).toHaveBeenCalledWith(
+        userId,
+        {},
+        { ipAddress: '::1', userAgent: 'JestRunner/1.0' },
+      );
     });
   });
 });

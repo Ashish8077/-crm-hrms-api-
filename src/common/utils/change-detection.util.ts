@@ -44,6 +44,15 @@ function isFieldEqual(a: unknown, b: unknown): boolean {
     );
   }
 
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return (
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((item, idx) => isFieldEqual(item, b[idx]))
+    );
+  }
+
   return false;
 }
 

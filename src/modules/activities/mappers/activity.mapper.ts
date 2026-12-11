@@ -1,9 +1,16 @@
 import { Types } from 'mongoose';
 import {
+  ActivityAiMetadata,
   ActivityEntityType,
+  ActivityExternalAttendee,
   ActivityOutcome,
   ActivityType,
+  CallDirection,
+  CallStatus,
   CrmActivity,
+  FollowUpStatus,
+  MeetingStatus,
+  MeetingType,
 } from '../../../common/schemas/crm-activity.schema';
 import { CrmActivityLean } from '../../../common/repositories/crm-activity.repository';
 
@@ -25,6 +32,29 @@ export interface ActivityResponse {
   outcome: ActivityOutcome | null;
   performedBy: string;
   performer?: ActivityPerformerResponse | null;
+  teamId?: string | null;
+  callDirection?: CallDirection | null;
+  callStatus?: CallStatus | null;
+  phoneNumber?: string | null;
+  meetingType?: MeetingType | null;
+  meetingStatus?: MeetingStatus | null;
+  scheduledStartAt?: Date | null;
+  scheduledEndAt?: Date | null;
+  actualStartAt?: Date | null;
+  actualEndAt?: Date | null;
+  timezone?: string | null;
+  location?: string | null;
+  meetingLink?: string | null;
+  organizerId?: string | null;
+  internalAttendeeIds?: string[];
+  externalAttendees?: ActivityExternalAttendee[];
+  agenda?: string | null;
+  meetingNotes?: string | null;
+  followUpDate?: Date | null;
+  followUpReason?: string | null;
+  followUpStatus?: FollowUpStatus | null;
+  spawnedTaskId?: string | null;
+  aiMetadata?: ActivityAiMetadata | null;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -83,6 +113,31 @@ export class ActivityMapper {
       outcome: activity.outcome ?? null,
       performedBy: performedById,
       performer: performerSummary,
+      teamId: this.extractId(activity.teamId),
+      callDirection: activity.callDirection ?? null,
+      callStatus: activity.callStatus ?? null,
+      phoneNumber: activity.phoneNumber ?? null,
+      meetingType: activity.meetingType ?? null,
+      meetingStatus: activity.meetingStatus ?? null,
+      scheduledStartAt: activity.scheduledStartAt ?? null,
+      scheduledEndAt: activity.scheduledEndAt ?? null,
+      actualStartAt: activity.actualStartAt ?? null,
+      actualEndAt: activity.actualEndAt ?? null,
+      timezone: activity.timezone ?? null,
+      location: activity.location ?? null,
+      meetingLink: activity.meetingLink ?? null,
+      organizerId: this.extractId(activity.organizerId),
+      internalAttendeeIds: (activity.internalAttendeeIds ?? [])
+        .map((id) => this.extractId(id))
+        .filter((v): v is string => Boolean(v)),
+      externalAttendees: activity.externalAttendees ?? [],
+      agenda: activity.agenda ?? null,
+      meetingNotes: activity.meetingNotes ?? null,
+      followUpDate: activity.followUpDate ?? null,
+      followUpReason: activity.followUpReason ?? null,
+      followUpStatus: activity.followUpStatus ?? null,
+      spawnedTaskId: this.extractId(activity.spawnedTaskId),
+      aiMetadata: activity.aiMetadata ?? null,
       createdAt: activity.createdAt,
       updatedAt: activity.updatedAt,
     };

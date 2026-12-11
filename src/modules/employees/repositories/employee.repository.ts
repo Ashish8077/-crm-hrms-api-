@@ -3,11 +3,44 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types, ClientSession } from 'mongoose';
 import { Employee } from '../schemas/employee.schema';
 import { ListEmployeesQueryDto } from '../dto/list-employees-query.dto';
+import { LookupEmployeesQueryDto } from '../dto/lookup-employees-query.dto';
+import {
+  EmployeeLookupProjection,
+  EmployeeMapper,
+  EmployeeSummaryProjection,
+  UserLinkedEmployeeSummaryProjection,
+} from '../mappers/employee.mapper';
+import type {
+  EmployeeSummaryDto,
+  UserLinkedEmployeeSummaryDto,
+} from '../dto/employee-lookup-response.dto';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import { escapeRegExp } from '../../../common/utils/regex.util';
 import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
+import {
+  ActiveEmploymentStatuses,
+  EmploymentStatus,
+} from '../constants/employee.constant';
+import {
+  InvitationTokenStatus,
+  OnboardingStatus,
+} from '../constants/onboarding.constant';
 
 export type EmployeeLean = Employee & { _id: Types.ObjectId };
+
+export interface PayrollAttendanceEmployeeProjection {
+  _id: Types.ObjectId;
+  employeeCode: string;
+  firstName: string;
+  lastName: string;
+  dateOfJoining: Date;
+  lastWorkingDate?: Date | null;
+  terminationDate?: Date | null;
+  employmentStatus: EmploymentStatus;
+  branchId: Types.ObjectId;
+  departmentId: Types.ObjectId;
+  designationId: Types.ObjectId;
+}
 
 @Injectable()
 export class EmployeeRepository {
@@ -44,6 +77,23 @@ export class EmployeeRepository {
       userId: typeof userId === 'string' ? new Types.ObjectId(userId) : userId,
       deletedAt: null,
     });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean().exec();
+  }
+
+  async findSoftDeletedByUserId(
+    userId: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<EmployeeLean | null> {
+    const query = this.employeeModel
+      .findOne({
+        userId:
+          typeof userId === 'string' ? new Types.ObjectId(userId) : userId,
+        deletedAt: { $ne: null },
+      })
+      .sort({ deletedAt: -1 });
     if (session) {
       query.session(session);
     }
@@ -108,6 +158,36 @@ export class EmployeeRepository {
     return mongooseQuery.lean().exec();
   }
 
+  private buildSearchOrClauses(
+    search?: string,
+    options?: { includeEmail?: boolean },
+  ): Record<string, unknown>[] | null {
+    if (!search) return null;
+    const trimmed = search.trim();
+    if (!trimmed) return null;
+
+    const cleanSearch = escapeRegExp(trimmed);
+    const searchRegex = { $regex: cleanSearch, $options: 'i' };
+    const orClauses: Record<string, unknown>[] = [
+      { firstName: searchRegex },
+      { lastName: searchRegex },
+      ...(options?.includeEmail !== false ? [{ workEmail: searchRegex }] : []),
+      { employeeCode: searchRegex },
+    ];
+    const tokens = trimmed.split(/\s+/).filter(Boolean);
+    if (tokens.length > 1) {
+      orClauses.push({
+        $and: tokens.slice(0, 4).map((token) => {
+          const tokenRegex = { $regex: escapeRegExp(token), $options: 'i' };
+          return {
+            $or: [{ firstName: tokenRegex }, { lastName: tokenRegex }],
+          };
+        }),
+      });
+    }
+    return orClauses;
+  }
+
   async findList(
     queryDto: ListEmployeesQueryDto,
   ): Promise<PaginatedResult<EmployeeLean>> {
@@ -118,22 +198,24 @@ export class EmployeeRepository {
       departmentId,
       teamId,
       branchId,
+      designationId,
+      reportingManagerId,
+      employmentType,
       employmentStatus,
+      onboardingStatus,
+      joiningDateFrom,
+      joiningDateTo,
+      sortBy = 'firstName',
+      sortOrder = 'asc',
     } = queryDto;
 
     const query: Record<string, any> = {
       deletedAt: null,
     };
 
-    if (search) {
-      const cleanSearch = escapeRegExp(search.trim());
-      const searchRegex = { $regex: cleanSearch, $options: 'i' };
-      query.$or = [
-        { firstName: searchRegex },
-        { lastName: searchRegex },
-        { workEmail: searchRegex },
-        { employeeCode: searchRegex },
-      ];
+    const searchOrClauses = this.buildSearchOrClauses(search);
+    if (searchOrClauses) {
+      query.$or = searchOrClauses;
     }
 
     if (departmentId) {
@@ -148,14 +230,63 @@ export class EmployeeRepository {
       query.branchId = new Types.ObjectId(branchId);
     }
 
+    if (designationId) {
+      query.designationId = new Types.ObjectId(designationId);
+    }
+
+    if (reportingManagerId) {
+      query.reportingManagerId = new Types.ObjectId(reportingManagerId);
+    }
+
+    if (employmentType) {
+      query.employmentType = employmentType;
+    }
+
     if (employmentStatus) {
       query.employmentStatus = employmentStatus;
     }
 
+    if (onboardingStatus) {
+      query.onboardingStatus = onboardingStatus;
+    }
+
+    if (joiningDateFrom || joiningDateTo) {
+      const dateRange: Record<string, Date> = {};
+      if (joiningDateFrom) {
+        const fromDate = new Date(joiningDateFrom);
+        if (!Number.isNaN(fromDate.getTime())) {
+          dateRange.$gte = fromDate;
+        }
+      }
+      if (joiningDateTo) {
+        const toDate = new Date(joiningDateTo);
+        if (!Number.isNaN(toDate.getTime())) {
+          if (/^\d{4}-\d{2}-\d{2}$/.test(joiningDateTo.trim())) {
+            toDate.setUTCHours(23, 59, 59, 999);
+          }
+          dateRange.$lte = toDate;
+        }
+      }
+      if (Object.keys(dateRange).length > 0) {
+        query.dateOfJoining = dateRange;
+      }
+    }
+
+    const sortDir: 1 | -1 = sortOrder === 'desc' ? -1 : 1;
+    const sortSpec: Record<string, 1 | -1> =
+      sortBy === 'firstName'
+        ? { firstName: sortDir, lastName: sortDir, _id: sortDir }
+        : sortBy === 'employeeCode'
+          ? { employeeCode: sortDir, _id: sortDir }
+          : sortBy === 'dateOfJoining'
+            ? { dateOfJoining: sortDir, _id: sortDir }
+            : { createdAt: sortDir, _id: sortDir };
+
     const [data, total] = await Promise.all([
       this.employeeModel
         .find(query)
-        .sort({ firstName: 1, lastName: 1 })
+        .select('-bankDetails')
+        .sort(sortSpec)
         .skip((page - 1) * limit)
         .limit(limit)
         .lean()
@@ -167,6 +298,175 @@ export class EmployeeRepository {
       data,
       meta: buildPaginationMeta(total, page, limit),
     };
+  }
+
+  /**
+   * Lightweight server-side lookup for employee pickers and manager dropdowns.
+   * Projects only permitted display/identity fields and reuses the active-name sort order.
+   */
+  async findLookup(
+    queryDto: LookupEmployeesQueryDto,
+    policyOptions?: {
+      includeWorkEmail?: boolean;
+      reportingManagerId?: Types.ObjectId;
+    },
+  ): Promise<PaginatedResult<EmployeeLookupProjection>> {
+    const {
+      page = 1,
+      limit = 25,
+      search,
+      employmentStatuses,
+      excludeEmployeeId,
+      departmentId,
+      unlinkedOnly,
+    } = queryDto;
+    const includeWorkEmail = policyOptions?.includeWorkEmail ?? true;
+
+    const query: Record<string, unknown> = {
+      deletedAt: null,
+    };
+    const andClauses: Record<string, unknown>[] = [];
+
+    const searchOrClauses = this.buildSearchOrClauses(search, {
+      includeEmail: includeWorkEmail,
+    });
+    if (searchOrClauses) {
+      andClauses.push({ $or: searchOrClauses });
+    }
+
+    if (employmentStatuses && employmentStatuses.length > 0) {
+      query.employmentStatus = { $in: employmentStatuses };
+    }
+
+    if (excludeEmployeeId) {
+      query._id = { $ne: new Types.ObjectId(excludeEmployeeId) };
+    }
+
+    if (departmentId) {
+      query.departmentId = new Types.ObjectId(departmentId);
+    }
+
+    if (policyOptions?.reportingManagerId) {
+      andClauses.push({
+        $or: [
+          { reportingManagerId: policyOptions.reportingManagerId },
+          { _id: policyOptions.reportingManagerId },
+        ],
+      });
+    }
+
+    if (unlinkedOnly === true) {
+      andClauses.push({
+        $or: [{ userId: null }, { userId: { $exists: false } }],
+      });
+    }
+
+    if (andClauses.length === 1) {
+      Object.assign(query, andClauses[0]);
+    } else if (andClauses.length > 1) {
+      query.$and = andClauses;
+    }
+
+    const projection = includeWorkEmail
+      ? '_id employeeCode firstName lastName workEmail employmentStatus'
+      : '_id employeeCode firstName lastName employmentStatus';
+
+    const [data, total] = await Promise.all([
+      this.employeeModel
+        .find(query)
+        .select(projection)
+        .sort({ firstName: 1, lastName: 1, _id: 1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean<EmployeeLookupProjection[]>()
+        .exec(),
+      this.employeeModel.countDocuments(query).exec(),
+    ]);
+
+    return {
+      data,
+      meta: buildPaginationMeta(total, page, limit),
+    };
+  }
+
+  /**
+   * Batch resolves minimal active employee display summaries for a set of employee IDs.
+   * Executes a single projected `.lean()` query to eliminate table/calendar N+1 lookups.
+   */
+  async findSummariesByIds(
+    employeeIds: ReadonlyArray<Types.ObjectId | string>,
+  ): Promise<Map<string, EmployeeSummaryDto>> {
+    const seen = new Set<string>();
+    const objectIds: Types.ObjectId[] = [];
+    for (const rawId of employeeIds) {
+      const idStr = rawId?.toString().trim();
+      if (idStr && !seen.has(idStr) && Types.ObjectId.isValid(idStr)) {
+        seen.add(idStr);
+        objectIds.push(new Types.ObjectId(idStr));
+      }
+    }
+
+    const summaryMap = new Map<string, EmployeeSummaryDto>();
+    if (objectIds.length === 0) {
+      return summaryMap;
+    }
+
+    const docs = await this.employeeModel
+      .find({
+        _id: { $in: objectIds },
+        deletedAt: null,
+      })
+      .select('_id employeeCode firstName lastName')
+      .lean<EmployeeSummaryProjection[]>()
+      .exec();
+
+    for (const doc of docs) {
+      const summary = EmployeeMapper.toSummaryResponse(doc);
+      summaryMap.set(summary.id, summary);
+    }
+
+    return summaryMap;
+  }
+
+  /**
+   * Batch resolves lightweight active employee summaries keyed by user ID
+   * for HR Users, HR Roles, and SuperAdmin Governance views.
+   */
+  async findSummariesByUserIds(
+    userIds: ReadonlyArray<Types.ObjectId | string>,
+  ): Promise<Map<string, UserLinkedEmployeeSummaryDto>> {
+    const seen = new Set<string>();
+    const objectIds: Types.ObjectId[] = [];
+    for (const rawId of userIds) {
+      const idStr = rawId?.toString().trim();
+      if (idStr && !seen.has(idStr) && Types.ObjectId.isValid(idStr)) {
+        seen.add(idStr);
+        objectIds.push(new Types.ObjectId(idStr));
+      }
+    }
+
+    const summaryMap = new Map<string, UserLinkedEmployeeSummaryDto>();
+    if (objectIds.length === 0) {
+      return summaryMap;
+    }
+
+    const docs = await this.employeeModel
+      .find({
+        userId: { $in: objectIds },
+        deletedAt: null,
+      })
+      .select(
+        '_id userId employeeCode firstName lastName departmentId designationId employmentStatus',
+      )
+      .lean<UserLinkedEmployeeSummaryProjection[]>()
+      .exec();
+
+    for (const doc of docs) {
+      const summary = EmployeeMapper.toUserLinkedSummaryResponse(doc);
+      summaryMap.set(summary.userId, summary);
+    }
+
+    return summaryMap;
   }
 
   async updateById(
@@ -204,6 +504,35 @@ export class EmployeeRepository {
       query.session(session);
     }
     return query.lean().exec();
+  }
+
+  /**
+   * Clears `reportingManagerId` for all active (non-deleted) direct reports
+   * when their reporting manager is soft-deleted, preventing dangling manager links.
+   */
+  async clearReportingManagerForDirectReports(
+    managerId: Types.ObjectId,
+    updatedBy: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<number> {
+    const query = this.employeeModel.updateMany(
+      {
+        reportingManagerId: managerId,
+        deletedAt: null,
+      },
+      {
+        $set: {
+          reportingManagerId: null,
+          updatedBy,
+          updatedAt: new Date(),
+        },
+      },
+    );
+    if (session) {
+      query.session(session);
+    }
+    const result = await query.exec();
+    return result.modifiedCount;
   }
 
   async getNextEmployeeCode(): Promise<string> {
@@ -273,20 +602,526 @@ export class EmployeeRepository {
     return code;
   }
 
-  async linkUser(
-    employeeId: Types.ObjectId,
-    userId: Types.ObjectId,
-    updatedBy: Types.ObjectId,
+  async findAllByUserIds(
+    userIds: Types.ObjectId[],
     session?: ClientSession,
-  ): Promise<EmployeeLean | null> {
-    const query = this.employeeModel.findOneAndUpdate(
-      { _id: employeeId, deletedAt: null },
-      { $set: { userId, updatedBy } },
-      { new: true, runValidators: true },
-    );
+  ): Promise<EmployeeLean[]> {
+    if (userIds.length === 0) return [];
+    const query = this.employeeModel.find({
+      userId: { $in: userIds },
+      deletedAt: null,
+    });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean<EmployeeLean[]>().exec();
+  }
+
+  async findByReportingManager(
+    managerId: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<EmployeeLean[]> {
+    const query = this.employeeModel.find({
+      reportingManagerId:
+        typeof managerId === 'string'
+          ? new Types.ObjectId(managerId)
+          : managerId,
+      deletedAt: null,
+    });
     if (session) {
       query.session(session);
     }
     return query.lean().exec();
+  }
+
+  /**
+   * Checks via the `ix_employees_manager_status_deleted` compound index whether
+   * the given manager employee currently has at least one active direct report.
+   */
+  async hasActiveDirectReports(
+    managerId: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<boolean> {
+    const targetManagerId =
+      typeof managerId === 'string' ? new Types.ObjectId(managerId) : managerId;
+    const query = this.employeeModel.exists({
+      reportingManagerId: targetManagerId,
+      employmentStatus: { $in: ActiveEmploymentStatuses },
+      deletedAt: null,
+    });
+    if (session) {
+      query.session(session);
+    }
+    const found = await query.exec();
+    return Boolean(found);
+  }
+
+  /**
+   * Returns all non-deleted employee IDs belonging to a department.
+   */
+  async findIdsByDepartment(
+    departmentId: Types.ObjectId | string,
+  ): Promise<Types.ObjectId[]> {
+    const targetDeptId =
+      typeof departmentId === 'string'
+        ? new Types.ObjectId(departmentId)
+        : departmentId;
+    const rows = await this.employeeModel
+      .find({
+        departmentId: targetDeptId,
+        deletedAt: null,
+      })
+      .select('_id')
+      .lean<Array<{ _id: Types.ObjectId }>>()
+      .exec();
+    return rows.map((row) => row._id);
+  }
+
+  /**
+   * Finds all employees eligible for attendance absence finalization.
+   * Includes active employees (ACTIVE, PROBATION, NOTICE_PERIOD) as well as recently
+   * separated employees whose tenure overlaps the evaluation date window.
+   */
+  async findEligibleForFinalization(
+    branchId?: Types.ObjectId | string,
+    minDate?: Date,
+    session?: ClientSession,
+  ): Promise<EmployeeLean[]> {
+    const query: Record<string, any> = { deletedAt: null };
+    if (branchId) {
+      query.branchId =
+        typeof branchId === 'string' ? new Types.ObjectId(branchId) : branchId;
+    }
+    if (minDate) {
+      query.$or = [
+        {
+          employmentStatus: {
+            $in: ActiveEmploymentStatuses,
+          },
+        },
+        { lastWorkingDate: { $gte: minDate } },
+        { terminationDate: { $gte: minDate } },
+        { resignationDate: { $gte: minDate } },
+      ];
+    } else {
+      query.employmentStatus = {
+        $in: ActiveEmploymentStatuses,
+      };
+    }
+    const mongooseQuery = this.employeeModel.find(query);
+    if (session) {
+      mongooseQuery.session(session);
+    }
+    return mongooseQuery.lean<EmployeeLean[]>().exec();
+  }
+
+  /**
+   * Batch read-only projection of employees potentially overlapping a payroll period.
+   * Deliberately excludes `resignationDate` fallback so only explicit exit dates
+   * (`lastWorkingDate` / `terminationDate`) qualify separated employees.
+   */
+  async findForPayrollAttendanceSummary(options?: {
+    branchId?: Types.ObjectId;
+    departmentId?: Types.ObjectId;
+    employeeId?: Types.ObjectId;
+    minExitDate?: Date;
+    maxJoiningDate?: Date;
+  }): Promise<PayrollAttendanceEmployeeProjection[]> {
+    const query: Record<string, unknown> = { deletedAt: null };
+
+    if (options?.employeeId) {
+      query._id = options.employeeId;
+    }
+    if (options?.branchId) {
+      query.branchId = options.branchId;
+    }
+    if (options?.departmentId) {
+      query.departmentId = options.departmentId;
+    }
+    if (options?.maxJoiningDate) {
+      query.dateOfJoining = { $lte: options.maxJoiningDate };
+    }
+    if (options?.minExitDate) {
+      query.$or = [
+        {
+          employmentStatus: {
+            $in: [
+              EmploymentStatus.ACTIVE,
+              EmploymentStatus.PROBATION,
+              EmploymentStatus.NOTICE_PERIOD,
+            ],
+          },
+        },
+        { lastWorkingDate: { $gte: options.minExitDate } },
+        { terminationDate: { $gte: options.minExitDate } },
+      ];
+    }
+
+    return this.employeeModel
+      .find(query)
+      .select(
+        '_id employeeCode firstName lastName dateOfJoining lastWorkingDate terminationDate employmentStatus branchId departmentId designationId',
+      )
+      .sort({ employeeCode: 1, _id: 1 })
+      .lean<PayrollAttendanceEmployeeProjection[]>()
+      .exec();
+  }
+
+  /**
+   * Conditionally updates the employee's onboarding status only if the employee
+   * remains unlinked to any user, not offboarded (RESIGNED/TERMINATED), and in an eligible onboarding state.
+   * Returns null if any precondition fails or the record was concurrently modified.
+   */
+  async updateOnboardingStatusIfEligible(
+    id: Types.ObjectId,
+    newStatus: OnboardingStatus,
+    updatedBy: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<EmployeeLean | null> {
+    const query: Record<string, unknown> = {
+      _id: id,
+      deletedAt: null,
+      $or: [{ userId: null }, { userId: { $exists: false } }],
+      employmentStatus: {
+        $nin: [EmploymentStatus.RESIGNED, EmploymentStatus.TERMINATED],
+      },
+      onboardingStatus: {
+        $in: [OnboardingStatus.PENDING_INVITE, OnboardingStatus.INVITED],
+      },
+    };
+
+    const mongooseQuery = this.employeeModel.findOneAndUpdate(
+      query,
+      {
+        $set: {
+          onboardingStatus: newStatus,
+          updatedBy,
+        },
+      },
+      { new: true },
+    );
+
+    if (session) {
+      mongooseQuery.session(session);
+    }
+
+    return mongooseQuery.lean<EmployeeLean>().exec();
+  }
+
+  /**
+   * Links a user to an employee and activates onboarding:
+   * Sets userId, onboardingStatus to IN_PROGRESS, and accountActivated to true.
+   * Atomically asserts that employee exists, is not soft-deleted, is not offboarded, and is not already linked.
+   * Returns null if any precondition fails or the record was concurrently modified.
+   */
+  async linkUserAndActivateAccount(
+    employeeId: Types.ObjectId,
+    userId: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<EmployeeLean | null> {
+    const query: Record<string, unknown> = {
+      _id: employeeId,
+      deletedAt: null,
+      $or: [{ userId: null }, { userId: { $exists: false } }],
+      employmentStatus: {
+        $nin: [EmploymentStatus.RESIGNED, EmploymentStatus.TERMINATED],
+      },
+    };
+
+    const mongooseQuery = this.employeeModel.findOneAndUpdate(
+      query,
+      {
+        $set: {
+          userId,
+          onboardingStatus: OnboardingStatus.IN_PROGRESS,
+          'onboardingChecklist.accountActivated': true,
+          updatedBy: userId,
+        },
+      },
+      { new: true, runValidators: true },
+    );
+
+    if (session) {
+      mongooseQuery.session(session);
+    }
+
+    return mongooseQuery.lean<EmployeeLean>().exec();
+  }
+
+  /**
+   * Atomically approves an employee's onboarding:
+   * Sets employmentStatus to ACTIVE or PROBATION, records verifiedAt, verifiedBy, remarks,
+   * clears any previous rejection metadata, and asserts that employmentStatus is PENDING_APPROVAL,
+   * onboardingStatus is COMPLETED, and the employee is not already verified or soft-deleted.
+   * Returns null if preconditions fail (e.g. concurrent modification/approval).
+   */
+  async approveOnboarding(
+    employeeId: Types.ObjectId,
+    employmentStatus: EmploymentStatus.ACTIVE | EmploymentStatus.PROBATION,
+    verifiedBy: Types.ObjectId,
+    remarks: string | null,
+    session?: ClientSession,
+  ): Promise<EmployeeLean | null> {
+    const now = new Date();
+    const query: Record<string, unknown> = {
+      _id: employeeId,
+      deletedAt: null,
+      employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      onboardingStatus: OnboardingStatus.COMPLETED,
+      'onboardingChecklist.verifiedAt': null,
+    };
+
+    const update: Record<string, unknown> = {
+      $set: {
+        employmentStatus,
+        'onboardingChecklist.verifiedAt': now,
+        'onboardingChecklist.verifiedBy': verifiedBy,
+        'onboardingChecklist.remarks': remarks,
+        updatedBy: verifiedBy,
+        updatedAt: now,
+      },
+    };
+
+    const mongooseQuery = this.employeeModel.findOneAndUpdate(query, update, {
+      new: true,
+      runValidators: true,
+    });
+
+    if (session) {
+      mongooseQuery.session(session);
+    }
+
+    return mongooseQuery.lean<EmployeeLean>().exec();
+  }
+
+  /**
+   * Atomically rejects an employee's onboarding submission:
+   * Records rejectedAt, rejectedBy, rejectionReason, and asserts that
+   * employee is in PENDING_APPROVAL status, onboardingStatus is COMPLETED,
+   * and the employee has not already been verified/approved.
+   * Returns null if preconditions fail.
+   */
+  async rejectOnboarding(
+    employeeId: Types.ObjectId,
+    rejectedBy: Types.ObjectId,
+    rejectionReason: string,
+    session?: ClientSession,
+  ): Promise<EmployeeLean | null> {
+    const now = new Date();
+    const query: Record<string, unknown> = {
+      _id: employeeId,
+      deletedAt: null,
+      employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+      onboardingStatus: OnboardingStatus.COMPLETED,
+      'onboardingChecklist.verifiedAt': null,
+    };
+
+    const update: Record<string, unknown> = {
+      $set: {
+        'onboardingChecklist.rejectedAt': now,
+        'onboardingChecklist.rejectedBy': rejectedBy,
+        'onboardingChecklist.rejectionReason': rejectionReason,
+        updatedBy: rejectedBy,
+        updatedAt: now,
+      },
+    };
+
+    const mongooseQuery = this.employeeModel.findOneAndUpdate(query, update, {
+      new: true,
+      runValidators: true,
+    });
+
+    if (session) {
+      mongooseQuery.session(session);
+    }
+
+    return mongooseQuery.lean<EmployeeLean>().exec();
+  }
+
+  /**
+   * Aggregates employee counts grouped by employmentStatus for the HR Dashboard.
+   * Excludes soft-deleted employees and returns 0 for any status with no records.
+   */
+  async getEmploymentStatusSummary(): Promise<{
+    totalEmployees: number;
+    active: number;
+    probation: number;
+    noticePeriod: number;
+    pendingApproval: number;
+    resigned: number;
+    terminated: number;
+  }> {
+    const rows = await this.employeeModel.aggregate<{
+      _id: EmploymentStatus;
+      count: number;
+    }>([
+      { $match: { deletedAt: null } },
+      { $group: { _id: '$employmentStatus', count: { $sum: 1 } } },
+    ]);
+
+    const counts: Record<EmploymentStatus, number> = {
+      [EmploymentStatus.ACTIVE]: 0,
+      [EmploymentStatus.PROBATION]: 0,
+      [EmploymentStatus.NOTICE_PERIOD]: 0,
+      [EmploymentStatus.PENDING_APPROVAL]: 0,
+      [EmploymentStatus.RESIGNED]: 0,
+      [EmploymentStatus.TERMINATED]: 0,
+    };
+
+    let totalEmployees = 0;
+    for (const row of rows) {
+      if (counts[row._id] !== undefined) {
+        counts[row._id] = row.count;
+        totalEmployees += row.count;
+      }
+    }
+
+    return {
+      totalEmployees,
+      active: counts[EmploymentStatus.ACTIVE],
+      probation: counts[EmploymentStatus.PROBATION],
+      noticePeriod: counts[EmploymentStatus.NOTICE_PERIOD],
+      pendingApproval: counts[EmploymentStatus.PENDING_APPROVAL],
+      resigned: counts[EmploymentStatus.RESIGNED],
+      terminated: counts[EmploymentStatus.TERMINATED],
+    };
+  }
+
+  /**
+   * Aggregates onboarding lifecycle metrics for the HR Dashboard in one aggregation pass.
+   * Counts pendingInvite strictly for non-deleted employees in invitation-eligible status who hold
+   * at least one active, unexpired PENDING invitation token in `invitation_tokens` (without double-counting).
+   */
+  async getOnboardingOverviewSummary(now: Date = new Date()): Promise<{
+    awaitingHrApproval: number;
+    inProgress: number;
+    completed: number;
+    pendingInvite: number;
+  }> {
+    const rows = await this.employeeModel.aggregate<{
+      awaitingHrApproval: number;
+      inProgress: number;
+      completed: number;
+      pendingInvite: number;
+    }>([
+      { $match: { deletedAt: null } },
+      {
+        $lookup: {
+          from: 'invitation_tokens',
+          let: { empId: '$_id', empStatus: '$onboardingStatus' },
+          pipeline: [
+            {
+              $match: {
+                status: InvitationTokenStatus.PENDING,
+                expiresAt: { $gt: now },
+                $expr: {
+                  $and: [
+                    {
+                      $in: [
+                        '$$empStatus',
+                        [
+                          OnboardingStatus.PENDING_INVITE,
+                          OnboardingStatus.INVITED,
+                        ],
+                      ],
+                    },
+                    { $eq: ['$employeeId', '$$empId'] },
+                  ],
+                },
+              },
+            },
+            { $limit: 1 },
+            { $project: { _id: 1 } },
+          ],
+          as: 'activePendingTokens',
+        },
+      },
+      {
+        $group: {
+          _id: null,
+          awaitingHrApproval: {
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    { $eq: ['$onboardingStatus', OnboardingStatus.COMPLETED] },
+                    {
+                      $eq: [
+                        '$employmentStatus',
+                        EmploymentStatus.PENDING_APPROVAL,
+                      ],
+                    },
+                    {
+                      $or: [
+                        { $eq: ['$onboardingChecklist.verifiedAt', null] },
+                        { $not: ['$onboardingChecklist.verifiedAt'] },
+                      ],
+                    },
+                  ],
+                },
+                1,
+                0,
+              ],
+            },
+          },
+          inProgress: {
+            $sum: {
+              $cond: [
+                { $eq: ['$onboardingStatus', OnboardingStatus.IN_PROGRESS] },
+                1,
+                0,
+              ],
+            },
+          },
+          completed: {
+            $sum: {
+              $cond: [
+                { $eq: ['$onboardingStatus', OnboardingStatus.COMPLETED] },
+                1,
+                0,
+              ],
+            },
+          },
+          pendingInvite: {
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    {
+                      $in: [
+                        '$onboardingStatus',
+                        [
+                          OnboardingStatus.PENDING_INVITE,
+                          OnboardingStatus.INVITED,
+                        ],
+                      ],
+                    },
+                    { $gt: [{ $size: '$activePendingTokens' }, 0] },
+                  ],
+                },
+                1,
+                0,
+              ],
+            },
+          },
+        },
+      },
+    ]);
+
+    if (!rows || rows.length === 0) {
+      return {
+        awaitingHrApproval: 0,
+        inProgress: 0,
+        completed: 0,
+        pendingInvite: 0,
+      };
+    }
+
+    return {
+      awaitingHrApproval: rows[0].awaitingHrApproval || 0,
+      inProgress: rows[0].inProgress || 0,
+      completed: rows[0].completed || 0,
+      pendingInvite: rows[0].pendingInvite || 0,
+    };
   }
 }

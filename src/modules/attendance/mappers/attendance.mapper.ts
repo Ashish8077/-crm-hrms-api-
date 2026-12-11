@@ -14,10 +14,12 @@ import {
   GeoLocation,
   ShiftSnapshot,
 } from '../schemas/attendance.schema';
-import { CheckInDto, GeoLocationDto } from '../dto/check-in.dto';
+import { CheckInDto } from '../dto/check-in.dto';
 import { CheckOutDto } from '../dto/check-out.dto';
 import { StartBreakDto } from '../dto/start-break.dto';
 import { AttendanceCalculationUtil } from '../utils/attendance-calculation.util';
+import type { EmployeeSummaryDto } from '../../employees/dto/employee-lookup-response.dto';
+import type { OfficeVerificationMode } from '../../branches/constants/branch.constant';
 
 export interface ShiftSnapshotSource {
   name: string;
@@ -40,13 +42,17 @@ export interface CheckInCreateInput {
   isLate: boolean;
   lateMinutes: number;
   dto: CheckInDto;
+  timezone?: string;
   ipAddress?: string | null;
   resolvedSource?: AttendanceSource;
+  workModeRequestId?: Types.ObjectId | string | null;
   geofenceResult?: {
     isWithinGeofence: boolean | null;
     isGeofenceVerified: boolean;
     isIpVerified: boolean;
     distanceMeters: number | null;
+    isSimulatedIp?: boolean;
+    simulatedIp?: string;
   } | null;
 }
 
@@ -66,6 +72,7 @@ export interface CreateAttendanceInput {
   checkInIp?: string;
   checkInLocation?: GeoLocation;
   checkInNotes?: string;
+  workModeRequestId?: Types.ObjectId | string | null;
   regularizationId?: Types.ObjectId | string | null;
 }
 
@@ -82,7 +89,9 @@ export interface CheckOutUpdateInput {
   ipAddress?: string | null;
   checkOutSource?: AttendanceSource;
   checkOutIp?: string | null;
-  checkOutLocation?: GeoLocationDto | GeoLocation;
+  checkOutLocation?: GeoLocation;
+  checkoutNeedsReview?: boolean;
+  checkoutReviewReason?: string | null;
   checkOutNotes?: string;
 }
 
@@ -93,6 +102,7 @@ export interface RegularizedAttendanceCreateInput {
   checkInTime: Date;
   checkOutTime: Date;
   status?: AttendanceStatus;
+  workMode?: WorkMode;
   totalBreakMinutes?: number;
   totalWorkMinutes: number;
   overtimeMinutes: number;
@@ -101,6 +111,7 @@ export interface RegularizedAttendanceCreateInput {
   isEarlyDeparture: boolean;
   earlyDepartureMinutes: number;
   regularizationId: Types.ObjectId | string;
+  timezone?: string;
   checkInSource?: AttendanceSource;
   checkOutSource?: AttendanceSource;
 }
@@ -109,6 +120,7 @@ export interface RegularizedAttendanceUpdateInput {
   checkInTime: Date;
   checkOutTime: Date;
   status: AttendanceStatus;
+  workMode?: WorkMode;
   totalBreakMinutes?: number;
   totalWorkMinutes: number;
   overtimeMinutes: number;
@@ -143,6 +155,7 @@ export interface ShiftSnapshotResponse {
 export interface AttendanceResponse {
   id: string;
   employeeId: string;
+  employee?: EmployeeSummaryDto;
   attendanceDate: string;
   date: string | Date;
   shiftId: string;
@@ -164,18 +177,33 @@ export interface AttendanceResponse {
   checkOutSource?: AttendanceSource;
   checkInLocation?: GeoLocation;
   checkOutLocation?: GeoLocation;
+  checkoutNeedsReview?: boolean;
+  checkoutReviewReason?: string | null;
   checkInDeviceInfo?: DeviceInfo;
   checkOutDeviceInfo?: DeviceInfo;
   checkInNotes?: string;
   checkOutNotes?: string;
   regularizationId: string | null;
+  workModeRequestId?: string | null;
   createdAt?: string | Date;
   updatedAt?: string | Date;
+}
+
+export interface ApprovedWorkModeRequestSummary {
+  id: string;
+  requestType: 'WFH' | 'ON_DUTY';
+  startDate: string;
+  endDate: string;
+  purpose?: string | null;
+  destination?: string | null;
 }
 
 export interface TodayAttendanceStatusResponse {
   isCheckedIn: boolean;
   isOnBreak: boolean;
+  officeVerificationMode?: OfficeVerificationMode | null;
+  approvedWorkMode?: WorkMode | null;
+  approvedWorkModeRequest?: ApprovedWorkModeRequestSummary | null;
   attendance: AttendanceResponse | null;
 }
 
@@ -245,6 +273,12 @@ export class AttendanceMapper {
           isGeofenceVerified: input.geofenceResult?.isGeofenceVerified ?? false,
           isIpVerified: input.geofenceResult?.isIpVerified ?? false,
           distanceMeters: input.geofenceResult?.distanceMeters ?? null,
+          ...(input.geofenceResult?.isSimulatedIp
+            ? {
+                isSimulatedIp: true,
+                simulatedIp: input.geofenceResult.simulatedIp,
+              }
+            : {}),
         }
       : input.geofenceResult
         ? {
@@ -252,6 +286,12 @@ export class AttendanceMapper {
             isGeofenceVerified: input.geofenceResult.isGeofenceVerified,
             isIpVerified: input.geofenceResult.isIpVerified,
             distanceMeters: input.geofenceResult.distanceMeters,
+            ...(input.geofenceResult.isSimulatedIp
+              ? {
+                  isSimulatedIp: true,
+                  simulatedIp: input.geofenceResult.simulatedIp,
+                }
+              : {}),
           }
         : undefined;
 
@@ -268,7 +308,10 @@ export class AttendanceMapper {
           ? input.employeeId
           : new Types.ObjectId(input.employeeId),
       attendanceDate: input.attendanceDate,
-      date: AttendanceCalculationUtil.getNormalizedDate(input.attendanceDate),
+      date: AttendanceCalculationUtil.getNormalizedDate(
+        input.attendanceDate,
+        input.timezone ?? ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
+      ),
       shiftId:
         input.shift._id instanceof Types.ObjectId
           ? input.shift._id
@@ -292,6 +335,9 @@ export class AttendanceMapper {
       checkInLocation,
       checkInNotes: sanitizedNotes,
       checkInDeviceInfo: input.dto.deviceInfo,
+      workModeRequestId: input.workModeRequestId
+        ? new Types.ObjectId(input.workModeRequestId.toString())
+        : null,
       regularizationId: null,
     };
   }
@@ -368,8 +414,17 @@ export class AttendanceMapper {
     const ip = input.ipAddress || input.checkOutIp;
     if (ip) data.checkOutIp = ip;
 
-    const loc = input.dto?.location ?? input.checkOutLocation;
-    if (loc !== undefined) data.checkOutLocation = loc;
+    if (input.checkOutLocation !== undefined) {
+      data.checkOutLocation = input.checkOutLocation;
+    }
+
+    if (input.checkoutNeedsReview !== undefined) {
+      data.checkoutNeedsReview = input.checkoutNeedsReview;
+    }
+
+    if (input.checkoutReviewReason !== undefined) {
+      data.checkoutReviewReason = input.checkoutReviewReason;
+    }
 
     const notes = input.dto?.notes?.trim() ?? input.checkOutNotes?.trim();
     if (notes !== undefined) data.checkOutNotes = notes;
@@ -393,7 +448,10 @@ export class AttendanceMapper {
           ? input.employeeId
           : new Types.ObjectId(input.employeeId),
       attendanceDate: input.attendanceDate,
-      date: AttendanceCalculationUtil.getNormalizedDate(input.attendanceDate),
+      date: AttendanceCalculationUtil.getNormalizedDate(
+        input.attendanceDate,
+        input.timezone ?? ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
+      ),
       shiftId:
         input.shift._id instanceof Types.ObjectId
           ? input.shift._id
@@ -402,7 +460,7 @@ export class AttendanceMapper {
       checkInTime: input.checkInTime,
       checkOutTime: input.checkOutTime,
       status: input.status ?? AttendanceStatus.REGULARIZED,
-      workMode: WorkMode.OFFICE,
+      workMode: input.workMode ?? WorkMode.OFFICE,
       breaks: [],
       totalBreakMinutes: input.totalBreakMinutes ?? 0,
       totalWorkMinutes: input.totalWorkMinutes,
@@ -446,16 +504,27 @@ export class AttendanceMapper {
       data.totalBreakMinutes = input.totalBreakMinutes;
     }
 
+    if (input.workMode !== undefined) {
+      data.workMode = input.workMode;
+    }
+
     return data;
   }
 
   /**
    * Maps an Attendance entity/lean document to an API response DTO.
    */
-  static toResponse(doc: AttendanceLean): AttendanceResponse {
+  static toResponse(
+    doc: AttendanceLean,
+    employeeSummary?: EmployeeSummaryDto,
+  ): AttendanceResponse {
+    const resolvedEmployee =
+      employeeSummary ??
+      (doc as AttendanceLean & { employee?: EmployeeSummaryDto }).employee;
     return {
       id: doc._id.toString(),
       employeeId: doc.employeeId.toString(),
+      ...(resolvedEmployee ? { employee: resolvedEmployee } : {}),
       attendanceDate: doc.attendanceDate,
       date:
         AttendanceCalculationUtil.formatZonedISO(
@@ -501,6 +570,8 @@ export class AttendanceMapper {
       checkOutSource: doc.checkOutSource,
       checkInLocation: doc.checkInLocation,
       checkOutLocation: doc.checkOutLocation,
+      checkoutNeedsReview: Boolean(doc.checkoutNeedsReview),
+      checkoutReviewReason: doc.checkoutReviewReason ?? null,
       checkInDeviceInfo: doc.checkInDeviceInfo,
       checkOutDeviceInfo: doc.checkOutDeviceInfo,
       checkInNotes: doc.checkInNotes,
@@ -508,6 +579,9 @@ export class AttendanceMapper {
       regularizationId: doc.regularizationId
         ? doc.regularizationId.toString()
         : null,
+      ...(doc.workModeRequestId
+        ? { workModeRequestId: doc.workModeRequestId.toString() }
+        : {}),
       createdAt:
         AttendanceCalculationUtil.formatZonedISO(doc.createdAt) ?? undefined,
       updatedAt:
@@ -515,17 +589,38 @@ export class AttendanceMapper {
     };
   }
 
-  static toResponseList(attendances: AttendanceLean[]): AttendanceResponse[] {
-    return attendances.map((a) => AttendanceMapper.toResponse(a));
+  static toResponseList(
+    attendances: AttendanceLean[],
+    employeeMap?: Map<string, EmployeeSummaryDto>,
+  ): AttendanceResponse[] {
+    return attendances.map((a) =>
+      AttendanceMapper.toResponse(a, employeeMap?.get(a.employeeId.toString())),
+    );
   }
 
   static toTodayStatus(
     attendance: AttendanceLean | null,
+    officeVerificationMode?: OfficeVerificationMode | null,
+    approvedWorkMode?: WorkMode | null,
+    approvedWorkModeRequest?: ApprovedWorkModeRequestSummary | null,
   ): TodayAttendanceStatusResponse {
+    const modeField =
+      officeVerificationMode !== undefined ? { officeVerificationMode } : {};
+    const approvedModeFields =
+      approvedWorkMode !== undefined
+        ? {
+            approvedWorkMode,
+            ...(approvedWorkModeRequest !== undefined
+              ? { approvedWorkModeRequest }
+              : {}),
+          }
+        : {};
     if (!attendance) {
       return {
         isCheckedIn: false,
         isOnBreak: false,
+        ...modeField,
+        ...approvedModeFields,
         attendance: null,
       };
     }
@@ -535,6 +630,8 @@ export class AttendanceMapper {
         attendance.status === AttendanceStatus.CHECKED_IN ||
         attendance.status === AttendanceStatus.ON_BREAK,
       isOnBreak: attendance.status === AttendanceStatus.ON_BREAK,
+      ...modeField,
+      ...approvedModeFields,
       attendance: AttendanceMapper.toResponse(attendance),
     };
   }

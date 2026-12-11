@@ -29,6 +29,7 @@ import { CreateShiftDto } from './dto/create-shift.dto';
 import { UpdateShiftDto } from './dto/update-shift.dto';
 import { AssignShiftDto } from './dto/assign-shift.dto';
 import { ListShiftsQueryDto } from './dto/list-shifts-query.dto';
+import { extractClientIp } from '../../common/utils/ip-validation.util';
 
 @ApiTags('Shifts')
 @ApiBearerAuth('access-token')
@@ -42,12 +43,12 @@ export class ShiftController {
   @Post()
   @ApiOperation({ summary: 'Create a new shift' })
   @ApiCreatedResponse({ description: 'Shift created successfully.' })
-  @RequirePermissions(PermissionKeys.ATTENDANCE_CREATE)
+  @RequirePermissions(PermissionKeys.ATTENDANCE_EDIT)
   async createShift(
     @Body() dto: CreateShiftDto,
     @Req() request: AuthenticatedRequest,
   ) {
-    const ipAddress = request.ip ?? null;
+    const ipAddress = extractClientIp(request);
     const userAgent = request.headers['user-agent'] ?? null;
     const result = await this.shiftService.create(dto, request.user.userId, {
       ipAddress,
@@ -63,10 +64,13 @@ export class ShiftController {
   })
   @ApiOkResponse({ description: 'List of shifts.' })
   @RequirePermissions(PermissionKeys.ATTENDANCE_VIEW)
-  async listShifts(@Query() query: ListShiftsQueryDto) {
+  async listShifts(
+    @Query() query: ListShiftsQueryDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
     const filter =
       query.isActive !== undefined ? { isActive: query.isActive } : undefined;
-    const result = await this.shiftService.list(filter);
+    const result = await this.shiftService.list(filter, request.user.userId);
     return { success: true, data: result };
   }
 
@@ -75,8 +79,11 @@ export class ShiftController {
   @ApiParam({ name: 'id', description: 'Shift ID', type: String })
   @ApiOkResponse({ description: 'Shift details.' })
   @RequirePermissions(PermissionKeys.ATTENDANCE_VIEW)
-  async getShiftById(@Param('id', ParseObjectIdPipe) id: Types.ObjectId) {
-    const result = await this.shiftService.getById(id);
+  async getShiftById(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const result = await this.shiftService.getById(id, request.user.userId);
     return { success: true, data: result };
   }
 
@@ -90,7 +97,7 @@ export class ShiftController {
     @Body() dto: UpdateShiftDto,
     @Req() request: AuthenticatedRequest,
   ) {
-    const ipAddress = request.ip ?? null;
+    const ipAddress = extractClientIp(request);
     const userAgent = request.headers['user-agent'] ?? null;
     const result = await this.shiftService.update(
       id,
@@ -110,7 +117,7 @@ export class ShiftController {
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Req() request: AuthenticatedRequest,
   ) {
-    const ipAddress = request.ip ?? null;
+    const ipAddress = extractClientIp(request);
     const userAgent = request.headers['user-agent'] ?? null;
     await this.shiftService.delete(id, request.user.userId, {
       ipAddress,
@@ -128,7 +135,7 @@ export class ShiftController {
     @Body() dto: AssignShiftDto,
     @Req() request: AuthenticatedRequest,
   ) {
-    const ipAddress = request.ip ?? null;
+    const ipAddress = extractClientIp(request);
     const userAgent = request.headers['user-agent'] ?? null;
     await this.shiftService.assignShift(dto, request.user.userId, {
       ipAddress,

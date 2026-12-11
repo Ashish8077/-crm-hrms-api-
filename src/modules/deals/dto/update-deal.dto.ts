@@ -7,13 +7,15 @@ import {
   Min,
   Max,
   IsArray,
+  IsBoolean,
   IsMongoId,
   ValidateNested,
   IsDateString,
+  MaxLength,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { DealProductDto } from './create-deal.dto';
-import { DealPriority } from '../constants/deal.constant';
+import { DealPriority, ForecastCategory } from '../constants/deal.constant';
 
 export class UpdateDealDto {
   @ApiPropertyOptional({ example: 'Acme Corp Enterprise Deal - Expanded' })
@@ -86,4 +88,31 @@ export class UpdateDealDto {
   @IsEnum(DealPriority)
   @IsOptional()
   priority?: DealPriority;
+
+  @ApiPropertyOptional({ example: 'Send revised pricing table to CFO' })
+  @IsString()
+  @IsOptional()
+  @MaxLength(500)
+  nextStep?: string | null;
+
+  @ApiPropertyOptional({ enum: ForecastCategory })
+  @IsEnum(ForecastCategory)
+  @IsOptional()
+  forecastCategory?: ForecastCategory;
+
+  @ApiPropertyOptional({ example: 'INBOUND' })
+  @IsString()
+  @IsOptional()
+  source?: string | null;
+
+  @ApiPropertyOptional({ example: 'Competitor X' })
+  @IsString()
+  @IsOptional()
+  @MaxLength(200)
+  competitor?: string | null;
+
+  @ApiPropertyOptional({ default: false })
+  @IsBoolean()
+  @IsOptional()
+  strategicAccount?: boolean;
 }

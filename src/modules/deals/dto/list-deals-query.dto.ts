@@ -8,12 +8,17 @@ import {
   IsNumber,
   Min,
   IsDateString,
+  IsBoolean,
 } from 'class-validator';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import { PaginationQueryDto } from '../../../common/pagination/dto/pagination-query.dto';
 import { DealStage } from '../constants/deal-stage.constant';
 import { DealStatus } from '../constants/deal-status.constant';
-import { DealPriority } from '../constants/deal.constant';
+import {
+  DealApprovalStatus,
+  DealPriority,
+  ForecastCategory,
+} from '../constants/deal.constant';
 
 export const DEAL_SORTABLE_FIELDS = [
   'createdAt',
@@ -112,4 +117,42 @@ export class ListDealsQueryDto extends PaginationQueryDto {
   @IsIn(['asc', 'desc'])
   @IsOptional()
   sortOrder?: 'asc' | 'desc' = 'desc';
+
+  @ApiPropertyOptional({ enum: ForecastCategory })
+  @IsEnum(ForecastCategory)
+  @IsOptional()
+  forecastCategory?: ForecastCategory;
+
+  @ApiPropertyOptional({ enum: DealApprovalStatus })
+  @IsEnum(DealApprovalStatus)
+  @IsOptional()
+  approvalStatus?: DealApprovalStatus;
+
+  @ApiPropertyOptional({ description: 'Filter strategic deals only' })
+  @Transform(({ value }) =>
+    value === 'true' || value === true
+      ? true
+      : value === 'false'
+        ? false
+        : undefined,
+  )
+  @IsBoolean()
+  @IsOptional()
+  strategicAccount?: boolean;
+
+  @ApiPropertyOptional({ description: 'Only open overdue deals' })
+  @Transform(({ value }) =>
+    value === 'true' || value === true ? true : undefined,
+  )
+  @IsBoolean()
+  @IsOptional()
+  overdueOnly?: boolean;
+
+  @ApiPropertyOptional({ description: 'Open deals closing within 7 days' })
+  @Transform(({ value }) =>
+    value === 'true' || value === true ? true : undefined,
+  )
+  @IsBoolean()
+  @IsOptional()
+  closingSoon?: boolean;
 }

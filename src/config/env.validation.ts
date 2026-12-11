@@ -1,4 +1,9 @@
 import * as Joi from 'joi';
+import {
+  normalizeClientIp,
+  parseTrustedProxyConfig,
+} from '../common/utils/ip-validation.util';
+import { parseExactOriginList } from '../common/utils/cors-origin.util';
 
 export const envValidationSchema = Joi.object({
   NODE_ENV: Joi.string()
@@ -6,7 +11,43 @@ export const envValidationSchema = Joi.object({
     .default('development'),
   PORT: Joi.number().port().default(3000),
   MONGODB_URI: Joi.string().uri().required(),
-  CORS_ORIGIN: Joi.string().uri().required(),
+  CORS_ORIGIN: Joi.string()
+    .required()
+    .custom((value: string, helpers) => {
+      try {
+        parseExactOriginList(value, {
+          allowEmpty: false,
+          fieldName: 'CORS_ORIGIN',
+        });
+        return value;
+      } catch (error) {
+        return helpers.message({
+          custom:
+            error instanceof Error
+              ? error.message
+              : 'Invalid CORS_ORIGIN configuration.',
+        });
+      }
+    }),
+  CORS_DEV_ORIGINS: Joi.string()
+    .allow('')
+    .default('')
+    .custom((value: string, helpers) => {
+      try {
+        parseExactOriginList(value, {
+          allowEmpty: true,
+          fieldName: 'CORS_DEV_ORIGINS',
+        });
+        return value;
+      } catch (error) {
+        return helpers.message({
+          custom:
+            error instanceof Error
+              ? error.message
+              : 'Invalid CORS_DEV_ORIGINS configuration.',
+        });
+      }
+    }),
   SUPER_ADMIN_EMAIL: Joi.string().email().required(),
   SUPER_ADMIN_PASSWORD: Joi.string().min(8).required(),
   REDIS_URL: Joi.string().uri().required(),
@@ -15,10 +56,101 @@ export const envValidationSchema = Joi.object({
   JWT_ACCESS_TOKEN_EXPIRES_IN: Joi.string().default('15m'),
   JWT_REFRESH_TOKEN_EXPIRES_IN: Joi.string().default('7d'),
   COOKIE_DOMAIN: Joi.string().optional().allow(''),
-  COOKIE_SECURE: Joi.boolean().default(true),
-  TRUST_PROXY: Joi.number().default(0),
+  COOKIE_SECURE: Joi.boolean().when('NODE_ENV', {
+    is: 'production',
+    then: Joi.boolean().default(true),
+    otherwise: Joi.boolean().default(false),
+  }),
+  TRUST_PROXY: Joi.alternatives()
+    .try(Joi.string().allow(''), Joi.boolean(), Joi.number())
+    .default(''),
+  TRUSTED_PROXY_IPS: Joi.string().allow('').default(''),
+  SWAGGER_ENABLED: Joi.boolean().when('NODE_ENV', {
+    is: 'production',
+    then: Joi.boolean().default(false),
+    otherwise: Joi.boolean().default(true),
+  }),
   AWS_REGION: Joi.string().default('ap-south-1'),
   AWS_ACCESS_KEY_ID: Joi.string().required(),
   AWS_SECRET_ACCESS_KEY: Joi.string().required(),
   AWS_S3_BUCKET_NAME: Joi.string().required(),
-});
+  SMTP_HOST: Joi.string().when('NODE_ENV', {
+    is: 'production',
+    then: Joi.required(),
+    otherwise: Joi.optional().allow(''),
+  }),
+  SMTP_PORT: Joi.number().port().default(587),
+  SMTP_USER: Joi.string().when('NODE_ENV', {
+    is: 'production',
+    then: Joi.required(),
+    otherwise: Joi.optional().allow(''),
+  }),
+  SMTP_PASS: Joi.string().when('NODE_ENV', {
+    is: 'production',
+    then: Joi.required(),
+    otherwise: Joi.optional().allow(''),
+  }),
+  SMTP_FROM: Joi.string().optional().allow(''),
+  FRONTEND_URL: Joi.string().uri().optional().allow(''),
+  APP_NAME: Joi.string().optional().allow(''),
+  ATTENDANCE_IP_SIMULATION_ENABLED: Joi.boolean().default(false),
+  ATTENDANCE_SIMULATED_IP: Joi.string().allow('').default('122.161.64.85'),
+  QUOTATION_EMAIL_WEBHOOK_SECRET: Joi.string()
+    .allow('')
+    .optional()
+    .custom((value: string, helpers) => {
+      if (value && value.trim().length > 0 && value.trim().length < 16) {
+        return helpers.message({
+          custom:
+            'QUOTATION_EMAIL_WEBHOOK_SECRET must be at least 16 characters when provided.',
+        });
+      }
+      return value;
+    }),
+}).custom(
+  (
+    value: {
+      NODE_ENV?: string;
+      TRUST_PROXY?: unknown;
+      TRUSTED_PROXY_IPS?: unknown;
+      ATTENDANCE_IP_SIMULATION_ENABLED?: boolean;
+      ATTENDANCE_SIMULATED_IP?: string;
+    },
+    helpers,
+  ) => {
+    try {
+      parseTrustedProxyConfig(value.TRUST_PROXY, value.TRUSTED_PROXY_IPS);
+    } catch (error) {
+      return helpers.message({
+        custom:
+          error instanceof Error
+            ? error.message
+            : 'Invalid trusted proxy configuration.',
+      });
+    }
+
+    if (
+      value.ATTENDANCE_IP_SIMULATION_ENABLED === true &&
+      value.NODE_ENV !== 'development'
+    ) {
+      return helpers.message({
+        custom:
+          'ATTENDANCE_IP_SIMULATION_ENABLED cannot be enabled outside development (NODE_ENV=development).',
+      });
+    }
+
+    const simulatedIpRaw = value.ATTENDANCE_SIMULATED_IP?.trim() ?? '';
+    if (
+      (value.ATTENDANCE_IP_SIMULATION_ENABLED === true ||
+        simulatedIpRaw !== '') &&
+      !normalizeClientIp(simulatedIpRaw)
+    ) {
+      return helpers.message({
+        custom:
+          'ATTENDANCE_SIMULATED_IP must be a valid IPv4 or IPv6 address when provided.',
+      });
+    }
+
+    return value;
+  },
+);

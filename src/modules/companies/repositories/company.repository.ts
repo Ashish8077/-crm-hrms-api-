@@ -7,7 +7,13 @@ export type { CompanyLean };
 import { CompanyNote } from '../schemas/company-note.schema';
 import { CompanyDocument } from '../schemas/company-document.schema';
 import { ListCompaniesQueryDto } from '../dto/list-companies-query.dto';
+import { ExportCompaniesQueryDto } from '../dto/export-companies-query.dto';
+import {
+  DataScope,
+  buildCrmRecordScopeCondition,
+} from '../../dashboard/types/data-scope.types';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
+import { escapeRegExp } from '../../../common/utils/regex.util';
 import {
   calculateSkip,
   buildPaginationMeta,
@@ -38,28 +44,71 @@ export class CompanyRepository {
     return query.lean<CompanyLean>().exec();
   }
 
-  private buildFilterQuery(dto: ListCompaniesQueryDto): Record<string, any> {
-    const query: Record<string, any> = { deletedAt: null };
+  async findByIdIncludingDeleted(
+    id: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<CompanyLean | null> {
+    const query = this.companyModel.findOne({ _id: id });
+    if (session) query.session(session);
+    return query.lean<CompanyLean>().exec();
+  }
+
+  async findByIds(
+    ids: Types.ObjectId[],
+    session?: ClientSession,
+  ): Promise<CompanyLean[]> {
+    if (!ids.length) return [];
+    const query = this.companyModel.find({
+      _id: { $in: ids },
+      deletedAt: null,
+    });
+    if (session) query.session(session);
+    return query.lean<CompanyLean[]>().exec();
+  }
+
+  private buildScopeCondition(scope?: DataScope): Record<string, unknown> {
+    return buildCrmRecordScopeCondition(scope);
+  }
+
+  private buildFilterQuery(
+    dto: ListCompaniesQueryDto | ExportCompaniesQueryDto,
+    scope?: DataScope,
+  ): Record<string, unknown> {
+    const andConditions: Record<string, unknown>[] = [{ deletedAt: null }];
+
+    const scopeCondition = this.buildScopeCondition(scope);
+    if (Object.keys(scopeCondition).length > 0) {
+      andConditions.push(scopeCondition);
+    }
+
+    const userFilter: Record<string, unknown> = {};
 
     if (dto.status) {
-      query.status = dto.status;
+      userFilter.status = dto.status;
     }
     if (dto.industry) {
-      query.industry = dto.industry;
+      userFilter.industry = dto.industry;
     }
     if (dto.type) {
-      query.type = dto.type;
+      userFilter.type = dto.type;
     }
-    if (dto.ownerId) {
-      query.ownerId = new Types.ObjectId(dto.ownerId);
+    if (dto.tier) {
+      userFilter.tier = dto.tier;
+    }
+    if (dto.unassignedOnly) {
+      userFilter.ownerId = null;
+    } else if (dto.ownerId) {
+      userFilter.ownerId = new Types.ObjectId(dto.ownerId);
     }
     if (dto.tag) {
-      query.tags = dto.tag.trim().toLowerCase();
+      userFilter.tags = dto.tag.trim().toLowerCase();
     }
     if (dto.search) {
-      const searchRegex = new RegExp(dto.search.trim(), 'i');
-      query.$or = [
+      const cleanSearch = escapeRegExp(dto.search.trim());
+      const searchRegex = new RegExp(cleanSearch, 'i');
+      userFilter.$or = [
         { name: searchRegex },
+        { legalName: searchRegex },
         { domain: searchRegex },
         { email: searchRegex },
         { phone: searchRegex },
@@ -68,11 +117,20 @@ export class CompanyRepository {
       ];
     }
 
-    return query;
+    if (Object.keys(userFilter).length > 0) {
+      andConditions.push(userFilter);
+    }
+
+    if (andConditions.length === 1) {
+      return andConditions[0];
+    }
+
+    return { $and: andConditions };
   }
 
   async findList(
     queryDto: ListCompaniesQueryDto,
+    scope?: DataScope,
   ): Promise<PaginatedResult<CompanyLean>> {
     const {
       page = 1,
@@ -81,7 +139,7 @@ export class CompanyRepository {
       sortOrder = 'desc',
     } = queryDto;
 
-    const query = this.buildFilterQuery(queryDto);
+    const query = this.buildFilterQuery(queryDto, scope);
     const skip = calculateSkip(page, limit);
     const sortDirection = sortOrder === 'asc' ? 1 : -1;
     const sortOptions: Record<string, 1 | -1> = { [sortBy]: sortDirection };
@@ -103,9 +161,33 @@ export class CompanyRepository {
     };
   }
 
+  async findForExport(
+    queryDto: ExportCompaniesQueryDto,
+    scope?: DataScope,
+  ): Promise<CompanyLean[]> {
+    const query = this.buildFilterQuery(queryDto, scope);
+    const {
+      sortBy = 'createdAt',
+      sortOrder = 'desc',
+      limit = 10000,
+    } = queryDto;
+    const boundedLimit = Math.min(Math.max(1, limit), 10000);
+    const sortDirection = sortOrder === 'asc' ? 1 : -1;
+
+    return this.companyModel
+      .find(query)
+      .select(
+        '_id name legalName registrationNumber taxId status industry type tier domain website email phone annualRevenue currency employeeCount employeeCountRange ownerId parentCompanyId address tags createdBy createdAt updatedAt',
+      )
+      .sort({ [sortBy]: sortDirection })
+      .limit(boundedLimit)
+      .lean<CompanyLean[]>()
+      .exec();
+  }
+
   async updateById(
     id: Types.ObjectId,
-    data: Record<string, any>,
+    data: Record<string, unknown>,
     session?: ClientSession,
   ): Promise<CompanyLean | null> {
     const query = this.companyModel.findOneAndUpdate(
@@ -143,7 +225,7 @@ export class CompanyRepository {
     excludeId?: Types.ObjectId,
     session?: ClientSession,
   ): Promise<CompanyLean | null> {
-    const conditions: Array<Record<string, any>> = [];
+    const conditions: Array<Record<string, unknown>> = [];
 
     const normalizedReg = normalizeRegistrationNumber(registrationNumber);
     if (normalizedReg) {
@@ -161,7 +243,7 @@ export class CompanyRepository {
       return null;
     }
 
-    const query: Record<string, any> = {
+    const query: Record<string, unknown> = {
       deletedAt: null,
       $or: conditions,
     };

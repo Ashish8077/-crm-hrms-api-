@@ -34,7 +34,11 @@ import { CreateFollowUpDto } from './dto/create-follow-up.dto';
 import { UpdateFollowUpDto } from './dto/update-follow-up.dto';
 import { AddLeadDocumentDto } from './dto/add-lead-document.dto';
 import { ImportLeadsDto } from './dto/import-leads.dto';
-import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
+import { ConvertLeadDto } from './dto/convert-lead.dto';
+import {
+  RequirePermissions,
+  RequireAnyPermission,
+} from '../../common/decorators/require-permissions.decorator';
 import { PermissionKeys } from '../permissions/constants/permission.constant';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 
@@ -57,7 +61,7 @@ export class LeadsController {
   ) {
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    const lead = await this.leadsService.create(dto, request.user.userId, {
+    const lead = await this.leadsService.create(dto, request.user, {
       ipAddress,
       userAgent,
     });
@@ -68,26 +72,45 @@ export class LeadsController {
   @ApiOperation({ summary: 'List leads with filters, search, and pagination' })
   @ApiOkResponse({ description: 'List of leads returned successfully.' })
   @RequirePermissions(PermissionKeys.LEADS_VIEW)
-  async list(@Query() query: ListLeadsQueryDto) {
-    const result = await this.leadsService.list(query);
+  async list(
+    @Query() query: ListLeadsQueryDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const result = await this.leadsService.list(query, request.user);
     return { success: true, data: result.data, meta: result.meta };
+  }
+
+  @Get('assignable-owners')
+  @ApiOperation({
+    summary: 'List active users within caller data scope for lead assignment',
+  })
+  @ApiOkResponse({ description: 'Assignable users returned successfully.' })
+  @RequireAnyPermission(
+    PermissionKeys.LEADS_VIEW,
+    PermissionKeys.LEADS_CREATE,
+    PermissionKeys.LEADS_ASSIGN,
+    PermissionKeys.LEADS_TRANSFER,
+    PermissionKeys.LEADS_BULK_ASSIGN,
+  )
+  async getAssignableOwners(@Req() request: AuthenticatedRequest) {
+    const data = await this.leadsService.getAssignableOwners(request.user);
+    return { success: true, data };
   }
 
   @Post('import')
   @ApiOperation({ summary: 'Import multiple leads with duplicate detection' })
   @ApiCreatedResponse({ description: 'Import process completed.' })
-  @RequirePermissions(PermissionKeys.LEADS_CREATE)
+  @RequirePermissions(PermissionKeys.LEADS_IMPORT)
   async import(
     @Body() dto: ImportLeadsDto,
     @Req() request: AuthenticatedRequest,
   ) {
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    const result = await this.leadsService.importLeads(
-      dto,
-      request.user.userId,
-      { ipAddress, userAgent },
-    );
+    const result = await this.leadsService.importLeads(dto, request.user, {
+      ipAddress,
+      userAgent,
+    });
     return { success: true, data: result };
   }
 
@@ -95,8 +118,16 @@ export class LeadsController {
   @ApiOperation({ summary: 'Export leads according to query filters' })
   @ApiOkResponse({ description: 'Exported leads dataset.' })
   @RequirePermissions(PermissionKeys.LEADS_EXPORT)
-  async export(@Query() query: ListLeadsQueryDto) {
-    const data = await this.leadsService.exportLeads(query);
+  async export(
+    @Query() query: ListLeadsQueryDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const data = await this.leadsService.exportLeads(query, request.user, {
+      ipAddress,
+      userAgent,
+    });
     return { success: true, data };
   }
 
@@ -106,26 +137,28 @@ export class LeadsController {
   })
   @ApiOkResponse({ description: 'Duplicate check outcome.' })
   @RequirePermissions(PermissionKeys.LEADS_VIEW)
-  async checkDuplicate(@Body() dto: CheckDuplicateDto) {
-    const result = await this.leadsService.checkDuplicate(dto);
+  async checkDuplicate(
+    @Body() dto: CheckDuplicateDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const result = await this.leadsService.checkDuplicate(dto, request.user);
     return { success: true, data: result };
   }
 
   @Post('bulk-assign')
   @ApiOperation({ summary: 'Bulk assign multiple leads to an owner' })
   @ApiOkResponse({ description: 'Leads assigned successfully.' })
-  @RequirePermissions(PermissionKeys.LEADS_ASSIGN)
+  @RequirePermissions(PermissionKeys.LEADS_BULK_ASSIGN)
   async bulkAssign(
     @Body() dto: BulkAssignLeadsDto,
     @Req() request: AuthenticatedRequest,
   ) {
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    const result = await this.leadsService.bulkAssign(
-      dto,
-      request.user.userId,
-      { ipAddress, userAgent },
-    );
+    const result = await this.leadsService.bulkAssign(dto, request.user, {
+      ipAddress,
+      userAgent,
+    });
     return { success: true, data: result };
   }
 
@@ -134,8 +167,11 @@ export class LeadsController {
   @ApiParam({ name: 'id', description: 'Lead ID', type: String })
   @ApiOkResponse({ description: 'Lead details retrieved successfully.' })
   @RequirePermissions(PermissionKeys.LEADS_VIEW)
-  async getById(@Param('id', ParseObjectIdPipe) id: Types.ObjectId) {
-    const lead = await this.leadsService.findById(id);
+  async getById(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const lead = await this.leadsService.findById(id, request.user);
     return { success: true, data: lead };
   }
 
@@ -151,7 +187,7 @@ export class LeadsController {
   ) {
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    const lead = await this.leadsService.update(id, dto, request.user.userId, {
+    const lead = await this.leadsService.update(id, dto, request.user, {
       ipAddress,
       userAgent,
     });
@@ -173,7 +209,7 @@ export class LeadsController {
     const lead = await this.leadsService.updateStatus(
       id,
       dto.status,
-      request.user.userId,
+      request.user,
       { ipAddress, userAgent },
     );
     return { success: true, data: lead };
@@ -194,7 +230,7 @@ export class LeadsController {
     const lead = await this.leadsService.updateScore(
       id,
       dto.score,
-      request.user.userId,
+      request.user,
       { ipAddress, userAgent },
     );
     return { success: true, data: lead };
@@ -215,7 +251,7 @@ export class LeadsController {
     const lead = await this.leadsService.assignOwner(
       id,
       new Types.ObjectId(dto.ownerId),
-      request.user.userId,
+      request.user,
       { ipAddress, userAgent },
     );
     return { success: true, data: lead };
@@ -225,7 +261,7 @@ export class LeadsController {
   @ApiOperation({ summary: 'Transfer lead ownership with audit' })
   @ApiParam({ name: 'id', description: 'Lead ID', type: String })
   @ApiOkResponse({ description: 'Lead ownership transferred successfully.' })
-  @RequirePermissions(PermissionKeys.LEADS_ASSIGN)
+  @RequirePermissions(PermissionKeys.LEADS_TRANSFER)
   async transferOwner(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Body() dto: TransferLeadDto,
@@ -237,7 +273,7 @@ export class LeadsController {
       id,
       new Types.ObjectId(dto.newOwnerId),
       dto.reason,
-      request.user.userId,
+      request.user,
       { ipAddress, userAgent },
     );
     return { success: true, data: lead };
@@ -254,11 +290,29 @@ export class LeadsController {
   ) {
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    await this.leadsService.softDelete(id, request.user.userId, {
+    await this.leadsService.softDelete(id, request.user, {
       ipAddress,
       userAgent,
     });
     return { success: true, message: 'Lead successfully deleted' };
+  }
+
+  @Post(':id/restore')
+  @ApiOperation({ summary: 'Restore a soft-deleted lead' })
+  @ApiParam({ name: 'id', description: 'Lead ID', type: String })
+  @ApiOkResponse({ description: 'Lead successfully restored.' })
+  @RequirePermissions(PermissionKeys.LEADS_RESTORE)
+  async restore(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const lead = await this.leadsService.restore(id, request.user, {
+      ipAddress,
+      userAgent,
+    });
+    return { success: true, data: lead };
   }
 
   // Notes
@@ -274,7 +328,7 @@ export class LeadsController {
   ) {
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    const lead = await this.leadsService.addNote(id, dto, request.user.userId, {
+    const lead = await this.leadsService.addNote(id, dto, request.user, {
       ipAddress,
       userAgent,
     });
@@ -294,12 +348,10 @@ export class LeadsController {
   ) {
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    const lead = await this.leadsService.deleteNote(
-      id,
-      noteId,
-      request.user.userId,
-      { ipAddress, userAgent },
-    );
+    const lead = await this.leadsService.deleteNote(id, noteId, request.user, {
+      ipAddress,
+      userAgent,
+    });
     return { success: true, data: lead };
   }
 
@@ -316,12 +368,10 @@ export class LeadsController {
   ) {
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    const lead = await this.leadsService.addFollowUp(
-      id,
-      dto,
-      request.user.userId,
-      { ipAddress, userAgent },
-    );
+    const lead = await this.leadsService.addFollowUp(id, dto, request.user, {
+      ipAddress,
+      userAgent,
+    });
     return { success: true, data: lead };
   }
 
@@ -343,7 +393,7 @@ export class LeadsController {
       id,
       followUpId,
       dto,
-      request.user.userId,
+      request.user,
       { ipAddress, userAgent },
     );
     return { success: true, data: lead };
@@ -362,12 +412,10 @@ export class LeadsController {
   ) {
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    const lead = await this.leadsService.addDocument(
-      id,
-      dto,
-      request.user.userId,
-      { ipAddress, userAgent },
-    );
+    const lead = await this.leadsService.addDocument(id, dto, request.user, {
+      ipAddress,
+      userAgent,
+    });
     return { success: true, data: lead };
   }
 
@@ -387,7 +435,7 @@ export class LeadsController {
     const lead = await this.leadsService.deleteDocument(
       id,
       documentId,
-      request.user.userId,
+      request.user,
       { ipAddress, userAgent },
     );
     return { success: true, data: lead };
@@ -399,8 +447,35 @@ export class LeadsController {
   @ApiParam({ name: 'id', description: 'Lead ID', type: String })
   @ApiOkResponse({ description: 'Lead timeline returned successfully.' })
   @RequirePermissions(PermissionKeys.LEADS_VIEW)
-  async getTimeline(@Param('id', ParseObjectIdPipe) id: Types.ObjectId) {
-    const timeline = await this.leadsService.getTimeline(id);
+  async getTimeline(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const timeline = await this.leadsService.getTimeline(id, request.user);
     return { success: true, data: timeline };
+  }
+
+  @Post(':id/convert')
+  @ApiOperation({
+    summary:
+      'Convert lead to Company/Contact with strictly optional Deal creation (never forced)',
+  })
+  @ApiParam({ name: 'id', description: 'Lead ID', type: String })
+  @ApiCreatedResponse({
+    description: 'Lead converted successfully.',
+  })
+  @RequirePermissions(PermissionKeys.LEADS_EDIT)
+  async convertLead(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Body() dto: ConvertLeadDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const data = await this.leadsService.convertLead(id, dto, request.user, {
+      ipAddress,
+      userAgent,
+    });
+    return { success: true, data };
   }
 }

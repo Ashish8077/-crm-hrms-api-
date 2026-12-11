@@ -6,6 +6,10 @@ import { LeadNote } from '../schemas/lead-note.schema';
 import { LeadFollowUp } from '../schemas/lead-follow-up.schema';
 import { LeadDocument } from '../schemas/lead-document.schema';
 import { ListLeadsQueryDto } from '../dto/list-leads-query.dto';
+import {
+  DataScope,
+  buildCrmRecordScopeCondition,
+} from '../../dashboard/types/data-scope.types';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import { escapeRegExp } from '../../../common/utils/regex.util';
 import {
@@ -42,15 +46,56 @@ export class LeadRepository {
     return query.lean<LeadLean>().exec();
   }
 
-  private buildFilterQuery(queryDto: ListLeadsQueryDto): Record<string, any> {
-    const query: Record<string, any> = {
+  async findByIds(
+    ids: Types.ObjectId[],
+    session?: ClientSession,
+  ): Promise<LeadLean[]> {
+    const query = this.leadModel.find({
+      _id: { $in: ids },
       deletedAt: null,
-    };
+    });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean<LeadLean[]>().exec();
+  }
 
+  async findDeletedById(
+    id: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<LeadLean | null> {
+    const query = this.leadModel.findOne({
+      _id: id,
+      deletedAt: { $ne: null },
+    });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean<LeadLean>().exec();
+  }
+
+  private buildScopeCondition(scope?: DataScope): Record<string, unknown> {
+    return buildCrmRecordScopeCondition(scope);
+  }
+
+  private buildFilterQuery(
+    queryDto: ListLeadsQueryDto,
+    scope?: DataScope,
+  ): Record<string, unknown> {
+    const andConditions: Record<string, unknown>[] = [{ deletedAt: null }];
+
+    const scopeCondition = this.buildScopeCondition(scope);
+    if (Object.keys(scopeCondition).length > 0) {
+      andConditions.push(scopeCondition);
+    }
+
+    const userFilter: Record<string, unknown> = {};
     const {
       search,
       status,
       source,
+      priority,
+      industry,
       ownerId,
       minScore,
       maxScore,
@@ -62,25 +107,35 @@ export class LeadRepository {
     if (search) {
       const cleanSearch = escapeRegExp(search.trim());
       const searchRegex = new RegExp(cleanSearch, 'i');
-      query.$or = [
+      userFilter.$or = [
         { firstName: searchRegex },
         { lastName: searchRegex },
         { email: searchRegex },
         { phone: searchRegex },
         { companyName: searchRegex },
+        { 'address.city': searchRegex },
+        { 'address.state': searchRegex },
       ];
     }
 
     if (status) {
-      query.status = status;
+      userFilter.status = status;
     }
 
     if (source) {
-      query.source = source;
+      userFilter.source = source;
+    }
+
+    if (priority) {
+      userFilter.priority = priority;
+    }
+
+    if (industry) {
+      userFilter.industry = industry;
     }
 
     if (ownerId) {
-      query.ownerId = new Types.ObjectId(ownerId);
+      userFilter.ownerId = new Types.ObjectId(ownerId);
     }
 
     if (minScore !== undefined || maxScore !== undefined) {
@@ -91,11 +146,11 @@ export class LeadRepository {
       if (maxScore !== undefined) {
         scoreFilter.$lte = maxScore;
       }
-      query.score = scoreFilter;
+      userFilter.score = scoreFilter;
     }
 
     if (tag) {
-      query.tags = tag.trim();
+      userFilter.tags = tag.trim();
     }
 
     if (startDate || endDate) {
@@ -106,14 +161,23 @@ export class LeadRepository {
       if (endDate) {
         dateFilter.$lte = new Date(endDate);
       }
-      query.createdAt = dateFilter;
+      userFilter.createdAt = dateFilter;
     }
 
-    return query;
+    if (Object.keys(userFilter).length > 0) {
+      andConditions.push(userFilter);
+    }
+
+    if (andConditions.length === 1) {
+      return andConditions[0];
+    }
+
+    return { $and: andConditions };
   }
 
   async findList(
     queryDto: ListLeadsQueryDto,
+    scope?: DataScope,
   ): Promise<PaginatedResult<LeadLean>> {
     const {
       page = 1,
@@ -122,7 +186,7 @@ export class LeadRepository {
       sortOrder = 'desc',
     } = queryDto;
 
-    const query = this.buildFilterQuery(queryDto);
+    const query = this.buildFilterQuery(queryDto, scope);
     const skip = calculateSkip(page, limit);
     const sortDirection = sortOrder === 'asc' ? 1 : -1;
     const sortOptions: Record<string, 1 | -1> = { [sortBy]: sortDirection };
@@ -144,8 +208,11 @@ export class LeadRepository {
     };
   }
 
-  async findForExport(queryDto: ListLeadsQueryDto): Promise<LeadLean[]> {
-    const query = this.buildFilterQuery(queryDto);
+  async findForExport(
+    queryDto: ListLeadsQueryDto,
+    scope?: DataScope,
+  ): Promise<LeadLean[]> {
+    const query = this.buildFilterQuery(queryDto, scope);
     const { sortBy = 'createdAt', sortOrder = 'desc' } = queryDto;
     const sortDirection = sortOrder === 'asc' ? 1 : -1;
 
@@ -158,7 +225,7 @@ export class LeadRepository {
 
   async updateById(
     id: Types.ObjectId,
-    data: Record<string, any>,
+    data: Record<string, unknown>,
     session?: ClientSession,
   ): Promise<LeadLean | null> {
     const query = this.leadModel.findOneAndUpdate(
@@ -193,13 +260,35 @@ export class LeadRepository {
     return query.lean<LeadLean>().exec();
   }
 
+  async restore(
+    id: Types.ObjectId,
+    restoredBy: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<LeadLean | null> {
+    const query = this.leadModel.findOneAndUpdate(
+      { _id: id, deletedAt: { $ne: null } },
+      {
+        $set: {
+          deletedAt: null,
+          deletedBy: null,
+          updatedBy: restoredBy,
+        },
+      },
+      { new: true, runValidators: true },
+    );
+    if (session) {
+      query.session(session);
+    }
+    return query.lean<LeadLean>().exec();
+  }
+
   async checkDuplicate(
     email?: string,
     phone?: string,
     excludeId?: Types.ObjectId,
     session?: ClientSession,
   ): Promise<LeadLean | null> {
-    const conditions: Array<Record<string, any>> = [];
+    const conditions: Array<Record<string, unknown>> = [];
 
     if (email) {
       conditions.push({ email: email.trim().toLowerCase() });
@@ -212,7 +301,7 @@ export class LeadRepository {
       return null;
     }
 
-    const query: Record<string, any> = {
+    const query: Record<string, unknown> = {
       deletedAt: null,
       $or: conditions,
     };
@@ -343,7 +432,7 @@ export class LeadRepository {
     data: Partial<LeadFollowUp>,
     session?: ClientSession,
   ): Promise<LeadLean | null> {
-    const setFields: Record<string, any> = {
+    const setFields: Record<string, unknown> = {
       'followUps.$.updatedAt': new Date(),
     };
 

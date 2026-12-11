@@ -12,6 +12,9 @@ import {
   EmployeeLean,
   EmployeeRepository,
 } from './repositories/employee.repository';
+import { EmployeeOnboardingService } from './services/employee-onboarding.service';
+import { AuthorizationService } from '../authorization/authorization.service';
+import { EmploymentStatus } from './constants/employee.constant';
 import { StorageService } from '../storage/storage.service';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { AppError } from '../../common/errors/app-error';
@@ -23,6 +26,7 @@ import {
 import {
   ALLOWED_EMPLOYEE_DOCUMENT_MIME_TYPES,
   EmployeeDocumentCategory,
+  ESS_VISIBLE_DOCUMENT_CATEGORIES,
   MAX_DOCUMENT_FILE_SIZE,
 } from './constants/employee-document.constant';
 
@@ -32,6 +36,11 @@ describe('EmployeeDocumentsService', () => {
   let employeeRepo: jest.Mocked<EmployeeRepository>;
   let storageService: jest.Mocked<StorageService>;
   let auditLogsService: jest.Mocked<AuditLogsService>;
+  let employeeOnboardingService: jest.Mocked<EmployeeOnboardingService>;
+  let authorizationService: {
+    resolveUserModuleAccess: jest.Mock;
+    resolveUserModuleAccessByUserId: jest.Mock;
+  };
 
   const mockSession = {
     withTransaction: jest
@@ -81,6 +90,8 @@ describe('EmployeeDocumentsService', () => {
 
     employeeRepo = {
       findById: jest.fn(),
+      findByUserId: jest.fn(),
+      findSoftDeletedByUserId: jest.fn().mockResolvedValue(null),
     } as unknown as jest.Mocked<EmployeeRepository>;
 
     storageService = {
@@ -92,6 +103,23 @@ describe('EmployeeDocumentsService', () => {
     auditLogsService = {
       createAuditLog: jest.fn().mockResolvedValue(undefined),
     } as unknown as jest.Mocked<AuditLogsService>;
+
+    employeeOnboardingService = {
+      syncDocumentSubmissionStatus: jest.fn().mockResolvedValue(null),
+    } as unknown as jest.Mocked<EmployeeOnboardingService>;
+
+    authorizationService = {
+      resolveUserModuleAccess: jest.fn().mockResolvedValue({
+        hasCrmAccess: false,
+        hasHrmsAccess: true,
+        defaultRoute: '/hrms',
+      }),
+      resolveUserModuleAccessByUserId: jest.fn().mockResolvedValue({
+        hasCrmAccess: false,
+        hasHrmsAccess: true,
+        defaultRoute: '/hrms',
+      }),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -111,6 +139,14 @@ describe('EmployeeDocumentsService', () => {
         {
           provide: AuditLogsService,
           useValue: auditLogsService,
+        },
+        {
+          provide: EmployeeOnboardingService,
+          useValue: employeeOnboardingService,
+        },
+        {
+          provide: AuthorizationService,
+          useValue: authorizationService,
         },
         {
           provide: getConnectionToken(),
@@ -285,7 +321,7 @@ describe('EmployeeDocumentsService', () => {
         _id: employeeId,
       } as unknown as EmployeeLean);
       storageService.uploadFile.mockResolvedValue({
-        key: `employees/${employeeId.toString()}/documents/file.pdf`,
+        key: `hrms/employees/${employeeId.toString()}/documents/file.pdf`,
       });
 
       const createdDoc: EmployeeDocumentLean = {
@@ -293,7 +329,7 @@ describe('EmployeeDocumentsService', () => {
         employeeId,
         category: EmployeeDocumentCategory.RESUME,
         originalFileName: 'resume.pdf',
-        storageKey: `employees/${employeeId.toString()}/documents/file.pdf`,
+        storageKey: `hrms/employees/${employeeId.toString()}/documents/file.pdf`,
         mimeType: 'application/pdf',
         fileSize: validPdfContent.length,
         uploadedBy: actorId,
@@ -312,7 +348,7 @@ describe('EmployeeDocumentsService', () => {
 
       expect(storageService.uploadFile).toHaveBeenCalledWith(
         mockFile,
-        `employees/${employeeId.toString()}/documents`,
+        `hrms/employees/${employeeId.toString()}/documents`,
         [...ALLOWED_EMPLOYEE_DOCUMENT_MIME_TYPES],
         MAX_DOCUMENT_FILE_SIZE,
         '.pdf',
@@ -323,13 +359,16 @@ describe('EmployeeDocumentsService', () => {
         expect.objectContaining({
           employeeId,
           category: EmployeeDocumentCategory.RESUME,
-          storageKey: `employees/${employeeId.toString()}/documents/file.pdf`,
+          storageKey: `hrms/employees/${employeeId.toString()}/documents/file.pdf`,
           uploadedBy: actorId,
           fileSize: validPdfContent.length,
           mimeType: 'application/pdf',
         }),
         mockSession,
       );
+      expect(
+        employeeOnboardingService.syncDocumentSubmissionStatus,
+      ).toHaveBeenCalledWith(employeeId, mockSession, actorId);
       expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
         expect.objectContaining({
           actorId,
@@ -350,7 +389,7 @@ describe('EmployeeDocumentsService', () => {
       employeeRepo.findById.mockResolvedValue({
         _id: employeeId,
       } as unknown as EmployeeLean);
-      const storageKey = `employees/${employeeId.toString()}/documents/file.pdf`;
+      const storageKey = `hrms/employees/${employeeId.toString()}/documents/file.pdf`;
       storageService.uploadFile.mockResolvedValue({ key: storageKey });
 
       mockSession.withTransaction.mockRejectedValueOnce(
@@ -390,7 +429,7 @@ describe('EmployeeDocumentsService', () => {
       employeeRepo.findById.mockResolvedValue({
         _id: employeeId,
       } as unknown as EmployeeLean);
-      const storageKey = `employees/${employeeId.toString()}/documents/file.pdf`;
+      const storageKey = `hrms/employees/${employeeId.toString()}/documents/file.pdf`;
       storageService.uploadFile.mockResolvedValue({ key: storageKey });
 
       mockSession.withTransaction.mockRejectedValueOnce(
@@ -517,15 +556,59 @@ describe('EmployeeDocumentsService', () => {
       );
 
       expect(result.url).toBe('https://s3.aws.com/signed-url');
-      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
-        expect.objectContaining({
-          actorId,
-          action: AuditAction.DOCUMENT_DOWNLOADED,
-          targetModel: AuditTargetModel.EMPLOYEE_DOCUMENT,
-          targetId: documentId,
-          ipAddress: clientMetadata.ipAddress,
-          userAgent: clientMetadata.userAgent,
-        }),
+      expect(storageService.getSignedDownloadUrl).toHaveBeenCalledWith(
+        'employees/docs/resume.pdf',
+        3600,
+        null,
+        {
+          originalFileName: 'resume.pdf',
+          disposition: 'attachment',
+        },
+      );
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith({
+        actorId,
+        action: AuditAction.DOCUMENT_DOWNLOADED,
+        targetModel: AuditTargetModel.EMPLOYEE_DOCUMENT,
+        targetId: documentId,
+        details: {
+          employeeId: employeeId.toString(),
+          category: EmployeeDocumentCategory.RESUME,
+          originalFileName: 'resume.pdf',
+        },
+        ipAddress: clientMetadata.ipAddress,
+        userAgent: clientMetadata.userAgent,
+      });
+    });
+
+    it('should download new hrms/employees documents using stored storageKey verbatim', async () => {
+      const newStorageKey = `hrms/employees/${employeeId.toString()}/documents/new-uuid.pdf`;
+      employeeDocumentRepo.findById.mockResolvedValue({
+        _id: documentId,
+        employeeId,
+        category: EmployeeDocumentCategory.CONTRACT,
+        originalFileName: 'contract.pdf',
+        storageKey: newStorageKey,
+      } as unknown as EmployeeDocumentLean);
+      storageService.getSignedDownloadUrl.mockResolvedValue(
+        'https://s3.aws.com/signed-new-url',
+      );
+
+      const result = await service.getDocumentDownloadUrl(
+        employeeId,
+        documentId,
+        actorId,
+        clientMetadata,
+      );
+
+      expect(result.url).toBe('https://s3.aws.com/signed-new-url');
+      expect(storageService.getSignedDownloadUrl).toHaveBeenCalledWith(
+        newStorageKey,
+        3600,
+        null,
+        {
+          originalFileName: 'contract.pdf',
+          disposition: 'attachment',
+        },
       );
     });
   });
@@ -563,6 +646,9 @@ describe('EmployeeDocumentsService', () => {
         actorId,
         mockSession,
       );
+      expect(
+        employeeOnboardingService.syncDocumentSubmissionStatus,
+      ).toHaveBeenCalledWith(employeeId, mockSession, actorId);
       expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
         expect.objectContaining({
           actorId,
@@ -576,6 +662,274 @@ describe('EmployeeDocumentsService', () => {
       );
       expect(mockSession.endSession).toHaveBeenCalled();
       expect(storageService.deleteFile).toHaveBeenCalledWith(storageKey);
+    });
+
+    it('should delete newly uploaded hrms/employees documents using stored storageKey', async () => {
+      const newStorageKey = `hrms/employees/${employeeId.toString()}/documents/delete-uuid.pdf`;
+      employeeDocumentRepo.findById.mockResolvedValue({
+        _id: documentId,
+        employeeId,
+        category: EmployeeDocumentCategory.CERTIFICATE,
+        originalFileName: 'cert.pdf',
+        storageKey: newStorageKey,
+      } as unknown as EmployeeDocumentLean);
+
+      await service.deleteDocument(
+        employeeId,
+        documentId,
+        actorId,
+        clientMetadata,
+      );
+
+      expect(storageService.deleteFile).toHaveBeenCalledWith(newStorageKey);
+    });
+  });
+
+  describe('listOwnDocuments', () => {
+    const userId = new Types.ObjectId();
+    const mockEmployee = {
+      _id: employeeId,
+      userId,
+      employeeCode: 'EMP-001',
+      firstName: 'John',
+      lastName: 'Doe',
+      employmentStatus: EmploymentStatus.ACTIVE,
+    };
+
+    it('should throw RESOURCE_NOT_FOUND if user has no linked employee profile', async () => {
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValue(null);
+
+      await expect(
+        service.listOwnDocuments(userId, { page: 1, limit: 10 }),
+      ).rejects.toThrow(AppError);
+    });
+
+    it('should return paginated own documents list', async () => {
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValue(mockEmployee);
+      const mockDocs = [
+        {
+          _id: documentId,
+          employeeId,
+          category: EmployeeDocumentCategory.CONTRACT,
+          originalFileName: 'contract.pdf',
+          mimeType: 'application/pdf',
+          fileSize: 1024,
+          uploadedBy: actorId,
+          createdAt: new Date(),
+        },
+      ];
+      (employeeDocumentRepo.findList as jest.Mock).mockResolvedValue({
+        data: mockDocs,
+        meta: {
+          total: 1,
+          page: 1,
+          limit: 10,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const result = await service.listOwnDocuments(userId, {
+        page: 1,
+        limit: 10,
+        category: EmployeeDocumentCategory.CONTRACT,
+      });
+
+      expect(employeeRepo.findByUserId).toHaveBeenCalledWith(userId);
+      expect(employeeDocumentRepo.findList).toHaveBeenCalledWith(employeeId, {
+        page: 1,
+        limit: 10,
+        category: EmployeeDocumentCategory.CONTRACT,
+        allowedCategories: ESS_VISIBLE_DOCUMENT_CATEGORIES,
+      });
+      expect(result.data).toHaveLength(1);
+      expect(result.data[0].id).toBe(documentId.toString());
+      expect(result.data[0].category).toBe(EmployeeDocumentCategory.CONTRACT);
+    });
+  });
+
+  describe('getOwnDocumentDownloadUrl', () => {
+    const userId = new Types.ObjectId();
+    const mockEmployee = {
+      _id: employeeId,
+      userId,
+      employeeCode: 'EMP-001',
+      employmentStatus: EmploymentStatus.ACTIVE,
+    };
+
+    it('should throw RESOURCE_NOT_FOUND if user has no linked employee profile', async () => {
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValue(null);
+
+      await expect(
+        service.getOwnDocumentDownloadUrl(userId, documentId, clientMetadata),
+      ).rejects.toThrow(AppError);
+    });
+
+    it('should throw RESOURCE_NOT_FOUND if document does not exist', async () => {
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValue(mockEmployee);
+      employeeDocumentRepo.findById.mockResolvedValue(null);
+
+      await expect(
+        service.getOwnDocumentDownloadUrl(userId, documentId, clientMetadata),
+      ).rejects.toThrow(AppError);
+    });
+
+    it('should throw RESOURCE_NOT_FOUND if document belongs to a different employee', async () => {
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValue(mockEmployee);
+      const differentEmployeeId = new Types.ObjectId();
+      employeeDocumentRepo.findById.mockResolvedValue({
+        _id: documentId,
+        employeeId: differentEmployeeId,
+        category: EmployeeDocumentCategory.CONTRACT,
+        originalFileName: 'other.pdf',
+        storageKey: 'hrms/employees/other.pdf',
+        deletedAt: null,
+      } as unknown as EmployeeDocumentLean);
+
+      await expect(
+        service.getOwnDocumentDownloadUrl(userId, documentId, clientMetadata),
+      ).rejects.toThrow(AppError);
+    });
+
+    it('should throw RESOURCE_NOT_FOUND if document is soft-deleted', async () => {
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValue(mockEmployee);
+      employeeDocumentRepo.findById.mockResolvedValue({
+        _id: documentId,
+        employeeId,
+        category: EmployeeDocumentCategory.CONTRACT,
+        originalFileName: 'deleted.pdf',
+        storageKey: 'hrms/employees/deleted.pdf',
+        deletedAt: new Date(),
+      } as unknown as EmployeeDocumentLean);
+
+      await expect(
+        service.getOwnDocumentDownloadUrl(userId, documentId, clientMetadata),
+      ).rejects.toThrow(AppError);
+    });
+
+    it('should throw RESOURCE_NOT_FOUND if document category is OTHER (excluded from ESS)', async () => {
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValue(mockEmployee);
+      employeeDocumentRepo.findById.mockResolvedValue({
+        _id: documentId,
+        employeeId,
+        category: EmployeeDocumentCategory.OTHER,
+        originalFileName: 'internal-notes.pdf',
+        storageKey: 'hrms/employees/internal-notes.pdf',
+        deletedAt: null,
+      } as unknown as EmployeeDocumentLean);
+
+      await expect(
+        service.getOwnDocumentDownloadUrl(userId, documentId, clientMetadata),
+      ).rejects.toThrow(AppError);
+      expect(storageService.getSignedDownloadUrl).not.toHaveBeenCalled();
+    });
+
+    it('should throw RESOURCE_NOT_FOUND if document category is SALARY_SLIP (excluded from ESS)', async () => {
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValue(mockEmployee);
+      employeeDocumentRepo.findById.mockResolvedValue({
+        _id: documentId,
+        employeeId,
+        category: EmployeeDocumentCategory.SALARY_SLIP,
+        originalFileName: 'slip.pdf',
+        storageKey: 'hrms/employees/slip.pdf',
+        deletedAt: null,
+      } as unknown as EmployeeDocumentLean);
+
+      await expect(
+        service.getOwnDocumentDownloadUrl(userId, documentId, clientMetadata),
+      ).rejects.toThrow(AppError);
+      expect(storageService.getSignedDownloadUrl).not.toHaveBeenCalled();
+    });
+
+    it('should return signed URL with 300s expiry and create audit log for allowed category', async () => {
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValue(mockEmployee);
+      const storageKey = `hrms/employees/${employeeId.toString()}/documents/contract.pdf`;
+      employeeDocumentRepo.findById.mockResolvedValue({
+        _id: documentId,
+        employeeId,
+        category: EmployeeDocumentCategory.CONTRACT,
+        originalFileName: 'contract.pdf',
+        storageKey,
+        deletedAt: null,
+      } as unknown as EmployeeDocumentLean);
+      storageService.getSignedDownloadUrl.mockResolvedValue(
+        'https://s3.aws.com/signed-contract-url',
+      );
+
+      const result = await service.getOwnDocumentDownloadUrl(
+        userId,
+        documentId,
+        clientMetadata,
+      );
+
+      expect(result.url).toBe('https://s3.aws.com/signed-contract-url');
+      expect(storageService.getSignedDownloadUrl).toHaveBeenCalledWith(
+        storageKey,
+        300,
+        null,
+        {
+          originalFileName: 'contract.pdf',
+          disposition: 'attachment',
+        },
+      );
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith({
+        actorId: userId,
+        action: AuditAction.DOCUMENT_DOWNLOADED,
+        targetModel: AuditTargetModel.EMPLOYEE_DOCUMENT,
+        targetId: documentId,
+        details: {
+          employeeId: employeeId.toString(),
+          category: EmployeeDocumentCategory.CONTRACT,
+          originalFileName: 'contract.pdf',
+          isSelfService: true,
+        },
+        ipAddress: clientMetadata.ipAddress,
+        userAgent: clientMetadata.userAgent,
+      });
+    });
+
+    it('denies CRM-only users (!hasHrmsAccess) and INACTIVE/soft-deleted employees on listOwnDocuments and getOwnDocumentDownloadUrl', async () => {
+      authorizationService.resolveUserModuleAccessByUserId.mockResolvedValueOnce(
+        {
+          hasCrmAccess: true,
+          hasHrmsAccess: false,
+          defaultRoute: '/crm',
+        },
+      );
+      await expect(
+        service.listOwnDocuments(userId, { page: 1, limit: 10 }),
+      ).rejects.toMatchObject({ statusCode: 403 });
+
+      authorizationService.resolveUserModuleAccessByUserId.mockResolvedValueOnce(
+        {
+          hasCrmAccess: true,
+          hasHrmsAccess: false,
+          defaultRoute: '/crm',
+        },
+      );
+      await expect(
+        service.getOwnDocumentDownloadUrl(userId, documentId, clientMetadata),
+      ).rejects.toMatchObject({ statusCode: 403 });
+
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValueOnce({
+        ...mockEmployee,
+        employmentStatus: 'inactive' as EmploymentStatus,
+      });
+      await expect(
+        service.listOwnDocuments(userId, { page: 1, limit: 10 }),
+      ).rejects.toMatchObject({ statusCode: 403 });
+
+      (employeeRepo.findByUserId as jest.Mock).mockResolvedValueOnce(null);
+      (employeeRepo.findSoftDeletedByUserId as jest.Mock).mockResolvedValueOnce(
+        {
+          ...mockEmployee,
+          deletedAt: new Date(),
+        },
+      );
+      await expect(
+        service.getOwnDocumentDownloadUrl(userId, documentId, clientMetadata),
+      ).rejects.toMatchObject({ statusCode: 403 });
     });
   });
 });

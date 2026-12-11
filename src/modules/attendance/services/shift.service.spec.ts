@@ -10,7 +10,10 @@ import {
   EmployeeRepository,
 } from '../../employees/repositories/employee.repository';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
+import { AuthorizationService } from '../../authorization/authorization.service';
+import { PermissionKeys } from '../../permissions/constants/permission.constant';
 import { AuditAction } from '../../audit-logs/constants/audit-log.constant';
+import { EmploymentStatus } from '../../employees/constants/employee.constant';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
 import { CreateShiftDto } from '../dto/create-shift.dto';
@@ -20,6 +23,7 @@ describe('ShiftService', () => {
   let shiftRepo: jest.Mocked<ShiftRepository>;
   let employeeRepo: jest.Mocked<EmployeeRepository>;
   let auditLogsService: jest.Mocked<AuditLogsService>;
+  let authorizationService: jest.Mocked<AuthorizationService>;
 
   const mockSession = {
     withTransaction: jest
@@ -93,6 +97,12 @@ describe('ShiftService', () => {
           },
         },
         {
+          provide: AuthorizationService,
+          useValue: {
+            hasPermission: jest.fn().mockResolvedValue(true),
+          },
+        },
+        {
           provide: getConnectionToken(),
           useValue: mockConnection,
         },
@@ -103,6 +113,7 @@ describe('ShiftService', () => {
     shiftRepo = module.get(ShiftRepository);
     employeeRepo = module.get(EmployeeRepository);
     auditLogsService = module.get(AuditLogsService);
+    authorizationService = module.get(AuthorizationService);
 
     employeeRepo.countByShiftId.mockResolvedValue(0);
   });
@@ -354,6 +365,22 @@ describe('ShiftService', () => {
       expect(shiftRepo.create).toHaveBeenCalled();
       expect(auditLogsService.createAuditLog).toHaveBeenCalled();
       expect(result.code).toBe('GEN');
+    });
+
+    it('should translate concurrent MongoDB E11000 duplicate code errors to RESOURCE_ALREADY_EXISTS', async () => {
+      shiftRepo.findByCode.mockResolvedValue(null);
+      shiftRepo.create.mockRejectedValue({
+        code: 11000,
+        message:
+          'E11000 duplicate key error collection: shifts index: uq_shifts_code_active',
+      });
+
+      await expect(
+        service.create(dto, actorId, clientMetadata),
+      ).rejects.toMatchObject({
+        code: ErrorCode.RESOURCE_ALREADY_EXISTS,
+        statusCode: HttpStatus.CONFLICT,
+      });
     });
   });
 
@@ -689,6 +716,7 @@ describe('ShiftService', () => {
     it('should throw RESOURCE_NOT_FOUND if shift not found or inactive', async () => {
       employeeRepo.findById.mockResolvedValue({
         _id: employeeId,
+        employmentStatus: EmploymentStatus.ACTIVE,
       } as unknown as EmployeeLean);
       shiftRepo.findById.mockResolvedValue(null);
 
@@ -701,9 +729,36 @@ describe('ShiftService', () => {
       ).rejects.toThrow(AppError);
     });
 
+    it.each([
+      EmploymentStatus.PENDING_APPROVAL,
+      EmploymentStatus.RESIGNED,
+      EmploymentStatus.TERMINATED,
+    ])(
+      'should reject assigning shift when employee status is %s',
+      async (status) => {
+        employeeRepo.findById.mockResolvedValue({
+          _id: employeeId,
+          employmentStatus: status,
+        } as unknown as EmployeeLean);
+        shiftRepo.findById.mockResolvedValue(mockShift);
+
+        await expect(
+          service.assignShift(
+            { employeeId: employeeId.toString(), shiftId: shiftId.toString() },
+            actorId,
+            clientMetadata,
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.VALIDATION_ERROR,
+          statusCode: HttpStatus.BAD_REQUEST,
+        });
+      },
+    );
+
     it('should successfully update employee shiftId and create audit log', async () => {
       const mockEmp = {
         _id: employeeId,
+        employmentStatus: EmploymentStatus.ACTIVE,
       } as unknown as EmployeeLean;
       employeeRepo.findById.mockResolvedValue(mockEmp);
       employeeRepo.updateById.mockResolvedValue(mockEmp);
@@ -842,6 +897,85 @@ describe('ShiftService', () => {
       });
       expect(resolved.code).toBe('GEN');
       expect(shiftRepo.findById).not.toHaveBeenCalledWith(explicitId);
+    });
+  });
+
+  describe('service-level RBAC enforcement', () => {
+    it('rejects create, update, delete, and assignShift with 403 FORBIDDEN when actor lacks ATTENDANCE_EDIT', async () => {
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.create(
+          {
+            name: 'Night',
+            code: 'NGT',
+            startTime: '22:00',
+            endTime: '06:00',
+            isOvernight: true,
+          },
+          actorId,
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+      expect(authorizationService.hasPermission).toHaveBeenCalledWith(
+        actorId,
+        PermissionKeys.ATTENDANCE_EDIT,
+      );
+      expect(shiftRepo.create).not.toHaveBeenCalled();
+
+      await expect(
+        service.update(shiftId, { isActive: false }, actorId, clientMetadata),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+      expect(shiftRepo.updateById).not.toHaveBeenCalled();
+
+      await expect(
+        service.delete(shiftId, actorId, clientMetadata),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+      expect(shiftRepo.softDelete).not.toHaveBeenCalled();
+
+      await expect(
+        service.assignShift(
+          {
+            employeeId: new Types.ObjectId().toString(),
+            shiftId: shiftId.toString(),
+          },
+          actorId,
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+      expect(employeeRepo.updateById).not.toHaveBeenCalled();
+    });
+
+    it('rejects list and getById with 403 FORBIDDEN when actor lacks ATTENDANCE_VIEW', async () => {
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(service.list(undefined, actorId)).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+      expect(authorizationService.hasPermission).toHaveBeenCalledWith(
+        actorId,
+        PermissionKeys.ATTENDANCE_VIEW,
+      );
+      expect(shiftRepo.findAll).not.toHaveBeenCalled();
+
+      await expect(service.getById(shiftId, actorId)).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+      expect(shiftRepo.findById).not.toHaveBeenCalled();
     });
   });
 });

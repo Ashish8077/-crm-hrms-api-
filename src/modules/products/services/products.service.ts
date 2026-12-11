@@ -1,6 +1,8 @@
-import { HttpStatus, Injectable, Logger } from '@nestjs/common';
+import { HttpStatus, Injectable, Logger, Optional } from '@nestjs/common';
+import { InjectModel } from '@nestjs/mongoose';
 import * as crypto from 'crypto';
-import { Types } from 'mongoose';
+import type { Response } from 'express';
+import { Model, Types } from 'mongoose';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
 import {
@@ -8,12 +10,25 @@ import {
   buildPaginationMeta,
 } from '../../../common/pagination/pagination.util';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
+import { buildCsvDocument } from '../../../common/utils/csv-export.util';
+import { escapeRegExp } from '../../../common/utils/regex.util';
 import {
   AuditAction,
   AuditTargetModel,
 } from '../../audit-logs/constants/audit-log.constant';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { AuthenticatedUser } from '../../auth/types/auth-request.type';
+import { DashboardCacheService } from '../../dashboard/services/dashboard-cache.service';
+import { DataScopeService } from '../../dashboard/services/data-scope.service';
+import { isUnrestrictedOrgScope } from '../../dashboard/types/data-scope.types';
+import { DealStatus } from '../../deals/constants/deal-status.constant';
+import { Deal, DealDocumentType } from '../../deals/schemas/deal.schema';
+import { PermissionKeys } from '../../permissions/constants/permission.constant';
+import { PermissionRepository } from '../../permissions/repositories/permission.repository';
+import {
+  Quotation,
+  QuotationDocument,
+} from '../../quotations/schemas/quotation.schema';
 import { SystemRole } from '../../roles/constants/role.constant';
 import { RoleRepository } from '../../roles/repositories/role.repository';
 import { BillingCycle } from '../constants/billing-cycle.constant';
@@ -39,6 +54,8 @@ import {
   PriceHistoryResponseItem,
   ProductMapper,
   ProductResponse,
+  ProductVisibilityContext,
+  normalizeProductVisibility,
 } from '../mappers/product.mapper';
 import { ProductCategoryRepository } from '../repositories/product-category.repository';
 import {
@@ -57,6 +74,41 @@ import {
   roundCurrency,
 } from './price-calculator.service';
 
+export interface ProductUsageSummary {
+  productId: string;
+  scopeLevel: string;
+  financialDataHidden: boolean;
+  totalScopedDeals: number;
+  wonScopedDeals: number;
+  totalScopedQuotations: number;
+  recentDeals: Array<{
+    id: string;
+    title: string;
+    stage: string;
+    status: string;
+    amount: number | null;
+    currency: string;
+  }>;
+  recentQuotations: Array<{
+    id: string;
+    quoteNumber: string;
+    status: string;
+    grandTotal: number | null;
+    currency: string;
+  }>;
+}
+
+const PRODUCT_SENSITIVE_PERMISSION_KEYS: string[] = [
+  PermissionKeys.PRODUCTS_COST_VIEW,
+  PermissionKeys.PRODUCTS_FLOOR_PRICE_VIEW,
+  PermissionKeys.PRODUCTS_MARGIN_VIEW,
+  PermissionKeys.PRODUCTS_DISCOUNT_APPROVE,
+  PermissionKeys.PRODUCTS_PRICING_MANAGE,
+  PermissionKeys.PRODUCTS_ANALYTICS_VIEW,
+  PermissionKeys.PRODUCTS_EXPORT,
+  PermissionKeys.PRODUCTS_PRICE_OVERRIDE,
+];
+
 @Injectable()
 export class ProductsService {
   private readonly logger = new Logger(ProductsService.name);
@@ -67,18 +119,83 @@ export class ProductsService {
     private readonly roleRepository: RoleRepository,
     private readonly auditLogsService: AuditLogsService,
     private readonly priceCalculatorService: PriceCalculatorService,
+    @Optional() private readonly permissionRepository?: PermissionRepository,
+    @Optional() private readonly dataScopeService?: DataScopeService,
+    @Optional() private readonly dashboardCacheService?: DashboardCacheService,
+    @Optional()
+    @InjectModel(Deal.name)
+    private readonly dealModel?: Model<DealDocumentType>,
+    @Optional()
+    @InjectModel(Quotation.name)
+    private readonly quotationModel?: Model<QuotationDocument>,
   ) {}
 
-  async isUserAdminOrManager(user: AuthenticatedUser): Promise<boolean> {
-    if (!user || !user.roleIds || user.roleIds.length === 0) return false;
+  /**
+   * Resolves explicit, permission-driven field sensitivity and action authority.
+   * Role names NEVER expose sensitive cost/margin/floor fields on their own
+   * (except canonical system SUPER_ADMIN bypass).
+   */
+  async resolveVisibilityContext(
+    user: AuthenticatedUser,
+  ): Promise<ProductVisibilityContext> {
+    if (!user || !user.roleIds || user.roleIds.length === 0) {
+      return normalizeProductVisibility(false);
+    }
+
     const activeRoles = await this.roleRepository.findActiveByIds(user.roleIds);
-    const privilegedRoles = new Set<string>([
-      SystemRole.SUPER_ADMIN,
-      SystemRole.ADMIN,
-      SystemRole.SALES_MANAGER,
-      SystemRole.FINANCE,
-    ]);
-    return activeRoles.some((r) => privilegedRoles.has(r.key));
+    if (activeRoles.some((r) => r.key === (SystemRole.SUPER_ADMIN as string))) {
+      return normalizeProductVisibility(true);
+    }
+
+    if (!this.permissionRepository) {
+      return normalizeProductVisibility(false);
+    }
+
+    const grantedPermIds = new Set<string>();
+    for (const role of activeRoles) {
+      for (const pid of role.permissionIds || []) {
+        grantedPermIds.add(pid.toString());
+      }
+    }
+
+    if (grantedPermIds.size === 0) {
+      return normalizeProductVisibility(false);
+    }
+
+    const activePermDocs = await this.permissionRepository.findActiveByKeys(
+      PRODUCT_SENSITIVE_PERMISSION_KEYS,
+    );
+    const heldKeys = new Set<string>();
+    for (const p of activePermDocs) {
+      if (grantedPermIds.has(p._id.toString())) {
+        heldKeys.add(p.key);
+      }
+    }
+
+    return {
+      canViewCost: heldKeys.has(PermissionKeys.PRODUCTS_COST_VIEW),
+      canViewFloorPrice: heldKeys.has(PermissionKeys.PRODUCTS_FLOOR_PRICE_VIEW),
+      canViewMargin: heldKeys.has(PermissionKeys.PRODUCTS_MARGIN_VIEW),
+      canApproveDiscount: heldKeys.has(
+        PermissionKeys.PRODUCTS_DISCOUNT_APPROVE,
+      ),
+      canManagePricing: heldKeys.has(PermissionKeys.PRODUCTS_PRICING_MANAGE),
+      canViewAnalytics: heldKeys.has(PermissionKeys.PRODUCTS_ANALYTICS_VIEW),
+      canExport: heldKeys.has(PermissionKeys.PRODUCTS_EXPORT),
+      canOverridePrice: heldKeys.has(PermissionKeys.PRODUCTS_PRICE_OVERRIDE),
+      isSuperAdmin: false,
+    };
+  }
+
+  async isUserAdminOrManager(user: AuthenticatedUser): Promise<boolean> {
+    const ctx = await this.resolveVisibilityContext(user);
+    return (
+      ctx.isSuperAdmin ||
+      ctx.canApproveDiscount ||
+      ctx.canViewCost ||
+      ctx.canViewFloorPrice ||
+      ctx.canViewMargin
+    );
   }
 
   async generateUniqueSku(
@@ -156,7 +273,7 @@ export class ProductsService {
   async create(
     dto: CreateProductDto,
     actorId: Types.ObjectId,
-    callerIsAdminOrManager: boolean,
+    access: boolean | ProductVisibilityContext,
   ): Promise<ProductResponse> {
     const categoryObjectId = new Types.ObjectId(dto.categoryId);
     const category = await this.categoryRepository.findById(categoryObjectId);
@@ -240,6 +357,8 @@ export class ProductsService {
       newUnitPrice: unitPrice,
       oldCostPrice: costPrice,
       newCostPrice: costPrice,
+      oldFloorPrice: floorPrice,
+      newFloorPrice: floorPrice,
       reason: 'Initial product creation',
       changedBy: actorId,
       changedAt: new Date(),
@@ -284,16 +403,13 @@ export class ProductsService {
     });
 
     const populated = await this.productRepository.findById(created._id);
-    return ProductMapper.toResponse(
-      populated || created,
-      callerIsAdminOrManager,
-    );
+    await this.dashboardCacheService?.bumpDealsEpoch();
+    return ProductMapper.toResponse(populated || created, access);
   }
 
-  async findAll(
+  private buildListFilter(
     queryDto: ListProductsQueryDto,
-    callerIsAdminOrManager: boolean,
-  ): Promise<PaginatedResult<ProductResponse>> {
+  ): Record<string, unknown> {
     const filter: Record<string, unknown> = { deletedAt: null };
 
     if (queryDto.type) {
@@ -324,7 +440,7 @@ export class ProductsService {
     }
 
     if (queryDto.search) {
-      const regex = new RegExp(queryDto.search.trim(), 'i');
+      const regex = new RegExp(escapeRegExp(queryDto.search.trim()), 'i');
       filter.$or = [
         { name: regex },
         { sku: regex },
@@ -333,18 +449,29 @@ export class ProductsService {
       ];
     }
 
+    return filter;
+  }
+
+  async findAll(
+    queryDto: ListProductsQueryDto,
+    access: boolean | ProductVisibilityContext,
+  ): Promise<PaginatedResult<ProductResponse>> {
+    const filter = this.buildListFilter(queryDto);
+
     const page = queryDto.page || PRODUCT_DEFAULT_PAGE;
     const limit = queryDto.limit || 20;
     const skip = calculateSkip(page, limit);
+    const sortField = queryDto.sortBy || 'createdAt';
+    const sortDir: 1 | -1 = queryDto.sortOrder === 'asc' ? 1 : -1;
 
     const [items, total] = await Promise.all([
-      this.productRepository.findAll(filter, skip, limit),
+      this.productRepository.findAll(filter, skip, limit, {
+        [sortField]: sortDir,
+      }),
       this.productRepository.count(filter),
     ]);
 
-    const mapped = items.map((doc) =>
-      ProductMapper.toResponse(doc, callerIsAdminOrManager),
-    );
+    const mapped = items.map((doc) => ProductMapper.toResponse(doc, access));
 
     return {
       data: mapped,
@@ -354,7 +481,7 @@ export class ProductsService {
 
   async findActiveCatalog(
     queryDto: ListProductsQueryDto,
-    callerIsAdminOrManager: boolean,
+    access: boolean | ProductVisibilityContext,
   ): Promise<ProductResponse[]> {
     const filter: Record<string, unknown> = {};
 
@@ -367,7 +494,7 @@ export class ProductsService {
     }
 
     if (queryDto.search) {
-      const regex = new RegExp(queryDto.search.trim(), 'i');
+      const regex = new RegExp(escapeRegExp(queryDto.search.trim()), 'i');
       filter.$or = [{ name: regex }, { sku: regex }, { description: regex }];
     }
 
@@ -381,30 +508,40 @@ export class ProductsService {
       limit,
     );
 
-    return items.map((doc) =>
-      ProductMapper.toResponse(doc, callerIsAdminOrManager),
-    );
+    return items.map((doc) => ProductMapper.toResponse(doc, access));
   }
 
   async findBundles(
     page: number = 1,
     limit: number = 20,
-    callerIsAdminOrManager: boolean = false,
+    access: boolean | ProductVisibilityContext = false,
   ): Promise<ProductResponse[]> {
     const skip = calculateSkip(page, limit);
     const items = await this.productRepository.findBundles(skip, limit);
-    return items.map((doc) =>
-      ProductMapper.toResponse(doc, callerIsAdminOrManager),
-    );
+    return items.map((doc) => ProductMapper.toResponse(doc, access));
   }
 
-  async getSummary(): Promise<ProductSummaryResult> {
-    return this.productRepository.getSummary();
+  async getSummary(
+    access: boolean | ProductVisibilityContext = false,
+  ): Promise<ProductSummaryResult> {
+    const summary = await this.productRepository.getSummary();
+    const vis = normalizeProductVisibility(access);
+    if (!vis.canViewMargin) {
+      const masked: ProductSummaryResult = {
+        totalProducts: summary.totalProducts,
+        activeCount: summary.activeCount,
+        inactiveCount: summary.inactiveCount,
+        byType: summary.byType,
+        byBillingCycle: summary.byBillingCycle,
+      };
+      return masked;
+    }
+    return summary;
   }
 
   async findBySku(
     sku: string,
-    callerIsAdminOrManager: boolean,
+    access: boolean | ProductVisibilityContext,
   ): Promise<ProductResponse> {
     const product = await this.productRepository.findBySku(sku);
     if (!product) {
@@ -414,12 +551,12 @@ export class ProductsService {
         HttpStatus.NOT_FOUND,
       );
     }
-    return ProductMapper.toResponse(product, callerIsAdminOrManager);
+    return ProductMapper.toResponse(product, access);
   }
 
   async findById(
     id: Types.ObjectId,
-    callerIsAdminOrManager: boolean,
+    access: boolean | ProductVisibilityContext,
   ): Promise<ProductResponse> {
     const product = await this.productRepository.findById(id);
     if (!product) {
@@ -429,12 +566,12 @@ export class ProductsService {
         HttpStatus.NOT_FOUND,
       );
     }
-    return ProductMapper.toResponse(product, callerIsAdminOrManager);
+    return ProductMapper.toResponse(product, access);
   }
 
   async getPriceHistory(
     id: Types.ObjectId,
-    callerIsAdminOrManager: boolean,
+    access: boolean | ProductVisibilityContext,
   ): Promise<PriceHistoryResponseItem[]> {
     const product = await this.productRepository.findById(id);
     if (!product) {
@@ -445,17 +582,14 @@ export class ProductsService {
       );
     }
     const history = (await this.productRepository.getPriceHistory(id)) || [];
-    return ProductMapper.toPriceHistoryResponse(
-      history,
-      callerIsAdminOrManager,
-    );
+    return ProductMapper.toPriceHistoryResponse(history, access);
   }
 
   async update(
     id: Types.ObjectId,
     dto: UpdateProductDto,
     actorId: Types.ObjectId,
-    callerIsAdminOrManager: boolean,
+    access: boolean | ProductVisibilityContext,
   ): Promise<ProductResponse> {
     const product = await this.productRepository.findById(id);
     if (!product) {
@@ -528,15 +662,37 @@ export class ProductsService {
       userAgent: null,
     });
 
-    return ProductMapper.toResponse(updated, callerIsAdminOrManager);
+    await this.dashboardCacheService?.bumpDealsEpoch();
+    return ProductMapper.toResponse(updated, access);
   }
 
   async updatePricing(
     id: Types.ObjectId,
     dto: UpdateProductPricingDto,
     actorId: Types.ObjectId,
-    callerIsAdminOrManager: boolean,
+    access: boolean | ProductVisibilityContext,
   ): Promise<ProductResponse> {
+    const vis = normalizeProductVisibility(access);
+    if (dto.costPrice !== undefined && !vis.canViewCost && !vis.isSuperAdmin) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Insufficient permission: products.cost.view is required to modify cost price',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+    if (
+      dto.floorPrice !== undefined &&
+      !vis.canViewFloorPrice &&
+      !vis.canManagePricing &&
+      !vis.isSuperAdmin
+    ) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Insufficient permission: products.floor_price.view or products.pricing.manage is required to modify floor price',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
     const product = await this.productRepository.findByIdWithHistory(id);
     if (!product) {
       throw new AppError(
@@ -618,6 +774,8 @@ export class ProductsService {
       newUnitPrice,
       oldCostPrice: product.costPrice,
       newCostPrice,
+      oldFloorPrice: product.floorPrice,
+      newFloorPrice,
       reason: dto.reason.trim(),
       changedBy: actorId,
       changedAt: new Date(),
@@ -645,20 +803,25 @@ export class ProductsService {
       details: {
         oldUnitPrice: product.unitPrice,
         newUnitPrice,
+        oldFloorPrice: product.floorPrice,
+        newFloorPrice,
+        oldCostPrice: product.costPrice,
+        newCostPrice,
         reason: dto.reason,
       },
       ipAddress: null,
       userAgent: null,
     });
 
-    return ProductMapper.toResponse(updated, callerIsAdminOrManager);
+    await this.dashboardCacheService?.bumpDealsEpoch();
+    return ProductMapper.toResponse(updated, vis);
   }
 
   async updateBundleItems(
     id: Types.ObjectId,
     dto: UpdateBundleItemsDto,
     actorId: Types.ObjectId,
-    callerIsAdminOrManager: boolean,
+    access: boolean | ProductVisibilityContext,
   ): Promise<ProductResponse> {
     const product = await this.productRepository.findById(id);
     if (!product) {
@@ -702,14 +865,15 @@ export class ProductsService {
       userAgent: null,
     });
 
-    return ProductMapper.toResponse(updated, callerIsAdminOrManager);
+    await this.dashboardCacheService?.bumpDealsEpoch();
+    return ProductMapper.toResponse(updated, access);
   }
 
   async toggleStatus(
     id: Types.ObjectId,
     dto: ToggleProductStatusDto,
     actorId: Types.ObjectId,
-    callerIsAdminOrManager: boolean,
+    access: boolean | ProductVisibilityContext,
   ): Promise<ProductResponse> {
     const product = await this.productRepository.findById(id);
     if (!product) {
@@ -743,7 +907,8 @@ export class ProductsService {
       userAgent: null,
     });
 
-    return ProductMapper.toResponse(updated, callerIsAdminOrManager);
+    await this.dashboardCacheService?.bumpDealsEpoch();
+    return ProductMapper.toResponse(updated, access);
   }
 
   async bulkUpdateStatus(
@@ -771,6 +936,7 @@ export class ProductsService {
       userAgent: null,
     });
 
+    await this.dashboardCacheService?.bumpDealsEpoch();
     return result;
   }
 
@@ -810,12 +976,14 @@ export class ProductsService {
       ipAddress: null,
       userAgent: null,
     });
+    await this.dashboardCacheService?.bumpDealsEpoch();
   }
 
   async calculatePrice(
     dto: CalculateQuotePriceDto,
-    callerIsAdminOrManager: boolean,
+    access: boolean | ProductVisibilityContext,
   ): Promise<QuoteCalculationSummary> {
+    const vis = normalizeProductVisibility(access);
     const productIds = dto.lineItems.map(
       (item) => new Types.ObjectId(item.productId),
     );
@@ -848,7 +1016,326 @@ export class ProductsService {
       itemsForCalculation,
       dto.sellerState,
       dto.buyerState,
-      callerIsAdminOrManager,
+      vis.canApproveDiscount || vis.isSuperAdmin,
     );
+  }
+
+  async duplicateProduct(
+    id: Types.ObjectId,
+    actorId: Types.ObjectId,
+    access: boolean | ProductVisibilityContext,
+  ): Promise<ProductResponse> {
+    const existing = await this.productRepository.findById(id);
+    if (!existing) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Product not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    const categoryRaw = existing.categoryId as unknown as {
+      _id?: Types.ObjectId;
+      code?: string;
+    };
+    const catId =
+      categoryRaw && categoryRaw._id ? categoryRaw._id : existing.categoryId;
+    const catCode = categoryRaw?.code || DEFAULT_CATEGORY_CODE;
+    const newSku = await this.generateUniqueSku(existing.type, catCode);
+
+    const duplicated = await this.productRepository.create({
+      name: `${existing.name} (Copy)`,
+      sku: newSku,
+      type: existing.type,
+      categoryId: catId,
+      description: existing.description ?? null,
+      isActive: false,
+      unitPrice: existing.unitPrice,
+      costPrice: existing.costPrice,
+      floorPrice: existing.floorPrice,
+      currency: existing.currency,
+      pricingType: existing.pricingType,
+      billingCycle: existing.billingCycle,
+      unit: existing.unit,
+      pricingTiers: existing.pricingTiers || [],
+      repMaxDiscountPercent: existing.repMaxDiscountPercent,
+      managerMaxDiscountPercent: existing.managerMaxDiscountPercent,
+      hsnSacCode: existing.hsnSacCode ?? null,
+      taxRate: existing.taxRate,
+      isTaxInclusive: existing.isTaxInclusive,
+      estimatedDeliveryHours: existing.estimatedDeliveryHours ?? null,
+      requiredSkillRole: existing.requiredSkillRole ?? null,
+      bundleItems: existing.bundleItems || [],
+      priceHistory: [
+        {
+          oldUnitPrice: existing.unitPrice,
+          newUnitPrice: existing.unitPrice,
+          oldCostPrice: existing.costPrice,
+          newCostPrice: existing.costPrice,
+          oldFloorPrice: existing.floorPrice,
+          newFloorPrice: existing.floorPrice,
+          reason: `Duplicated from SKU ${existing.sku}`,
+          changedBy: actorId,
+          changedAt: new Date(),
+        },
+      ],
+      tags: existing.tags || [],
+      createdBy: actorId,
+    });
+
+    await this.auditLogsService.createAuditLog({
+      actorId,
+      action: AuditAction.PRODUCT_DUPLICATED,
+      targetId: duplicated._id,
+      targetModel: AuditTargetModel.PRODUCT,
+      details: {
+        sourceProductId: existing._id.toString(),
+        sourceSku: existing.sku,
+        newSku,
+      },
+      ipAddress: null,
+      userAgent: null,
+    });
+
+    await this.dashboardCacheService?.bumpDealsEpoch();
+    const populated = await this.productRepository.findById(duplicated._id);
+    return ProductMapper.toResponse(populated || duplicated, access);
+  }
+
+  async getProductUsage(
+    id: Types.ObjectId,
+    caller: AuthenticatedUser,
+  ): Promise<ProductUsageSummary> {
+    const product = await this.productRepository.findById(id);
+    if (!product) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Product not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    const callerId = new Types.ObjectId(caller.userId);
+    const scope = this.dataScopeService
+      ? await this.dataScopeService.resolveCallerDataScope(caller)
+      : {
+          scopeLevel: 'SELF' as const,
+          ownerIds: [callerId],
+          callerUserId: callerId,
+          canViewFinancial: true,
+          canAccessHRData: false,
+        };
+
+    const ownerFilter = isUnrestrictedOrgScope(scope)
+      ? {}
+      : {
+          $or: [
+            { ownerId: { $in: scope.ownerIds } },
+            { ownerId: null, createdBy: { $in: scope.ownerIds } },
+          ],
+        };
+
+    const [deals, totalDeals, wonDeals, quotes, totalQuotes] =
+      await Promise.all([
+        this.dealModel
+          ? this.dealModel
+              .find({
+                deletedAt: null,
+                'products.productId': id,
+                ...ownerFilter,
+              })
+              .select('_id title stage status amount currency')
+              .sort({ updatedAt: -1 })
+              .limit(10)
+              .lean()
+              .exec()
+          : Promise.resolve([]),
+        this.dealModel
+          ? this.dealModel.countDocuments({
+              deletedAt: null,
+              'products.productId': id,
+              ...ownerFilter,
+            })
+          : Promise.resolve(0),
+        this.dealModel
+          ? this.dealModel.countDocuments({
+              deletedAt: null,
+              'products.productId': id,
+              status: DealStatus.WON,
+              ...ownerFilter,
+            })
+          : Promise.resolve(0),
+        this.quotationModel
+          ? this.quotationModel
+              .find({
+                deletedAt: null,
+                isLatestRevision: true,
+                'items.productId': id,
+                ...(isUnrestrictedOrgScope(scope)
+                  ? {}
+                  : { ownerId: { $in: scope.ownerIds } }),
+              })
+              .select('_id quoteNumber status grandTotalMinor currency')
+              .sort({ updatedAt: -1 })
+              .limit(10)
+              .lean()
+              .exec()
+          : Promise.resolve([]),
+        this.quotationModel
+          ? this.quotationModel.countDocuments({
+              deletedAt: null,
+              isLatestRevision: true,
+              'items.productId': id,
+              ...(scope.scopeLevel === 'ORGANIZATION'
+                ? {}
+                : { ownerId: { $in: scope.ownerIds } }),
+            })
+          : Promise.resolve(0),
+      ]);
+
+    const hideFin = !scope.canViewFinancial;
+
+    return {
+      productId: id.toString(),
+      scopeLevel: scope.scopeLevel,
+      financialDataHidden: hideFin,
+      totalScopedDeals: totalDeals,
+      wonScopedDeals: wonDeals,
+      totalScopedQuotations: totalQuotes,
+      recentDeals: deals.map((d) => ({
+        id: d._id.toString(),
+        title: d.title,
+        stage: d.stage,
+        status: d.status,
+        amount: hideFin ? null : d.amount,
+        currency: d.currency,
+      })),
+      recentQuotations: quotes.map((q) => ({
+        id: q._id.toString(),
+        quoteNumber: q.quoteNumber,
+        status: q.status,
+        grandTotal: hideFin
+          ? null
+          : Number(((q.grandTotalMinor || 0) / 100).toFixed(2)),
+        currency: q.currency,
+      })),
+    };
+  }
+
+  async getAuditHistory(
+    id: Types.ObjectId,
+    access: boolean | ProductVisibilityContext,
+  ) {
+    const product = await this.productRepository.findById(id);
+    if (!product) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Product not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    const vis = normalizeProductVisibility(access);
+    const logs = await this.auditLogsService.listLogs({
+      targetModels: [AuditTargetModel.PRODUCT],
+      targetId: id,
+      page: 1,
+      limit: 50,
+    });
+
+    const sanitizedData = logs.data.map((entry) => {
+      const details = { ...(entry.details || {}) };
+      if (!vis.canViewCost) {
+        delete details.costPrice;
+        delete details.oldCostPrice;
+        delete details.newCostPrice;
+      }
+      if (!vis.canViewFloorPrice) {
+        delete details.floorPrice;
+        delete details.oldFloorPrice;
+        delete details.newFloorPrice;
+      }
+      return { ...entry, details };
+    });
+
+    return { data: sanitizedData, meta: logs.meta };
+  }
+
+  async exportCatalogCsv(
+    queryDto: ListProductsQueryDto,
+    actorId: Types.ObjectId,
+    access: boolean | ProductVisibilityContext,
+    res: Response,
+  ): Promise<void> {
+    const vis = normalizeProductVisibility(access);
+    const filter = this.buildListFilter(queryDto);
+    const docs = await this.productRepository.findAll(filter, 0, 1000, {
+      name: 1,
+    });
+    const mapped = docs.map((d) => ProductMapper.toResponse(d, vis));
+
+    const headers: Array<{ key: string; label: string }> = [
+      { key: 'sku', label: 'SKU' },
+      { key: 'name', label: 'Product Name' },
+      { key: 'type', label: 'Type' },
+      { key: 'category', label: 'Category' },
+      { key: 'pricingType', label: 'Pricing Type' },
+      { key: 'billingCycle', label: 'Billing Cycle' },
+      { key: 'currency', label: 'Currency' },
+      { key: 'unitPrice', label: 'Unit Price' },
+    ];
+    if (vis.canViewCost) {
+      headers.push({ key: 'costPrice', label: 'Cost Price' });
+    }
+    if (vis.canViewFloorPrice) {
+      headers.push({ key: 'floorPrice', label: 'Floor Price' });
+    }
+    if (vis.canViewMargin) {
+      headers.push({ key: 'grossMarginPercent', label: 'Gross Margin %' });
+    }
+    headers.push(
+      { key: 'repMaxDiscountPercent', label: 'Rep Max Discount %' },
+      { key: 'managerMaxDiscountPercent', label: 'Manager Max Discount %' },
+      { key: 'taxRate', label: 'Tax Rate %' },
+      { key: 'hsnSacCode', label: 'HSN/SAC' },
+      { key: 'status', label: 'Status' },
+    );
+
+    const rows = mapped.map((p) => ({
+      sku: p.sku,
+      name: p.name,
+      type: p.type,
+      category: p.category?.name || p.categoryId,
+      pricingType: p.pricingType,
+      billingCycle: p.billingCycle,
+      currency: p.currency,
+      unitPrice: p.unitPrice,
+      ...(vis.canViewCost ? { costPrice: p.costPrice ?? '' } : {}),
+      ...(vis.canViewFloorPrice ? { floorPrice: p.floorPrice ?? '' } : {}),
+      ...(vis.canViewMargin
+        ? { grossMarginPercent: p.grossMarginPercent ?? '' }
+        : {}),
+      repMaxDiscountPercent: p.repMaxDiscountPercent,
+      managerMaxDiscountPercent: p.managerMaxDiscountPercent,
+      taxRate: p.taxRate,
+      hsnSacCode: p.hsnSacCode || '',
+      status: p.isActive ? 'ACTIVE' : 'INACTIVE',
+    }));
+
+    await this.auditLogsService.createAuditLog({
+      actorId,
+      action: AuditAction.PRODUCT_EXPORTED,
+      targetId: null,
+      targetModel: AuditTargetModel.PRODUCT,
+      details: { exportedCount: rows.length },
+      ipAddress: null,
+      userAgent: null,
+    });
+
+    const csv = buildCsvDocument(headers, rows);
+    const filename = `products-catalog-${new Date().toISOString().slice(0, 10)}.csv`;
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(csv);
   }
 }

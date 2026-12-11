@@ -3,6 +3,7 @@ import { Model, Types, AnyBulkWriteOperation } from 'mongoose';
 import { Role } from '../../../modules/roles/schemas/role.schema';
 import { Permission } from '../../../modules/permissions/schemas/permission.schema';
 import { SystemRole } from '../../../modules/roles/constants/role.constant';
+import { PermissionKeys } from '../../../modules/permissions/constants/permission.constant';
 
 interface SystemRoleDefinition {
   key: SystemRole;
@@ -11,6 +12,24 @@ interface SystemRoleDefinition {
   permissionKeys: string[] | 'ALL';
 }
 
+const DEFAULT_EMPLOYEE_PERMISSION_KEYS: readonly string[] = [
+  PermissionKeys.ATTENDANCE_CREATE,
+  PermissionKeys.LEAVE_TYPES_VIEW,
+  PermissionKeys.HOLIDAYS_VIEW,
+  PermissionKeys.LEAVE_BALANCES_VIEW_OWN,
+  PermissionKeys.LEAVE_BALANCES_VIEW_OWN_TRANSACTIONS,
+  PermissionKeys.LEAVE_REQUESTS_APPLY,
+  PermissionKeys.LEAVE_REQUESTS_VIEW_OWN,
+  PermissionKeys.LEAVE_REQUESTS_CANCEL_OWN,
+  PermissionKeys.LEAVE_CALENDAR_VIEW_OWN,
+  PermissionKeys.COMP_OFF_CLAIM,
+  PermissionKeys.COMP_OFF_VIEW_OWN,
+  PermissionKeys.EXPENSES_VIEW_OWN,
+  PermissionKeys.EXPENSES_CREATE,
+  PermissionKeys.PAYSLIPS_VIEW_OWN,
+  PermissionKeys.PAYROLL_HISTORY_VIEW_OWN,
+];
+
 const SYSTEM_ROLES: SystemRoleDefinition[] = [
   {
     key: SystemRole.SUPER_ADMIN,
@@ -18,47 +37,180 @@ const SYSTEM_ROLES: SystemRoleDefinition[] = [
     description: 'System administrator with full access',
     permissionKeys: 'ALL',
   },
+];
+
+/**
+ * Default configurable baseline roles for the 3-level Sales hierarchy.
+ * Seeded with `isSystemRole: false` and `$setOnInsert` so Super Admin can
+ * dynamically customize them at runtime without being overwritten by seeds.
+ */
+const DEFAULT_SALES_ROLES: SystemRoleDefinition[] = [
   {
-    key: SystemRole.ADMIN,
-    name: 'Admin',
-    description: 'Administrative access to core system operations',
-    permissionKeys: [],
-  },
-  {
-    key: SystemRole.HR_MANAGER,
-    name: 'HR Manager',
-    description: 'Human resources management and approval access',
-    permissionKeys: [],
-  },
-  {
-    key: SystemRole.HR,
-    name: 'HR',
-    description: 'Human resources operational access',
-    permissionKeys: [],
-  },
-  {
-    key: SystemRole.FINANCE,
-    name: 'Finance',
-    description: 'Finance and payroll-related access',
-    permissionKeys: [],
+    key: SystemRole.SALES_EXECUTIVE,
+    name: 'Sales Executive',
+    description:
+      'Sales representative with SELF data scope for personal leads, activities, follow-ups, and performance',
+    permissionKeys: [
+      'leads.view',
+      'leads.create',
+      'leads.edit',
+      'sales.reports.view',
+      'sales.performance.view',
+      'sales.targets.view',
+      'contacts.view',
+      'contacts.create',
+      'contacts.edit',
+      'companies.view',
+      'companies.create',
+      'companies.edit',
+      'deals.view',
+      'deals.create',
+      'deals.edit',
+      'tasks.view',
+      'tasks.create',
+      'tasks.edit',
+      'activities.view',
+      'activities.create',
+      'activities.edit',
+      'products.view',
+      'products.analytics.view',
+      'quotations.view',
+      'quotations.create',
+      'quotations.edit',
+      'departments.view',
+      'designations.view',
+      'branches.view',
+      'teams.view',
+    ],
   },
   {
     key: SystemRole.SALES_MANAGER,
     name: 'Sales Manager',
-    description: 'Sales management and assignment access',
-    permissionKeys: [],
+    description:
+      'Team-scoped sales manager overseeing reporting sales executives, lead assignments, and team targets',
+    permissionKeys: [
+      'leads.view',
+      'leads.create',
+      'leads.edit',
+      'leads.assign',
+      'leads.transfer',
+      'leads.bulk_assign',
+      'leads.import',
+      'leads.export',
+      'sales.reports.view',
+      'sales.performance.view',
+      'sales.targets.view',
+      'sales.targets.manage',
+      'contacts.view',
+      'contacts.create',
+      'contacts.edit',
+      'contacts.assign',
+      'contacts.export',
+      'companies.view',
+      'companies.create',
+      'companies.edit',
+      'companies.assign',
+      'companies.export',
+      'deals.view',
+      'deals.create',
+      'deals.edit',
+      'deals.assign',
+      'deals.approve',
+      'deals.export',
+      'tasks.view',
+      'tasks.create',
+      'tasks.edit',
+      'tasks.assign',
+      'tasks.export',
+      'activities.view',
+      'activities.create',
+      'activities.edit',
+      'activities.export',
+      'products.view',
+      'products.discount.approve',
+      'products.analytics.view',
+      'quotations.view',
+      'quotations.create',
+      'quotations.edit',
+      'quotations.approve',
+      'quotations.export',
+      'departments.view',
+      'designations.view',
+      'branches.view',
+      'teams.view',
+    ],
   },
   {
-    key: SystemRole.SALES_EXECUTIVE,
-    name: 'Sales Executive',
-    description: 'Sales execution access',
-    permissionKeys: [],
-  },
-  {
-    key: SystemRole.EMPLOYEE,
-    name: 'Employee',
-    description: 'Employee self-service access',
-    permissionKeys: [],
+    key: SystemRole.SALES_HEAD,
+    name: 'Sales Head',
+    description:
+      'Department-scoped sales leadership overseeing all sales managers, executives, pipeline, and targets',
+    permissionKeys: [
+      'leads.view',
+      'leads.create',
+      'leads.edit',
+      'leads.delete',
+      'leads.assign',
+      'leads.transfer',
+      'leads.bulk_assign',
+      'leads.import',
+      'leads.export',
+      'leads.restore',
+      'sales.reports.view',
+      'sales.performance.view',
+      'sales.targets.view',
+      'sales.targets.manage',
+      'contacts.view',
+      'contacts.create',
+      'contacts.edit',
+      'contacts.delete',
+      'contacts.assign',
+      'contacts.export',
+      'companies.view',
+      'companies.create',
+      'companies.edit',
+      'companies.delete',
+      'companies.assign',
+      'companies.export',
+      'deals.view',
+      'deals.create',
+      'deals.edit',
+      'deals.delete',
+      'deals.assign',
+      'deals.approve',
+      'deals.export',
+      'tasks.view',
+      'tasks.create',
+      'tasks.edit',
+      'tasks.delete',
+      'tasks.assign',
+      'tasks.export',
+      'tasks.manage',
+      'activities.view',
+      'activities.create',
+      'activities.edit',
+      'activities.delete',
+      'activities.export',
+      'products.view',
+      'products.create',
+      'products.edit',
+      'products.delete',
+      'products.export',
+      'products.floor_price.view',
+      'products.pricing.manage',
+      'products.discount.approve',
+      'products.analytics.view',
+      'quotations.view',
+      'quotations.create',
+      'quotations.edit',
+      'quotations.delete',
+      'quotations.approve',
+      'quotations.export',
+      'departments.view',
+      'designations.view',
+      'branches.view',
+      'teams.view',
+    ],
   },
 ];
 
@@ -148,13 +300,121 @@ export class RoleSeed {
       });
     }
 
-    // 4. Execute
+    // 4. Execute system role ops
     if (bulkOps.length > 0) {
       await this.roleModel.bulkWrite(bulkOps);
     }
 
+    // 5. Seed baseline customizable Sales hierarchy roles only when their catalog exists
+    // Uses $setOnInsert so Super Admin runtime edits are never overwritten by seeds.
+    const salesOps: AnyBulkWriteOperation<Role>[] = [];
+    for (const roleDef of DEFAULT_SALES_ROLES) {
+      const keys =
+        roleDef.permissionKeys === 'ALL' ? [] : roleDef.permissionKeys;
+      const resolvedIds: Types.ObjectId[] = [];
+      let allPresent = true;
+
+      for (const key of keys) {
+        const permId = permissionMap.get(key);
+        if (!permId) {
+          allPresent = false;
+          break;
+        }
+        resolvedIds.push(permId);
+      }
+
+      if (!allPresent || resolvedIds.length === 0) {
+        continue;
+      }
+
+      salesOps.push({
+        updateOne: {
+          filter: { key: roleDef.key },
+          update: {
+            $setOnInsert: {
+              key: roleDef.key,
+              name: roleDef.name,
+              description: roleDef.description,
+              isSystemRole: false,
+              isActive: true,
+              permissionIds: resolvedIds,
+            },
+          },
+          upsert: true,
+        },
+      });
+    }
+
+    if (salesOps.length > 0) {
+      await this.roleModel.bulkWrite(salesOps);
+    }
+
+    // 5. Provision default active Employee role when none is configured yet
+    await this.ensureDefaultEmployeeRole(permissionMap);
+
     this.logger.log(
-      `Roles seeded successfully. System roles processed: ${SYSTEM_ROLES.length}`,
+      `Roles seeded successfully. System roles processed: ${SYSTEM_ROLES.length}, Baseline sales roles checked: ${salesOps.length}`,
+    );
+  }
+
+  private async ensureDefaultEmployeeRole(
+    permissionMap: Map<string, Types.ObjectId>,
+  ): Promise<void> {
+    const existingDefault = await this.roleModel
+      .findOne({ isDefault: true })
+      .lean()
+      .exec();
+
+    if (existingDefault) {
+      this.logger.log(
+        `Default role '${existingDefault.key}' already exists. Skipping default employee provisioning.`,
+      );
+      return;
+    }
+
+    const existingEmployeeRole = await this.roleModel
+      .findOne({ key: SystemRole.EMPLOYEE })
+      .lean()
+      .exec();
+
+    if (existingEmployeeRole) {
+      await this.roleModel
+        .updateOne(
+          { _id: existingEmployeeRole._id },
+          { $set: { isDefault: true, isActive: true } },
+        )
+        .exec();
+      this.logger.log(
+        `Marked existing '${SystemRole.EMPLOYEE}' role as active default without modifying custom permissions.`,
+      );
+      return;
+    }
+
+    const defaultPermissionIds = DEFAULT_EMPLOYEE_PERMISSION_KEYS.map((key) =>
+      permissionMap.get(key),
+    ).filter((id): id is Types.ObjectId => Boolean(id));
+
+    await this.roleModel
+      .updateOne(
+        { key: SystemRole.EMPLOYEE },
+        {
+          $setOnInsert: {
+            name: 'Employee',
+            key: SystemRole.EMPLOYEE,
+            description:
+              'Default self-service employee role for invited and onboarded staff',
+            permissionIds: defaultPermissionIds,
+            isSystemRole: false,
+            isDefault: true,
+            isActive: true,
+          },
+        },
+        { upsert: true },
+      )
+      .exec();
+
+    this.logger.log(
+      `Provisioned default active '${SystemRole.EMPLOYEE}' role with ${defaultPermissionIds.length} self-service permissions.`,
     );
   }
 }

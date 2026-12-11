@@ -8,6 +8,7 @@ import { RolesModule } from '../roles/roles.module';
 import { AuditLogsModule } from '../audit-logs/audit-logs.module';
 import { AuthorizationModule } from '../authorization/authorization.module';
 import { AuthModule } from '../auth/auth.module';
+import { EmployeesModule } from '../employees/employees.module';
 
 @Module({
   imports: [
@@ -16,6 +17,7 @@ import { AuthModule } from '../auth/auth.module';
     AuditLogsModule,
     forwardRef(() => AuthorizationModule),
     forwardRef(() => AuthModule),
+    forwardRef(() => EmployeesModule),
   ],
   controllers: [UsersController],
   providers: [UserRepository, UsersService],

@@ -21,7 +21,18 @@ export class CrmActivityRepository {
   constructor(
     @InjectModel(CrmActivity.name)
     private readonly activityModel: Model<CrmActivityDocument>,
-  ) { }
+  ) {}
+
+  private mergeClauses(
+    ...clauses: Array<Record<string, unknown> | undefined>
+  ): Record<string, unknown> {
+    const valid = clauses.filter((c): c is Record<string, unknown> =>
+      Boolean(c && Object.keys(c).length > 0),
+    );
+    if (valid.length === 0) return {};
+    if (valid.length === 1) return valid[0];
+    return { $and: valid };
+  }
 
   async create(
     data: Partial<CrmActivity>,
@@ -111,10 +122,7 @@ export class CrmActivityRepository {
     sortOrder: 'asc' | 'desc' = 'desc',
   ): Promise<PaginatedResult<CrmActivityLean>> {
     const { page = 1, limit = 20 } = queryDto;
-    const query = {
-      deletedAt: null,
-      ...filter,
-    };
+    const query = this.mergeClauses({ deletedAt: null }, filter);
     const skip = calculateSkip(page, limit);
     const sort: Record<string, 1 | -1> = {
       [sortField]: sortOrder === 'asc' ? 1 : -1,
@@ -126,6 +134,7 @@ export class CrmActivityRepository {
         .sort(sort)
         .skip(skip)
         .limit(limit)
+        .populate('performedBy', 'email')
         .lean<CrmActivityLean[]>()
         .exec(),
       this.activityModel.countDocuments(query).exec(),
@@ -142,14 +151,21 @@ export class CrmActivityRepository {
     startDate: Date,
     endDate: Date,
   ): Promise<CrmActivityLean[]> {
-    return this.activityModel
-      .find({
+    const query = this.mergeClauses(
+      {
         deletedAt: null,
-        ...callerFilter,
         type: { $in: [ActivityType.CALL, ActivityType.MEETING] },
-        activityDate: { $gte: startDate, $lte: endDate },
-      })
+        $or: [
+          { activityDate: { $gte: startDate, $lte: endDate } },
+          { scheduledStartAt: { $gte: startDate, $lte: endDate } },
+        ],
+      },
+      callerFilter,
+    );
+    return this.activityModel
+      .find(query)
       .sort({ activityDate: 1 })
+      .populate('performedBy', 'email')
       .lean<CrmActivityLean[]>()
       .exec();
   }
@@ -159,10 +175,7 @@ export class CrmActivityRepository {
     byType: Record<string, number>;
     byOutcome: Record<string, number>;
   }> {
-    const baseMatch = {
-      deletedAt: null,
-      ...callerFilter,
-    };
+    const baseMatch = this.mergeClauses({ deletedAt: null }, callerFilter);
 
     interface ActivityAggResult {
       _id: string | null;
@@ -201,5 +214,68 @@ export class CrmActivityRepository {
     }
 
     return { total, byType, byOutcome };
+  }
+
+  async findAllForExport(
+    filter: Record<string, unknown>,
+    limit = 2000,
+  ): Promise<CrmActivityLean[]> {
+    const query = this.mergeClauses({ deletedAt: null }, filter);
+    return this.activityModel
+      .find(query)
+      .sort({ activityDate: -1 })
+      .limit(limit)
+      .populate('performedBy', 'email')
+      .lean<CrmActivityLean[]>()
+      .exec();
+  }
+
+  async findMeetingConflicts(
+    userId: Types.ObjectId,
+    startAt: Date,
+    endAt: Date,
+    excludeActivityId?: Types.ObjectId,
+  ): Promise<CrmActivityLean[]> {
+    const baseQuery: Record<string, unknown> = {
+      deletedAt: null,
+      type: ActivityType.MEETING,
+      meetingStatus: { $ne: 'CANCELLED' },
+      $or: [
+        { performedBy: userId },
+        { organizerId: userId },
+        { internalAttendeeIds: userId },
+      ],
+      scheduledStartAt: { $lt: endAt },
+      scheduledEndAt: { $gt: startAt },
+    };
+    if (excludeActivityId) {
+      baseQuery._id = { $ne: excludeActivityId };
+    }
+    return this.activityModel
+      .find(baseQuery)
+      .sort({ scheduledStartAt: 1 })
+      .lean<CrmActivityLean[]>()
+      .exec();
+  }
+
+  async findPendingFollowUps(
+    callerFilter: Record<string, unknown>,
+    limit = 200,
+  ): Promise<CrmActivityLean[]> {
+    const query = this.mergeClauses(
+      {
+        deletedAt: null,
+        followUpDate: { $ne: null },
+        followUpStatus: { $ne: 'COMPLETED' },
+      },
+      callerFilter,
+    );
+    return this.activityModel
+      .find(query)
+      .sort({ followUpDate: 1 })
+      .limit(limit)
+      .populate('performedBy', 'email')
+      .lean<CrmActivityLean[]>()
+      .exec();
   }
 }

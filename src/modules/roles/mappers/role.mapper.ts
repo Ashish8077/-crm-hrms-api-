@@ -4,6 +4,7 @@ import { CreateRoleDto } from '../dto/create-role.dto';
 import {
   CreateCustomRoleData,
   UpdateCustomRoleData,
+  RoleLean,
 } from '../types/role.repository.types';
 import { RoleDocument } from '../schemas/role.schema';
 import { UpdateRoleDto } from '../dto/update-role.dto';
@@ -15,6 +16,7 @@ export interface RoleResponse {
   description?: string;
   isSystemRole: boolean;
   isActive: boolean;
+  isDefault: boolean;
   permissionIds: string[];
   createdAt: Date;
   updatedAt: Date;
@@ -32,6 +34,7 @@ export class RoleMapper {
       permissionIds,
       isSystemRole: false,
       isActive: true,
+      isDefault: dto.isDefault ?? false,
     };
   }
 
@@ -53,10 +56,14 @@ export class RoleMapper {
       data.permissionIds = permissionIds;
     }
 
+    if (dto.isDefault !== undefined) {
+      data.isDefault = dto.isDefault;
+    }
+
     return data;
   }
 
-  static toResponse(role: RoleDocument): RoleResponse {
+  static toResponse(role: RoleDocument | RoleLean): RoleResponse {
     return {
       id: role._id.toString(),
       key: role.key,
@@ -64,7 +71,8 @@ export class RoleMapper {
       description: role.description,
       isSystemRole: role.isSystemRole,
       isActive: role.isActive,
-      permissionIds: role.permissionIds.map((id) => id.toString()),
+      isDefault: Boolean(role.isDefault),
+      permissionIds: (role.permissionIds || []).map((id) => id.toString()),
       createdAt: role.createdAt,
       updatedAt: role.updatedAt,
     };

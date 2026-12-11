@@ -16,6 +16,11 @@ export type AttendanceLean = Attendance & {
   updatedAt: Date;
 };
 
+export interface CreateAbsentRecordResult {
+  created: boolean;
+  attendance?: AttendanceLean;
+}
+
 export interface MonthlyAttendanceSummary {
   totalRecords: number;
   presentDays: number;
@@ -27,6 +32,24 @@ export interface MonthlyAttendanceSummary {
   totalWorkingMinutes: number;
   totalOvertimeMinutes: number;
   totalBreakMinutes: number;
+}
+
+export interface PayrollAttendanceBucket {
+  employeeId: Types.ObjectId;
+  attendanceDate: string;
+  recordCount: number;
+  status: AttendanceStatus;
+  statuses: AttendanceStatus[];
+  isLate: boolean;
+  lateMinutes: number;
+  isEarlyDeparture: boolean;
+  earlyDepartureMinutes: number;
+  totalWorkMinutes: number;
+  totalBreakMinutes: number;
+  overtimeMinutes: number;
+  regularizationId: Types.ObjectId | null;
+  leaveRequestId: Types.ObjectId | null;
+  checkInTime?: Date | null;
 }
 
 @Injectable()
@@ -172,6 +195,31 @@ export class AttendanceRepository implements OnModuleInit {
     const query = this.attendanceModel.findOneAndUpdate(
       {
         _id: typeof id === 'string' ? new Types.ObjectId(id) : id,
+        deletedAt: null,
+      },
+      { $set: data },
+      { new: true, runValidators: true },
+    );
+    if (session) {
+      query.session(session);
+    }
+    return query.lean<AttendanceLean>().exec();
+  }
+
+  /**
+   * Layer 3: Atomic check-in transition for pre-created records (e.g. approved half-day leave).
+   * Atomically transitions status to CHECKED_IN ONLY if checkInTime is currently null.
+   * Prevents race conditions from double check-ins without distributed locks.
+   */
+  async updateCheckInForExistingLeave(
+    id: Types.ObjectId | string,
+    data: Record<string, unknown>,
+    session?: ClientSession,
+  ): Promise<AttendanceLean | null> {
+    const query = this.attendanceModel.findOneAndUpdate(
+      {
+        _id: typeof id === 'string' ? new Types.ObjectId(id) : id,
+        checkInTime: null,
         deletedAt: null,
       },
       { $set: data },
@@ -371,5 +419,297 @@ export class AttendanceRepository implements OnModuleInit {
       totalOvertimeMinutes: item.totalOvertimeMinutes ?? 0,
       totalBreakMinutes: item.totalBreakMinutes ?? 0,
     };
+  }
+
+  /**
+   * Synchronizes an approved leave day with attendance records.
+   */
+  async syncLeaveAttendance(
+    employeeId: Types.ObjectId,
+    attendanceDate: string,
+    status: AttendanceStatus,
+    shiftId: Types.ObjectId,
+    shiftSnapshot: Record<string, unknown>,
+    leaveRequestId: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<AttendanceLean> {
+    const existing = await this.findByEmployeeAndDate(
+      employeeId,
+      attendanceDate,
+      session,
+    );
+    if (existing) {
+      const query = this.attendanceModel.findOneAndUpdate(
+        { _id: existing._id },
+        {
+          $set: {
+            status,
+            leaveRequestId,
+          },
+        },
+        { new: true },
+      );
+      if (session) {
+        query.session(session);
+      }
+      return (await query.lean<AttendanceLean>().exec())!;
+    }
+
+    const doc = new this.attendanceModel({
+      employeeId,
+      attendanceDate,
+      date: new Date(`${attendanceDate}T00:00:00.000Z`),
+      shiftId,
+      shiftSnapshot,
+      status,
+      leaveRequestId,
+      checkInTime: null,
+      checkOutTime: null,
+      breaks: [],
+    });
+    const saved = await doc.save({ session });
+    return saved.toObject() as AttendanceLean;
+  }
+
+  /**
+   * Clears future attendance records linked to a cancelled leave request.
+   */
+  async removeFutureLeaveAttendance(
+    leaveRequestId: Types.ObjectId,
+    currentDate: string,
+    session?: ClientSession,
+  ): Promise<void> {
+    await this.attendanceModel.updateMany(
+      {
+        leaveRequestId,
+        attendanceDate: { $gt: currentDate },
+        deletedAt: null,
+      },
+      {
+        $set: {
+          deletedAt: new Date(),
+        },
+      },
+      { session },
+    );
+  }
+
+  /**
+   * Detects MongoDB unique compound index duplicate key error (code 11000).
+   */
+  isDuplicateKeyError(error: unknown): boolean {
+    if (typeof error !== 'object' || error === null) return false;
+    const err = error as Record<string, unknown>;
+    if (err.code === 11000) return true;
+    if (typeof err.message === 'string' && err.message.includes('E11000'))
+      return true;
+    if (err.name === 'MongoServerError' && err.code === 11000) return true;
+    if (err.name === 'MongoBulkWriteError' && err.code === 11000) return true;
+    if (err.cause && typeof err.cause === 'object') {
+      const cause = err.cause as Record<string, unknown>;
+      if (
+        cause.code === 11000 ||
+        (typeof cause.message === 'string' && cause.message.includes('E11000'))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Layer 3: Atomically creates an ABSENT attendance record.
+   * Catches duplicate key races (E11000) from concurrent workers safely without failing.
+   */
+  async createAbsentRecord(
+    data: Partial<Attendance>,
+    session?: ClientSession,
+  ): Promise<CreateAbsentRecordResult> {
+    try {
+      const doc = new this.attendanceModel(data);
+      const saved = await doc.save({ session });
+      return { created: true, attendance: saved.toObject() as AttendanceLean };
+    } catch (error: unknown) {
+      if (this.isDuplicateKeyError(error)) {
+        return { created: false };
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Batch payroll-period attendance aggregation grouped by (employeeId, attendanceDate).
+   * Preserves per-day recordCount to detect duplicate daily records while returning
+   * compact employee-day buckets for server-side payroll summary normalization.
+   */
+  async aggregateForPayrollPeriod(
+    employeeIds: Types.ObjectId[],
+    startDate: string,
+    endDate: string,
+  ): Promise<
+    Array<{
+      employeeId: Types.ObjectId;
+      attendanceDate: string;
+      recordCount: number;
+      status: AttendanceStatus;
+      statuses: AttendanceStatus[];
+      isLate: boolean;
+      lateMinutes: number;
+      isEarlyDeparture: boolean;
+      earlyDepartureMinutes: number;
+      totalWorkMinutes: number;
+      totalBreakMinutes: number;
+      overtimeMinutes: number;
+      regularizationId: Types.ObjectId | null;
+      leaveRequestId: Types.ObjectId | null;
+    }>
+  > {
+    if (employeeIds.length === 0) return [];
+
+    return this.attendanceModel
+      .aggregate<{
+        employeeId: Types.ObjectId;
+        attendanceDate: string;
+        recordCount: number;
+        status: AttendanceStatus;
+        statuses: AttendanceStatus[];
+        isLate: boolean;
+        lateMinutes: number;
+        isEarlyDeparture: boolean;
+        earlyDepartureMinutes: number;
+        totalWorkMinutes: number;
+        totalBreakMinutes: number;
+        overtimeMinutes: number;
+        regularizationId: Types.ObjectId | null;
+        leaveRequestId: Types.ObjectId | null;
+        checkInTime: Date | null;
+      }>([
+        {
+          $match: {
+            employeeId: { $in: employeeIds },
+            attendanceDate: { $gte: startDate, $lte: endDate },
+            deletedAt: null,
+          },
+        },
+        {
+          $sort: {
+            employeeId: 1,
+            attendanceDate: 1,
+            createdAt: -1,
+            _id: -1,
+          },
+        },
+        {
+          $group: {
+            _id: {
+              employeeId: '$employeeId',
+              attendanceDate: '$attendanceDate',
+            },
+            recordCount: { $sum: 1 },
+            status: { $first: '$status' },
+            statuses: { $push: '$status' },
+            isLate: { $first: { $ifNull: ['$isLate', false] } },
+            lateMinutes: { $first: { $ifNull: ['$lateMinutes', 0] } },
+            isEarlyDeparture: {
+              $first: { $ifNull: ['$isEarlyDeparture', false] },
+            },
+            earlyDepartureMinutes: {
+              $first: { $ifNull: ['$earlyDepartureMinutes', 0] },
+            },
+            totalWorkMinutes: { $first: { $ifNull: ['$totalWorkMinutes', 0] } },
+            totalBreakMinutes: {
+              $first: { $ifNull: ['$totalBreakMinutes', 0] },
+            },
+            overtimeMinutes: { $first: { $ifNull: ['$overtimeMinutes', 0] } },
+            regularizationId: {
+              $first: { $ifNull: ['$regularizationId', null] },
+            },
+            leaveRequestId: { $first: { $ifNull: ['$leaveRequestId', null] } },
+            checkInTime: { $first: { $ifNull: ['$checkInTime', null] } },
+          },
+        },
+        {
+          $project: {
+            _id: 0,
+            employeeId: '$_id.employeeId',
+            attendanceDate: '$_id.attendanceDate',
+            recordCount: 1,
+            status: 1,
+            statuses: 1,
+            isLate: 1,
+            lateMinutes: 1,
+            isEarlyDeparture: 1,
+            earlyDepartureMinutes: 1,
+            totalWorkMinutes: 1,
+            totalBreakMinutes: 1,
+            overtimeMinutes: 1,
+            regularizationId: 1,
+            leaveRequestId: 1,
+            checkInTime: 1,
+          },
+        },
+      ])
+      .exec();
+  }
+
+  /**
+   * Retrieves aggregated attendance record counts grouped by status for a given calendar date.
+   * Hits the `ix_attendance_date_status` index (`attendanceDate`, `status`, `deletedAt`).
+   */
+  async getDailyStatusCounts(
+    attendanceDate: string,
+  ): Promise<Map<AttendanceStatus, number>> {
+    const rows = await this.attendanceModel.aggregate<{
+      _id: AttendanceStatus;
+      count: number;
+    }>([
+      { $match: { attendanceDate, deletedAt: null } },
+      { $group: { _id: '$status', count: { $sum: 1 } } },
+    ]);
+
+    const statusMap = new Map<AttendanceStatus, number>();
+    for (const row of rows) {
+      statusMap.set(row._id, row.count);
+    }
+    return statusMap;
+  }
+
+  /**
+   * Returns a set of string employee IDs who have at least one attendance record on the specified date.
+   */
+  async findPunchedEmployeeIds(attendanceDate: string): Promise<Set<string>> {
+    const ids = await this.attendanceModel.distinct('employeeId', {
+      attendanceDate,
+      deletedAt: null,
+    });
+    return new Set(ids.map((id: Types.ObjectId) => id.toString()));
+  }
+
+  /**
+   * Returns lightweight attendance status entries across one or more calendar dates.
+   * Enables per-employee date matching when branches span multiple timezones or active overnight shifts cross midnight.
+   */
+  async findDailyStatusesByDates(attendanceDates: string[]): Promise<
+    Array<{
+      employeeId: Types.ObjectId;
+      attendanceDate: string;
+      status: AttendanceStatus;
+    }>
+  > {
+    if (attendanceDates.length === 0) return [];
+    return this.attendanceModel
+      .find({
+        attendanceDate: { $in: attendanceDates },
+        deletedAt: null,
+      })
+      .select('employeeId attendanceDate status')
+      .lean<
+        Array<{
+          employeeId: Types.ObjectId;
+          attendanceDate: string;
+          status: AttendanceStatus;
+        }>
+      >()
+      .exec();
   }
 }

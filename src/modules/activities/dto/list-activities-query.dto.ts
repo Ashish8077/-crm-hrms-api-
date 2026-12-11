@@ -12,6 +12,11 @@ import {
   ActivityEntityType,
   ActivityOutcome,
   ActivityType,
+  CallDirection,
+  CallStatus,
+  FollowUpStatus,
+  MeetingStatus,
+  MeetingType,
 } from '../../../common/schemas/crm-activity.schema';
 import { ACTIVITY_SORTABLE_FIELDS } from '../activities.constants';
 
@@ -59,6 +64,58 @@ export class ListActivitiesQueryDto extends PaginationQueryDto {
   @IsDateString()
   @IsOptional()
   dateTo?: string;
+
+  @ApiPropertyOptional({ enum: CallDirection })
+  @IsEnum(CallDirection)
+  @IsOptional()
+  callDirection?: CallDirection;
+
+  @ApiPropertyOptional({ enum: CallStatus })
+  @IsEnum(CallStatus)
+  @IsOptional()
+  callStatus?: CallStatus;
+
+  @ApiPropertyOptional({ enum: MeetingType })
+  @IsEnum(MeetingType)
+  @IsOptional()
+  meetingType?: MeetingType;
+
+  @ApiPropertyOptional({ enum: MeetingStatus })
+  @IsEnum(MeetingStatus)
+  @IsOptional()
+  meetingStatus?: MeetingStatus;
+
+  @ApiPropertyOptional({ enum: FollowUpStatus })
+  @IsEnum(FollowUpStatus)
+  @IsOptional()
+  followUpStatus?: FollowUpStatus;
+
+  @ApiPropertyOptional({
+    enum: [
+      'ALL',
+      'UPCOMING',
+      'COMPLETED',
+      'OVERDUE',
+      'FOLLOW_UPS',
+      'MISSED_CALLS',
+    ],
+  })
+  @IsIn([
+    'ALL',
+    'UPCOMING',
+    'COMPLETED',
+    'OVERDUE',
+    'FOLLOW_UPS',
+    'MISSED_CALLS',
+  ])
+  @IsOptional()
+  queue?:
+    | 'ALL'
+    | 'UPCOMING'
+    | 'COMPLETED'
+    | 'OVERDUE'
+    | 'FOLLOW_UPS'
+    | 'MISSED_CALLS';
 
   @ApiPropertyOptional({
     description: 'Field to sort by',

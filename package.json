@@ -21,6 +21,14 @@
     "test:e2e": "cross-env NODE_ENV=test jest --config ./test/jest-e2e.json",
     "seed:dev": "pnpm run build && cross-env NODE_ENV=development node dist/database/seed/seed.js",
     "seed:prod": "pnpm run build && cross-env NODE_ENV=production node dist/database/seed/seed.js",
+    "seed:emp0030-payroll:dev": "pnpm run build && cross-env NODE_ENV=development node dist/database/seed/payroll-test-data-emp0030.seed.js",
+    "seed:all-payroll:dev": "pnpm run build && cross-env NODE_ENV=development node dist/database/seed/payroll-test-data-all-dev.seed.js",
+    "migrate:roles:dev": "pnpm run build && cross-env NODE_ENV=development node dist/database/migrations/convert-legacy-system-roles.migration.js",
+    "migrate:roles:prod": "pnpm run build && cross-env NODE_ENV=production node dist/database/migrations/convert-legacy-system-roles.migration.js",
+    "migrate:salary-components:dev": "pnpm run build && cross-env NODE_ENV=development node dist/database/migrations/migrate-salary-component-types.migration.js",
+    "migrate:salary-components:prod": "pnpm run build && cross-env NODE_ENV=production node dist/database/migrations/migrate-salary-component-types.migration.js",
+    "migrate:employee-attendance:dev": "pnpm run build && cross-env NODE_ENV=development node dist/database/migrations/strip-privileged-attendance-from-employee-roles.migration.js",
+    "migrate:employee-attendance:prod": "pnpm run build && cross-env NODE_ENV=production node dist/database/migrations/strip-privileged-attendance-from-employee-roles.migration.js",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
@@ -41,6 +49,8 @@
     "class-validator": "^0.15.1",
     "compression": "^1.8.1",
     "cookie-parser": "^1.4.7",
+    "decimal.js": "^10.6.0",
+    "exceljs": "^4.4.0",
     "helmet": "^8.3.0",
     "ioredis": "^6.0.0",
     "joi": "^18.2.5",
@@ -59,6 +69,7 @@
     "@nestjs/schematics": "^11.0.0",
     "@nestjs/testing": "^11.0.1",
     "@types/cookie-parser": "^1.4.10",
+    "@types/exceljs": "^1.3.2",
     "@types/express": "^5.0.0",
     "@types/jest": "^30.0.0",
     "@types/multer": "^2.3.0",
@@ -103,7 +114,7 @@
       "^(\\.{1,2}/.*)\\.js$": "$1"
     },
     "transformIgnorePatterns": [
-      "node_modules/(?!.*@nestjs/(jwt|terminus))"
+      "node_modules/(?!.*@nestjs/(jwt|terminus|schedule))"
     ]
   }
 }

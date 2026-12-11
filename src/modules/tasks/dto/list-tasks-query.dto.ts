@@ -10,6 +10,7 @@ import {
 import { PaginationQueryDto } from '../../../common/pagination/dto/pagination-query.dto';
 import { TaskStatus } from '../constants/task-status.constant';
 import { TaskPriority } from '../constants/task-priority.constant';
+import { TaskQueueScope, TaskType } from '../constants/task.constant';
 import { TaskRelatedEntityType } from '../schemas/task.schema';
 
 export const TASK_SORTABLE_FIELDS = [
@@ -72,6 +73,26 @@ export class ListTasksQueryDto extends PaginationQueryDto {
   @IsDateString()
   @IsOptional()
   dueAfter?: string;
+
+  @ApiPropertyOptional({ enum: TaskType })
+  @IsEnum(TaskType)
+  @IsOptional()
+  taskType?: TaskType;
+
+  @ApiPropertyOptional({ enum: TaskQueueScope })
+  @IsEnum(TaskQueueScope)
+  @IsOptional()
+  queue?: TaskQueueScope;
+
+  @ApiPropertyOptional({ description: 'Filter by tag name' })
+  @IsString()
+  @IsOptional()
+  tag?: string;
+
+  @ApiPropertyOptional({ description: 'Filter subtasks under parent task ID' })
+  @IsMongoId()
+  @IsOptional()
+  parentTaskId?: string;
 
   @ApiPropertyOptional({
     description: 'Field to sort by',

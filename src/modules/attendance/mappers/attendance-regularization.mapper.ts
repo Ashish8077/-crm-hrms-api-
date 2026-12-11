@@ -7,10 +7,12 @@ import { AttendanceRegularizationLean } from '../repositories/attendance-regular
 import { AttendanceRegularization } from '../schemas/attendance-regularization.schema';
 import { CreateRegularizationDto } from '../dto/create-regularization.dto';
 import { AttendanceCalculationUtil } from '../utils/attendance-calculation.util';
+import type { EmployeeSummaryDto } from '../../employees/dto/employee-lookup-response.dto';
 
 export interface AttendanceRegularizationResponse {
   id: string;
   employeeId: string;
+  employee?: EmployeeSummaryDto;
   attendanceId: string | null;
   attendanceDate: string;
   type: RegularizationType;
@@ -81,10 +83,16 @@ export class AttendanceRegularizationMapper {
    */
   static toResponse(
     doc: AttendanceRegularizationLean,
+    employeeSummary?: EmployeeSummaryDto,
   ): AttendanceRegularizationResponse {
+    const resolvedEmployee =
+      employeeSummary ??
+      (doc as AttendanceRegularizationLean & { employee?: EmployeeSummaryDto })
+        .employee;
     return {
       id: doc._id.toString(),
       employeeId: doc.employeeId.toString(),
+      ...(resolvedEmployee ? { employee: resolvedEmployee } : {}),
       attendanceId: doc.attendanceId ? doc.attendanceId.toString() : null,
       attendanceDate: doc.attendanceDate,
       type: doc.type ?? RegularizationType.TIME_CORRECTION,
@@ -117,7 +125,13 @@ export class AttendanceRegularizationMapper {
 
   static toResponseList(
     docs: AttendanceRegularizationLean[],
+    employeeMap?: Map<string, EmployeeSummaryDto>,
   ): AttendanceRegularizationResponse[] {
-    return docs.map((d) => AttendanceRegularizationMapper.toResponse(d));
+    return docs.map((d) =>
+      AttendanceRegularizationMapper.toResponse(
+        d,
+        employeeMap?.get(d.employeeId.toString()),
+      ),
+    );
   }
 }

@@ -93,6 +93,12 @@ export class GeoLocation {
 
   @Prop({ type: Number, default: null })
   distanceMeters?: number | null;
+
+  @Prop({ type: Boolean })
+  isSimulatedIp?: boolean;
+
+  @Prop({ type: String, trim: true })
+  simulatedIp?: string;
 }
 
 @Schema({ _id: false })
@@ -205,6 +211,12 @@ export class Attendance {
   @Prop({ type: GeoLocation })
   checkOutLocation?: GeoLocation;
 
+  @Prop({ type: Boolean, default: false })
+  checkoutNeedsReview?: boolean;
+
+  @Prop({ type: String, default: null, trim: true })
+  checkoutReviewReason?: string | null;
+
   @Prop({ type: String, trim: true })
   checkInNotes?: string;
 
@@ -223,6 +235,22 @@ export class Attendance {
     default: null,
   })
   regularizationId!: Types.ObjectId | null;
+
+  @Prop({
+    type: Types.ObjectId,
+    ref: 'LeaveRequest',
+    default: null,
+    index: true,
+  })
+  leaveRequestId?: Types.ObjectId | null;
+
+  @Prop({
+    type: Types.ObjectId,
+    ref: 'WorkModeRequest',
+    default: null,
+    index: true,
+  })
+  workModeRequestId?: Types.ObjectId | null;
 
   @Prop({ type: Date, default: null, index: true })
   deletedAt!: Date | null;

@@ -43,8 +43,8 @@ export interface ContactResponse {
   department?: string | null;
   isPrimaryContact: boolean;
   decisionRole: string;
-  address?: Record<string, any>;
-  socialLinks?: Record<string, any>;
+  address?: Record<string, unknown>;
+  socialLinks?: Record<string, unknown>;
   ownerId?: string | null;
   owner?: { id: string; email?: string } | null;
   leadId?: string | null;
@@ -66,6 +66,7 @@ export interface ContactResponse {
     uploadedBy: string;
     uploadedAt: Date;
   }>;
+  createdBy?: string | null;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -119,8 +120,8 @@ export class ContactMapper {
   static toUpdateData(
     dto: UpdateContactDto,
     actorId: Types.ObjectId,
-  ): Record<string, any> {
-    const data: Record<string, any> = {
+  ): Record<string, unknown> {
+    const data: Record<string, unknown> = {
       updatedBy: actorId,
     };
 
@@ -210,8 +211,8 @@ export class ContactMapper {
       department: contact.department ?? null,
       isPrimaryContact: contact.isPrimaryContact || false,
       decisionRole: contact.decisionRole,
-      address: contact.address || {},
-      socialLinks: contact.socialLinks || {},
+      address: (contact.address || {}) as Record<string, unknown>,
+      socialLinks: (contact.socialLinks || {}) as Record<string, unknown>,
       ownerId: contact.ownerId ? contact.ownerId.toString() : null,
       owner: owner
         ? {
@@ -240,6 +241,7 @@ export class ContactMapper {
         uploadedBy: d.uploadedBy.toString(),
         uploadedAt: d.uploadedAt || new Date(),
       })),
+      createdBy: contact.createdBy ? contact.createdBy.toString() : null,
       createdAt: contact.createdAt,
       updatedAt: contact.updatedAt,
     };

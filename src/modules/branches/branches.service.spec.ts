@@ -2,10 +2,14 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getConnectionToken } from '@nestjs/mongoose';
 import { Types } from 'mongoose';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 import { BranchesService } from './branches.service';
 import { BranchRepository } from './repositories/branch.repository';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { Branch } from './schemas/branch.schema';
+import { CreateBranchDto } from './dto/create-branch.dto';
+import { OfficeVerificationMode } from './constants/branch.constant';
 import { ErrorCode } from '../../common/errors/error-codes';
 import { ClientMetadata } from '../../common/types/client-metadata.type';
 
@@ -234,6 +238,268 @@ describe('BranchesService', () => {
       expect(result.isActive).toBe(true);
       expect(branchRepository.updateStatus).not.toHaveBeenCalled();
       expect(auditLogsService.createAuditLog).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('timezone persistence, response mapping, and DTO validation', () => {
+    const branchId = new Types.ObjectId();
+
+    it('should persist custom timezone on create and return it in response', async () => {
+      branchRepository.findByName.mockResolvedValue(null);
+      branchRepository.create.mockResolvedValue({
+        _id: branchId,
+        name: 'Austin Office',
+        timezone: 'America/Chicago',
+        isActive: true,
+      } as unknown as Branch & { _id: Types.ObjectId });
+
+      const result = await service.create(
+        { name: 'Austin Office', timezone: 'America/Chicago' },
+        actorId,
+        clientMetadata,
+      );
+
+      expect(branchRepository.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: 'Austin Office',
+          timezone: 'America/Chicago',
+        }),
+        mockSession,
+      );
+      expect(result.timezone).toBe('America/Chicago');
+    });
+
+    it('should default response timezone to Asia/Kolkata when stored document omits timezone', async () => {
+      branchRepository.findByName.mockResolvedValue(null);
+      branchRepository.create.mockResolvedValue({
+        _id: branchId,
+        name: 'Legacy Branch',
+        isActive: true,
+      } as unknown as Branch & { _id: Types.ObjectId });
+
+      const result = await service.create(
+        { name: 'Legacy Branch' },
+        actorId,
+        clientMetadata,
+      );
+
+      expect(result.timezone).toBe('Asia/Kolkata');
+    });
+
+    it('should update timezone, include it in response, and record timezone change in audit log', async () => {
+      const existingBranch = {
+        _id: branchId,
+        name: 'London Hub',
+        timezone: 'Asia/Kolkata',
+        isActive: true,
+      };
+      const updatedBranch = {
+        ...existingBranch,
+        timezone: 'Europe/London',
+      };
+
+      branchRepository.findById.mockResolvedValue(
+        existingBranch as unknown as Branch & { _id: Types.ObjectId },
+      );
+      branchRepository.updateById.mockResolvedValue(
+        updatedBranch as unknown as Branch & { _id: Types.ObjectId },
+      );
+
+      const result = await service.update(
+        branchId,
+        { timezone: 'Europe/London' },
+        actorId,
+        clientMetadata,
+      );
+
+      expect(branchRepository.updateById).toHaveBeenCalledWith(
+        branchId,
+        expect.objectContaining({ timezone: 'Europe/London' }),
+        mockSession,
+      );
+      expect(result.timezone).toBe('Europe/London');
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          details: {
+            changes: {
+              timezone: { from: 'Asia/Kolkata', to: 'Europe/London' },
+            },
+          },
+        }),
+        mockSession,
+      );
+    });
+
+    it('should validate IANA timezone strings cleanly in CreateBranchDto', async () => {
+      const validDto = plainToInstance(CreateBranchDto, {
+        name: 'Singapore Office',
+        timezone: '  Asia/Singapore  ',
+      });
+      const validErrors = await validate(validDto);
+      expect(validErrors).toHaveLength(0);
+      expect(validDto.timezone).toBe('Asia/Singapore');
+
+      const invalidDto = plainToInstance(CreateBranchDto, {
+        name: 'Invalid Branch',
+        timezone: 'Mars/Olympus',
+      });
+      const invalidErrors = await validate(invalidDto);
+      expect(invalidErrors.length).toBeGreaterThan(0);
+      expect(invalidErrors[0].property).toBe('timezone');
+    });
+  });
+
+  describe('Pre-Phase 2: Attendance Verification Config & 60m Default Radius', () => {
+    const branchId = new Types.ObjectId();
+
+    it('defaults new branch radiusMeters to 60 and verificationMode to IP_ONLY when omitted', async () => {
+      branchRepository.findByName.mockResolvedValue(null);
+      branchRepository.create.mockImplementation((data) =>
+        Promise.resolve({
+          _id: branchId,
+          isActive: true,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          ...data,
+        } as unknown as Branch & { _id: Types.ObjectId }),
+      );
+
+      const res = await service.create(
+        { name: 'Minimal Branch' },
+        actorId,
+        clientMetadata,
+      );
+
+      expect(branchRepository.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          radiusMeters: 60,
+          verificationMode: OfficeVerificationMode.IP_ONLY,
+          enforceIpCheck: true,
+          allowedIps: [],
+        }),
+        mockSession,
+      );
+      expect(res.radiusMeters).toBe(60);
+      expect(res.verificationMode).toBe(OfficeVerificationMode.IP_ONLY);
+      expect(res.isVerificationConfigValid).toBe(false);
+    });
+
+    it('preserves explicitly configured branch radius on create and update when omitted in PATCH', async () => {
+      const existing = {
+        _id: branchId,
+        name: 'Campus A',
+        latitude: 12.9716,
+        longitude: 77.5946,
+        radiusMeters: 250,
+        verificationMode: OfficeVerificationMode.GPS_ONLY,
+        enforceIpCheck: false,
+        allowedIps: [],
+        isActive: true,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+      branchRepository.findById.mockResolvedValue(
+        existing as unknown as Branch & { _id: Types.ObjectId },
+      );
+      branchRepository.findByName.mockResolvedValue(null);
+      branchRepository.updateById.mockResolvedValue({
+        ...existing,
+        name: 'Campus A Renamed',
+      } as unknown as Branch & { _id: Types.ObjectId });
+
+      const updated = await service.update(
+        branchId,
+        { name: 'Campus A Renamed' },
+        actorId,
+        clientMetadata,
+      );
+
+      expect(branchRepository.updateById).toHaveBeenCalledWith(
+        branchId,
+        { name: 'Campus A Renamed', updatedBy: actorId },
+        mockSession,
+      );
+      expect(updated.radiusMeters).toBe(250);
+      expect(updated.isVerificationConfigValid).toBe(true);
+    });
+
+    it('rejects IP_ONLY without allowedIps and GPS_ONLY without coordinates on create/update', async () => {
+      await expect(
+        service.create(
+          {
+            name: 'Bad IP Branch',
+            verificationMode: OfficeVerificationMode.IP_ONLY,
+            allowedIps: [],
+          },
+          actorId,
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({ code: ErrorCode.VALIDATION_ERROR });
+
+      await expect(
+        service.create(
+          {
+            name: 'Bad GPS Branch',
+            verificationMode: OfficeVerificationMode.GPS_ONLY,
+          },
+          actorId,
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({ code: ErrorCode.VALIDATION_ERROR });
+
+      branchRepository.findById.mockResolvedValue({
+        _id: branchId,
+        name: 'Existing IP Branch',
+        verificationMode: OfficeVerificationMode.IP_ONLY,
+        allowedIps: ['203.0.113.10'],
+        latitude: null,
+        longitude: null,
+        radiusMeters: 60,
+      } as unknown as Branch & { _id: Types.ObjectId });
+
+      await expect(
+        service.update(
+          branchId,
+          { verificationMode: OfficeVerificationMode.GPS_ONLY },
+          actorId,
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({ code: ErrorCode.VALIDATION_ERROR });
+
+      await expect(
+        service.update(branchId, { allowedIps: [] }, actorId, clientMetadata),
+      ).rejects.toMatchObject({ code: ErrorCode.VALIDATION_ERROR });
+    });
+
+    it('validates coordinates, radius bounds, and IP/CIDR entries in CreateBranchDto', async () => {
+      const validGps = plainToInstance(CreateBranchDto, {
+        name: 'Pune Tech Park',
+        latitude: 18.5204,
+        longitude: 73.8567,
+        radiusMeters: 60,
+        allowedIps: [' 203.0.113.0/24 ', '203.0.113.0/24'],
+        verificationMode: OfficeVerificationMode.GPS_ONLY,
+      });
+      expect(await validate(validGps)).toHaveLength(0);
+      expect(validGps.allowedIps).toEqual(['203.0.113.0/24']);
+
+      const invalidDto = plainToInstance(CreateBranchDto, {
+        name: 'Broken Branch',
+        latitude: 95,
+        longitude: -185,
+        radiusMeters: 3,
+        allowedIps: ['10.0.0.0/33', 'not-an-ip'],
+      });
+      const errs = await validate(invalidDto);
+      const props = errs.map((e) => e.property);
+      expect(props).toEqual(
+        expect.arrayContaining([
+          'latitude',
+          'longitude',
+          'radiusMeters',
+          'allowedIps',
+        ]),
+      );
     });
   });
 });

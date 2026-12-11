@@ -4,22 +4,35 @@ import { ClientSession, Model, Types } from 'mongoose';
 import { Deal, DealDocumentType } from '../schemas/deal.schema';
 import { DealLean } from '../mappers/deal.mapper';
 import { DealNote } from '../schemas/deal-note.schema';
+import { DealDocument } from '../schemas/deal-document.schema';
+import { DealStageHistory } from '../schemas/deal-stage-history.schema';
 import { ListDealsQueryDto } from '../dto/list-deals-query.dto';
 import { DealStage, OPEN_STAGES } from '../constants/deal-stage.constant';
 import { DealStatus } from '../constants/deal-status.constant';
 import {
   DEFAULT_PIPELINE,
+  DEFAULT_STAGE_FORECAST_MAP,
+  DealApprovalStatus,
+  ForecastCategory,
   fromMinorUnits,
   toMinorUnits,
 } from '../constants/deal.constant';
+import {
+  DataScope,
+  buildCrmRecordScopeCondition,
+  isOwnerIdAllowedInScope,
+} from '../../dashboard/types/data-scope.types';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import {
   calculateSkip,
   buildPaginationMeta,
 } from '../../../common/pagination/pagination.util';
+import { escapeRegExp } from '../../../common/utils/regex.util';
 import { ForecastQueryDto } from '../dto/forecast-query.dto';
 
 export type { DealLean };
+
+export type DealScopeOrOwner = Types.ObjectId | DataScope;
 
 @Injectable()
 export class DealRepository {
@@ -27,6 +40,20 @@ export class DealRepository {
     @InjectModel(Deal.name)
     private readonly dealModel: Model<DealDocumentType>,
   ) {}
+
+  private buildScopeCondition(
+    scoped?: DealScopeOrOwner,
+  ): Record<string, unknown> | null {
+    if (!scoped) {
+      return null;
+    }
+
+    if (scoped instanceof Types.ObjectId) {
+      return { ownerId: scoped };
+    }
+
+    return buildCrmRecordScopeCondition(scoped);
+  }
 
   async create(
     data: Partial<Deal>,
@@ -60,75 +87,128 @@ export class DealRepository {
 
   buildFilterQuery(
     dto: ListDealsQueryDto,
-    scopedOwnerId?: Types.ObjectId,
-  ): Record<string, any> {
-    const query: Record<string, any> = { deletedAt: null };
+    scoped?: DealScopeOrOwner,
+  ): Record<string, unknown> {
+    const andConditions: Record<string, unknown>[] = [{ deletedAt: null }];
 
-    if (scopedOwnerId) {
-      query.ownerId = scopedOwnerId;
-    } else if (dto.ownerId) {
-      query.ownerId = new Types.ObjectId(dto.ownerId);
+    const scopeCond = this.buildScopeCondition(scoped);
+    if (scopeCond && Object.keys(scopeCond).length > 0) {
+      andConditions.push(scopeCond);
+    }
+
+    if (dto.ownerId) {
+      const requestedOwnerId = new Types.ObjectId(dto.ownerId);
+      if (scoped && !(scoped instanceof Types.ObjectId)) {
+        const isAllowed = isOwnerIdAllowedInScope(requestedOwnerId, scoped);
+        if (!isAllowed) {
+          andConditions.push({ ownerId: { $in: [] } });
+        } else {
+          andConditions.push({ ownerId: requestedOwnerId });
+        }
+      } else if (scoped instanceof Types.ObjectId) {
+        if (!scoped.equals(requestedOwnerId)) {
+          andConditions.push({ ownerId: { $in: [] } });
+        } else {
+          andConditions.push({ ownerId: requestedOwnerId });
+        }
+      } else {
+        andConditions.push({ ownerId: requestedOwnerId });
+      }
     }
 
     if (dto.pipeline) {
-      query.pipeline = dto.pipeline;
+      andConditions.push({ pipeline: dto.pipeline });
     }
 
     if (dto.stage) {
-      query.stage = dto.stage;
+      andConditions.push({ stage: dto.stage });
     }
 
     if (dto.status) {
-      query.status = dto.status;
+      andConditions.push({ status: dto.status });
     }
 
     if (dto.companyId) {
-      query.companyId = new Types.ObjectId(dto.companyId);
+      andConditions.push({ companyId: new Types.ObjectId(dto.companyId) });
     }
 
     if (dto.contactId) {
-      query.contactId = new Types.ObjectId(dto.contactId);
+      andConditions.push({ contactId: new Types.ObjectId(dto.contactId) });
     }
 
     if (dto.priority) {
-      query.priority = dto.priority;
+      andConditions.push({ priority: dto.priority });
+    }
+
+    if (dto.forecastCategory) {
+      andConditions.push({ forecastCategory: dto.forecastCategory });
+    }
+
+    if (dto.approvalStatus) {
+      andConditions.push({ approvalStatus: dto.approvalStatus });
+    }
+
+    if (dto.strategicAccount !== undefined) {
+      andConditions.push({ strategicAccount: dto.strategicAccount });
     }
 
     if (dto.currency) {
-      query.currency = dto.currency.toUpperCase();
+      andConditions.push({ currency: dto.currency.toUpperCase() });
     }
 
     if (dto.tag) {
-      query.tags = dto.tag.trim().toLowerCase();
+      andConditions.push({ tags: dto.tag.trim().toLowerCase() });
     }
 
     if (dto.minAmount !== undefined || dto.maxAmount !== undefined) {
       const amountFilter: Record<string, number> = {};
       if (dto.minAmount !== undefined) amountFilter.$gte = dto.minAmount;
       if (dto.maxAmount !== undefined) amountFilter.$lte = dto.maxAmount;
-      query.amount = amountFilter;
+      andConditions.push({ amount: amountFilter });
     }
 
     if (dto.startDate || dto.endDate) {
       const dateFilter: Record<string, Date> = {};
       if (dto.startDate) dateFilter.$gte = new Date(dto.startDate);
       if (dto.endDate) dateFilter.$lte = new Date(dto.endDate);
-      query.expectedCloseDate = dateFilter;
+      andConditions.push({ expectedCloseDate: dateFilter });
+    }
+
+    if (dto.overdueOnly) {
+      andConditions.push({
+        status: DealStatus.OPEN,
+        expectedCloseDate: { $lt: new Date() },
+      });
+    }
+
+    if (dto.closingSoon) {
+      const start = new Date();
+      start.setUTCHours(0, 0, 0, 0);
+      const end = new Date(start.getTime() + 7 * 86400000);
+      andConditions.push({
+        status: DealStatus.OPEN,
+        expectedCloseDate: { $gte: start, $lte: end },
+      });
     }
 
     if (dto.search) {
-      const searchRegex = new RegExp(dto.search.trim(), 'i');
-      query.$or = [{ title: searchRegex }, { description: searchRegex }];
+      const escaped = escapeRegExp(dto.search.trim());
+      const searchRegex = new RegExp(escaped, 'i');
+      andConditions.push({
+        $or: [{ title: searchRegex }, { description: searchRegex }],
+      });
     }
 
-    return query;
+    return andConditions.length === 1
+      ? andConditions[0]
+      : { $and: andConditions };
   }
 
   async findList(
     dto: ListDealsQueryDto,
-    scopedOwnerId?: Types.ObjectId,
+    scoped?: DealScopeOrOwner,
   ): Promise<PaginatedResult<DealLean>> {
-    const query = this.buildFilterQuery(dto, scopedOwnerId);
+    const query = this.buildFilterQuery(dto, scoped);
     const page = dto.page ?? 1;
     const limit = dto.limit ?? 20;
     const skip = calculateSkip(page, limit);
@@ -159,10 +239,10 @@ export class DealRepository {
 
   async findForExport(
     dto: ListDealsQueryDto,
-    scopedOwnerId?: Types.ObjectId,
+    scoped?: DealScopeOrOwner,
     maxLimit = 1000,
   ): Promise<DealLean[]> {
-    const query = this.buildFilterQuery(dto, scopedOwnerId);
+    const query = this.buildFilterQuery(dto, scoped);
     const sortOrder = dto.sortOrder === 'asc' ? 1 : -1;
     const sortField = dto.sortBy || 'createdAt';
 
@@ -217,12 +297,15 @@ export class DealRepository {
     actorId: Types.ObjectId,
     session?: ClientSession,
   ): Promise<DealLean | null> {
+    const now = new Date();
     const query = this.dealModel.findOneAndUpdate(
       { _id: id, status: DealStatus.OPEN, deletedAt: null },
       {
         $set: {
           stage,
           probability,
+          forecastCategory: DEFAULT_STAGE_FORECAST_MAP[stage],
+          lastStageChangedAt: now,
           updatedBy: actorId,
         },
       },
@@ -230,6 +313,38 @@ export class DealRepository {
     );
     if (session) query.session(session);
     return query.lean<DealLean>().exec();
+  }
+
+  async appendStageHistory(
+    id: Types.ObjectId,
+    entry: Partial<DealStageHistory>,
+    nextStep?: string,
+    session?: ClientSession,
+  ): Promise<void> {
+    const update: Record<string, unknown> = {
+      $push: {
+        stageHistory: {
+          _id: new Types.ObjectId(),
+          previousStage: entry.previousStage ?? null,
+          newStage: entry.newStage,
+          previousProbability: entry.previousProbability ?? null,
+          newProbability: entry.newProbability,
+          changedBy: entry.changedBy,
+          changedAt: entry.changedAt ?? new Date(),
+          reason: entry.reason ?? null,
+        },
+      },
+    };
+    if (nextStep !== undefined) {
+      update.$set = { nextStep: nextStep.trim() || null };
+    }
+    const query = this.dealModel.findOneAndUpdate(
+      { _id: id, deletedAt: null },
+      update,
+      { new: true },
+    );
+    if (session) query.session(session);
+    await query.exec();
   }
 
   async closeDeal(
@@ -240,8 +355,74 @@ export class DealRepository {
     lostCompetitor: string | null,
     actorId: Types.ObjectId,
     session?: ClientSession,
+    extra?: {
+      lossReasonCategory?: string | null;
+      closingQuotationId?: Types.ObjectId | null;
+      salesCycleDays?: number | null;
+      previousStage?: DealStage | null;
+      previousProbability?: number | null;
+    },
   ): Promise<DealLean | null> {
     const now = new Date();
+    const forecastCategory =
+      stage === DealStage.CLOSED_WON
+        ? ForecastCategory.CLOSED_WON
+        : ForecastCategory.CLOSED_LOST;
+
+    const setFields: Record<string, unknown> = {
+      stage,
+      status,
+      probability: stage === DealStage.CLOSED_WON ? 100 : 0,
+      forecastCategory,
+      actualCloseDate: now,
+      lastStageChangedAt: now,
+      lostReason: lostReason ?? null,
+      lostCompetitor: lostCompetitor ?? null,
+      updatedBy: actorId,
+    };
+    if (lostCompetitor !== null) {
+      setFields.competitor = lostCompetitor;
+    }
+    if (extra?.lossReasonCategory !== undefined) {
+      setFields.lossReasonCategory = extra.lossReasonCategory;
+    }
+    if (extra?.closingQuotationId !== undefined) {
+      setFields.closingQuotationId = extra.closingQuotationId;
+    }
+    if (extra?.salesCycleDays !== undefined && extra.salesCycleDays !== null) {
+      setFields.salesCycleDays = extra.salesCycleDays;
+    }
+
+    const pushFields: Record<string, unknown> = {
+      closureHistory: {
+        _id: new Types.ObjectId(),
+        closedAt: now,
+        closedBy: actorId,
+        closedStatus: status,
+        closedStage: stage,
+        lostReason: lostReason ?? null,
+        lostCompetitor: lostCompetitor ?? null,
+        closingQuotationId: extra?.closingQuotationId ?? null,
+        reopenedAt: null,
+        reopenedBy: null,
+        reopenReason: null,
+      },
+      stageHistory: {
+        _id: new Types.ObjectId(),
+        previousStage: extra?.previousStage ?? null,
+        newStage: stage,
+        previousProbability: extra?.previousProbability ?? null,
+        newProbability: stage === DealStage.CLOSED_WON ? 100 : 0,
+        changedBy: actorId,
+        changedAt: now,
+        reason:
+          lostReason ??
+          (extra?.closingQuotationId
+            ? 'Closed via accepted quotation'
+            : 'Deal closed'),
+      },
+    };
+
     const query = this.dealModel.findOneAndUpdate(
       {
         _id: id,
@@ -249,29 +430,8 @@ export class DealRepository {
         deletedAt: null,
       },
       {
-        $set: {
-          stage,
-          status,
-          probability: stage === DealStage.CLOSED_WON ? 100 : 0,
-          actualCloseDate: now,
-          lostReason: lostReason ?? null,
-          lostCompetitor: lostCompetitor ?? null,
-          updatedBy: actorId,
-        },
-        $push: {
-          closureHistory: {
-            _id: new Types.ObjectId(),
-            closedAt: now,
-            closedBy: actorId,
-            closedStatus: status,
-            closedStage: stage,
-            lostReason: lostReason ?? null,
-            lostCompetitor: lostCompetitor ?? null,
-            reopenedAt: null,
-            reopenedBy: null,
-            reopenReason: null,
-          },
-        },
+        $set: setFields,
+        $push: pushFields,
       },
       { new: true, runValidators: true, session },
     );
@@ -298,13 +458,29 @@ export class DealRepository {
           stage: targetStage,
           status: DealStatus.OPEN,
           probability,
+          forecastCategory: DEFAULT_STAGE_FORECAST_MAP[targetStage],
           actualCloseDate: null,
+          salesCycleDays: null,
           lostReason: null,
           lostCompetitor: null,
+          lossReasonCategory: null,
+          lastStageChangedAt: now,
           updatedBy: actorId,
           'closureHistory.$[elem].reopenedAt': now,
           'closureHistory.$[elem].reopenedBy': actorId,
           'closureHistory.$[elem].reopenReason': reopenReason,
+        },
+        $push: {
+          stageHistory: {
+            _id: new Types.ObjectId(),
+            previousStage: null,
+            newStage: targetStage,
+            previousProbability: null,
+            newProbability: probability,
+            changedBy: actorId,
+            changedAt: now,
+            reason: `Reopened: ${reopenReason}`,
+          },
         },
       },
       {
@@ -349,7 +525,7 @@ export class DealRepository {
 
   async getPipelineKanban(
     pipeline = DEFAULT_PIPELINE,
-    scopedOwnerId?: Types.ObjectId,
+    scoped?: DealScopeOrOwner,
   ): Promise<
     Array<{
       stage: DealStage;
@@ -358,13 +534,16 @@ export class DealRepository {
       deals: DealLean[];
     }>
   > {
-    const match: Record<string, any> = {
-      pipeline,
-      deletedAt: null,
-    };
-    if (scopedOwnerId) {
-      match.ownerId = scopedOwnerId;
+    const andConditions: Record<string, unknown>[] = [
+      { pipeline, deletedAt: null },
+    ];
+    const scopeCond = this.buildScopeCondition(scoped);
+    if (scopeCond && Object.keys(scopeCond).length > 0) {
+      andConditions.push(scopeCond);
     }
+
+    const match: Record<string, unknown> =
+      andConditions.length === 1 ? andConditions[0] : { $and: andConditions };
 
     const deals = await this.dealModel
       .find(match)
@@ -394,7 +573,7 @@ export class DealRepository {
 
   async getForecast(
     queryDto: ForecastQueryDto,
-    scopedOwnerId?: Types.ObjectId,
+    scoped?: DealScopeOrOwner,
   ): Promise<{
     currency: string;
     totalPipeline: number;
@@ -406,30 +585,54 @@ export class DealRepository {
       totalAmount: number;
       weightedAmount: number;
     }>;
+    byForecastCategory?: Array<{
+      forecastCategory: ForecastCategory;
+      count: number;
+      totalAmount: number;
+      weightedAmount: number;
+    }>;
   }> {
     const currency = (queryDto.currency || 'USD').toUpperCase();
-    const match: Record<string, any> = {
-      status: DealStatus.OPEN,
-      currency,
-      deletedAt: null,
-    };
+    const andConditions: Record<string, unknown>[] = [
+      { status: DealStatus.OPEN, currency, deletedAt: null },
+    ];
 
     if (queryDto.pipeline) {
-      match.pipeline = queryDto.pipeline;
+      andConditions.push({ pipeline: queryDto.pipeline });
     }
 
-    if (scopedOwnerId) {
-      match.ownerId = scopedOwnerId;
-    } else if (queryDto.ownerId) {
-      match.ownerId = new Types.ObjectId(queryDto.ownerId);
+    const scopeCond = this.buildScopeCondition(scoped);
+    if (scopeCond && Object.keys(scopeCond).length > 0) {
+      andConditions.push(scopeCond);
+    }
+
+    if (queryDto.ownerId) {
+      const reqOwner = new Types.ObjectId(queryDto.ownerId);
+      if (scoped && !(scoped instanceof Types.ObjectId)) {
+        const isAllowed = isOwnerIdAllowedInScope(reqOwner, scoped);
+        andConditions.push(
+          isAllowed ? { ownerId: reqOwner } : { ownerId: { $in: [] } },
+        );
+      } else if (scoped instanceof Types.ObjectId) {
+        andConditions.push(
+          scoped.equals(reqOwner)
+            ? { ownerId: reqOwner }
+            : { ownerId: { $in: [] } },
+        );
+      } else {
+        andConditions.push({ ownerId: reqOwner });
+      }
     }
 
     if (queryDto.startDate || queryDto.endDate) {
       const dateFilter: Record<string, Date> = {};
       if (queryDto.startDate) dateFilter.$gte = new Date(queryDto.startDate);
       if (queryDto.endDate) dateFilter.$lte = new Date(queryDto.endDate);
-      match.expectedCloseDate = dateFilter;
+      andConditions.push({ expectedCloseDate: dateFilter });
     }
+
+    const match: Record<string, unknown> =
+      andConditions.length === 1 ? andConditions[0] : { $and: andConditions };
 
     const deals = await this.dealModel.find(match).lean<DealLean[]>().exec();
 
@@ -460,12 +663,42 @@ export class DealRepository {
       };
     });
 
+    const openCategories = [
+      ForecastCategory.PIPELINE,
+      ForecastCategory.BEST_CASE,
+      ForecastCategory.COMMIT,
+    ];
+    const byForecastCategory = openCategories.map((cat) => {
+      const catDeals = deals.filter((d) => {
+        const resolved =
+          d.forecastCategory ||
+          DEFAULT_STAGE_FORECAST_MAP[d.stage] ||
+          ForecastCategory.PIPELINE;
+        return resolved === cat;
+      });
+      let catTotalMinor = 0;
+      let catWeightedMinor = 0;
+      for (const d of catDeals) {
+        const amtMinor = toMinorUnits(d.amount || 0, currency);
+        const wMinor = Math.round(amtMinor * ((d.probability || 0) / 100));
+        catTotalMinor += amtMinor;
+        catWeightedMinor += wMinor;
+      }
+      return {
+        forecastCategory: cat,
+        count: catDeals.length,
+        totalAmount: fromMinorUnits(catTotalMinor, currency),
+        weightedAmount: fromMinorUnits(catWeightedMinor, currency),
+      };
+    });
+
     return {
       currency,
       totalPipeline: fromMinorUnits(totalPipelineMinor, currency),
       weightedPipeline: fromMinorUnits(weightedPipelineMinor, currency),
       count: deals.length,
       byStage,
+      byForecastCategory,
     };
   }
 
@@ -504,5 +737,128 @@ export class DealRepository {
       { new: true, session },
     );
     return query.lean<DealLean>().exec();
+  }
+
+  async updateApproval(
+    dealId: Types.ObjectId,
+    data: {
+      approvalStatus: DealApprovalStatus;
+      approvedBy: Types.ObjectId;
+      approvedAt: Date;
+      approvalNote?: string | null;
+      forecastCategory?: ForecastCategory;
+    },
+    session?: ClientSession,
+  ): Promise<DealLean | null> {
+    const setFields: Record<string, unknown> = {
+      approvalStatus: data.approvalStatus,
+      approvedBy: data.approvedBy,
+      approvedAt: data.approvedAt,
+      approvalNote: data.approvalNote ?? null,
+      updatedBy: data.approvedBy,
+    };
+    if (data.forecastCategory) {
+      setFields.forecastCategory = data.forecastCategory;
+    }
+
+    const query = this.dealModel.findOneAndUpdate(
+      { _id: dealId, deletedAt: null },
+      { $set: setFields },
+      { new: true, runValidators: true },
+    );
+    if (session) query.session(session);
+    return query.lean<DealLean>().exec();
+  }
+
+  async addDocument(
+    dealId: Types.ObjectId,
+    doc: Partial<DealDocument>,
+    session?: ClientSession,
+  ): Promise<DealLean | null> {
+    const query = this.dealModel.findOneAndUpdate(
+      { _id: dealId, deletedAt: null },
+      {
+        $push: {
+          documents: {
+            _id: new Types.ObjectId(),
+            fileName: doc.fileName,
+            fileKey: doc.fileKey,
+            fileType: doc.fileType ?? null,
+            fileSize: doc.fileSize ?? 0,
+            uploadedBy: doc.uploadedBy,
+            uploadedAt: new Date(),
+            deletedAt: null,
+            deletedBy: null,
+          },
+        },
+      },
+      { new: true, runValidators: true },
+    );
+    if (session) query.session(session);
+    return query.lean<DealLean>().exec();
+  }
+
+  async findDocumentById(
+    dealId: Types.ObjectId,
+    documentId: Types.ObjectId,
+  ): Promise<DealDocument | null> {
+    const deal = await this.dealModel
+      .findOne(
+        {
+          _id: dealId,
+          deletedAt: null,
+          'documents._id': documentId,
+          'documents.deletedAt': null,
+        },
+        { 'documents.$': 1 },
+      )
+      .lean<DealLean>()
+      .exec();
+
+    if (!deal || !deal.documents || deal.documents.length === 0) {
+      return null;
+    }
+    return deal.documents[0];
+  }
+
+  async softDeleteDocument(
+    dealId: Types.ObjectId,
+    documentId: Types.ObjectId,
+    deletedBy: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<DealDocument | null> {
+    const doc = await this.findDocumentById(dealId, documentId);
+    if (!doc) return null;
+
+    const query = this.dealModel.findOneAndUpdate(
+      {
+        _id: dealId,
+        deletedAt: null,
+        'documents._id': documentId,
+        'documents.deletedAt': null,
+      },
+      {
+        $set: {
+          'documents.$.deletedAt': new Date(),
+          'documents.$.deletedBy': deletedBy,
+        },
+      },
+      { new: true, runValidators: true },
+    );
+    if (session) query.session(session);
+    await query.exec();
+    return doc;
+  }
+
+  async touchLastActivity(
+    dealId: Types.ObjectId,
+    activityDate: Date,
+  ): Promise<void> {
+    await this.dealModel
+      .updateOne(
+        { _id: dealId, deletedAt: null },
+        { $set: { lastActivityAt: activityDate } },
+      )
+      .exec();
   }
 }

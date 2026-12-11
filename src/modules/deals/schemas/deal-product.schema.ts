@@ -5,6 +5,9 @@ import { Types } from 'mongoose';
 export class DealProduct {
   _id!: Types.ObjectId;
 
+  @Prop({ type: Types.ObjectId, ref: 'Product', default: null })
+  productId?: Types.ObjectId | null;
+
   @Prop({ type: String, required: true, trim: true })
   name!: string;
 

@@ -7,7 +7,13 @@ export type { ContactLean };
 import { ContactNote } from '../schemas/contact-note.schema';
 import { ContactDocument } from '../schemas/contact-document.schema';
 import { ListContactsQueryDto } from '../dto/list-contacts-query.dto';
+import { ExportContactsQueryDto } from '../dto/export-contacts-query.dto';
+import {
+  DataScope,
+  buildCrmRecordScopeCondition,
+} from '../../dashboard/types/data-scope.types';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
+import { escapeRegExp } from '../../../common/utils/regex.util';
 import {
   calculateSkip,
   buildPaginationMeta,
@@ -51,48 +57,166 @@ export class ContactRepository {
     return query.lean<ContactLean>().exec();
   }
 
-  async findByCompanyId(companyId: Types.ObjectId): Promise<ContactLean[]> {
+  private buildScopeCondition(scope?: DataScope): Record<string, unknown> {
+    return buildCrmRecordScopeCondition(scope);
+  }
+
+  async findByCompanyId(
+    companyId: Types.ObjectId,
+    scope?: DataScope,
+  ): Promise<ContactLean[]> {
+    const filter: Record<string, unknown> = { companyId, deletedAt: null };
+    const scopeCondition = this.buildScopeCondition(scope);
+    if (Object.keys(scopeCondition).length > 0) {
+      Object.assign(filter, scopeCondition);
+    }
+
     return this.contactModel
-      .find({ companyId, deletedAt: null })
+      .find(filter)
       .sort({ isPrimaryContact: -1, createdAt: 1 })
       .lean<ContactLean[]>()
       .exec();
   }
 
-  private buildFilterQuery(dto: ListContactsQueryDto): Record<string, any> {
-    const query: Record<string, any> = { deletedAt: null };
+  async findIdsByCompanyId(
+    companyId: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<Types.ObjectId[]> {
+    const query = this.contactModel
+      .find({ companyId, deletedAt: null })
+      .select('_id');
+    if (session) query.session(session);
+    const docs = await query.lean<Array<{ _id: Types.ObjectId }>>().exec();
+    return docs.map((d) => d._id);
+  }
 
-    if (dto.companyId) {
-      query.companyId = new Types.ObjectId(dto.companyId);
+  async clearPrimaryForCompanyContacts(
+    companyId: Types.ObjectId,
+    actorId: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<number> {
+    const result = await this.contactModel
+      .updateMany(
+        {
+          companyId,
+          isPrimaryContact: true,
+          deletedAt: null,
+        },
+        {
+          $set: {
+            isPrimaryContact: false,
+            updatedBy: actorId,
+          },
+        },
+        { session },
+      )
+      .exec();
+    return result.modifiedCount;
+  }
+
+  async unsetPrimaryContactForCompany(
+    companyId: Types.ObjectId,
+    actorId: Types.ObjectId,
+    session?: ClientSession,
+    excludeContactId?: Types.ObjectId,
+  ): Promise<number> {
+    const filter: Record<string, unknown> = {
+      companyId,
+      isPrimaryContact: true,
+      deletedAt: null,
+    };
+    if (excludeContactId) {
+      filter._id = { $ne: excludeContactId };
     }
-    if (dto.ownerId) {
-      query.ownerId = new Types.ObjectId(dto.ownerId);
+    const res = await this.contactModel
+      .updateMany(
+        filter,
+        {
+          $set: {
+            isPrimaryContact: false,
+            updatedBy: actorId,
+          },
+        },
+        { session },
+      )
+      .exec();
+    return res.modifiedCount;
+  }
+
+  private buildFilterQuery(
+    dto: ListContactsQueryDto | ExportContactsQueryDto,
+    scope?: DataScope,
+  ): Record<string, unknown> {
+    const andConditions: Record<string, unknown>[] = [{ deletedAt: null }];
+
+    const scopeCondition = this.buildScopeCondition(scope);
+    if (Object.keys(scopeCondition).length > 0) {
+      andConditions.push(scopeCondition);
     }
+
+    const userFilter: Record<string, unknown> = {};
+
+    if (dto.unlinkedOnly) {
+      userFilter.companyId = null;
+    } else if (dto.companyId) {
+      userFilter.companyId = new Types.ObjectId(dto.companyId);
+    }
+
+    if (dto.unassignedOnly) {
+      userFilter.ownerId = null;
+    } else if (dto.ownerId) {
+      userFilter.ownerId = new Types.ObjectId(dto.ownerId);
+    }
+
     if (dto.status) {
-      query.status = dto.status;
+      userFilter.status = dto.status;
     }
     if (dto.decisionRole) {
-      query.decisionRole = dto.decisionRole;
+      userFilter.decisionRole = dto.decisionRole;
+    }
+    if (dto.isPrimaryContact !== undefined) {
+      userFilter.isPrimaryContact = dto.isPrimaryContact;
     }
     if (dto.tag) {
-      query.tags = dto.tag.trim().toLowerCase();
+      userFilter.tags = dto.tag.trim().toLowerCase();
     }
     if (dto.search) {
-      const searchRegex = new RegExp(dto.search.trim(), 'i');
-      query.$or = [
+      const trimmed = dto.search.trim();
+      const cleanSearch = escapeRegExp(trimmed);
+      const searchRegex = new RegExp(cleanSearch, 'i');
+      const searchOr: Array<Record<string, unknown>> = [
         { firstName: searchRegex },
         { lastName: searchRegex },
         { email: searchRegex },
         { phone: searchRegex },
+        { mobilePhone: searchRegex },
+        { workPhone: searchRegex },
         { jobTitle: searchRegex },
       ];
+      const nameParts = trimmed.split(/\s+/).filter(Boolean);
+      if (nameParts.length >= 2) {
+        searchOr.push({
+          firstName: new RegExp(escapeRegExp(nameParts[0]), 'i'),
+          lastName: new RegExp(escapeRegExp(nameParts.slice(1).join(' ')), 'i'),
+        });
+      }
+      userFilter.$or = searchOr;
     }
 
-    return query;
+    if (Object.keys(userFilter).length > 0) {
+      andConditions.push(userFilter);
+    }
+
+    if (andConditions.length === 1) {
+      return andConditions[0];
+    }
+
+    return { $and: andConditions };
   }
 
   async findList(
     queryDto: ListContactsQueryDto,
+    scope?: DataScope,
   ): Promise<PaginatedResult<ContactLean>> {
     const {
       page = 1,
@@ -101,7 +225,7 @@ export class ContactRepository {
       sortOrder = 'desc',
     } = queryDto;
 
-    const query = this.buildFilterQuery(queryDto);
+    const query = this.buildFilterQuery(queryDto, scope);
     const skip = calculateSkip(page, limit);
     const sortDirection = sortOrder === 'asc' ? 1 : -1;
     const sortOptions: Record<string, 1 | -1> = { [sortBy]: sortDirection };
@@ -123,9 +247,33 @@ export class ContactRepository {
     };
   }
 
+  async findForExport(
+    queryDto: ExportContactsQueryDto,
+    scope?: DataScope,
+  ): Promise<ContactLean[]> {
+    const query = this.buildFilterQuery(queryDto, scope);
+    const {
+      sortBy = 'createdAt',
+      sortOrder = 'desc',
+      limit = 10000,
+    } = queryDto;
+    const boundedLimit = Math.min(Math.max(1, limit), 10000);
+    const sortDirection = sortOrder === 'asc' ? 1 : -1;
+
+    return this.contactModel
+      .find(query)
+      .select(
+        '_id firstName lastName email phone mobilePhone workPhone alternateEmail companyId jobTitle department isPrimaryContact decisionRole ownerId leadId status tags address createdBy createdAt updatedAt',
+      )
+      .sort({ [sortBy]: sortDirection })
+      .limit(boundedLimit)
+      .lean<ContactLean[]>()
+      .exec();
+  }
+
   async updateById(
     id: Types.ObjectId,
-    data: Record<string, any>,
+    data: Record<string, unknown>,
     session?: ClientSession,
   ): Promise<ContactLean | null> {
     const query = this.contactModel.findOneAndUpdate(
@@ -163,7 +311,7 @@ export class ContactRepository {
     excludeId?: Types.ObjectId,
     session?: ClientSession,
   ): Promise<ContactLean | null> {
-    const conditions: Array<Record<string, any>> = [];
+    const conditions: Array<Record<string, unknown>> = [];
 
     const normEmail = normalizeEmail(email);
     if (normEmail) {
@@ -177,7 +325,7 @@ export class ContactRepository {
       return null;
     }
 
-    const query: Record<string, any> = {
+    const query: Record<string, unknown> = {
       deletedAt: null,
       $or: conditions,
     };
@@ -203,7 +351,7 @@ export class ContactRepository {
       .filter(Boolean);
     if (normalizedList.length === 0) return null;
 
-    const query: Record<string, any> = {
+    const query: Record<string, unknown> = {
       deletedAt: null,
       $or: [
         { email: { $in: normalizedList } },
@@ -254,14 +402,19 @@ export class ContactRepository {
     // 3. Unset existing primary contact in new company if target is designated primary
     if (isPrimaryInNewCompany) {
       await this.contactModel.updateMany(
-        { companyId: newCompanyId, isPrimaryContact: true, deletedAt: null },
+        {
+          companyId: newCompanyId,
+          isPrimaryContact: true,
+          deletedAt: null,
+          _id: { $ne: contactId },
+        },
         { $set: { isPrimaryContact: false, updatedBy: actorId } },
         { session },
       );
     }
 
     // 4. Update target contact with new company link & primary status
-    const updateFields: Record<string, any> = {
+    const updateFields: Record<string, unknown> = {
       companyId: newCompanyId,
       isPrimaryContact: isPrimaryInNewCompany,
       updatedBy: actorId,

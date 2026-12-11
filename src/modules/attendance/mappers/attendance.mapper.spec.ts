@@ -13,6 +13,7 @@ import {
   BreakType,
   WorkMode,
 } from '../constants/attendance.constant';
+import { OfficeVerificationMode } from '../../branches/constants/branch.constant';
 import { AttendanceLean } from '../repositories/attendance.repository';
 
 describe('AttendanceMapper', () => {
@@ -141,7 +142,7 @@ describe('AttendanceMapper', () => {
   });
 
   describe('toCheckOutUpdateData', () => {
-    it('should format check-out update dictionary with calculated metrics and trimmed notes', () => {
+    it('should ignore unverified raw dto.location payloads when server-verified checkOutLocation is omitted', () => {
       const now = new Date('2026-10-21T18:10:00.000Z');
       const input: CheckOutUpdateInput = {
         checkOutTime: now,
@@ -173,9 +174,51 @@ describe('AttendanceMapper', () => {
         earlyDepartureMinutes: 0,
         checkOutSource: AttendanceSource.WEB,
         checkOutIp: '192.168.1.5',
-        checkOutLocation: { latitude: 12.9716, longitude: 77.5946 },
         checkOutNotes: 'Completed tasks',
       });
+      expect(result.checkOutLocation).toBeUndefined();
+    });
+
+    it('should persist only server-verified checkOutLocation when provided', () => {
+      const now = new Date('2026-10-21T18:10:00.000Z');
+      const result = AttendanceMapper.toCheckOutUpdateData({
+        checkOutTime: now,
+        status: AttendanceStatus.PRESENT,
+        breaks: [],
+        totalBreakMinutes: 60,
+        totalWorkMinutes: 480,
+        overtimeMinutes: 0,
+        isEarlyDeparture: false,
+        earlyDepartureMinutes: 0,
+        dto: {
+          source: AttendanceSource.MOBILE,
+          location: { latitude: 12.9716, longitude: 77.5946 },
+        },
+        checkOutLocation: {
+          latitude: 12.9716,
+          longitude: 77.5946,
+          accuracyMeters: 15,
+          isWithinGeofence: true,
+          isGeofenceVerified: true,
+          isIpVerified: false,
+          distanceMeters: 0,
+        },
+        checkoutNeedsReview: false,
+        checkoutReviewReason: null,
+        ipAddress: '203.0.113.10',
+      });
+
+      expect(result.checkOutLocation).toEqual({
+        latitude: 12.9716,
+        longitude: 77.5946,
+        accuracyMeters: 15,
+        isWithinGeofence: true,
+        isGeofenceVerified: true,
+        isIpVerified: false,
+        distanceMeters: 0,
+      });
+      expect(result.checkoutNeedsReview).toBe(false);
+      expect(result.checkoutReviewReason).toBeNull();
     });
   });
 
@@ -206,6 +249,30 @@ describe('AttendanceMapper', () => {
       expect(result.checkOutSource).toBe(AttendanceSource.SYSTEM);
       expect(result.regularizationId).toEqual(regId);
       expect(result.totalWorkMinutes).toBe(480);
+      expect(result.workMode).toBe(WorkMode.OFFICE);
+    });
+
+    it('should preserve explicit ON_DUTY workMode when provided', () => {
+      const checkInTime = new Date('2026-10-20T03:30:00.000Z');
+      const checkOutTime = new Date('2026-10-20T12:30:00.000Z');
+
+      const result = AttendanceMapper.toRegularizedCreateData({
+        employeeId,
+        attendanceDate: '2026-10-20',
+        shift: mockShift,
+        checkInTime,
+        checkOutTime,
+        workMode: WorkMode.ON_DUTY,
+        totalWorkMinutes: 480,
+        overtimeMinutes: 0,
+        isLate: false,
+        lateMinutes: 0,
+        isEarlyDeparture: false,
+        earlyDepartureMinutes: 0,
+        regularizationId: regId,
+      });
+
+      expect(result.workMode).toBe(WorkMode.ON_DUTY);
     });
   });
 
@@ -241,6 +308,27 @@ describe('AttendanceMapper', () => {
         earlyDepartureMinutes: 0,
         regularizationId: regId,
       });
+    });
+
+    it('should include workMode when explicitly set (e.g. ON_DUTY regularization)', () => {
+      const checkInTime = new Date('2026-10-20T03:30:00.000Z');
+      const checkOutTime = new Date('2026-10-20T12:30:00.000Z');
+
+      const result = AttendanceMapper.toRegularizedUpdateData({
+        checkInTime,
+        checkOutTime,
+        status: AttendanceStatus.PRESENT,
+        workMode: WorkMode.ON_DUTY,
+        totalWorkMinutes: 480,
+        overtimeMinutes: 0,
+        isLate: false,
+        lateMinutes: 0,
+        isEarlyDeparture: false,
+        earlyDepartureMinutes: 0,
+        regularizationId: regId,
+      });
+
+      expect(result.workMode).toBe(WorkMode.ON_DUTY);
     });
   });
 
@@ -368,9 +456,15 @@ describe('AttendanceMapper', () => {
         updatedAt: new Date(),
       } as unknown as AttendanceLean;
 
-      const result = AttendanceMapper.toTodayStatus(mockLeanDoc);
+      const result = AttendanceMapper.toTodayStatus(
+        mockLeanDoc,
+        OfficeVerificationMode.GPS_ONLY,
+      );
       expect(result.isCheckedIn).toBe(true);
       expect(result.isOnBreak).toBe(true);
+      expect(result.officeVerificationMode).toBe(
+        OfficeVerificationMode.GPS_ONLY,
+      );
       expect(result.attendance).not.toBeNull();
     });
   });

@@ -1,5 +1,6 @@
-import { Module } from '@nestjs/common';
+import { MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
+import { ScheduleModule } from '@nestjs/schedule';
 import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
@@ -20,6 +21,17 @@ import { BranchesModule } from './modules/branches/branches.module';
 import { EmployeesModule } from './modules/employees/employees.module';
 import { StorageModule } from './modules/storage/storage.module';
 import { AttendanceModule } from './modules/attendance/attendance.module';
+import { LeavesModule } from './modules/leaves/leaves.module';
+import { WorkSchedulesModule } from './modules/work-schedules/work-schedules.module';
+import { SalaryComponentsModule } from './modules/salary-components/salary-components.module';
+import { SalaryStructuresModule } from './modules/salary-structures/salary-structures.module';
+import { EmployeeSalariesModule } from './modules/employee-salaries/employee-salaries.module';
+import { PayrollConfigurationModule } from './modules/payroll-configuration/payroll-configuration.module';
+import { PayrollPeriodsModule } from './modules/payroll-periods/payroll-periods.module';
+import { PayrollCalculationsModule } from './modules/payroll-calculations/payroll-calculations.module';
+import { PayslipsModule } from './modules/payslips/payslips.module';
+import { PayrollReportingModule } from './modules/payroll-reporting/payroll-reporting.module';
+import { ExpensesModule } from './modules/expenses/expenses.module';
 import { LeadsModule } from './modules/leads/leads.module';
 import { CompaniesModule } from './modules/companies/companies.module';
 import { ContactsModule } from './modules/contacts/contacts.module';
@@ -28,14 +40,18 @@ import { TasksModule } from './modules/tasks/tasks.module';
 import { ActivitiesModule } from './modules/activities/activities.module';
 import { ProductsModule } from './modules/products/products.module';
 import { QuotationsModule } from './modules/quotations/quotations.module';
+import { DashboardModule } from './modules/dashboard/dashboard.module';
 import configuration from './config/configuration';
 import { RedisModule } from './common/redis/redis.module';
 import { CsrfGuard } from './common/guards/csrf.guard';
 import { JwtAuthGuard } from './modules/auth/guards/jwt-auth.guard';
 import { PermissionsGuard } from './modules/authorization/guards/permissions.guard';
+import { HrmsAccessGuard } from './modules/employees/guards/hrms-access.guard';
+import { RequestAuthContextMiddleware } from './modules/authorization/authorization-request-context';
 
 @Module({
   imports: [
+    ScheduleModule.forRoot(),
     ConfigModule.forRoot({
       isGlobal: true,
       load: [configuration],
@@ -46,7 +62,7 @@ import { PermissionsGuard } from './modules/authorization/guards/permissions.gua
     ThrottlerModule.forRoot([
       {
         ttl: 60000,
-        limit: 60,
+        limit: 300,
       },
     ]),
     MongooseModule.forRootAsync({
@@ -77,8 +93,20 @@ import { PermissionsGuard } from './modules/authorization/guards/permissions.gua
     ActivitiesModule,
     ProductsModule,
     QuotationsModule,
+    DashboardModule,
     StorageModule,
     AttendanceModule,
+    LeavesModule,
+    WorkSchedulesModule,
+    SalaryComponentsModule,
+    SalaryStructuresModule,
+    EmployeeSalariesModule,
+    PayrollConfigurationModule,
+    PayrollPeriodsModule,
+    PayrollCalculationsModule,
+    PayslipsModule,
+    PayrollReportingModule,
+    ExpensesModule,
   ],
   controllers: [AppController],
   providers: [
@@ -97,8 +125,16 @@ import { PermissionsGuard } from './modules/authorization/guards/permissions.gua
     },
     {
       provide: APP_GUARD,
+      useExisting: HrmsAccessGuard,
+    },
+    {
+      provide: APP_GUARD,
       useClass: CsrfGuard,
     },
   ],
 })
-export class AppModule {}
+export class AppModule implements NestModule {
+  configure(consumer: MiddlewareConsumer): void {
+    consumer.apply(RequestAuthContextMiddleware).forRoutes('*');
+  }
+}

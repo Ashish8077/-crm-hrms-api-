@@ -11,15 +11,16 @@ import helmet from 'helmet';
 import { GlobalExceptionFilter } from './common/filters/global-exception.filter';
 import { RequestIdInterceptor } from './common/interceptors/request-id.interceptor';
 import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
-import { setupSwagger } from './config/swagger.config';
+import { setupSwagger, shouldEnableSwagger } from './config/swagger.config';
 import cookieParser from 'cookie-parser';
 import { ValidationError } from 'class-validator';
 import { AppError } from './common/errors/app-error';
 import { ErrorCode } from './common/errors/error-codes';
 import { mapValidationErrors } from './common/validation/validation-error.mapper';
+import type { ExpressTrustProxySetting } from './common/utils/ip-validation.util';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create(AppModule, { rawBody: true });
 
   app.enableShutdownHooks();
 
@@ -27,11 +28,12 @@ async function bootstrap() {
 
   const configService = app.get(ConfigService);
 
-  const trustProxy = configService.getOrThrow<number>('app.trustProxy');
-  if (trustProxy > 0) {
-    // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call
-    app.getHttpAdapter().getInstance().set('trust proxy', trustProxy);
-  }
+  const trustProxy =
+    configService.getOrThrow<ExpressTrustProxySetting>('app.trustProxy');
+  // Always set Express 'trust proxy' explicitly (false disables forwarding headers;
+  // string[] restricts trust to loopback and/or configured proxy IPs/CIDRs).
+  // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call
+  app.getHttpAdapter().getInstance().set('trust proxy', trustProxy);
 
   app.setGlobalPrefix('api');
 
@@ -58,7 +60,7 @@ async function bootstrap() {
   app.use(cookieParser());
 
   app.enableCors({
-    origin: configService.getOrThrow<string>('CORS_ORIGIN'),
+    origin: configService.getOrThrow<string[]>('app.corsAllowedOrigins'),
     credentials: true,
   });
 
@@ -69,7 +71,9 @@ async function bootstrap() {
 
   app.useGlobalFilters(new GlobalExceptionFilter());
 
-  setupSwagger(app);
+  if (shouldEnableSwagger(configService)) {
+    setupSwagger(app);
+  }
 
   const port = configService.getOrThrow<number>('app.port');
   await app.listen(port);

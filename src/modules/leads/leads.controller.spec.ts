@@ -4,7 +4,10 @@ import { LeadsController } from './leads.controller';
 import { LeadsService } from './leads.service';
 import { LeadSource } from './constants/lead-source.constant';
 import { LeadStatus } from './constants/lead-status.constant';
-import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
+import type {
+  AuthenticatedRequest,
+  AuthenticatedUser,
+} from '../auth/types/auth-request.type';
 
 describe('LeadsController', () => {
   let controller: LeadsController;
@@ -12,6 +15,7 @@ describe('LeadsController', () => {
   const mockLeadsService = {
     create: jest.fn(),
     list: jest.fn(),
+    getAssignableOwners: jest.fn(),
     findById: jest.fn(),
     update: jest.fn(),
     updateStatus: jest.fn(),
@@ -20,6 +24,7 @@ describe('LeadsController', () => {
     transferOwner: jest.fn(),
     bulkAssign: jest.fn(),
     softDelete: jest.fn(),
+    restore: jest.fn(),
     checkDuplicate: jest.fn(),
     addNote: jest.fn(),
     deleteNote: jest.fn(),
@@ -30,13 +35,19 @@ describe('LeadsController', () => {
     importLeads: jest.fn(),
     exportLeads: jest.fn(),
     getTimeline: jest.fn(),
+    convertLead: jest.fn(),
   };
 
   const actorId = new Types.ObjectId();
   const leadId = new Types.ObjectId();
+  const mockUser: AuthenticatedUser = {
+    userId: actorId,
+    sessionId: new Types.ObjectId(),
+    roleIds: [new Types.ObjectId()],
+  };
 
   const mockReq: AuthenticatedRequest = {
-    user: { userId: actorId },
+    user: mockUser,
     ip: '127.0.0.1',
     headers: { 'user-agent': 'test-agent' },
   } as unknown as AuthenticatedRequest;
@@ -72,7 +83,7 @@ describe('LeadsController', () => {
     jest.clearAllMocks();
   });
 
-  it('POST /leads -> create lead', async () => {
+  it('POST /leads -> create lead with authenticated caller context', async () => {
     mockLeadsService.create.mockResolvedValue(mockLeadResponse);
 
     const dto = {
@@ -84,13 +95,13 @@ describe('LeadsController', () => {
 
     const res = await controller.create(dto, mockReq);
     expect(res).toEqual({ success: true, data: mockLeadResponse });
-    expect(mockLeadsService.create).toHaveBeenCalledWith(dto, actorId, {
+    expect(mockLeadsService.create).toHaveBeenCalledWith(dto, mockUser, {
       ipAddress: '127.0.0.1',
       userAgent: 'test-agent',
     });
   });
 
-  it('GET /leads -> list leads', async () => {
+  it('GET /leads -> list leads with caller scope context', async () => {
     const listResult = {
       data: [mockLeadResponse],
       meta: {
@@ -104,20 +115,24 @@ describe('LeadsController', () => {
     };
     mockLeadsService.list.mockResolvedValue(listResult);
 
-    const res = await controller.list({ page: 1, limit: 20 });
+    const res = await controller.list({ page: 1, limit: 20 }, mockReq);
     expect(res).toEqual({
       success: true,
       data: [mockLeadResponse],
       meta: listResult.meta,
     });
+    expect(mockLeadsService.list).toHaveBeenCalledWith(
+      { page: 1, limit: 20 },
+      mockUser,
+    );
   });
 
-  it('GET /leads/:id -> get lead by ID', async () => {
+  it('GET /leads/:id -> get lead by ID with caller scope context', async () => {
     mockLeadsService.findById.mockResolvedValue(mockLeadResponse);
 
-    const res = await controller.getById(leadId);
+    const res = await controller.getById(leadId, mockReq);
     expect(res).toEqual({ success: true, data: mockLeadResponse });
-    expect(mockLeadsService.findById).toHaveBeenCalledWith(leadId);
+    expect(mockLeadsService.findById).toHaveBeenCalledWith(leadId, mockUser);
   });
 
   it('DELETE /leads/:id -> soft delete lead', async () => {
@@ -128,27 +143,102 @@ describe('LeadsController', () => {
       success: true,
       message: 'Lead successfully deleted',
     });
+    expect(mockLeadsService.softDelete).toHaveBeenCalledWith(leadId, mockUser, {
+      ipAddress: '127.0.0.1',
+      userAgent: 'test-agent',
+    });
   });
 
-  it('POST /leads/check-duplicate -> duplicate check', async () => {
+  it('POST /leads/:id/restore -> restore soft-deleted lead', async () => {
+    mockLeadsService.restore.mockResolvedValue(mockLeadResponse);
+
+    const res = await controller.restore(leadId, mockReq);
+    expect(res).toEqual({ success: true, data: mockLeadResponse });
+    expect(mockLeadsService.restore).toHaveBeenCalledWith(leadId, mockUser, {
+      ipAddress: '127.0.0.1',
+      userAgent: 'test-agent',
+    });
+  });
+
+  it('POST /leads/check-duplicate -> duplicate check with caller context', async () => {
     mockLeadsService.checkDuplicate.mockResolvedValue({
       isDuplicate: false,
       duplicate: null,
     });
 
-    const res = await controller.checkDuplicate({ email: 'test@example.com' });
+    const res = await controller.checkDuplicate(
+      { email: 'test@example.com' },
+      mockReq,
+    );
     expect(res).toEqual({
       success: true,
       data: { isDuplicate: false, duplicate: null },
     });
+    expect(mockLeadsService.checkDuplicate).toHaveBeenCalledWith(
+      { email: 'test@example.com' },
+      mockUser,
+    );
   });
 
-  it('GET /leads/:id/timeline -> activity timeline', async () => {
+  it('GET /leads/assignable-owners -> scoped assignable owners list', async () => {
+    const owners = [
+      {
+        id: actorId.toString(),
+        email: 'rep@test.com',
+        name: 'Rep User',
+        employeeCode: 'EMP-001',
+        roles: [],
+      },
+    ];
+    mockLeadsService.getAssignableOwners.mockResolvedValue(owners);
+
+    const res = await controller.getAssignableOwners(mockReq);
+    expect(res).toEqual({ success: true, data: owners });
+    expect(mockLeadsService.getAssignableOwners).toHaveBeenCalledWith(mockUser);
+  });
+
+  it('GET /leads/:id/timeline -> activity timeline with caller context', async () => {
     mockLeadsService.getTimeline.mockResolvedValue([
       { action: 'LEAD_CREATED' },
     ]);
 
-    const res = await controller.getTimeline(leadId);
+    const res = await controller.getTimeline(leadId, mockReq);
     expect(res).toEqual({ success: true, data: [{ action: 'LEAD_CREATED' }] });
+    expect(mockLeadsService.getTimeline).toHaveBeenCalledWith(leadId, mockUser);
+  });
+
+  it('POST /leads/:id/convert -> converts lead with optional deal creation flag', async () => {
+    const conversionPayload = {
+      lead: { ...mockLeadResponse, status: LeadStatus.WON },
+      company: {
+        id: new Types.ObjectId().toString(),
+        name: 'Acme',
+        created: true,
+      },
+      contact: {
+        id: new Types.ObjectId().toString(),
+        firstName: 'John',
+        lastName: 'Doe',
+        email: 'john.doe@example.com',
+        created: true,
+      },
+      deal: null,
+    };
+    mockLeadsService.convertLead.mockResolvedValue(conversionPayload);
+
+    const dto = {
+      companyMode: 'CREATE' as const,
+      createContact: true,
+      createDeal: false,
+    };
+    const res = await controller.convertLead(leadId, dto, mockReq);
+
+    expect(res).toEqual({ success: true, data: conversionPayload });
+    expect(mockLeadsService.convertLead).toHaveBeenCalledWith(
+      leadId,
+      dto,
+      mockUser,
+      { ipAddress: '127.0.0.1', userAgent: 'test-agent' },
+    );
   });
 });

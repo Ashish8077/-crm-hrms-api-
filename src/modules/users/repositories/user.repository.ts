@@ -20,16 +20,20 @@ export class UserRepository {
   async findByEmail(
     email: string,
     excludeId?: Types.ObjectId,
+    session?: ClientSession,
   ): Promise<UserLean | null> {
     const queryObj: Record<string, any> = { email, deletedAt: null };
     if (excludeId) {
       queryObj._id = { $ne: excludeId };
     }
-    return this.userModel
+    const query = this.userModel
       .findOne(queryObj)
       .select('+passwordHash')
-      .lean()
-      .exec();
+      .lean();
+    if (session) {
+      query.session(session);
+    }
+    return query.exec();
   }
 
   async updateLastLoginAt(userId: Types.ObjectId): Promise<void> {
@@ -74,6 +78,25 @@ export class UserRepository {
       )
       .lean()
       .exec();
+  }
+
+  async addRole(
+    userId: Types.ObjectId,
+    roleId: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<UserLean | null> {
+    const query = this.userModel.findOneAndUpdate(
+      { _id: userId, deletedAt: null },
+      { $addToSet: { roleIds: roleId } },
+      {
+        new: true,
+        runValidators: true,
+      },
+    );
+    if (session) {
+      query.session(session);
+    }
+    return query.lean<UserLean>().exec();
   }
 
   async create(
@@ -168,5 +191,31 @@ export class UserRepository {
     }
 
     return query.lean().exec();
+  }
+
+  async findActiveByIds(userIds: Types.ObjectId[]): Promise<UserLean[]> {
+    if (userIds.length === 0) return [];
+    return this.userModel
+      .find({
+        _id: { $in: userIds },
+        deletedAt: null,
+        status: UserStatus.ACTIVE,
+      })
+      .select('_id email roleIds status')
+      .lean<UserLean[]>()
+      .exec();
+  }
+
+  async findByRoleIds(roleIds: Types.ObjectId[]): Promise<UserLean[]> {
+    if (roleIds.length === 0) return [];
+    return this.userModel
+      .find({
+        deletedAt: null,
+        status: UserStatus.ACTIVE,
+        roleIds: { $in: roleIds },
+      })
+      .select('_id email roleIds status')
+      .lean<UserLean[]>()
+      .exec();
   }
 }

@@ -1,7 +1,32 @@
-import { HttpStatus, Injectable } from '@nestjs/common';
-import { InjectConnection } from '@nestjs/mongoose';
-import { Connection, Types, ClientSession } from 'mongoose';
+import { HttpStatus, Injectable, Optional } from '@nestjs/common';
+import { InjectConnection, InjectModel } from '@nestjs/mongoose';
+import { Connection, Model, Types, ClientSession } from 'mongoose';
 import { LeadRepository, LeadLean } from './repositories/lead.repository';
+import {
+  Company,
+  CompanyDocumentType,
+} from '../companies/schemas/company.schema';
+import {
+  Contact,
+  ContactDocumentType,
+} from '../contacts/schemas/contact.schema';
+import { Deal, DealDocumentType } from '../deals/schemas/deal.schema';
+import {
+  DEFAULT_STAGE_PROBABILITIES,
+  DealStage,
+} from '../deals/constants/deal-stage.constant';
+import { DealStatus } from '../deals/constants/deal-status.constant';
+import {
+  DEAL_HIGH_VALUE_APPROVAL_THRESHOLD,
+  DEFAULT_CURRENCY,
+  DEFAULT_PIPELINE,
+  DEFAULT_STAGE_FORECAST_MAP,
+  DealApprovalStatus,
+  DealPriority,
+  DealSource,
+  ForecastCategory,
+} from '../deals/constants/deal.constant';
+import { DashboardCacheService } from '../dashboard/services/dashboard-cache.service';
 import { UserRepository } from '../users/repositories/user.repository';
 import { UserStatus } from '../users/constants/user-status.constant';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
@@ -9,6 +34,16 @@ import {
   AuditAction,
   AuditTargetModel,
 } from '../audit-logs/constants/audit-log.constant';
+import { DataScopeService } from '../dashboard/services/data-scope.service';
+import {
+  DataScope,
+  isCrmRecordInScope,
+  isOwnerIdAllowedInScope,
+  isUnrestrictedOrgScope,
+} from '../dashboard/types/data-scope.types';
+import { AuthorizationService } from '../authorization/authorization.service';
+import { PermissionKeys } from '../permissions/constants/permission.constant';
+import type { AuthenticatedUser } from '../auth/types/auth-request.type';
 import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
 import { ClientMetadata } from '../../common/types/client-metadata.type';
@@ -23,8 +58,30 @@ import { CreateFollowUpDto } from './dto/create-follow-up.dto';
 import { UpdateFollowUpDto } from './dto/update-follow-up.dto';
 import { AddLeadDocumentDto } from './dto/add-lead-document.dto';
 import { ImportLeadsDto } from './dto/import-leads.dto';
+import { ConvertLeadDto } from './dto/convert-lead.dto';
 import { LeadStatus } from './constants/lead-status.constant';
+import { FollowUpStatus } from './constants/lead.constant';
 import { LeadMapper, LeadResponse } from './mappers/lead.mapper';
+
+export interface ConvertLeadResult {
+  lead: LeadResponse;
+  company: { id: string; name: string; created: boolean } | null;
+  contact: {
+    id: string;
+    firstName: string;
+    lastName: string;
+    email: string;
+    created: boolean;
+  } | null;
+  deal: {
+    id: string;
+    title: string;
+    stage: string;
+    amount: number;
+    currency: string;
+    created: boolean;
+  } | null;
+}
 
 export interface ImportLeadsResult {
   total: number;
@@ -40,7 +97,20 @@ export class LeadsService {
     private readonly leadRepository: LeadRepository,
     private readonly userRepository: UserRepository,
     private readonly auditLogsService: AuditLogsService,
+    private readonly dataScopeService: DataScopeService,
+    private readonly authorizationService: AuthorizationService,
     @InjectConnection() private readonly connection: Connection,
+    @Optional()
+    @InjectModel(Company.name)
+    private readonly companyModel?: Model<CompanyDocumentType>,
+    @Optional()
+    @InjectModel(Contact.name)
+    private readonly contactModel?: Model<ContactDocumentType>,
+    @Optional()
+    @InjectModel(Deal.name)
+    private readonly dealModel?: Model<DealDocumentType>,
+    @Optional()
+    private readonly dashboardCacheService?: DashboardCacheService,
   ) {}
 
   private async validateOwnerUser(
@@ -64,12 +134,93 @@ export class LeadsService {
     }
   }
 
+  private isLeadWithinScope(lead: LeadLean, scope: DataScope): boolean {
+    return isCrmRecordInScope(lead, scope);
+  }
+
+  private assertLeadAccess(lead: LeadLean, scope: DataScope): void {
+    if (!this.isLeadWithinScope(lead, scope)) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'You do not have access to this lead within your data scope',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+  }
+
+  private async assertTargetOwnerAuthorized(
+    targetOwnerId: Types.ObjectId,
+    scope: DataScope,
+  ): Promise<void> {
+    await this.validateOwnerUser(targetOwnerId);
+
+    if (isUnrestrictedOrgScope(scope)) {
+      return;
+    }
+
+    if (scope.ownerIds.length === 0) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'No active users available in your authorized scope',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const isAllowed = isOwnerIdAllowedInScope(targetOwnerId, scope);
+
+    if (!isAllowed) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Target user is outside of your authorized team or department scope',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+  }
+
+  private async resolveOwnerForCreateOrUpdate(
+    requestedOwnerId: string | undefined,
+    caller: AuthenticatedUser,
+    scope: DataScope,
+    isCreate: boolean,
+  ): Promise<Types.ObjectId | null | undefined> {
+    const callerIdStr = caller.userId.toString();
+
+    if (requestedOwnerId === undefined) {
+      if (isCreate && scope.scopeLevel === 'SELF') {
+        return new Types.ObjectId(caller.userId);
+      }
+      return undefined;
+    }
+
+    const targetOwnerId = new Types.ObjectId(requestedOwnerId);
+    const isAssigningToOther = targetOwnerId.toString() !== callerIdStr;
+
+    if (isAssigningToOther) {
+      const canAssign = await this.authorizationService.hasPermission(
+        caller.roleIds,
+        PermissionKeys.LEADS_ASSIGN,
+      );
+      if (!canAssign) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permission. Assigning leads to another user requires leads.assign',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    }
+
+    await this.assertTargetOwnerAuthorized(targetOwnerId, scope);
+    return targetOwnerId;
+  }
+
   async create(
     dto: CreateLeadDto,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     metadata: ClientMetadata,
   ): Promise<LeadResponse> {
-    // Duplicate detection check
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
+
     const duplicate = await this.leadRepository.checkDuplicate(
       dto.email,
       dto.phone,
@@ -87,18 +238,40 @@ export class LeadsService {
       );
     }
 
-    // Owner validation
-    if (dto.ownerId) {
-      await this.validateOwnerUser(new Types.ObjectId(dto.ownerId));
-    }
+    const resolvedOwnerId = await this.resolveOwnerForCreateOrUpdate(
+      dto.ownerId,
+      caller,
+      scope,
+      true,
+    );
+    const normalizedDto: CreateLeadDto =
+      resolvedOwnerId !== undefined
+        ? {
+            ...dto,
+            ownerId: resolvedOwnerId ? resolvedOwnerId.toString() : undefined,
+          }
+        : dto;
 
     const session = await this.connection.startSession();
     let result: LeadLean;
 
     try {
-      await session.withTransaction(async (session: ClientSession) => {
-        const createData = LeadMapper.toCreateData(dto, actorId);
-        result = await this.leadRepository.create(createData, session);
+      await session.withTransaction(async (txSession: ClientSession) => {
+        const createData = LeadMapper.toCreateData(normalizedDto, actorId);
+        if (dto.nextFollowUpDate) {
+          createData.followUps = [
+            {
+              _id: new Types.ObjectId(),
+              scheduledAt: dto.nextFollowUpDate,
+              assignedTo: createData.ownerId ?? actorId,
+              status: FollowUpStatus.PENDING,
+              notes:
+                dto.description?.trim() || 'Initial scheduled lead follow-up',
+              createdBy: actorId,
+            },
+          ];
+        }
+        result = await this.leadRepository.create(createData, txSession);
 
         await this.auditLogsService.createAuditLog(
           {
@@ -112,11 +285,12 @@ export class LeadsService {
               status: result.status,
               source: result.source,
               ownerId: result.ownerId?.toString() ?? null,
+              scopeLevel: scope.scopeLevel,
             },
             ipAddress: metadata.ipAddress,
             userAgent: metadata.userAgent,
           },
-          session,
+          txSession,
         );
       });
     } finally {
@@ -126,7 +300,11 @@ export class LeadsService {
     return LeadMapper.toResponse(result!);
   }
 
-  async findById(id: Types.ObjectId): Promise<LeadResponse> {
+  async findById(
+    id: Types.ObjectId,
+    caller: AuthenticatedUser,
+  ): Promise<LeadResponse> {
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
     const lead = await this.leadRepository.findById(id);
     if (!lead) {
       throw new AppError(
@@ -135,11 +313,20 @@ export class LeadsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertLeadAccess(lead, scope);
     return LeadMapper.toResponse(lead);
   }
 
-  async list(query: ListLeadsQueryDto): Promise<PaginatedResult<LeadResponse>> {
-    const paginated = await this.leadRepository.findList(query);
+  async getAssignableOwners(caller: AuthenticatedUser) {
+    return this.dataScopeService.resolveScopedAssigneeSummaries(caller);
+  }
+
+  async list(
+    query: ListLeadsQueryDto,
+    caller: AuthenticatedUser,
+  ): Promise<PaginatedResult<LeadResponse>> {
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
+    const paginated = await this.leadRepository.findList(query, scope);
     return {
       data: paginated.data.map((lead) => LeadMapper.toResponse(lead)),
       meta: paginated.meta,
@@ -149,9 +336,12 @@ export class LeadsService {
   async update(
     id: Types.ObjectId,
     dto: UpdateLeadDto,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     metadata: ClientMetadata,
   ): Promise<LeadResponse> {
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
+
     const existing = await this.leadRepository.findById(id);
     if (!existing) {
       throw new AppError(
@@ -160,8 +350,8 @@ export class LeadsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertLeadAccess(existing, scope);
 
-    // Check duplicate if email or phone is updated
     if (
       (dto.email && dto.email.trim().toLowerCase() !== existing.email) ||
       (dto.phone && dto.phone.trim() !== existing.phone)
@@ -180,21 +370,28 @@ export class LeadsService {
       }
     }
 
-    // Validate new owner if updated
-    if (dto.ownerId) {
-      await this.validateOwnerUser(new Types.ObjectId(dto.ownerId));
+    if (
+      dto.ownerId !== undefined &&
+      dto.ownerId !== (existing.ownerId?.toString() ?? undefined)
+    ) {
+      await this.resolveOwnerForCreateOrUpdate(
+        dto.ownerId,
+        caller,
+        scope,
+        false,
+      );
     }
 
     const session = await this.connection.startSession();
     let updated: LeadLean;
 
     try {
-      await session.withTransaction(async (session: ClientSession) => {
+      await session.withTransaction(async (txSession: ClientSession) => {
         const updateData = LeadMapper.toUpdateData(dto, actorId);
         const res = await this.leadRepository.updateById(
           id,
           updateData,
-          session,
+          txSession,
         );
         if (!res) {
           throw new AppError(
@@ -213,14 +410,13 @@ export class LeadsService {
             targetModel: AuditTargetModel.LEAD,
             targetId: id,
             actorId,
-            details: auditDetails,
+            details: { ...auditDetails, scopeLevel: scope.scopeLevel },
             ipAddress: metadata.ipAddress,
             userAgent: metadata.userAgent,
           },
-          session,
+          txSession,
         );
 
-        // Status change audit if status changed
         if (dto.status && dto.status !== existing.status) {
           await this.auditLogsService.createAuditLog(
             {
@@ -231,15 +427,15 @@ export class LeadsService {
               details: {
                 from: existing.status,
                 to: dto.status,
+                scopeLevel: scope.scopeLevel,
               },
               ipAddress: metadata.ipAddress,
               userAgent: metadata.userAgent,
             },
-            session,
+            txSession,
           );
         }
 
-        // Score change audit if score changed
         if (dto.score !== undefined && dto.score !== existing.score) {
           await this.auditLogsService.createAuditLog(
             {
@@ -250,11 +446,12 @@ export class LeadsService {
               details: {
                 from: existing.score,
                 to: dto.score,
+                scopeLevel: scope.scopeLevel,
               },
               ipAddress: metadata.ipAddress,
               userAgent: metadata.userAgent,
             },
-            session,
+            txSession,
           );
         }
       });
@@ -268,9 +465,12 @@ export class LeadsService {
   async updateStatus(
     id: Types.ObjectId,
     status: LeadStatus,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     metadata: ClientMetadata,
   ): Promise<LeadResponse> {
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
+
     const existing = await this.leadRepository.findById(id);
     if (!existing) {
       throw new AppError(
@@ -279,6 +479,7 @@ export class LeadsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertLeadAccess(existing, scope);
 
     if (existing.status === status) {
       return LeadMapper.toResponse(existing);
@@ -288,11 +489,11 @@ export class LeadsService {
     let updated: LeadLean;
 
     try {
-      await session.withTransaction(async (session: ClientSession) => {
+      await session.withTransaction(async (txSession: ClientSession) => {
         const res = await this.leadRepository.updateById(
           id,
           { status, updatedBy: actorId },
-          session,
+          txSession,
         );
         if (!res) {
           throw new AppError(
@@ -312,11 +513,12 @@ export class LeadsService {
             details: {
               from: existing.status,
               to: status,
+              scopeLevel: scope.scopeLevel,
             },
             ipAddress: metadata.ipAddress,
             userAgent: metadata.userAgent,
           },
-          session,
+          txSession,
         );
       });
     } finally {
@@ -329,9 +531,12 @@ export class LeadsService {
   async updateScore(
     id: Types.ObjectId,
     score: number,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     metadata: ClientMetadata,
   ): Promise<LeadResponse> {
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
+
     const existing = await this.leadRepository.findById(id);
     if (!existing) {
       throw new AppError(
@@ -340,6 +545,7 @@ export class LeadsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertLeadAccess(existing, scope);
 
     if (existing.score === score) {
       return LeadMapper.toResponse(existing);
@@ -349,11 +555,11 @@ export class LeadsService {
     let updated: LeadLean;
 
     try {
-      await session.withTransaction(async (session: ClientSession) => {
+      await session.withTransaction(async (txSession: ClientSession) => {
         const res = await this.leadRepository.updateById(
           id,
           { score, updatedBy: actorId },
-          session,
+          txSession,
         );
         if (!res) {
           throw new AppError(
@@ -373,11 +579,12 @@ export class LeadsService {
             details: {
               from: existing.score,
               to: score,
+              scopeLevel: scope.scopeLevel,
             },
             ipAddress: metadata.ipAddress,
             userAgent: metadata.userAgent,
           },
-          session,
+          txSession,
         );
       });
     } finally {
@@ -390,9 +597,12 @@ export class LeadsService {
   async assignOwner(
     id: Types.ObjectId,
     ownerId: Types.ObjectId,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     metadata: ClientMetadata,
   ): Promise<LeadResponse> {
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
+
     const existing = await this.leadRepository.findById(id);
     if (!existing) {
       throw new AppError(
@@ -401,18 +611,18 @@ export class LeadsService {
         HttpStatus.NOT_FOUND,
       );
     }
-
-    await this.validateOwnerUser(ownerId);
+    this.assertLeadAccess(existing, scope);
+    await this.assertTargetOwnerAuthorized(ownerId, scope);
 
     const session = await this.connection.startSession();
     let updated: LeadLean;
 
     try {
-      await session.withTransaction(async (session: ClientSession) => {
+      await session.withTransaction(async (txSession: ClientSession) => {
         const res = await this.leadRepository.updateById(
           id,
           { ownerId, updatedBy: actorId },
-          session,
+          txSession,
         );
         if (!res) {
           throw new AppError(
@@ -432,11 +642,12 @@ export class LeadsService {
             details: {
               previousOwnerId: existing.ownerId?.toString() ?? null,
               newOwnerId: ownerId.toString(),
+              scopeLevel: scope.scopeLevel,
             },
             ipAddress: metadata.ipAddress,
             userAgent: metadata.userAgent,
           },
-          session,
+          txSession,
         );
       });
     } finally {
@@ -450,9 +661,12 @@ export class LeadsService {
     id: Types.ObjectId,
     newOwnerId: Types.ObjectId,
     reason: string | undefined,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     metadata: ClientMetadata,
   ): Promise<LeadResponse> {
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
+
     const existing = await this.leadRepository.findById(id);
     if (!existing) {
       throw new AppError(
@@ -461,18 +675,18 @@ export class LeadsService {
         HttpStatus.NOT_FOUND,
       );
     }
-
-    await this.validateOwnerUser(newOwnerId);
+    this.assertLeadAccess(existing, scope);
+    await this.assertTargetOwnerAuthorized(newOwnerId, scope);
 
     const session = await this.connection.startSession();
     let updated: LeadLean;
 
     try {
-      await session.withTransaction(async (session: ClientSession) => {
+      await session.withTransaction(async (txSession: ClientSession) => {
         const res = await this.leadRepository.updateById(
           id,
           { ownerId: newOwnerId, updatedBy: actorId },
-          session,
+          txSession,
         );
         if (!res) {
           throw new AppError(
@@ -493,11 +707,12 @@ export class LeadsService {
               previousOwnerId: existing.ownerId?.toString() ?? null,
               newOwnerId: newOwnerId.toString(),
               reason: reason ?? null,
+              scopeLevel: scope.scopeLevel,
             },
             ipAddress: metadata.ipAddress,
             userAgent: metadata.userAgent,
           },
-          session,
+          txSession,
         );
       });
     } finally {
@@ -509,42 +724,60 @@ export class LeadsService {
 
   async bulkAssign(
     dto: BulkAssignLeadsDto,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     metadata: ClientMetadata,
   ): Promise<{ assignedCount: number; leadIds: string[] }> {
-    const targetOwnerId = new Types.ObjectId(dto.ownerId);
-    await this.validateOwnerUser(targetOwnerId);
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
 
-    const leadObjectIds = dto.leadIds.map((id) => new Types.ObjectId(id));
+    const targetOwnerId = new Types.ObjectId(dto.ownerId);
+    await this.assertTargetOwnerAuthorized(targetOwnerId, scope);
+
+    const uniqueLeadIdStrs = Array.from(new Set(dto.leadIds));
+    const leadObjectIds = uniqueLeadIdStrs.map((id) => new Types.ObjectId(id));
+
+    const targetLeads = await this.leadRepository.findByIds(leadObjectIds);
+    if (targetLeads.length !== leadObjectIds.length) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'One or more leads not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    for (const lead of targetLeads) {
+      this.assertLeadAccess(lead, scope);
+    }
 
     const session = await this.connection.startSession();
     let count = 0;
 
     try {
-      await session.withTransaction(async (session: ClientSession) => {
+      await session.withTransaction(async (txSession: ClientSession) => {
         count = await this.leadRepository.bulkAssign(
           leadObjectIds,
           targetOwnerId,
           actorId,
-          session,
+          txSession,
         );
 
-        // Record audit logs
-        for (const leadId of leadObjectIds) {
+        for (const lead of targetLeads) {
           await this.auditLogsService.createAuditLog(
             {
               action: AuditAction.LEAD_BULK_ASSIGNED,
               targetModel: AuditTargetModel.LEAD,
-              targetId: leadId,
+              targetId: lead._id,
               actorId,
               details: {
+                previousOwnerId: lead.ownerId?.toString() ?? null,
                 newOwnerId: targetOwnerId.toString(),
                 totalInBatch: leadObjectIds.length,
+                scopeLevel: scope.scopeLevel,
               },
               ipAddress: metadata.ipAddress,
               userAgent: metadata.userAgent,
             },
-            session,
+            txSession,
           );
         }
       });
@@ -554,15 +787,18 @@ export class LeadsService {
 
     return {
       assignedCount: count,
-      leadIds: dto.leadIds,
+      leadIds: uniqueLeadIdStrs,
     };
   }
 
   async softDelete(
     id: Types.ObjectId,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     metadata: ClientMetadata,
   ): Promise<void> {
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
+
     const existing = await this.leadRepository.findById(id);
     if (!existing) {
       throw new AppError(
@@ -571,15 +807,16 @@ export class LeadsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertLeadAccess(existing, scope);
 
     const session = await this.connection.startSession();
 
     try {
-      await session.withTransaction(async (session: ClientSession) => {
+      await session.withTransaction(async (txSession: ClientSession) => {
         const deleted = await this.leadRepository.softDelete(
           id,
           actorId,
-          session,
+          txSession,
         );
         if (!deleted) {
           throw new AppError(
@@ -598,11 +835,13 @@ export class LeadsService {
             details: {
               email: existing.email,
               phone: existing.phone,
+              ownerId: existing.ownerId?.toString() ?? null,
+              scopeLevel: scope.scopeLevel,
             },
             ipAddress: metadata.ipAddress,
             userAgent: metadata.userAgent,
           },
-          session,
+          txSession,
         );
       });
     } finally {
@@ -610,31 +849,108 @@ export class LeadsService {
     }
   }
 
+  async restore(
+    id: Types.ObjectId,
+    caller: AuthenticatedUser,
+    metadata: ClientMetadata,
+  ): Promise<LeadResponse> {
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
+
+    const deletedLead = await this.leadRepository.findDeletedById(id);
+    if (!deletedLead) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Deleted lead not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+    this.assertLeadAccess(deletedLead, scope);
+
+    const session = await this.connection.startSession();
+    let restored: LeadLean;
+
+    try {
+      await session.withTransaction(async (txSession: ClientSession) => {
+        const res = await this.leadRepository.restore(id, actorId, txSession);
+        if (!res) {
+          throw new AppError(
+            ErrorCode.RESOURCE_NOT_FOUND,
+            'Deleted lead not found',
+            HttpStatus.NOT_FOUND,
+          );
+        }
+        restored = res;
+
+        await this.auditLogsService.createAuditLog(
+          {
+            action: AuditAction.LEAD_RESTORED,
+            targetModel: AuditTargetModel.LEAD,
+            targetId: id,
+            actorId,
+            details: {
+              email: deletedLead.email,
+              ownerId: deletedLead.ownerId?.toString() ?? null,
+              restoredFromDeletedAt: deletedLead.deletedAt,
+              scopeLevel: scope.scopeLevel,
+            },
+            ipAddress: metadata.ipAddress,
+            userAgent: metadata.userAgent,
+          },
+          txSession,
+        );
+      });
+    } finally {
+      await session.endSession();
+    }
+
+    return LeadMapper.toResponse(restored!);
+  }
+
   async checkDuplicate(
     dto: CheckDuplicateDto,
-  ): Promise<{ isDuplicate: boolean; duplicate?: LeadResponse | null }> {
+    caller: AuthenticatedUser,
+  ): Promise<{
+    isDuplicate: boolean;
+    duplicate?: LeadResponse | null;
+    outsideScope?: boolean;
+  }> {
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
     const duplicate = await this.leadRepository.checkDuplicate(
       dto.email,
       dto.phone,
     );
-    if (duplicate) {
+    if (!duplicate) {
       return {
-        isDuplicate: true,
-        duplicate: LeadMapper.toResponse(duplicate),
+        isDuplicate: false,
+        duplicate: null,
       };
     }
+
+    // Never leak lead payload details belonging to another executive/team outside caller scope
+    if (!this.isLeadWithinScope(duplicate, scope)) {
+      return {
+        isDuplicate: true,
+        duplicate: null,
+        outsideScope: true,
+      };
+    }
+
     return {
-      isDuplicate: false,
-      duplicate: null,
+      isDuplicate: true,
+      duplicate: LeadMapper.toResponse(duplicate),
     };
   }
 
   async addNote(
     id: Types.ObjectId,
     dto: AddLeadNoteDto,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     metadata: ClientMetadata,
   ): Promise<LeadResponse> {
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
+
     const existing = await this.leadRepository.findById(id);
     if (!existing) {
       throw new AppError(
@@ -643,19 +959,20 @@ export class LeadsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertLeadAccess(existing, scope);
 
     const session = await this.connection.startSession();
     let updated: LeadLean;
 
     try {
-      await session.withTransaction(async (session: ClientSession) => {
+      await session.withTransaction(async (txSession: ClientSession) => {
         const res = await this.leadRepository.addNote(
           id,
           {
             content: dto.content,
             createdBy: actorId,
           },
-          session,
+          txSession,
         );
         if (!res) {
           throw new AppError(
@@ -674,11 +991,12 @@ export class LeadsService {
             actorId,
             details: {
               contentSnippet: dto.content.slice(0, 100),
+              scopeLevel: scope.scopeLevel,
             },
             ipAddress: metadata.ipAddress,
             userAgent: metadata.userAgent,
           },
-          session,
+          txSession,
         );
       });
     } finally {
@@ -691,9 +1009,12 @@ export class LeadsService {
   async deleteNote(
     leadId: Types.ObjectId,
     noteId: Types.ObjectId,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     metadata: ClientMetadata,
   ): Promise<LeadResponse> {
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
+
     const existing = await this.leadRepository.findById(leadId);
     if (!existing) {
       throw new AppError(
@@ -702,6 +1023,7 @@ export class LeadsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertLeadAccess(existing, scope);
 
     const targetNote = (existing.notes || []).find(
       (n) => n._id.toString() === noteId.toString() && !n.deletedAt,
@@ -718,12 +1040,12 @@ export class LeadsService {
     let updated: LeadLean;
 
     try {
-      await session.withTransaction(async (session: ClientSession) => {
+      await session.withTransaction(async (txSession: ClientSession) => {
         const res = await this.leadRepository.deleteNote(
           leadId,
           noteId,
           actorId,
-          session,
+          txSession,
         );
         if (!res) {
           throw new AppError(
@@ -742,11 +1064,12 @@ export class LeadsService {
             actorId,
             details: {
               noteId: noteId.toString(),
+              scopeLevel: scope.scopeLevel,
             },
             ipAddress: metadata.ipAddress,
             userAgent: metadata.userAgent,
           },
-          session,
+          txSession,
         );
       });
     } finally {
@@ -759,9 +1082,12 @@ export class LeadsService {
   async addFollowUp(
     id: Types.ObjectId,
     dto: CreateFollowUpDto,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     metadata: ClientMetadata,
   ): Promise<LeadResponse> {
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
+
     const existing = await this.leadRepository.findById(id);
     if (!existing) {
       throw new AppError(
@@ -770,15 +1096,16 @@ export class LeadsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertLeadAccess(existing, scope);
 
     const assignedToUser = new Types.ObjectId(dto.assignedTo);
-    await this.validateOwnerUser(assignedToUser);
+    await this.assertTargetOwnerAuthorized(assignedToUser, scope);
 
     const session = await this.connection.startSession();
     let updated: LeadLean;
 
     try {
-      await session.withTransaction(async (session: ClientSession) => {
+      await session.withTransaction(async (txSession: ClientSession) => {
         const res = await this.leadRepository.addFollowUp(
           id,
           {
@@ -788,7 +1115,7 @@ export class LeadsService {
             notes: dto.notes,
             createdBy: actorId,
           },
-          session,
+          txSession,
         );
         if (!res) {
           throw new AppError(
@@ -808,11 +1135,12 @@ export class LeadsService {
             details: {
               scheduledAt: dto.scheduledAt,
               assignedTo: dto.assignedTo,
+              scopeLevel: scope.scopeLevel,
             },
             ipAddress: metadata.ipAddress,
             userAgent: metadata.userAgent,
           },
-          session,
+          txSession,
         );
       });
     } finally {
@@ -826,9 +1154,12 @@ export class LeadsService {
     leadId: Types.ObjectId,
     followUpId: Types.ObjectId,
     dto: UpdateFollowUpDto,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     metadata: ClientMetadata,
   ): Promise<LeadResponse> {
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
+
     const existing = await this.leadRepository.findById(leadId);
     if (!existing) {
       throw new AppError(
@@ -837,6 +1168,7 @@ export class LeadsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertLeadAccess(existing, scope);
 
     const targetFollowUp = (existing.followUps || []).find(
       (fu) => fu._id.toString() === followUpId.toString(),
@@ -850,14 +1182,17 @@ export class LeadsService {
     }
 
     if (dto.assignedTo) {
-      await this.validateOwnerUser(new Types.ObjectId(dto.assignedTo));
+      await this.assertTargetOwnerAuthorized(
+        new Types.ObjectId(dto.assignedTo),
+        scope,
+      );
     }
 
     const session = await this.connection.startSession();
     let updated: LeadLean;
 
     try {
-      await session.withTransaction(async (session: ClientSession) => {
+      await session.withTransaction(async (txSession: ClientSession) => {
         const res = await this.leadRepository.updateFollowUp(
           leadId,
           followUpId,
@@ -869,7 +1204,7 @@ export class LeadsService {
             ...(dto.status && { status: dto.status }),
             ...(dto.notes !== undefined && { notes: dto.notes }),
           },
-          session,
+          txSession,
         );
         if (!res) {
           throw new AppError(
@@ -889,11 +1224,12 @@ export class LeadsService {
             details: {
               followUpId: followUpId.toString(),
               status: dto.status,
+              scopeLevel: scope.scopeLevel,
             },
             ipAddress: metadata.ipAddress,
             userAgent: metadata.userAgent,
           },
-          session,
+          txSession,
         );
       });
     } finally {
@@ -906,9 +1242,12 @@ export class LeadsService {
   async addDocument(
     id: Types.ObjectId,
     dto: AddLeadDocumentDto,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     metadata: ClientMetadata,
   ): Promise<LeadResponse> {
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
+
     const existing = await this.leadRepository.findById(id);
     if (!existing) {
       throw new AppError(
@@ -917,12 +1256,13 @@ export class LeadsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertLeadAccess(existing, scope);
 
     const session = await this.connection.startSession();
     let updated: LeadLean;
 
     try {
-      await session.withTransaction(async (session: ClientSession) => {
+      await session.withTransaction(async (txSession: ClientSession) => {
         const res = await this.leadRepository.addDocument(
           id,
           {
@@ -932,7 +1272,7 @@ export class LeadsService {
             fileSize: dto.fileSize,
             uploadedBy: actorId,
           },
-          session,
+          txSession,
         );
         if (!res) {
           throw new AppError(
@@ -952,11 +1292,12 @@ export class LeadsService {
             details: {
               fileName: dto.fileName,
               fileUrl: dto.fileUrl,
+              scopeLevel: scope.scopeLevel,
             },
             ipAddress: metadata.ipAddress,
             userAgent: metadata.userAgent,
           },
-          session,
+          txSession,
         );
       });
     } finally {
@@ -969,9 +1310,12 @@ export class LeadsService {
   async deleteDocument(
     leadId: Types.ObjectId,
     documentId: Types.ObjectId,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     metadata: ClientMetadata,
   ): Promise<LeadResponse> {
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
+
     const existing = await this.leadRepository.findById(leadId);
     if (!existing) {
       throw new AppError(
@@ -980,6 +1324,7 @@ export class LeadsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertLeadAccess(existing, scope);
 
     const targetDoc = (existing.documents || []).find(
       (d) => d._id.toString() === documentId.toString() && !d.deletedAt,
@@ -996,12 +1341,12 @@ export class LeadsService {
     let updated: LeadLean;
 
     try {
-      await session.withTransaction(async (session: ClientSession) => {
+      await session.withTransaction(async (txSession: ClientSession) => {
         const res = await this.leadRepository.deleteDocument(
           leadId,
           documentId,
           actorId,
-          session,
+          txSession,
         );
         if (!res) {
           throw new AppError(
@@ -1020,11 +1365,12 @@ export class LeadsService {
             actorId,
             details: {
               documentId: documentId.toString(),
+              scopeLevel: scope.scopeLevel,
             },
             ipAddress: metadata.ipAddress,
             userAgent: metadata.userAgent,
           },
-          session,
+          txSession,
         );
       });
     } finally {
@@ -1036,9 +1382,17 @@ export class LeadsService {
 
   async importLeads(
     dto: ImportLeadsDto,
-    actorId: Types.ObjectId,
+    caller: AuthenticatedUser,
     metadata: ClientMetadata,
   ): Promise<ImportLeadsResult> {
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
+
+    const canAssign = await this.authorizationService.hasPermission(
+      caller.roleIds,
+      PermissionKeys.LEADS_ASSIGN,
+    );
+
     const result: ImportLeadsResult = {
       total: dto.leads.length,
       successful: 0,
@@ -1058,7 +1412,6 @@ export class LeadsService {
         const normEmail = leadDto.email?.trim().toLowerCase();
         const normPhone = leadDto.phone?.trim();
 
-        // Check within batch duplicates
         if (seenEmails.has(normEmail)) {
           throw new Error(`Duplicate email in import batch: ${normEmail}`);
         }
@@ -1066,7 +1419,6 @@ export class LeadsService {
           throw new Error(`Duplicate phone in import batch: ${normPhone}`);
         }
 
-        // Check database duplicates
         const existingDup = await this.leadRepository.checkDuplicate(
           normEmail,
           normPhone,
@@ -1075,12 +1427,23 @@ export class LeadsService {
           throw new Error(`Lead already exists in database with email/phone`);
         }
 
-        // Validate owner if present
+        let effectiveLeadDto = leadDto;
         if (leadDto.ownerId) {
-          await this.validateOwnerUser(new Types.ObjectId(leadDto.ownerId));
+          const targetOwnerId = new Types.ObjectId(leadDto.ownerId);
+          if (targetOwnerId.toString() !== actorId.toString() && !canAssign) {
+            throw new Error(
+              'Insufficient permission: assigning imported leads to other users requires leads.assign',
+            );
+          }
+          await this.assertTargetOwnerAuthorized(targetOwnerId, scope);
+        } else if (scope.scopeLevel === 'SELF') {
+          effectiveLeadDto = {
+            ...leadDto,
+            ownerId: actorId.toString(),
+          };
         }
 
-        const createData = LeadMapper.toCreateData(leadDto, actorId);
+        const createData = LeadMapper.toCreateData(effectiveLeadDto, actorId);
         const created = await this.leadRepository.create(createData);
 
         seenEmails.add(normEmail);
@@ -1094,6 +1457,8 @@ export class LeadsService {
           details: {
             batchRow: rowNum,
             email: created.email,
+            ownerId: created.ownerId?.toString() ?? null,
+            scopeLevel: scope.scopeLevel,
           },
           ipAddress: metadata.ipAddress,
           userAgent: metadata.userAgent,
@@ -1115,14 +1480,39 @@ export class LeadsService {
     return result;
   }
 
-  async exportLeads(query: ListLeadsQueryDto): Promise<LeadResponse[]> {
-    const leads = await this.leadRepository.findForExport(query);
+  async exportLeads(
+    query: ListLeadsQueryDto,
+    caller: AuthenticatedUser,
+    metadata?: ClientMetadata,
+  ): Promise<LeadResponse[]> {
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
+
+    const leads = await this.leadRepository.findForExport(query, scope);
+
+    await this.auditLogsService.createAuditLog({
+      action: AuditAction.LEAD_EXPORTED,
+      targetModel: AuditTargetModel.LEAD,
+      targetId: null,
+      actorId,
+      details: {
+        exportedCount: leads.length,
+        scopeLevel: scope.scopeLevel,
+        statusFilter: query.status ?? null,
+        sourceFilter: query.source ?? null,
+      },
+      ipAddress: metadata?.ipAddress ?? null,
+      userAgent: metadata?.userAgent ?? null,
+    });
+
     return leads.map((lead) => LeadMapper.toResponse(lead));
   }
 
   async getTimeline(
     id: Types.ObjectId,
+    caller: AuthenticatedUser,
   ): Promise<Array<Record<string, unknown>>> {
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
     const lead = await this.leadRepository.findById(id);
     if (!lead) {
       throw new AppError(
@@ -1131,6 +1521,7 @@ export class LeadsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    this.assertLeadAccess(lead, scope);
 
     const logs = await this.auditLogsService.findByTarget(
       AuditTargetModel.LEAD,
@@ -1157,5 +1548,525 @@ export class LeadsService {
         createdAt: record.createdAt,
       };
     });
+  }
+
+  private isRecordAccessibleInScope(
+    ownerId: Types.ObjectId | null | undefined,
+    scope: DataScope,
+  ): boolean {
+    if (isUnrestrictedOrgScope(scope)) return true;
+    if (scope.ownerIds.length === 0) return false;
+    if (scope.scopeLevel === 'ORGANIZATION') {
+      if (!ownerId) return true;
+      return scope.ownerIds.some((id) => id.toString() === ownerId.toString());
+    }
+    if (!ownerId) return false;
+    return scope.ownerIds.some((id) => id.toString() === ownerId.toString());
+  }
+
+  private async ensureConversionPermission(
+    caller: AuthenticatedUser,
+    permissionKey: string,
+    reason: string,
+  ): Promise<void> {
+    const allowed = await this.authorizationService.hasPermission(
+      caller.roleIds,
+      permissionKey,
+    );
+    if (!allowed) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        `Insufficient permission (${permissionKey}): ${reason}`,
+        HttpStatus.FORBIDDEN,
+      );
+    }
+  }
+
+  async convertLead(
+    id: Types.ObjectId,
+    dto: ConvertLeadDto,
+    caller: AuthenticatedUser,
+    metadata?: ClientMetadata,
+  ): Promise<ConvertLeadResult> {
+    if (!this.companyModel || !this.contactModel || !this.dealModel) {
+      throw new AppError(
+        ErrorCode.INTERNAL_SERVER_ERROR,
+        'Lead conversion dependencies are not configured',
+        HttpStatus.INTERNAL_SERVER_ERROR,
+      );
+    }
+
+    await this.ensureConversionPermission(
+      caller,
+      PermissionKeys.LEADS_EDIT,
+      'Converting a lead requires leads.edit',
+    );
+
+    if (dto.createDeal === true) {
+      await this.ensureConversionPermission(
+        caller,
+        PermissionKeys.DEALS_CREATE,
+        'Creating a deal during conversion requires deals.create',
+      );
+    }
+
+    const actorId = new Types.ObjectId(caller.userId);
+    const scope = await this.dataScopeService.resolveCallerDataScope(caller);
+
+    const lead = await this.leadRepository.findById(id);
+    if (!lead) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Lead not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+    this.assertLeadAccess(lead, scope);
+
+    if (lead.status === LeadStatus.WON) {
+      throw new AppError(
+        ErrorCode.RESOURCE_ALREADY_EXISTS,
+        'Lead has already been converted',
+        HttpStatus.CONFLICT,
+      );
+    }
+
+    const companyMode = dto.companyMode ?? 'CREATE';
+    const shouldCreateOrLinkContact =
+      Boolean(dto.existingContactId) || dto.createContact !== false;
+    const shouldCreateDeal = dto.createDeal === true;
+    const resolvedOwnerId = lead.ownerId
+      ? new Types.ObjectId(lead.ownerId.toString())
+      : actorId;
+    const now = new Date();
+
+    const runConversionTx = async (
+      session?: ClientSession,
+    ): Promise<{
+      updatedLead: LeadLean | null;
+      companySummary: { id: string; name: string; created: boolean } | null;
+      contactSummary: {
+        id: string;
+        firstName: string;
+        lastName: string;
+        email: string;
+        created: boolean;
+      } | null;
+      dealSummary: {
+        id: string;
+        title: string;
+        stage: string;
+        amount: number;
+        currency: string;
+        created: boolean;
+      } | null;
+    }> => {
+      const txOpts = session ? { session } : {};
+      let resolvedCompanyId: Types.ObjectId | null = null;
+      let companySummary: {
+        id: string;
+        name: string;
+        created: boolean;
+      } | null = null;
+
+      if (companyMode === 'LINK') {
+        if (!dto.existingCompanyId) {
+          throw new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            'existingCompanyId is required when companyMode is LINK',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+        const existingCompany = await this.companyModel!.findOne({
+          _id: new Types.ObjectId(dto.existingCompanyId),
+          deletedAt: null,
+        })
+          .session(session ?? null)
+          .lean()
+          .exec();
+        if (!existingCompany) {
+          throw new AppError(
+            ErrorCode.RESOURCE_NOT_FOUND,
+            'Target company not found',
+            HttpStatus.NOT_FOUND,
+          );
+        }
+        if (!this.isRecordAccessibleInScope(existingCompany.ownerId, scope)) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Target company is outside your authorized data scope',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+        resolvedCompanyId = existingCompany._id;
+        companySummary = {
+          id: existingCompany._id.toString(),
+          name: existingCompany.name,
+          created: false,
+        };
+      } else if (companyMode === 'CREATE') {
+        const companyName =
+          dto.companyName?.trim() ||
+          lead.companyName?.trim() ||
+          `${lead.firstName} ${lead.lastName} Company`;
+        const escapedName = companyName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const normalizedDomain =
+          dto.companyDomain?.trim().toLowerCase() || null;
+
+        const duplicateCompany = await this.companyModel!.findOne({
+          deletedAt: null,
+          $or: [
+            { name: new RegExp(`^${escapedName}$`, 'i') },
+            ...(normalizedDomain ? [{ domain: normalizedDomain }] : []),
+          ],
+        })
+          .session(session ?? null)
+          .lean()
+          .exec();
+
+        if (duplicateCompany) {
+          if (
+            !this.isRecordAccessibleInScope(duplicateCompany.ownerId, scope)
+          ) {
+            throw new AppError(
+              ErrorCode.RESOURCE_ALREADY_EXISTS,
+              'A company with this name or domain already exists outside your authorized scope',
+              HttpStatus.CONFLICT,
+            );
+          }
+          resolvedCompanyId = duplicateCompany._id;
+          companySummary = {
+            id: duplicateCompany._id.toString(),
+            name: duplicateCompany.name,
+            created: false,
+          };
+        } else {
+          await this.ensureConversionPermission(
+            caller,
+            PermissionKeys.COMPANIES_CREATE,
+            'Creating a company during conversion requires companies.create',
+          );
+          const createdCompanies = await this.companyModel!.create(
+            [
+              {
+                name: companyName,
+                domain: normalizedDomain,
+                ...(lead.industry ? { industry: lead.industry } : {}),
+                email: lead.email ? lead.email.toLowerCase() : null,
+                phone: lead.phone || null,
+                ...(lead.address ? { address: lead.address } : {}),
+                ownerId: resolvedOwnerId,
+                createdBy: actorId,
+                updatedBy: actorId,
+              },
+            ],
+            txOpts,
+          );
+          const createdCompany = createdCompanies[0];
+          resolvedCompanyId = createdCompany._id;
+          companySummary = {
+            id: createdCompany._id.toString(),
+            name: createdCompany.name,
+            created: true,
+          };
+        }
+      }
+
+      let resolvedContactId: Types.ObjectId | null = null;
+      let contactSummary: {
+        id: string;
+        firstName: string;
+        lastName: string;
+        email: string;
+        created: boolean;
+      } | null = null;
+
+      if (dto.existingContactId) {
+        const existingContact = await this.contactModel!.findOne({
+          _id: new Types.ObjectId(dto.existingContactId),
+          deletedAt: null,
+        })
+          .session(session ?? null)
+          .lean()
+          .exec();
+        if (!existingContact) {
+          throw new AppError(
+            ErrorCode.RESOURCE_NOT_FOUND,
+            'Target contact not found',
+            HttpStatus.NOT_FOUND,
+          );
+        }
+        if (!this.isRecordAccessibleInScope(existingContact.ownerId, scope)) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Target contact is outside your authorized data scope',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+        const contactPatch: Record<string, unknown> = { updatedBy: actorId };
+        if (resolvedCompanyId && !existingContact.companyId) {
+          contactPatch.companyId = resolvedCompanyId;
+        }
+        if (!existingContact.leadId) {
+          contactPatch.leadId = lead._id;
+        }
+        await this.contactModel!.updateOne(
+          { _id: existingContact._id },
+          { $set: contactPatch },
+          txOpts,
+        ).exec();
+        resolvedContactId = existingContact._id;
+        contactSummary = {
+          id: existingContact._id.toString(),
+          firstName: existingContact.firstName,
+          lastName: existingContact.lastName,
+          email: existingContact.email,
+          created: false,
+        };
+      } else if (shouldCreateOrLinkContact) {
+        const normalizedEmail = lead.email.trim().toLowerCase();
+        const duplicateContact = await this.contactModel!.findOne({
+          deletedAt: null,
+          $or: [{ email: normalizedEmail }, { phone: lead.phone }],
+        })
+          .session(session ?? null)
+          .lean()
+          .exec();
+
+        if (duplicateContact) {
+          if (
+            !this.isRecordAccessibleInScope(duplicateContact.ownerId, scope)
+          ) {
+            throw new AppError(
+              ErrorCode.RESOURCE_ALREADY_EXISTS,
+              'A contact with this email or phone already exists outside your authorized scope',
+              HttpStatus.CONFLICT,
+            );
+          }
+          const contactPatch: Record<string, unknown> = { updatedBy: actorId };
+          if (resolvedCompanyId && !duplicateContact.companyId) {
+            contactPatch.companyId = resolvedCompanyId;
+          }
+          if (!duplicateContact.leadId) {
+            contactPatch.leadId = lead._id;
+          }
+          await this.contactModel!.updateOne(
+            { _id: duplicateContact._id },
+            { $set: contactPatch },
+            txOpts,
+          ).exec();
+          resolvedContactId = duplicateContact._id;
+          contactSummary = {
+            id: duplicateContact._id.toString(),
+            firstName: duplicateContact.firstName,
+            lastName: duplicateContact.lastName,
+            email: duplicateContact.email,
+            created: false,
+          };
+        } else {
+          await this.ensureConversionPermission(
+            caller,
+            PermissionKeys.CONTACTS_CREATE,
+            'Creating a contact during conversion requires contacts.create',
+          );
+          const createdContacts = await this.contactModel!.create(
+            [
+              {
+                firstName: lead.firstName,
+                lastName: lead.lastName,
+                email: normalizedEmail,
+                phone: lead.phone,
+                jobTitle: lead.jobTitle ?? null,
+                companyId: resolvedCompanyId,
+                isPrimaryContact: Boolean(resolvedCompanyId),
+                ...(lead.address ? { address: lead.address } : {}),
+                ownerId: resolvedOwnerId,
+                leadId: lead._id,
+                tags: Array.isArray(lead.tags) ? lead.tags : [],
+                createdBy: actorId,
+                updatedBy: actorId,
+              },
+            ],
+            txOpts,
+          );
+          const createdContact = createdContacts[0];
+          resolvedContactId = createdContact._id;
+          contactSummary = {
+            id: createdContact._id.toString(),
+            firstName: createdContact.firstName,
+            lastName: createdContact.lastName,
+            email: createdContact.email,
+            created: true,
+          };
+        }
+      }
+
+      let resolvedDealId: Types.ObjectId | null = null;
+      let dealSummary: {
+        id: string;
+        title: string;
+        stage: string;
+        amount: number;
+        currency: string;
+        created: boolean;
+      } | null = null;
+
+      if (shouldCreateDeal) {
+        const dealTitle =
+          dto.dealTitle?.trim() ||
+          `${companySummary ? `${companySummary.name} - ` : ''}${lead.firstName} ${lead.lastName} Opportunity`;
+        const amount =
+          dto.dealAmount !== undefined
+            ? dto.dealAmount
+            : (lead.estimatedValue ?? 0);
+        const currency = (dto.currency || DEFAULT_CURRENCY).toUpperCase();
+        const stage = dto.stage ?? DealStage.QUALIFIED;
+        const probability = DEFAULT_STAGE_PROBABILITIES[stage] ?? 25;
+        const forecastCategory =
+          DEFAULT_STAGE_FORECAST_MAP[stage] ?? ForecastCategory.PIPELINE;
+        const approvalStatus =
+          amount >= DEAL_HIGH_VALUE_APPROVAL_THRESHOLD
+            ? DealApprovalStatus.PENDING_APPROVAL
+            : DealApprovalStatus.NOT_REQUIRED;
+
+        const createdDeals = await this.dealModel!.create(
+          [
+            {
+              title: dealTitle,
+              description: lead.description ?? null,
+              pipeline: DEFAULT_PIPELINE,
+              stage,
+              status: DealStatus.OPEN,
+              amount,
+              currency,
+              probability,
+              forecastCategory,
+              expectedCloseDate: dto.expectedCloseDate
+                ? new Date(dto.expectedCloseDate)
+                : null,
+              companyId: resolvedCompanyId,
+              contactId: resolvedContactId,
+              ownerId: resolvedOwnerId,
+              leadId: lead._id,
+              priority: dto.priority ?? DealPriority.MEDIUM,
+              source: DealSource.LEAD_CONVERSION,
+              nextStep: dto.nextStep?.trim() || null,
+              lastStageChangedAt: now,
+              approvalStatus,
+              stageHistory: [
+                {
+                  previousStage: null,
+                  newStage: stage,
+                  previousProbability: null,
+                  newProbability: probability,
+                  changedBy: actorId,
+                  changedAt: now,
+                  reason: 'Created via lead conversion',
+                },
+              ],
+              createdBy: actorId,
+              updatedBy: actorId,
+            },
+          ],
+          txOpts,
+        );
+        const createdDeal = createdDeals[0];
+        resolvedDealId = createdDeal._id;
+        dealSummary = {
+          id: createdDeal._id.toString(),
+          title: createdDeal.title,
+          stage: createdDeal.stage,
+          amount: createdDeal.amount,
+          currency: createdDeal.currency,
+          created: true,
+        };
+      }
+
+      const updatedLead = await this.leadRepository.updateById(
+        id,
+        {
+          status: LeadStatus.WON,
+          convertedAt: now,
+          convertedBy: actorId,
+          convertedCompanyId: resolvedCompanyId,
+          convertedContactId: resolvedContactId,
+          convertedDealId: resolvedDealId,
+          updatedBy: actorId,
+        },
+        session,
+      );
+
+      return {
+        updatedLead,
+        companySummary,
+        contactSummary,
+        dealSummary,
+      };
+    };
+
+    let txResult: Awaited<ReturnType<typeof runConversionTx>>;
+    if (typeof this.connection?.startSession === 'function') {
+      const session = await this.connection.startSession();
+      try {
+        txResult = await session.withTransaction(async (txSession) =>
+          runConversionTx(txSession),
+        );
+      } finally {
+        await session.endSession();
+      }
+    } else {
+      txResult = await runConversionTx();
+    }
+
+    if (!txResult.updatedLead) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Lead not found during conversion finalization',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    await this.auditLogsService.createAuditLog({
+      action: AuditAction.LEAD_CONVERTED,
+      targetModel: AuditTargetModel.LEAD,
+      targetId: id,
+      actorId,
+      details: {
+        companyId: txResult.companySummary?.id ?? null,
+        companyCreated: txResult.companySummary?.created ?? false,
+        contactId: txResult.contactSummary?.id ?? null,
+        contactCreated: txResult.contactSummary?.created ?? false,
+        dealId: txResult.dealSummary?.id ?? null,
+        dealCreated: txResult.dealSummary?.created ?? false,
+      },
+      ipAddress: metadata?.ipAddress ?? null,
+      userAgent: metadata?.userAgent ?? null,
+    });
+
+    if (txResult.dealSummary) {
+      await this.auditLogsService.createAuditLog({
+        action: AuditAction.DEAL_CREATED,
+        targetModel: AuditTargetModel.DEAL,
+        targetId: new Types.ObjectId(txResult.dealSummary.id),
+        actorId,
+        details: {
+          title: txResult.dealSummary.title,
+          amount: txResult.dealSummary.amount,
+          currency: txResult.dealSummary.currency,
+          leadId: id.toString(),
+          source: DealSource.LEAD_CONVERSION,
+        },
+        ipAddress: metadata?.ipAddress ?? null,
+        userAgent: metadata?.userAgent ?? null,
+      });
+      await this.dashboardCacheService?.bumpDealsEpoch();
+    }
+
+    return {
+      lead: LeadMapper.toResponse(txResult.updatedLead),
+      company: txResult.companySummary,
+      contact: txResult.contactSummary,
+      deal: txResult.dealSummary,
+    };
   }
 }

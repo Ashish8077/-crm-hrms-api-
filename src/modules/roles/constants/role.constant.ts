@@ -4,7 +4,27 @@ export enum SystemRole {
   HR = 'hr',
   HR_MANAGER = 'hr-manager',
   FINANCE = 'finance',
+  /** Sales role hierarchy — Head > Manager > Executive */
+  SALES_HEAD = 'sales-head',
   SALES_MANAGER = 'sales-manager',
   SALES_EXECUTIVE = 'sales-executive',
   EMPLOYEE = 'employee',
+}
+
+/**
+ * Governance/privilege-escalation permission prefixes reserved for Super Admin delegation.
+ * Non-Super Admin role managers cannot assign these to custom roles or modify roles holding them.
+ */
+export const PROTECTED_ROLE_PERMISSION_PREFIXES: readonly string[] = [
+  'roles.',
+  'permissions.',
+  'users.',
+  'audit_logs.',
+];
+
+export function isProtectedRolePermissionKey(key: string): boolean {
+  const normalized = key.trim().toLowerCase();
+  return PROTECTED_ROLE_PERMISSION_PREFIXES.some((prefix) =>
+    normalized.startsWith(prefix),
+  );
 }

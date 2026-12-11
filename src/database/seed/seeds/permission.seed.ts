@@ -6,8 +6,39 @@ import {
   PermissionModule,
 } from '../../../modules/permissions/constants/permission.constant';
 
-const { VIEW, CREATE, EDIT, DELETE, EXPORT, APPROVE, ASSIGN } =
-  PermissionAction;
+const {
+  VIEW,
+  CREATE,
+  EDIT,
+  DELETE,
+  EXPORT,
+  APPROVE,
+  ASSIGN,
+  REJECT,
+  APPLY,
+  ALLOCATE,
+  ADJUST,
+  CARRY_FORWARD,
+  CLAIM,
+  REVIEW,
+  CANCEL_OWN,
+  VIEW_OWN,
+  VIEW_TEAM,
+  VIEW_ORGANIZATION,
+  VIEW_PENDING_APPROVALS,
+  VIEW_OWN_TRANSACTIONS,
+  VIEW_TEAM_TRANSACTIONS,
+  TRANSFER,
+  BULK_ASSIGN,
+  RESTORE,
+  /** Import records from an external source */
+  IMPORT,
+  MANAGE,
+  OVERRIDE,
+  MANAGER_APPROVE,
+  HR_APPROVE,
+  REIMBURSE,
+} = PermissionAction;
 const M = PermissionModule;
 
 /**
@@ -27,29 +58,92 @@ const PERMISSION_CATALOG: Record<PermissionModule, PermissionAction[]> = {
   [M.TEAMS]: [VIEW, CREATE, EDIT, DELETE],
   [M.DESIGNATIONS]: [VIEW, CREATE, EDIT, DELETE],
   [M.BRANCHES]: [VIEW, CREATE, EDIT, DELETE],
+  [M.WORK_SCHEDULES]: [VIEW, CREATE, EDIT, DELETE],
 
   // ── CRM ──────────────────────────────────────────────────────────
-  [M.LEADS]: [VIEW, CREATE, EDIT, DELETE, EXPORT, ASSIGN],
+  [M.LEADS]: [
+    VIEW,
+    CREATE,
+    EDIT,
+    DELETE,
+    EXPORT,
+    ASSIGN,
+    TRANSFER,
+    BULK_ASSIGN,
+    IMPORT,
+    RESTORE,
+  ],
+  [M.SALES_REPORTS]: [VIEW],
+  [M.SALES_PERFORMANCE]: [VIEW],
+  [M.SALES_TARGETS]: [VIEW, MANAGE],
   [M.CONTACTS]: [VIEW, CREATE, EDIT, DELETE, EXPORT, ASSIGN],
   [M.COMPANIES]: [VIEW, CREATE, EDIT, DELETE, EXPORT, ASSIGN],
   [M.DEALS]: [VIEW, CREATE, EDIT, DELETE, EXPORT, APPROVE, ASSIGN],
-  [M.TASKS]: [VIEW, CREATE, EDIT, DELETE, ASSIGN],
-  [M.ACTIVITIES]: [VIEW, CREATE, EDIT, DELETE],
-  [M.PRODUCTS]: [VIEW, CREATE, EDIT, DELETE],
+  [M.TASKS]: [VIEW, CREATE, EDIT, DELETE, ASSIGN, EXPORT, MANAGE],
+  [M.ACTIVITIES]: [VIEW, CREATE, EDIT, DELETE, EXPORT],
+  [M.PRODUCTS]: [VIEW, CREATE, EDIT, DELETE, EXPORT],
+  [M.PRODUCTS_COST]: [VIEW],
+  [M.PRODUCTS_MARGIN]: [VIEW],
+  [M.PRODUCTS_FLOOR_PRICE]: [VIEW],
+  [M.PRODUCTS_PRICING]: [MANAGE],
+  [M.PRODUCTS_DISCOUNT]: [APPROVE],
+  [M.PRODUCTS_PRICE]: [OVERRIDE],
+  [M.PRODUCTS_ANALYTICS]: [VIEW],
   [M.QUOTATIONS]: [VIEW, CREATE, EDIT, DELETE, EXPORT, APPROVE],
 
   // ── HR ───────────────────────────────────────────────────────────
   [M.EMPLOYEES]: [VIEW, CREATE, EDIT, DELETE, EXPORT, ASSIGN],
-  [M.ATTENDANCE]: [VIEW, CREATE, EDIT, APPROVE, EXPORT],
+  [M.ATTENDANCE]: [VIEW, CREATE, EDIT, DELETE, APPROVE, EXPORT],
   [M.LEAVES]: [VIEW, CREATE, EDIT, DELETE, APPROVE, EXPORT],
+  [M.LEAVE_TYPES]: [VIEW, CREATE, EDIT, DELETE],
+  [M.HOLIDAYS]: [VIEW, CREATE, EDIT, DELETE],
+  [M.LEAVE_BALANCES]: [
+    VIEW_OWN,
+    VIEW_TEAM,
+    ALLOCATE,
+    ADJUST,
+    CARRY_FORWARD,
+    VIEW_OWN_TRANSACTIONS,
+    VIEW_TEAM_TRANSACTIONS,
+  ],
+  [M.LEAVE_REQUESTS]: [
+    APPLY,
+    VIEW_OWN,
+    VIEW_PENDING_APPROVALS,
+    VIEW_TEAM,
+    VIEW,
+    APPROVE,
+    REJECT,
+    CANCEL_OWN,
+    EDIT,
+  ],
+  [M.LEAVE_CALENDAR]: [VIEW_OWN, VIEW_TEAM, VIEW_ORGANIZATION],
+  [M.COMP_OFF]: [CLAIM, VIEW_OWN, VIEW_TEAM, VIEW, REVIEW],
+  [M.COMP_OFF_CONFIG]: [VIEW, EDIT],
   [M.PERFORMANCE]: [VIEW, CREATE, EDIT, APPROVE, EXPORT],
-  [M.EXPENSES]: [VIEW, CREATE, EDIT, DELETE, APPROVE, EXPORT],
+  [M.EXPENSES]: [
+    VIEW,
+    VIEW_OWN,
+    CREATE,
+    EDIT,
+    DELETE,
+    MANAGER_APPROVE,
+    HR_APPROVE,
+    REIMBURSE,
+  ],
   [M.TRAVEL]: [VIEW, CREATE, EDIT, DELETE, APPROVE, EXPORT],
 
   // ── Payroll / Tax ────────────────────────────────────────────────
   [M.SALARY]: [VIEW, CREATE, EDIT, EXPORT],
+  [M.SALARY_COMPONENTS]: [VIEW, CREATE, EDIT, DELETE],
+  [M.SALARY_STRUCTURES]: [VIEW, CREATE, EDIT, DELETE],
+  [M.EMPLOYEE_SALARIES]: [VIEW, ASSIGN],
   [M.PAYROLL]: [VIEW, CREATE, EDIT, APPROVE, EXPORT],
-  [M.PAYSLIPS]: [VIEW, CREATE, EXPORT],
+  [M.PAYROLL_SETTINGS]: [VIEW, EDIT],
+  [M.PAYROLL_CALCULATIONS]: [VIEW, CREATE],
+  [M.PAYSLIPS]: [VIEW, VIEW_OWN, CREATE, EXPORT],
+  [M.PAYROLL_HISTORY]: [VIEW, VIEW_OWN],
+  [M.PAYROLL_REPORTS]: [VIEW, EXPORT],
   [M.TAX]: [VIEW, CREATE, EDIT, APPROVE, EXPORT],
 
   // ── Recruitment / HR Operations ──────────────────────────────────
@@ -67,6 +161,26 @@ const PERMISSION_CATALOG: Record<PermissionModule, PermissionAction[]> = {
   [M.AUDIT_LOGS]: [VIEW, EXPORT],
   [M.REPORTS]: [VIEW, EXPORT],
 };
+
+export const GRANULAR_LEAVE_PERMISSIONS: Array<{
+  module: string;
+  action: string;
+  key: string;
+}> = [
+  M.LEAVE_TYPES,
+  M.HOLIDAYS,
+  M.LEAVE_BALANCES,
+  M.LEAVE_REQUESTS,
+  M.LEAVE_CALENDAR,
+  M.COMP_OFF,
+  M.COMP_OFF_CONFIG,
+].flatMap((mod) =>
+  PERMISSION_CATALOG[mod].map((action) => ({
+    module: mod,
+    action,
+    key: `${mod}.${action}`,
+  })),
+);
 
 export class PermissionSeed {
   private readonly logger = new Logger(PermissionSeed.name);

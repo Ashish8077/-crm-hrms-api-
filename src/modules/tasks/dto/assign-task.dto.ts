@@ -1,5 +1,5 @@
-import { ApiProperty } from '@nestjs/swagger';
-import { IsMongoId, IsNotEmpty } from 'class-validator';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { IsMongoId, IsNotEmpty, IsOptional, IsString } from 'class-validator';
 
 export class AssignTaskDto {
   @ApiProperty({
@@ -9,4 +9,9 @@ export class AssignTaskDto {
   @IsMongoId()
   @IsNotEmpty()
   assignedTo!: string;
+
+  @ApiPropertyOptional({ example: 'Balancing workload across sales pod' })
+  @IsString()
+  @IsOptional()
+  reason?: string;
 }

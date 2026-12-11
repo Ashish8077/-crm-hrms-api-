@@ -1,6 +1,5 @@
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
-import { ScheduleModule } from '@nestjs/schedule';
 import { Quotation, QuotationSchema } from './schemas/quotation.schema';
 import {
   QuotationSequence,
@@ -27,12 +26,14 @@ import { QuotationActivityLogRepository } from './repositories/quotation-activit
 import { PdfGeneratorService } from './services/pdf-generator.service';
 import { EmailOutboxProcessorService } from './services/email-outbox-processor.service';
 import { QuotationExpiryScheduler } from './schedulers/quotation-expiry.scheduler';
+import { QuotationWebhookGuard } from './guards/quotation-webhook.guard';
 import { ProductsModule } from '../products/products.module';
 import { DealsModule } from '../deals/deals.module';
 import { RolesModule } from '../roles/roles.module';
 import { AuditLogsModule } from '../audit-logs/audit-logs.module';
 import { RedisModule } from '../../common/redis/redis.module';
 import { StorageModule } from '../storage/storage.module';
+import { DashboardModule } from '../dashboard/dashboard.module';
 
 @Module({
   imports: [
@@ -44,13 +45,13 @@ import { StorageModule } from '../storage/storage.module';
       { name: EmailOutbox.name, schema: EmailOutboxSchema },
       { name: QuotationActivityLog.name, schema: QuotationActivityLogSchema },
     ]),
-    ScheduleModule.forRoot(),
     ProductsModule,
     DealsModule,
     RolesModule,
     AuditLogsModule,
     RedisModule,
     StorageModule,
+    DashboardModule,
   ],
   controllers: [QuotationsController],
   providers: [
@@ -64,8 +65,8 @@ import { StorageModule } from '../storage/storage.module';
     PdfGeneratorService,
     EmailOutboxProcessorService,
     QuotationExpiryScheduler,
+    QuotationWebhookGuard,
   ],
   exports: [QuotationsService, QuotationRepository],
 })
 export class QuotationsModule {}
-

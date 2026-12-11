@@ -25,7 +25,7 @@ export interface ProductSummaryResult {
     quarterly: number;
     annually: number;
   };
-  averageGrossMarginPercent: number;
+  averageGrossMarginPercent?: number;
 }
 
 @Injectable()
@@ -140,6 +140,7 @@ export class ProductRepository {
       .find(filter)
       .select('-priceHistory')
       .populate('categoryId', 'name code')
+      .populate('bundleItems.productId', 'name sku unitPrice type')
       .sort(sort)
       .skip(skip)
       .limit(limit)
