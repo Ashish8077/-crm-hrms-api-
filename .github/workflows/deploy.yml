@@ -1,0 +1,28 @@
+
+name: Manual Deploy - HRMS Backend
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Deploy Backend to Hostinger VPS
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script: |
+            set -e
+            cd /var/www/hrms/backend
+            git pull --ff-only origin main
+            pnpm install --frozen-lockfile
+            pnpm run build
+            pm2 restart hrms-api --update-env
+            pm2 save
