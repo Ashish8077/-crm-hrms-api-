@@ -28,6 +28,7 @@ import {
   CompOffStatus,
   LEAVES_CONSTANTS,
   LeaveTransactionType,
+  isMandatoryHolidayType,
 } from '../constants/leaves.constant';
 import { AttendanceStatus } from '../../attendance/constants/attendance.constant';
 import {
@@ -45,6 +46,8 @@ import { ReviewCompOffDto } from '../dto/review-comp-off.dto';
 import { ListCompOffQueryDto } from '../dto/list-comp-off-query.dto';
 import { UpdateCompOffConfigDto } from '../dto/update-comp-off-config.dto';
 import { CompOffConfigurationRepository } from '../repositories/comp-off-configuration.repository';
+import { BranchRepository } from '../../branches/repositories/branch.repository';
+import { ATTENDANCE_CONSTANTS } from '../../attendance/constants/attendance.constant';
 
 export interface CompOffConfigurationResponse {
   id: string | null;
@@ -82,6 +85,8 @@ export class CompOffService {
     @Optional() private readonly weeklyOffService?: WeeklyOffService,
     @Optional()
     private readonly compOffConfigRepo?: CompOffConfigurationRepository,
+    @Optional()
+    private readonly branchRepo?: BranchRepository,
   ) {}
 
   private getDefaultConfigurationValues() {
@@ -321,11 +326,16 @@ export class CompOffService {
     const overtimeMinutes = attendance.overtimeMinutes || 0;
     const workingMinutes = attendance.totalWorkMinutes || 0;
 
-    // Check active, non-deleted holiday matching either employee branch or organization-wide (branchId: null)
-    const applicableHolidays = await this.holidayRepo.findApplicableHolidays(
-      dto.attendanceDate,
-      dto.attendanceDate,
-      employee.branchId ?? null,
+    // Check active, non-deleted mandatory holiday matching employee branch or organization-wide (branchId: null).
+    // OPTIONAL holidays are excluded because employee-level holiday selection is not supported.
+    const applicableHolidays = (
+      await this.holidayRepo.findApplicableHolidays(
+        dto.attendanceDate,
+        dto.attendanceDate,
+        employee.branchId ?? null,
+      )
+    ).filter(
+      (h) => h.isActive && !h.deletedAt && isMandatoryHolidayType(h.type),
     );
     const branchHoliday = employee.branchId
       ? applicableHolidays.find(
@@ -922,8 +932,15 @@ export class CompOffService {
     skippedCount: number;
     errorCount: number;
   }> {
+    const now = new Date();
     const businessDate =
-      asOfDate || AttendanceCalculationUtil.getAttendanceDateString(new Date());
+      asOfDate || AttendanceCalculationUtil.getAttendanceDateString(now);
+    const queryCutoffDate =
+      asOfDate ||
+      AttendanceCalculationUtil.getAttendanceDateString(
+        now,
+        'Pacific/Kiritimati',
+      );
 
     const batchSize = 500;
     const seenIds = new Set<string>();
@@ -938,12 +955,12 @@ export class CompOffService {
       const candidates =
         excludeIds.length > 0
           ? await this.compOffRepo.findExpiredApprovedCompOffs(
-              businessDate,
+              queryCutoffDate,
               batchSize,
               excludeIds,
             )
           : await this.compOffRepo.findExpiredApprovedCompOffs(
-              businessDate,
+              queryCutoffDate,
               batchSize,
             );
 
@@ -952,10 +969,57 @@ export class CompOffService {
         break;
       }
 
+      const empBusinessDateMap = new Map<string, string>();
+      if (!asOfDate) {
+        const empBranchMap =
+          typeof this.employeeRepo.findBranchIdsByEmployeeIds === 'function'
+            ? await this.employeeRepo.findBranchIdsByEmployeeIds(
+                batch.map((c) => c.employeeId),
+              )
+            : new Map<string, Types.ObjectId>();
+        const branchTzMap = new Map<string, string>();
+        if (
+          empBranchMap.size > 0 &&
+          typeof this.branchRepo?.findByIds === 'function'
+        ) {
+          const branches = await this.branchRepo.findByIds(
+            Array.from(empBranchMap.values()),
+          );
+          for (const branch of branches) {
+            branchTzMap.set(
+              branch._id.toString(),
+              branch.timezone?.trim() || ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
+            );
+          }
+        }
+        for (const candidate of batch) {
+          const empIdStr = candidate.employeeId.toString();
+          if (empBusinessDateMap.has(empIdStr)) continue;
+          const bId = empBranchMap.get(empIdStr);
+          const tz =
+            (bId ? branchTzMap.get(bId.toString()) : undefined) ??
+            ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE;
+          empBusinessDateMap.set(
+            empIdStr,
+            AttendanceCalculationUtil.getAttendanceDateString(now, tz),
+          );
+        }
+      }
+
       for (const candidate of batch) {
         seenIds.add(candidate._id.toString());
         excludeIds.push(candidate._id);
         evaluatedCount += 1;
+
+        const candidateBusinessDate =
+          asOfDate ??
+          empBusinessDateMap.get(candidate.employeeId.toString()) ??
+          businessDate;
+
+        if (candidate.expiryDate >= candidateBusinessDate) {
+          skippedCount += 1;
+          continue;
+        }
 
         const session = await this.connection.startSession();
         try {
@@ -974,7 +1038,7 @@ export class CompOffService {
             const activeCandidate = fresh ?? candidate;
             if (
               activeCandidate.status !== CompOffStatus.APPROVED ||
-              activeCandidate.expiryDate >= businessDate
+              activeCandidate.expiryDate >= candidateBusinessDate
             ) {
               return;
             }
@@ -1112,7 +1176,7 @@ export class CompOffService {
                   redeemedDays: activeCandidate.redeemedDays ?? 0,
                   expiredDays: unredeemedDays,
                   balanceReconciledDays,
-                  businessDate,
+                  businessDate: candidateBusinessDate,
                   reason: reconciliationNote,
                 },
               },

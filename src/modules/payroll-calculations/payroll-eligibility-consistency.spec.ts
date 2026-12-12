@@ -30,7 +30,13 @@ import { PayrollPeriodStatus } from '../payroll-periods/constants/payroll-period
 import { PayrollPeriodRepository } from '../payroll-periods/repositories/payroll-period.repository';
 import { PayrollPeriodLean } from '../payroll-periods/schemas/payroll-period.schema';
 import { PayrollAttendanceSummaryService } from '../payroll-periods/services/payroll-attendance-summary.service';
+import { PayrollPeriodsService } from '../payroll-periods/services/payroll-periods.service';
 import { PayrollLeaveAttendanceResolverService } from '../payroll-periods/services/payroll-leave-attendance-resolver.service';
+import { AuditLogsService } from '../audit-logs/audit-logs.service';
+import { AuthorizationService } from '../authorization/authorization.service';
+import { PayrollProcessingService } from './services/payroll-processing.service';
+import { AttendanceStatus } from '../attendance/constants/attendance.constant';
+import { LeaveRequestStatus } from '../leaves/constants/leaves.constant';
 import { SalaryComponentType } from '../salary-components/constants/salary-component.constant';
 import {
   SalaryStructureBasis,
@@ -259,7 +265,29 @@ describe('Payroll Eligibility Consistency (PayrollAttendanceSummaryService vs Pa
       leaveAttendanceResolver,
     );
 
-    return { summaryService, inputResolver };
+    const periodsService = new PayrollPeriodsService(
+      periodRepo,
+      settingsRepo,
+      { createAuditLog: jest.fn() } as unknown as AuditLogsService,
+      {
+        hasPermissions: jest.fn().mockResolvedValue(true),
+      } as unknown as AuthorizationService,
+      employeeRepo,
+      leaveAttendanceResolver,
+      {
+        verifyPeriodCompletionReadiness: jest.fn(),
+      } as unknown as PayrollProcessingService,
+    );
+
+    return {
+      summaryService,
+      inputResolver,
+      periodsService,
+      branchRepo,
+      attendanceRepo,
+      leaveRepo,
+      employeeModel,
+    };
   }
 
   it('produces identical inclusion, exclusion, and tenure day counts across PayrollAttendanceSummaryService and PayrollInputResolver', async () => {
@@ -358,5 +386,392 @@ describe('Payroll Eligibility Consistency (PayrollAttendanceSummaryService vs Pa
         });
       }
     }
+  });
+
+  it('applies branchTimezone consistently across summary, single resolution, batch preparation, and anomaly evaluation', async () => {
+    const nyBranchId = new Types.ObjectId();
+    // 2026-04-01T02:00:00.000Z is 2026-03-31 22:00 in America/New_York (before April)
+    // and 2026-04-01 07:30 in Asia/Kolkata.
+    // Using a mid-month non-midnight exit timestamp:
+    // 2026-04-16T02:00:00.000Z is 2026-04-15 in America/New_York vs 2026-04-16 in UTC/Asia/Kolkata.
+    const nyLeaver = makeEmployee('EMP-NY-TZ', {
+      branchId: nyBranchId,
+      employmentStatus: EmploymentStatus.RESIGNED,
+      dateOfJoining: new Date('2026-01-01T00:00:00.000Z'),
+      lastWorkingDate: new Date('2026-04-16T02:00:00.000Z'),
+    });
+
+    const {
+      summaryService,
+      inputResolver,
+      periodsService,
+      branchRepo,
+      attendanceRepo,
+      employeeModel,
+    } = buildServices([nyLeaver]);
+
+    const aprWorkingDates = [
+      '2026-04-01',
+      '2026-04-02',
+      '2026-04-03',
+      '2026-04-04',
+      '2026-04-06',
+      '2026-04-07',
+      '2026-04-08',
+      '2026-04-09',
+      '2026-04-10',
+      '2026-04-11',
+      '2026-04-13',
+      '2026-04-14',
+      '2026-04-15',
+    ];
+    (attendanceRepo.aggregateForPayrollPeriod as jest.Mock).mockResolvedValue(
+      aprWorkingDates.map((d) => ({
+        employeeId: nyLeaver._id,
+        attendanceDate: d,
+        recordCount: 1,
+        status: AttendanceStatus.PRESENT,
+        statuses: [AttendanceStatus.PRESENT],
+        isLate: false,
+        lateMinutes: 0,
+        isEarlyDeparture: false,
+        earlyDepartureMinutes: 0,
+        totalWorkMinutes: 480,
+        totalBreakMinutes: 60,
+        overtimeMinutes: 0,
+        regularizationId: null,
+        leaveRequestId: null,
+        checkInTime: null,
+      })),
+    );
+
+    (branchRepo.findByIds as jest.Mock).mockResolvedValue([
+      {
+        _id: nyBranchId,
+        name: 'NY Office',
+        timezone: 'America/New_York',
+        isActive: true,
+      },
+    ]);
+    (employeeModel as unknown as { find?: jest.Mock }).find = jest.fn(() => ({
+      select: () => ({
+        sort: () => ({
+          lean: () => ({
+            exec: () => Promise.resolve([nyLeaver]),
+          }),
+        }),
+      }),
+    }));
+
+    const summaryRes =
+      await summaryService.getPeriodAttendanceSummary(periodId);
+    expect(summaryRes.employees).toHaveLength(1);
+    expect(summaryRes.employees[0].effectiveEndDate).toBe('2026-04-15');
+    expect(summaryRes.employees[0].tenureCalendarDays).toBe(15);
+
+    const singleResolved = await inputResolver.resolve(periodId, nyLeaver._id);
+    expect(singleResolved.leaveAndAttendance.tenureCalendarDays).toBe(15);
+    expect(singleResolved.payableDays).toBe(15);
+
+    const batchContext =
+      await inputResolver.preparePeriodBatchContext(periodId);
+    expect(batchContext.eligibleTargets).toHaveLength(1);
+    expect(batchContext.eligibleTargets[0].tenure.effectiveEndStr).toBe(
+      '2026-04-15',
+    );
+    expect(batchContext.eligibleTargets[0].tenure.eligibleDays).toBe(15);
+
+    // If 2026-04-16 were wrongly included in eligibility, evaluatePeriodAnomalies would flag UNFINALIZED_MISSING_DAYS
+    const anomalies = await periodsService.evaluatePeriodAnomalies(period);
+    expect(anomalies.blockingFindings).toHaveLength(0);
+  });
+
+  it('produces identical overlapping-leave, placeholder-half-day, and anomaly metrics between summary and authoritative resolver', async () => {
+    const emp = makeEmployee('EMP-SYNC');
+    const halfLeaveId = new Types.ObjectId();
+    const { summaryService, inputResolver, attendanceRepo, leaveRepo } =
+      buildServices([emp]);
+
+    (attendanceRepo.aggregateForPayrollPeriod as jest.Mock).mockResolvedValue([
+      {
+        employeeId: emp._id,
+        attendanceDate: '2026-04-01',
+        recordCount: 1,
+        status: AttendanceStatus.ON_LEAVE,
+        statuses: [AttendanceStatus.ON_LEAVE],
+        isLate: false,
+        lateMinutes: 0,
+        isEarlyDeparture: false,
+        earlyDepartureMinutes: 0,
+        totalWorkMinutes: 0,
+        totalBreakMinutes: 0,
+        overtimeMinutes: 0,
+        regularizationId: null,
+        leaveRequestId: null,
+        checkInTime: null,
+      },
+      {
+        employeeId: emp._id,
+        attendanceDate: '2026-04-02',
+        recordCount: 1,
+        status: AttendanceStatus.HALF_DAY,
+        statuses: [AttendanceStatus.HALF_DAY],
+        isLate: false,
+        lateMinutes: 0,
+        isEarlyDeparture: false,
+        earlyDepartureMinutes: 0,
+        totalWorkMinutes: 0,
+        totalBreakMinutes: 0,
+        overtimeMinutes: 0,
+        regularizationId: null,
+        leaveRequestId: halfLeaveId,
+        checkInTime: null,
+      },
+    ]);
+
+    (leaveRepo.findOverlappingForEmployees as jest.Mock).mockResolvedValue([
+      {
+        _id: new Types.ObjectId(),
+        employeeId: emp._id,
+        leaveTypeId: new Types.ObjectId(),
+        leaveTypeSnapshot: {
+          name: 'Casual Leave',
+          code: 'CL',
+          isPaid: true,
+          allowHalfDay: true,
+          deductWeekends: false,
+          deductHolidays: false,
+        },
+        startDate: '2026-04-01',
+        endDate: '2026-04-01',
+        totalDays: 1,
+        isHalfDay: false,
+        halfDaySession: null,
+        excludedDates: [],
+        status: LeaveRequestStatus.APPROVED,
+      },
+      {
+        _id: new Types.ObjectId(),
+        employeeId: emp._id,
+        leaveTypeId: new Types.ObjectId(),
+        leaveTypeSnapshot: {
+          name: 'Loss Of Pay',
+          code: 'LWP',
+          isPaid: false,
+          allowHalfDay: true,
+          deductWeekends: false,
+          deductHolidays: false,
+        },
+        startDate: '2026-04-01',
+        endDate: '2026-04-01',
+        totalDays: 1,
+        isHalfDay: false,
+        halfDaySession: null,
+        excludedDates: [],
+        status: LeaveRequestStatus.APPROVED,
+      },
+      {
+        _id: halfLeaveId,
+        employeeId: emp._id,
+        leaveTypeId: new Types.ObjectId(),
+        leaveTypeSnapshot: {
+          name: 'Casual Leave',
+          code: 'CL',
+          isPaid: true,
+          allowHalfDay: true,
+          deductWeekends: false,
+          deductHolidays: false,
+        },
+        startDate: '2026-04-02',
+        endDate: '2026-04-02',
+        totalDays: 0.5,
+        isHalfDay: true,
+        halfDaySession: 'FIRST_HALF',
+        excludedDates: [],
+        status: LeaveRequestStatus.APPROVED,
+      },
+    ]);
+
+    const summaryRes =
+      await summaryService.getPeriodAttendanceSummary(periodId);
+    const resolved = await inputResolver.resolve(periodId, emp._id);
+    const sEmp = summaryRes.employees[0];
+    const r = resolved.leaveAndAttendance;
+
+    expect(sEmp.halfDays).toBe(r.halfDays);
+    expect(sEmp.halfDays).toBe(0);
+    expect(sEmp.presentDays).toBe(r.presentDays);
+    expect(sEmp.leaveSummary.paidLeaveDays).toBe(r.paidLeaveDays);
+    expect(sEmp.leaveSummary.unpaidLeaveDays).toBe(r.unpaidLeaveDays);
+    expect(sEmp.anomalies.warnings).toEqual(r.warnings);
+    expect(sEmp.anomalies.warnings).toEqual(
+      expect.arrayContaining([
+        'OVERLAPPING_LEAVE_REQUESTS',
+        'CONFLICTING_LEAVE_CLASSIFICATION',
+        'LEAVE_ATTENDANCE_MISMATCH',
+      ]),
+    );
+  });
+
+  it('F-02: consistently falls back to DEFAULT_TIMEZONE (Asia/Kolkata) across summary, resolver, batch prep, and anomaly check when branch timezone is missing or branch is deleted, while preserving valid branch timezones', async () => {
+    const deletedBranchId = new Types.ObjectId();
+    const blankTzBranchId = new Types.ObjectId();
+    const nyBranchId = new Types.ObjectId();
+    const mayPeriod: PayrollPeriodLean = {
+      ...period,
+      _id: new Types.ObjectId(),
+      periodName: 'May 2026 Payroll',
+      periodCode: 'PR-2026-05',
+      startDate: new Date('2026-05-01T00:00:00.000Z'),
+      endDate: new Date('2026-05-31T00:00:00.000Z'),
+      paymentDate: new Date('2026-06-01T00:00:00.000Z'),
+      month: 5,
+      year: 2026,
+    };
+
+    // 2026-04-30T20:00:00.000Z is:
+    // - 2026-05-01 01:30 in Asia/Kolkata (DEFAULT_TIMEZONE) -> eligible on 2026-05-01 in May!
+    // - 2026-04-30 in UTC or America/New_York -> EXITED_BEFORE_PERIOD in May!
+    const boundaryExitTs = new Date('2026-04-30T20:00:00.000Z');
+    const empDeletedBranch = makeEmployee('EMP-DEL-BR', {
+      branchId: deletedBranchId,
+      employmentStatus: EmploymentStatus.RESIGNED,
+      lastWorkingDate: boundaryExitTs,
+    });
+    const empBlankTzBranch = makeEmployee('EMP-BLANK-TZ', {
+      branchId: blankTzBranchId,
+      employmentStatus: EmploymentStatus.RESIGNED,
+      lastWorkingDate: boundaryExitTs,
+    });
+    const empNyBranch = makeEmployee('EMP-NY-VALID', {
+      branchId: nyBranchId,
+      employmentStatus: EmploymentStatus.RESIGNED,
+      lastWorkingDate: boundaryExitTs,
+    });
+
+    const allEmps = [empDeletedBranch, empBlankTzBranch, empNyBranch];
+    const {
+      summaryService,
+      inputResolver,
+      periodsService,
+      branchRepo,
+      attendanceRepo,
+      employeeModel,
+    } = buildServices(allEmps);
+
+    // Point periodRepo.findById at May period
+    (
+      summaryService as unknown as {
+        payrollPeriodRepository: { findById: jest.Mock };
+      }
+    ).payrollPeriodRepository.findById.mockResolvedValue(mayPeriod);
+
+    // Simulate deletedBranchId absent from findByIds, blankTzBranchId having empty timezone, nyBranchId having America/New_York
+    (branchRepo.findByIds as jest.Mock).mockResolvedValue([
+      {
+        _id: blankTzBranchId,
+        name: 'Blank TZ Branch',
+        timezone: '   ',
+        isActive: true,
+      },
+      {
+        _id: nyBranchId,
+        name: 'NY Branch',
+        timezone: 'America/New_York',
+        isActive: true,
+      },
+    ]);
+    (employeeModel as unknown as { find?: jest.Mock }).find = jest.fn(() => ({
+      select: () => ({
+        sort: () => ({
+          lean: () => ({
+            exec: () => Promise.resolve(allEmps),
+          }),
+        }),
+      }),
+    }));
+    (attendanceRepo.aggregateForPayrollPeriod as jest.Mock).mockResolvedValue([
+      {
+        employeeId: empDeletedBranch._id,
+        attendanceDate: '2026-05-01',
+        recordCount: 1,
+        status: AttendanceStatus.PRESENT,
+        statuses: [AttendanceStatus.PRESENT],
+        isLate: false,
+        lateMinutes: 0,
+        isEarlyDeparture: false,
+        earlyDepartureMinutes: 0,
+        totalWorkMinutes: 480,
+        totalBreakMinutes: 60,
+        overtimeMinutes: 0,
+        regularizationId: null,
+        leaveRequestId: null,
+        checkInTime: null,
+      },
+      {
+        employeeId: empBlankTzBranch._id,
+        attendanceDate: '2026-05-01',
+        recordCount: 1,
+        status: AttendanceStatus.PRESENT,
+        statuses: [AttendanceStatus.PRESENT],
+        isLate: false,
+        lateMinutes: 0,
+        isEarlyDeparture: false,
+        earlyDepartureMinutes: 0,
+        totalWorkMinutes: 480,
+        totalBreakMinutes: 60,
+        overtimeMinutes: 0,
+        regularizationId: null,
+        leaveRequestId: null,
+        checkInTime: null,
+      },
+    ]);
+
+    const summaryRes = await summaryService.getPeriodAttendanceSummary(
+      mayPeriod._id,
+    );
+    expect(summaryRes.employees.map((e) => e.employeeCode)).toEqual([
+      'EMP-DEL-BR',
+      'EMP-BLANK-TZ',
+    ]);
+    expect(summaryRes.employees[0].effectiveEndDate).toBe('2026-05-01');
+    expect(summaryRes.employees[1].effectiveEndDate).toBe('2026-05-01');
+
+    const batchContext = await inputResolver.preparePeriodBatchContext(
+      mayPeriod._id,
+    );
+    expect(
+      batchContext.eligibleTargets.map((t) => t.employee.employeeCode),
+    ).toEqual(['EMP-DEL-BR', 'EMP-BLANK-TZ']);
+    expect(batchContext.eligibleTargets[0].tenure.effectiveEndStr).toBe(
+      '2026-05-01',
+    );
+    expect(batchContext.eligibleTargets[1].tenure.effectiveEndStr).toBe(
+      '2026-05-01',
+    );
+    expect(batchContext.ineligibleEmployees).toEqual([
+      expect.objectContaining({
+        employeeCode: 'EMP-NY-VALID',
+        reason: 'EXITED_BEFORE_PERIOD',
+      }),
+    ]);
+
+    const delSingle = await inputResolver.resolve(
+      mayPeriod._id,
+      empDeletedBranch._id,
+    );
+    expect(delSingle.leaveAndAttendance.tenureCalendarDays).toBe(1);
+    const blankSingle = await inputResolver.resolve(
+      mayPeriod._id,
+      empBlankTzBranch._id,
+    );
+    expect(blankSingle.leaveAndAttendance.tenureCalendarDays).toBe(1);
+    await expect(
+      inputResolver.resolve(mayPeriod._id, empNyBranch._id),
+    ).rejects.toThrow();
+
+    // Anomaly evaluation also treats both default-timezone employees as eligible on 2026-05-01 (no missing-day blockers when PRESENT exists)
+    const anomalies = await periodsService.evaluatePeriodAnomalies(mayPeriod);
+    expect(anomalies.blockingFindings).toEqual([]);
   });
 });

@@ -4,6 +4,7 @@ import { PayrollPeriodRepository } from '../repositories/payroll-period.reposito
 import { PayrollSettingsRepository } from '../../payroll-configuration/repositories/payroll-settings.repository';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { AuthorizationService } from '../../authorization/authorization.service';
+import { ATTENDANCE_CONSTANTS } from '../../attendance/constants/attendance.constant';
 import { EmployeeRepository } from '../../employees/repositories/employee.repository';
 import {
   PayrollPeriodEligibilityResult,
@@ -649,16 +650,36 @@ export class PayrollPeriodsService {
       };
     }
 
+    const branchIdMap = new Map<string, Types.ObjectId>();
+    for (const emp of candidateEmployees) {
+      if (emp.branchId) {
+        branchIdMap.set(emp.branchId.toHexString(), emp.branchId);
+      }
+    }
+
+    const branchTimezoneMap =
+      typeof this.payrollLeaveAttendanceResolver.resolveBranchTimezoneMap ===
+      'function'
+        ? await this.payrollLeaveAttendanceResolver.resolveBranchTimezoneMap(
+            Array.from(branchIdMap.values()),
+          )
+        : new Map<string, string>();
+
     const targets: Array<{
       employee: (typeof candidateEmployees)[number];
       tenure: Extract<PayrollPeriodEligibilityResult, { eligible: true }>;
     }> = [];
 
     for (const emp of candidateEmployees) {
+      const empBranchTimezone =
+        (emp.branchId
+          ? branchTimezoneMap.get(emp.branchId.toHexString())
+          : undefined) ?? ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE;
       const decision = evaluateEmployeePayrollPeriodEligibility(
         emp,
         periodStartStr,
         periodEndStr,
+        empBranchTimezone,
       );
       if (decision.eligible) {
         targets.push({ employee: emp, tenure: decision });

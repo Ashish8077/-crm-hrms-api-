@@ -7,6 +7,9 @@ import { WeeklyOffService } from './weekly-off.service';
 import { WeeklyOffConfigRepository } from '../repositories/weekly-off-config.repository';
 import { BranchRepository } from '../../branches/repositories/branch.repository';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
+import { PayrollPeriodRepository } from '../../payroll-periods/repositories/payroll-period.repository';
+import { AttendanceRepository } from '../../attendance/repositories/attendance.repository';
+import { EmployeeRepository } from '../../employees/repositories/employee.repository';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
 import { DayOfWeek } from '../constants/weekly-off.constant';
@@ -16,6 +19,9 @@ describe('WeeklyOffService', () => {
   let weeklyOffRepo: jest.Mocked<WeeklyOffConfigRepository>;
   let branchRepo: jest.Mocked<BranchRepository>;
   let auditLogsService: jest.Mocked<AuditLogsService>;
+  let payrollPeriodRepo: jest.Mocked<PayrollPeriodRepository>;
+  let attendanceRepo: jest.Mocked<AttendanceRepository>;
+  let employeeRepo: jest.Mocked<EmployeeRepository>;
 
   const actorId = new Types.ObjectId();
   const branchId = new Types.ObjectId();
@@ -46,6 +52,7 @@ describe('WeeklyOffService', () => {
             findPaginated: jest.fn(),
             findOverlappingConfig: jest.fn(),
             findEffectiveConfig: jest.fn(),
+            findActiveEffectiveInRange: jest.fn().mockResolvedValue([]),
             update: jest.fn(),
             softDelete: jest.fn(),
           },
@@ -63,6 +70,26 @@ describe('WeeklyOffService', () => {
           },
         },
         {
+          provide: PayrollPeriodRepository,
+          useValue: {
+            findLockedOverlappingPeriod: jest.fn().mockResolvedValue(null),
+          },
+        },
+        {
+          provide: AttendanceRepository,
+          useValue: {
+            findFinalizedDatesInRange: jest.fn().mockResolvedValue([]),
+          },
+        },
+        {
+          provide: EmployeeRepository,
+          useValue: {
+            findIdsByFilter: jest
+              .fn()
+              .mockResolvedValue([new Types.ObjectId()]),
+          },
+        },
+        {
           provide: getConnectionToken(),
           useValue: mockConnection,
         },
@@ -73,6 +100,9 @@ describe('WeeklyOffService', () => {
     weeklyOffRepo = module.get(WeeklyOffConfigRepository);
     branchRepo = module.get(BranchRepository);
     auditLogsService = module.get(AuditLogsService);
+    payrollPeriodRepo = module.get(PayrollPeriodRepository);
+    attendanceRepo = module.get(AttendanceRepository);
+    employeeRepo = module.get(EmployeeRepository);
   });
 
   describe('create', () => {
@@ -656,6 +686,220 @@ describe('WeeklyOffService', () => {
       // 2026-10-12 is Monday
       const isOff = await service.isWeeklyOff('2026-10-12');
       expect(isOff).toBe(false);
+    });
+  });
+
+  describe('getWeeklyOffDatesForRange (Batch 3 optimization)', () => {
+    it('fetches active configs once with findActiveEffectiveInRange and resolves branch -> company -> system fallback in memory', async () => {
+      const branchCfg = {
+        _id: new Types.ObjectId(),
+        name: 'Branch Alternate Sat',
+        branchId,
+        days: [
+          { dayOfWeek: DayOfWeek.SUNDAY, occurrences: [1, 2, 3, 4, 5] },
+          { dayOfWeek: DayOfWeek.SATURDAY, occurrences: [2, 4] },
+        ],
+        effectiveFrom: '2026-10-01',
+        effectiveTo: '2026-10-15',
+      };
+      const companyCfg = {
+        _id: new Types.ObjectId(),
+        name: 'Company Sat+Sun',
+        branchId: null,
+        days: [
+          { dayOfWeek: DayOfWeek.SUNDAY, occurrences: [1, 2, 3, 4, 5] },
+          { dayOfWeek: DayOfWeek.SATURDAY, occurrences: [1, 2, 3, 4, 5] },
+        ],
+        effectiveFrom: '2026-10-01',
+        effectiveTo: '2026-10-20',
+      };
+
+      weeklyOffRepo.findActiveEffectiveInRange.mockResolvedValue([
+        branchCfg as any,
+        companyCfg as any,
+      ]);
+
+      // Range spans Oct 01 .. Oct 31, 2026:
+      // Oct 03 (1st Sat): branchCfg active -> working
+      // Oct 10 (2nd Sat): branchCfg active -> off
+      // Oct 17 (3rd Sat): branchCfg ended Oct 15, companyCfg active -> off
+      // Oct 24 (4th Sat): both ended, fallback Sunday-only -> working
+      // Oct 04, 11, 18, 25 (Sundays): all off
+      const result = await service.getWeeklyOffDatesForRange(
+        '2026-10-01',
+        '2026-10-31',
+        branchId,
+      );
+
+      expect(weeklyOffRepo.findActiveEffectiveInRange).toHaveBeenCalledTimes(1);
+      expect(weeklyOffRepo.findEffectiveConfig).not.toHaveBeenCalled();
+      expect(Array.from(result).sort()).toEqual([
+        '2026-10-04',
+        '2026-10-10',
+        '2026-10-11',
+        '2026-10-17',
+        '2026-10-18',
+        '2026-10-25',
+      ]);
+    });
+  });
+
+  describe('Payroll Lock, Historical Attendance & Inactive Branch Protection (Batches 4 & 7)', () => {
+    it('blocks create, update, updateStatus, and delete when affected dates overlap a locked payroll period', async () => {
+      const cfgId = new Types.ObjectId();
+      const existing = {
+        _id: cfgId,
+        name: 'Company Standard',
+        branchId: null,
+        days: [{ dayOfWeek: DayOfWeek.SUNDAY, occurrences: [1, 2, 3, 4, 5] }],
+        effectiveFrom: '2026-04-01',
+        effectiveTo: '2026-04-30',
+        isActive: true,
+      };
+      weeklyOffRepo.findOverlappingConfig.mockResolvedValue(null);
+      weeklyOffRepo.findById.mockResolvedValue(existing as any);
+      payrollPeriodRepo.findLockedOverlappingPeriod.mockResolvedValue({
+        _id: new Types.ObjectId(),
+        periodCode: 'PR-2026-04',
+        status: 'FINALIZED',
+      } as any);
+
+      await expect(
+        service.create(
+          {
+            name: 'April Schedule',
+            days: [
+              { dayOfWeek: DayOfWeek.SUNDAY, occurrences: [1, 2, 3, 4, 5] },
+            ],
+            effectiveFrom: '2026-04-01',
+            effectiveTo: '2026-04-30',
+          },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.CONFLICT });
+
+      await expect(
+        service.update(
+          cfgId,
+          {
+            days: [
+              { dayOfWeek: DayOfWeek.SATURDAY, occurrences: [1, 2, 3, 4, 5] },
+            ],
+          },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.CONFLICT });
+
+      await expect(
+        service.updateStatus(cfgId, false, actorId, metadata),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.CONFLICT });
+
+      await expect(
+        service.delete(cfgId, actorId, metadata),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.CONFLICT });
+    });
+
+    it('allows closing an ongoing active schedule at a future effectiveTo date even when earlier months are locked', async () => {
+      const cfgId = new Types.ObjectId();
+      const existing = {
+        _id: cfgId,
+        name: 'Ongoing Schedule',
+        branchId: null,
+        days: [{ dayOfWeek: DayOfWeek.SUNDAY, occurrences: [1, 2, 3, 4, 5] }],
+        effectiveFrom: '2026-01-01',
+        effectiveTo: null,
+        isActive: true,
+      };
+      weeklyOffRepo.findById.mockResolvedValue(existing as any);
+      weeklyOffRepo.findOverlappingConfig.mockResolvedValue(null);
+      weeklyOffRepo.update.mockResolvedValue({
+        ...existing,
+        effectiveTo: '2099-06-30',
+      } as any);
+      // Only locked in Jan 2026, not 2099-07-01..9999-12-31
+      payrollPeriodRepo.findLockedOverlappingPeriod.mockImplementation(
+        (startDate: string) =>
+          Promise.resolve(
+            startDate <= '2026-01-31'
+              ? ({ periodCode: 'PR-2026-01', status: 'FINALIZED' } as never)
+              : null,
+          ),
+      );
+
+      const res = await service.update(
+        cfgId,
+        { effectiveTo: '2099-06-30' },
+        actorId,
+        metadata,
+      );
+
+      expect(res.effectiveTo).toBe('2099-06-30');
+      expect(
+        payrollPeriodRepo.findLockedOverlappingPeriod,
+      ).toHaveBeenCalledWith('2099-07-01', '9999-12-31', expect.anything());
+    });
+
+    it('blocks create when finalized historical attendance exists on a date whose weekly-off status flips', async () => {
+      branchRepo.findById.mockResolvedValue({
+        _id: branchId,
+        isActive: true,
+        deletedAt: null,
+        timezone: 'Asia/Kolkata',
+      } as any);
+      weeklyOffRepo.findOverlappingConfig.mockResolvedValue(null);
+      weeklyOffRepo.findEffectiveConfig.mockResolvedValue(null); // Prior default: Sunday only
+      employeeRepo.findIdsByFilter.mockResolvedValue([new Types.ObjectId()]);
+      // 2026-04-11 is 2nd Saturday: previously working, now marked off -> ABSENT finalized record conflicts
+      attendanceRepo.findFinalizedDatesInRange.mockResolvedValue([
+        '2026-04-11',
+      ]);
+
+      await expect(
+        service.create(
+          {
+            name: 'Branch Sat Off',
+            branchId: branchId.toString(),
+            days: [
+              { dayOfWeek: DayOfWeek.SUNDAY, occurrences: [1, 2, 3, 4, 5] },
+              { dayOfWeek: DayOfWeek.SATURDAY, occurrences: [2, 4] },
+            ],
+            effectiveFrom: '2026-04-01',
+          },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.CONFLICT });
+
+      expect(weeklyOffRepo.create).not.toHaveBeenCalled();
+    });
+
+    it('rejects reactivating a branch-specific weekly off config when its branch is inactive or deleted', async () => {
+      const cfgId = new Types.ObjectId();
+      weeklyOffRepo.findById.mockResolvedValue({
+        _id: cfgId,
+        name: 'Branch Schedule',
+        branchId,
+        days: [{ dayOfWeek: DayOfWeek.SUNDAY, occurrences: [1, 2, 3, 4, 5] }],
+        effectiveFrom: '2099-01-01',
+        effectiveTo: null,
+        isActive: false,
+      } as any);
+      branchRepo.findById.mockResolvedValue({
+        _id: branchId,
+        isActive: false,
+        deletedAt: null,
+      } as any);
+
+      await expect(
+        service.updateStatus(cfgId, true, actorId, metadata),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.BAD_REQUEST });
+
+      branchRepo.findById.mockResolvedValue(null);
+      await expect(
+        service.updateStatus(cfgId, true, actorId, metadata),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.NOT_FOUND });
     });
   });
 });

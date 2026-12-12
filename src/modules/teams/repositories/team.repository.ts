@@ -36,6 +36,24 @@ export class TeamRepository {
     return query.lean().exec();
   }
 
+  /**
+   * Acquires a document-level write lock on an active, non-deleted team within a transaction
+   * without modifying business fields or timestamps.
+   */
+  async lockActiveById(
+    id: Types.ObjectId | string,
+    session: ClientSession,
+  ): Promise<TeamLean | null> {
+    return this.teamModel
+      .findOneAndUpdate(
+        { _id: id, deletedAt: null, isActive: true },
+        { $inc: { _txLock: 1 } },
+        { new: true, timestamps: false, strict: false, session },
+      )
+      .lean<TeamLean>()
+      .exec();
+  }
+
   async findByNameAndDepartment(
     name: string,
     departmentId: Types.ObjectId | string,
@@ -126,6 +144,26 @@ export class TeamRepository {
       query.session(session);
     }
     return query.lean().exec();
+  }
+
+  async existsActiveByDepartment(
+    departmentId: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<boolean> {
+    const normalizedId =
+      typeof departmentId === 'string'
+        ? new Types.ObjectId(departmentId)
+        : departmentId;
+    const query = this.teamModel.exists({
+      departmentId: normalizedId,
+      isActive: true,
+      deletedAt: null,
+    });
+    if (session) {
+      query.session(session);
+    }
+    const found = await query.exec();
+    return Boolean(found);
   }
 
   async softDelete(

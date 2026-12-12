@@ -958,7 +958,7 @@ describe('ShiftService', () => {
       expect(employeeRepo.updateById).not.toHaveBeenCalled();
     });
 
-    it('rejects list and getById with 403 FORBIDDEN when actor lacks ATTENDANCE_VIEW', async () => {
+    it('rejects list and getById with 403 FORBIDDEN when actor lacks both ATTENDANCE_VIEW and ATTENDANCE_EDIT', async () => {
       authorizationService.hasPermission.mockResolvedValue(false);
 
       await expect(service.list(undefined, actorId)).rejects.toMatchObject({
@@ -969,6 +969,10 @@ describe('ShiftService', () => {
         actorId,
         PermissionKeys.ATTENDANCE_VIEW,
       );
+      expect(authorizationService.hasPermission).toHaveBeenCalledWith(
+        actorId,
+        PermissionKeys.ATTENDANCE_EDIT,
+      );
       expect(shiftRepo.findAll).not.toHaveBeenCalled();
 
       await expect(service.getById(shiftId, actorId)).rejects.toMatchObject({
@@ -976,6 +980,114 @@ describe('ShiftService', () => {
         statusCode: HttpStatus.FORBIDDEN,
       });
       expect(shiftRepo.findById).not.toHaveBeenCalled();
+    });
+
+    it('allows list and getById when actor holds ATTENDANCE_EDIT without ATTENDANCE_VIEW', async () => {
+      authorizationService.hasPermission.mockImplementation((_userId, key) =>
+        Promise.resolve(key === PermissionKeys.ATTENDANCE_EDIT),
+      );
+      shiftRepo.findAll.mockResolvedValue([mockShift]);
+      shiftRepo.findById.mockResolvedValue(mockShift);
+
+      const listRes = await service.list(undefined, actorId);
+      const getRes = await service.getById(shiftId, actorId);
+
+      expect(listRes).toHaveLength(1);
+      expect(getRes.id).toBe(shiftId.toString());
+    });
+  });
+
+  describe('concurrency safety and transactional lock checks', () => {
+    it('locks active shift inside transaction during assignShift and rejects concurrent deactivation', async () => {
+      authorizationService.hasPermission.mockResolvedValue(true);
+      const targetEmpId = new Types.ObjectId();
+      const targetShiftId = new Types.ObjectId();
+      const mockEmp = {
+        _id: targetEmpId,
+        employeeCode: 'EMP-99',
+        employmentStatus: EmploymentStatus.ACTIVE,
+        shiftId: null,
+      } as unknown as EmployeeLean;
+
+      employeeRepo.findById.mockResolvedValue(mockEmp);
+      const repoWithLock = shiftRepo as unknown as {
+        lockActiveById?: jest.Mock;
+      };
+      repoWithLock.lockActiveById = jest.fn().mockResolvedValue(null);
+      try {
+        await expect(
+          service.assignShift(
+            {
+              employeeId: targetEmpId.toString(),
+              shiftId: targetShiftId.toString(),
+            },
+            actorId,
+            clientMetadata,
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.RESOURCE_NOT_FOUND,
+          statusCode: HttpStatus.NOT_FOUND,
+        });
+
+        expect(employeeRepo.findById).toHaveBeenCalledWith(
+          targetEmpId,
+          mockSession,
+        );
+        expect(repoWithLock.lockActiveById).toHaveBeenCalledWith(
+          targetShiftId,
+          mockSession,
+        );
+        expect(employeeRepo.updateById).not.toHaveBeenCalled();
+      } finally {
+        delete repoWithLock.lockActiveById;
+      }
+    });
+
+    it('checks active employee assignment count inside transaction before deactivating or deleting a shift', async () => {
+      authorizationService.hasPermission.mockResolvedValue(true);
+      const nonDefaultShift: ShiftLean = {
+        ...mockShift,
+        _id: new Types.ObjectId(),
+        code: 'EVE',
+        isDefault: false,
+        isActive: true,
+      };
+      shiftRepo.findById.mockResolvedValue(nonDefaultShift);
+      // Pre-tx check sees 0; inside transaction concurrent assignment raises count to 2
+      employeeRepo.countByShiftId
+        .mockResolvedValueOnce(0)
+        .mockResolvedValueOnce(2);
+
+      await expect(
+        service.update(
+          nonDefaultShift._id,
+          { isActive: false },
+          actorId,
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.VALIDATION_ERROR,
+        statusCode: HttpStatus.BAD_REQUEST,
+      });
+      expect(employeeRepo.countByShiftId).toHaveBeenCalledWith(
+        nonDefaultShift._id,
+        mockSession,
+      );
+
+      employeeRepo.countByShiftId.mockClear();
+      employeeRepo.countByShiftId
+        .mockResolvedValueOnce(0)
+        .mockResolvedValueOnce(2);
+      await expect(
+        service.delete(nonDefaultShift._id, actorId, clientMetadata),
+      ).rejects.toMatchObject({
+        code: ErrorCode.VALIDATION_ERROR,
+        statusCode: HttpStatus.BAD_REQUEST,
+      });
+      expect(employeeRepo.countByShiftId).toHaveBeenCalledWith(
+        nonDefaultShift._id,
+        mockSession,
+      );
     });
   });
 });

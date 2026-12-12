@@ -55,6 +55,28 @@ export class ShiftRepository {
     return query.lean<ShiftLean>().exec();
   }
 
+  /**
+   * Acquires a document-level write lock on an active, non-deleted shift within a transaction
+   * without modifying business fields or timestamps.
+   */
+  async lockActiveById(
+    id: Types.ObjectId | string,
+    session: ClientSession,
+  ): Promise<ShiftLean | null> {
+    return this.shiftModel
+      .findOneAndUpdate(
+        {
+          _id: typeof id === 'string' ? new Types.ObjectId(id) : id,
+          deletedAt: null,
+          isActive: true,
+        },
+        { $inc: { _txLock: 1 } },
+        { new: true, timestamps: false, strict: false, session },
+      )
+      .lean<ShiftLean>()
+      .exec();
+  }
+
   async findByCode(
     code: string,
     excludeId?: Types.ObjectId | string,

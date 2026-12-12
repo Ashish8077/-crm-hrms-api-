@@ -32,6 +32,7 @@ import { EmployeeLean } from '../employees/repositories/employee.repository';
 import { Employee } from '../employees/schemas/employee.schema';
 import {
   HalfDaySession,
+  HolidayType,
   LeaveRequestStatus,
 } from '../leaves/constants/leaves.constant';
 import { HolidayRepository } from '../leaves/repositories/holiday.repository';
@@ -170,7 +171,11 @@ describe('Payroll Leave & Attendance LOP Integration (Step 4.2 Comprehensive Sui
   let structures: Map<string, SalaryStructureLean>;
   let components: Map<string, SalaryComponentLean>;
   let branches: Array<{ _id: Types.ObjectId; timezone: string }>;
-  let holidays: Array<{ date: string; branchId: Types.ObjectId | null }>;
+  let holidays: Array<{
+    date: string;
+    branchId: Types.ObjectId | null;
+    type?: HolidayType;
+  }>;
   let weeklyOffConfigs: Array<{
     branchId: Types.ObjectId | null;
     days: Array<{ dayOfWeek: number; occurrences: number[] }>;
@@ -252,7 +257,7 @@ describe('Payroll Leave & Attendance LOP Integration (Step 4.2 Comprehensive Sui
       totalDays: opts.totalDays ?? (opts.isHalfDay ? 0.5 : 1),
       isHalfDay: opts.isHalfDay ?? false,
       halfDaySession: opts.halfDaySession ?? null,
-      excludedDates: opts.excludedDates ?? [],
+      excludedDates: opts.excludedDates,
       status: opts.status ?? LeaveRequestStatus.APPROVED,
     } as unknown as LeaveRequestLean;
     leaves.push(doc);
@@ -1511,6 +1516,87 @@ describe('Payroll Leave & Attendance LOP Integration (Step 4.2 Comprehensive Sui
             );
           },
         );
+    });
+
+    it('honors explicit excludedDates: [] leave snapshot after a subsequent Tuesday holiday and ignores OPTIONAL holidays', async () => {
+      // Mon Apr 06 .. Wed Apr 08 leave applied with excludedDates: [] and 3 days debited,
+      // then Tue Apr 07 was later declared PUBLIC holiday, plus Apr 09 marked OPTIONAL holiday.
+      holidays.push(
+        { date: '2026-04-07', branchId: null, type: HolidayType.PUBLIC },
+        { date: '2026-04-09', branchId: null, type: HolidayType.OPTIONAL },
+      );
+
+      addLeave({
+        startDate: '2026-04-06',
+        endDate: '2026-04-08',
+        isPaid: true,
+        deductWeekends: false,
+        deductHolidays: false,
+        excludedDates: [],
+        totalDays: 3,
+      });
+
+      attendanceBuckets.push(
+        {
+          employeeId,
+          attendanceDate: '2026-04-06',
+          recordCount: 1,
+          status: AttendanceStatus.ON_LEAVE,
+          statuses: [AttendanceStatus.ON_LEAVE],
+          isLate: false,
+          lateMinutes: 0,
+          isEarlyDeparture: false,
+          earlyDepartureMinutes: 0,
+          totalWorkMinutes: 0,
+          totalBreakMinutes: 0,
+          overtimeMinutes: 0,
+          regularizationId: null,
+          leaveRequestId: null,
+        },
+        {
+          employeeId,
+          attendanceDate: '2026-04-07',
+          recordCount: 1,
+          status: AttendanceStatus.ON_LEAVE,
+          statuses: [AttendanceStatus.ON_LEAVE],
+          isLate: false,
+          lateMinutes: 0,
+          isEarlyDeparture: false,
+          earlyDepartureMinutes: 0,
+          totalWorkMinutes: 0,
+          totalBreakMinutes: 0,
+          overtimeMinutes: 0,
+          regularizationId: null,
+          leaveRequestId: null,
+        },
+        {
+          employeeId,
+          attendanceDate: '2026-04-08',
+          recordCount: 1,
+          status: AttendanceStatus.ON_LEAVE,
+          statuses: [AttendanceStatus.ON_LEAVE],
+          isLate: false,
+          lateMinutes: 0,
+          isEarlyDeparture: false,
+          earlyDepartureMinutes: 0,
+          totalWorkMinutes: 0,
+          totalBreakMinutes: 0,
+          overtimeMinutes: 0,
+          regularizationId: null,
+          leaveRequestId: null,
+        },
+      );
+
+      const res = await calculationService.preview({
+        payrollPeriodId: periodId.toString(),
+        employeeId: employeeId.toString(),
+      });
+
+      expect(res.snapshot.paidLeaveDays).toBe(3);
+      expect(res.snapshot.holidayDays).toBe(1); // Only Apr 07 PUBLIC; Apr 09 OPTIONAL ignored
+      expect(res.snapshot.attendanceLeaveWarnings).not.toContain(
+        'LEAVE_ATTENDANCE_MISMATCH',
+      );
     });
   });
 });

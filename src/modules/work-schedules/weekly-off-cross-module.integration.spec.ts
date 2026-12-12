@@ -174,6 +174,29 @@ describe('Weekly Off Cross-Module Integration Suite (Attendance & Leaves)', () =
         },
       ),
       findOverlappingConfig: jest.fn(async () => null),
+      findActiveEffectiveInRange: jest.fn(
+        async (startDate: string, endDate: string) => {
+          return Array.from(weeklyOffConfigsStore.values())
+            .filter(
+              (config) =>
+                !config.deletedAt &&
+                config.isActive &&
+                config.effectiveFrom <= endDate &&
+                (config.effectiveTo === null ||
+                  config.effectiveTo === undefined ||
+                  config.effectiveTo >= startDate),
+            )
+            .sort((a, b) => {
+              if (b.effectiveFrom !== a.effectiveFrom) {
+                return b.effectiveFrom.localeCompare(a.effectiveFrom);
+              }
+              return (
+                (b.createdAt?.getTime() ?? 0) - (a.createdAt?.getTime() ?? 0)
+              );
+            })
+            .map((config) => ({ ...config }));
+        },
+      ),
       update: jest.fn(
         async (id: Types.ObjectId, update: Partial<WeeklyOffConfigLean>) => {
           const doc = weeklyOffConfigsStore.get(id.toString());

@@ -4,6 +4,7 @@ import {
   RegularizationStatus,
   RegularizationType,
 } from '../constants/attendance.constant';
+import { ShiftSnapshot } from './attendance.schema';
 
 export type AttendanceRegularizationDocument =
   HydratedDocument<AttendanceRegularization>;
@@ -26,6 +27,12 @@ export class AttendanceRegularization {
 
   @Prop({ type: String, required: true, trim: true })
   attendanceDate!: string; // YYYY-MM-DD
+
+  @Prop({ type: Types.ObjectId, ref: 'Shift', default: null })
+  shiftId?: Types.ObjectId | null;
+
+  @Prop({ type: ShiftSnapshot, default: null })
+  shiftSnapshot?: ShiftSnapshot | null;
 
   @Prop({
     type: String,

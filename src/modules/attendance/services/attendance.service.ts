@@ -52,17 +52,18 @@ import {
 } from '../constants/attendance.constant';
 import { LeaveRequestRepository } from '../../leaves/repositories/leave-request.repository';
 import { HolidayRepository } from '../../leaves/repositories/holiday.repository';
+import { PayrollPeriodRepository } from '../../payroll-periods/repositories/payroll-period.repository';
 import {
   HalfDaySession,
-  HolidayType,
   LeaveRequestStatus,
+  isMandatoryHolidayType,
 } from '../../leaves/constants/leaves.constant';
 import {
   AttendanceCalculationUtil,
   ShiftCalculationParams,
 } from '../utils/attendance-calculation.util';
 import { normalizeClientIp } from '../../../common/utils/ip-validation.util';
-import { GeoLocation } from '../schemas/attendance.schema';
+import { GeoLocation, ShiftSnapshot } from '../schemas/attendance.schema';
 import { CheckInDto, GeoLocationDto } from '../dto/check-in.dto';
 import { AdminManualAttendanceDto } from '../dto/admin-manual-attendance.dto';
 import { CheckOutDto } from '../dto/check-out.dto';
@@ -117,7 +118,101 @@ export class AttendanceService {
     private readonly workModeRequestService?: WorkModeRequestService,
     @Optional()
     private readonly configService?: ConfigService,
+    @Optional()
+    @Inject(forwardRef(() => PayrollPeriodRepository))
+    private readonly payrollPeriodRepository?: PayrollPeriodRepository,
   ) {}
+
+  private async assertAttendanceDateNotInLockedPayroll(
+    attendanceDate: string,
+    actionDescription: string,
+    session: ClientSession,
+  ): Promise<void> {
+    if (!this.payrollPeriodRepository) {
+      return;
+    }
+
+    if (
+      typeof this.payrollPeriodRepository.findLockedOverlappingPeriod ===
+      'function'
+    ) {
+      const lockedPeriod =
+        await this.payrollPeriodRepository.findLockedOverlappingPeriod(
+          attendanceDate,
+          attendanceDate,
+          session,
+        );
+      if (lockedPeriod) {
+        throw new AppError(
+          ErrorCode.CONCURRENT_MODIFICATION,
+          `Cannot ${actionDescription}: attendance date ${attendanceDate} falls within ${lockedPeriod.status} payroll period '${lockedPeriod.periodCode}'. Attendance changes are locked once payroll is approved or finalized.`,
+          HttpStatus.CONFLICT,
+        );
+      }
+    }
+
+    if (
+      typeof this.payrollPeriodRepository.lockCompletedOverlappingPeriod ===
+      'function'
+    ) {
+      await this.payrollPeriodRepository.lockCompletedOverlappingPeriod(
+        attendanceDate,
+        attendanceDate,
+        session,
+      );
+    }
+  }
+
+  private async applyApprovedHalfDayLeaveStatusCap(
+    candidateStatus: AttendanceStatus,
+    employeeId: Types.ObjectId,
+    attendanceDate: string,
+    attendanceLeaveRequestId: Types.ObjectId | null | undefined,
+    session: ClientSession,
+  ): Promise<AttendanceStatus> {
+    if (candidateStatus !== AttendanceStatus.PRESENT) {
+      return candidateStatus;
+    }
+
+    if (attendanceLeaveRequestId) {
+      if (!this.leaveRequestRepository) {
+        return AttendanceStatus.HALF_DAY;
+      }
+      const linkedLeave = await this.leaveRequestRepository.findById(
+        attendanceLeaveRequestId,
+        session,
+      );
+      if (
+        linkedLeave &&
+        linkedLeave.status === LeaveRequestStatus.APPROVED &&
+        linkedLeave.isHalfDay
+      ) {
+        return AttendanceStatus.HALF_DAY;
+      }
+    }
+
+    if (
+      this.leaveRequestRepository &&
+      typeof this.leaveRequestRepository.findOverlappingRequests === 'function'
+    ) {
+      const overlappingLeaves =
+        await this.leaveRequestRepository.findOverlappingRequests(
+          employeeId,
+          attendanceDate,
+          attendanceDate,
+          undefined,
+          session,
+        );
+      const approvedHalfDay = overlappingLeaves.find(
+        (l) => l.status === LeaveRequestStatus.APPROVED && l.isHalfDay,
+      );
+      if (approvedHalfDay) {
+        return AttendanceStatus.HALF_DAY;
+      }
+    }
+
+    return candidateStatus;
+  }
 
   /**
    * Resolves the effective IP used ONLY for office IP allowlist verification.
@@ -298,6 +393,90 @@ export class AttendanceService {
       timezone,
     );
     return { attendanceDate, timezone, branch };
+  }
+
+  /**
+   * Transitions an expired unclosed CHECKED_IN / ON_BREAK session to INCOMPLETE
+   * (`checkoutNeedsReview = true`, `checkOutTime = null`, `overtimeMinutes = 0`)
+   * without fabricating a checkout timestamp.
+   */
+  private async expireOpenSessionIfExpired(
+    attendance: AttendanceLean | null | undefined,
+    branchTimezone: string,
+    now: Date,
+    actorId?: Types.ObjectId,
+    metadata?: ClientMetadata,
+  ): Promise<{ expired: boolean; updated: AttendanceLean | null }> {
+    if (
+      !attendance ||
+      (attendance.status !== AttendanceStatus.CHECKED_IN &&
+        attendance.status !== AttendanceStatus.ON_BREAK) ||
+      attendance.checkOutTime !== null
+    ) {
+      return { expired: false, updated: attendance ?? null };
+    }
+
+    const expiryCutoff = AttendanceCalculationUtil.getSessionExpiryCutoff(
+      attendance.attendanceDate,
+      attendance.shiftSnapshot,
+      branchTimezone,
+    );
+    if (now.getTime() < expiryCutoff.getTime()) {
+      return { expired: false, updated: attendance };
+    }
+
+    if (
+      this.payrollPeriodRepository &&
+      typeof this.payrollPeriodRepository.findLockedOverlappingPeriod ===
+        'function'
+    ) {
+      const lockedPeriod =
+        await this.payrollPeriodRepository.findLockedOverlappingPeriod(
+          attendance.attendanceDate,
+          attendance.attendanceDate,
+        );
+      if (lockedPeriod) {
+        return { expired: false, updated: attendance };
+      }
+    }
+
+    const reason = `Checkout window expired after shift end for ${attendance.attendanceDate}`;
+    let updated: AttendanceLean | null = null;
+    if (typeof this.attendanceRepository.expireStaleSession === 'function') {
+      updated = await this.attendanceRepository.expireStaleSession(
+        attendance._id,
+        reason,
+      );
+    } else if (typeof this.attendanceRepository.updateById === 'function') {
+      updated = await this.attendanceRepository.updateById(attendance._id, {
+        status: AttendanceStatus.INCOMPLETE,
+        checkoutNeedsReview: true,
+        checkoutReviewReason: reason,
+        overtimeMinutes: 0,
+      });
+    }
+
+    if (updated && actorId) {
+      await this.auditLogsService.createAuditLog({
+        actorId,
+        action: AuditAction.ATTENDANCE_FINALIZED,
+        targetId: attendance._id,
+        targetModel: AuditTargetModel.ATTENDANCE,
+        ipAddress: metadata
+          ? (normalizeClientIp(metadata.ipAddress) ?? null)
+          : null,
+        userAgent: metadata?.userAgent ?? null,
+        details: {
+          attendanceDate: attendance.attendanceDate,
+          previousStatus: attendance.status,
+          newStatus: AttendanceStatus.INCOMPLETE,
+          checkoutNeedsReview: true,
+          reason,
+        },
+      });
+    }
+
+    return { expired: true, updated: updated ?? attendance };
   }
 
   private sanitizeLocationAddress(address?: string): string | undefined {
@@ -900,14 +1079,118 @@ export class AttendanceService {
       branch,
     } = await this.resolveAttendanceDateForEmployee(employee, now);
 
-    let attendanceDate = calendarAttendanceDate;
-    let existing = await this.attendanceRepository.findByEmployeeAndDate(
+    const todayRecord = await this.attendanceRepository.findByEmployeeAndDate(
       employee._id,
-      attendanceDate,
+      calendarAttendanceDate,
     );
+    if (todayRecord && todayRecord.checkInTime !== null) {
+      throw new AppError(
+        ErrorCode.RESOURCE_ALREADY_EXISTS,
+        `Already checked in for today (${calendarAttendanceDate})`,
+        HttpStatus.CONFLICT,
+      );
+    }
 
+    // Expire stale open session if past shift checkout cutoff; block only if still active
+    const activeSession =
+      await this.attendanceRepository.findActiveSessionByEmployee(employee._id);
+    if (activeSession) {
+      const { expired } = await this.expireOpenSessionIfExpired(
+        activeSession,
+        branchTimezone,
+        now,
+        actorId,
+        metadata,
+      );
+      if (!expired) {
+        throw new AppError(
+          ErrorCode.RESOURCE_ALREADY_EXISTS,
+          `You have an active check-in session in progress from ${activeSession.attendanceDate}. Please check out before checking in again.`,
+          HttpStatus.CONFLICT,
+        );
+      }
+    }
+
+    // Resolve shift before evaluating overnight anchor so post-midnight check-ins
+    // resolve to yesterdayDate before validating today's leave records.
+    const shift = await this.shiftService.resolveShift(employee.shiftId, null, {
+      employeeId: employee._id,
+      attendanceDate: calendarAttendanceDate,
+      isAdminOverride: false,
+    });
+
+    const shiftParams: ShiftCalculationParams = {
+      startTime: shift.startTime,
+      endTime: shift.endTime,
+      isOvernight: shift.isOvernight,
+      gracePeriodMinutes: shift.gracePeriodMinutes,
+      minWorkMinutesForFullDay: shift.minWorkMinutesForFullDay,
+      minWorkMinutesForHalfDay: shift.minWorkMinutesForHalfDay,
+      overtimeThresholdMinutes: shift.overtimeThresholdMinutes,
+    };
+
+    let attendanceDate = calendarAttendanceDate;
+    let existing = todayRecord;
     let isHalfDayCheckIn = false;
     let halfDaySessionToWork: HalfDaySession | null = null;
+
+    // Overnight Shift Anchor Resolution:
+    // If shift is overnight and `now` falls in yesterday's overnight shift window,
+    // attribute post-midnight check-in to yesterday before validating today's records.
+    if (shift && shift.isOvernight) {
+      const yesterdayDate = AttendanceCalculationUtil.getPreviousDateString(
+        calendarAttendanceDate,
+      );
+      const yesterdayShiftWindow = AttendanceCalculationUtil.getShiftWindow(
+        yesterdayDate,
+        shiftParams,
+        branchTimezone,
+      );
+      const todayShiftWindow = AttendanceCalculationUtil.getShiftWindow(
+        calendarAttendanceDate,
+        shiftParams,
+        branchTimezone,
+      );
+
+      // Anchor post-midnight punches to yesterday's overnight shift only within a bounded
+      // post-shift buffer (never reaching halfway into today's shift cycle).
+      const maxAnchorBufferMs =
+        ATTENDANCE_CONSTANTS.OVERNIGHT_POST_SHIFT_ANCHOR_BUFFER_MINUTES *
+        60 *
+        1000;
+      const midpointToNextShiftMs = Math.max(
+        0,
+        Math.floor(
+          (todayShiftWindow.shiftStart.getTime() -
+            yesterdayShiftWindow.shiftEnd.getTime()) /
+            2,
+        ),
+      );
+      const anchorBufferMs = Math.min(maxAnchorBufferMs, midpointToNextShiftMs);
+      if (
+        now.getTime() >= yesterdayShiftWindow.shiftStart.getTime() &&
+        now.getTime() <=
+          yesterdayShiftWindow.shiftEnd.getTime() + anchorBufferMs
+      ) {
+        const yesterdayRecord =
+          await this.attendanceRepository.findByEmployeeAndDate(
+            employee._id,
+            yesterdayDate,
+          );
+
+        if (yesterdayRecord && yesterdayRecord.checkInTime === null) {
+          attendanceDate = yesterdayDate;
+          existing = yesterdayRecord;
+        } else if (
+          !yesterdayRecord &&
+          (!todayRecord || todayRecord.checkInTime === null)
+        ) {
+          // Next day having ON_LEAVE / no punch must not block yesterday's overnight shift check-in
+          attendanceDate = yesterdayDate;
+          existing = null;
+        }
+      }
+    }
 
     if (existing) {
       if (existing.checkInTime !== null) {
@@ -960,88 +1243,6 @@ export class AttendanceService {
         );
       } else if (existing.status === AttendanceStatus.HALF_DAY) {
         isHalfDayCheckIn = true;
-      }
-    }
-
-    const activeSession =
-      await this.attendanceRepository.findActiveSessionByEmployee(employee._id);
-    if (activeSession) {
-      throw new AppError(
-        ErrorCode.RESOURCE_ALREADY_EXISTS,
-        `You have an active check-in session in progress from ${activeSession.attendanceDate}. Please check out before checking in again.`,
-        HttpStatus.CONFLICT,
-      );
-    }
-
-    // Resolve shift
-    const shift = await this.shiftService.resolveShift(employee.shiftId, null, {
-      employeeId: employee._id,
-      attendanceDate: calendarAttendanceDate,
-      isAdminOverride: false,
-    });
-
-    const shiftParams: ShiftCalculationParams = {
-      startTime: shift.startTime,
-      endTime: shift.endTime,
-      isOvernight: shift.isOvernight,
-      gracePeriodMinutes: shift.gracePeriodMinutes,
-      minWorkMinutesForFullDay: shift.minWorkMinutesForFullDay,
-      minWorkMinutesForHalfDay: shift.minWorkMinutesForHalfDay,
-      overtimeThresholdMinutes: shift.overtimeThresholdMinutes,
-    };
-
-    // Overnight Shift Anchor Resolution:
-    // If shift is overnight and today's record has not been punched in (or does not exist),
-    // check whether `now` falls in yesterday's overnight shift window.
-    if (shift && shift.isOvernight) {
-      const [y, m, d] = calendarAttendanceDate.split('-').map(Number);
-      const yesterdayDate = AttendanceCalculationUtil.getAttendanceDateString(
-        new Date(Date.UTC(y, m - 1, d - 1, 0, 0, 0, 0)),
-        'UTC',
-      );
-      const yesterdayShiftWindow = AttendanceCalculationUtil.getShiftWindow(
-        yesterdayDate,
-        shiftParams,
-        branchTimezone,
-      );
-
-      // Check if `now` is within yesterday's overnight window (yesterday shiftStart -> today shiftEnd + buffer)
-      const bufferMs = (shift.overtimeThresholdMinutes || 120) * 60 * 1000;
-      if (
-        now.getTime() >= yesterdayShiftWindow.shiftStart.getTime() &&
-        now.getTime() <= yesterdayShiftWindow.shiftEnd.getTime() + bufferMs
-      ) {
-        const yesterdayRecord =
-          await this.attendanceRepository.findByEmployeeAndDate(
-            employee._id,
-            yesterdayDate,
-          );
-
-        // Scenario 1: Yesterday's overnight shift has an unpunched record (e.g. pre-created approved FIRST_HALF leave)
-        if (yesterdayRecord && yesterdayRecord.checkInTime === null) {
-          attendanceDate = yesterdayDate;
-          existing = yesterdayRecord;
-          if (existing.leaveRequestId && this.leaveRequestRepository) {
-            const leaveRequest = await this.leaveRequestRepository.findById(
-              existing.leaveRequestId,
-            );
-            if (
-              leaveRequest &&
-              leaveRequest.status === LeaveRequestStatus.APPROVED &&
-              leaveRequest.isHalfDay
-            ) {
-              isHalfDayCheckIn = true;
-              halfDaySessionToWork = leaveRequest.halfDaySession;
-            }
-          }
-        } else if (
-          !yesterdayRecord &&
-          (!existing || existing.checkInTime === null)
-        ) {
-          // Scenario 2: No record exists for yesterday, and current punch is in yesterday's overnight window past midnight
-          attendanceDate = yesterdayDate;
-          existing = null;
-        }
       }
     }
 
@@ -1282,6 +1483,12 @@ export class AttendanceService {
 
     try {
       await session.withTransaction(async (s: ClientSession) => {
+        await this.assertAttendanceDateNotInLockedPayroll(
+          attendanceDate,
+          'check in',
+          s,
+        );
+
         const createData = AttendanceMapper.toCheckInCreateData({
           employeeId: employee._id,
           attendanceDate,
@@ -1481,11 +1688,14 @@ export class AttendanceService {
       );
     }
 
-    const shiftParams: ShiftCalculationParams = {
+    const shiftParams: ShiftCalculationParams & {
+      breakDurationMinutes?: number;
+    } = {
       startTime: shift.startTime,
       endTime: shift.endTime,
       isOvernight: shift.isOvernight,
       gracePeriodMinutes: shift.gracePeriodMinutes,
+      breakDurationMinutes: shift.breakDurationMinutes,
       minWorkMinutesForFullDay: shift.minWorkMinutesForFullDay,
       minWorkMinutesForHalfDay: shift.minWorkMinutesForHalfDay,
       overtimeThresholdMinutes: shift.overtimeThresholdMinutes,
@@ -1501,29 +1711,31 @@ export class AttendanceService {
       shiftWindow,
     );
 
+    let totalBreakMinutes = 0;
     let totalWorkMinutes = 0;
     let overtimeMinutes = 0;
     let earlyCalc = { isEarlyDeparture: false, earlyDepartureMinutes: 0 };
     let dayStatus = AttendanceStatus.CHECKED_IN;
 
     if (checkOutTime) {
-      earlyCalc = AttendanceCalculationUtil.calculateEarlyDeparture(
-        checkOutTime,
-        shiftWindow,
-      );
-      const workCalc = AttendanceCalculationUtil.calculateWorkAndOvertime(
-        checkInTime,
-        checkOutTime,
-        0,
-        shiftParams.overtimeThresholdMinutes,
-      );
-      totalWorkMinutes = workCalc.totalWorkMinutes;
-      overtimeMinutes = workCalc.overtimeMinutes;
-      dayStatus = AttendanceCalculationUtil.determineAttendanceStatus(
-        totalWorkMinutes,
-        shiftParams.minWorkMinutesForFullDay,
-        shiftParams.minWorkMinutesForHalfDay,
-      );
+      const completed =
+        AttendanceCalculationUtil.evaluateCompletedAttendanceMetrics({
+          checkInTime,
+          checkOutTime,
+          shiftWindow,
+          shiftParams,
+          breaks: [],
+          recordedBreakMinutes: dto.breakDurationMinutes,
+          breakPolicy: 'SHIFT_BASELINE_FLOOR',
+        });
+      totalBreakMinutes = completed.totalBreakMinutes;
+      totalWorkMinutes = completed.totalWorkMinutes;
+      overtimeMinutes = completed.overtimeMinutes;
+      earlyCalc = {
+        isEarlyDeparture: completed.isEarlyDeparture,
+        earlyDepartureMinutes: completed.earlyDepartureMinutes,
+      };
+      dayStatus = completed.status;
     }
 
     const session = await this.connection.startSession();
@@ -1531,6 +1743,12 @@ export class AttendanceService {
 
     try {
       await session.withTransaction(async (s: ClientSession) => {
+        await this.assertAttendanceDateNotInLockedPayroll(
+          dto.attendanceDate,
+          'record manual attendance',
+          s,
+        );
+
         const resolvedWorkMode =
           dto.workMode ??
           (dto.attendanceType === 'WORK_FROM_HOME'
@@ -1558,6 +1776,7 @@ export class AttendanceService {
         if (checkOutTime) {
           createData.checkOutTime = checkOutTime;
           createData.status = dayStatus;
+          createData.totalBreakMinutes = totalBreakMinutes;
           createData.totalWorkMinutes = totalWorkMinutes;
           createData.overtimeMinutes = overtimeMinutes;
           createData.isEarlyDeparture = earlyCalc.isEarlyDeparture;
@@ -1718,6 +1937,22 @@ export class AttendanceService {
       );
     }
 
+    // Guard against expired stale open sessions (prevents accidental 24h checkout & false OT)
+    const { expired: sessionExpired } = await this.expireOpenSessionIfExpired(
+      attendance,
+      branchTimezone,
+      now,
+      actorId,
+      metadata,
+    );
+    if (sessionExpired) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Attendance session for ${attendance.attendanceDate} expired without a checkout punch and was marked Incomplete for review. Please submit a regularization request.`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
     // Layer 3: Multi-punch cooldown guard (anti-double-tap)
     const cooldownMs = ATTENDANCE_CONSTANTS.PUNCH_COOLDOWN_SECONDS * 1000;
     if (now.getTime() - attendance.checkInTime.getTime() < cooldownMs) {
@@ -1744,16 +1979,14 @@ export class AttendanceService {
       };
     }
 
-    // Step 2: High-precision break duration across entire array (second-level math)
-    const breakDurations =
-      AttendanceCalculationUtil.calculateBreakDurations(updatedBreaks);
-    const totalBreakMinutes = breakDurations.totalBreakMinutes;
-
-    const shiftParams: ShiftCalculationParams = {
+    const shiftParams: ShiftCalculationParams & {
+      breakDurationMinutes?: number;
+    } = {
       startTime: attendance.shiftSnapshot.startTime,
       endTime: attendance.shiftSnapshot.endTime,
       isOvernight: attendance.shiftSnapshot.isOvernight,
       gracePeriodMinutes: attendance.shiftSnapshot.gracePeriodMinutes,
+      breakDurationMinutes: attendance.shiftSnapshot.breakDurationMinutes,
       minWorkMinutesForFullDay:
         attendance.shiftSnapshot.minWorkMinutesForFullDay,
       minWorkMinutesForHalfDay:
@@ -1762,31 +1995,27 @@ export class AttendanceService {
         attendance.shiftSnapshot.overtimeThresholdMinutes,
     };
 
-    // Step 3: Shift Window & Early Departure Evaluation
+    // Step 2–5: Shift Window, Early Departure, Net Work, Overtime & Status
     const shiftWindow = AttendanceCalculationUtil.getShiftWindow(
       attendance.attendanceDate,
       shiftParams,
       branchTimezone,
     );
-    const earlyCalc = AttendanceCalculationUtil.calculateEarlyDeparture(
-      now,
-      shiftWindow,
-    );
-
-    // Step 4: Net Work & Overtime Calculation (Gross seconds - Break seconds -> net minutes)
-    const workCalc = AttendanceCalculationUtil.calculateWorkAndOvertime(
-      attendance.checkInTime,
-      now,
-      breakDurations,
-      shiftParams.overtimeThresholdMinutes,
-    );
-
-    // Step 5: Full-Day / Half-Day / Incomplete Status Determination (Option B)
-    const dayStatus = AttendanceCalculationUtil.determineAttendanceStatus(
-      workCalc.totalWorkMinutes,
-      shiftParams.minWorkMinutesForFullDay,
-      shiftParams.minWorkMinutesForHalfDay,
-    );
+    const workCalc =
+      AttendanceCalculationUtil.evaluateCompletedAttendanceMetrics({
+        checkInTime: attendance.checkInTime,
+        checkOutTime: now,
+        shiftWindow,
+        shiftParams,
+        breaks: updatedBreaks,
+        breakPolicy: 'SHIFT_BASELINE_FLOOR',
+      });
+    const totalBreakMinutes = workCalc.totalBreakMinutes;
+    const earlyCalc = {
+      isEarlyDeparture: workCalc.isEarlyDeparture,
+      earlyDepartureMinutes: workCalc.earlyDepartureMinutes,
+    };
+    const dayStatus = workCalc.status;
 
     const checkOutVerification = this.evaluateCheckOutVerification(
       dto.location,
@@ -1800,29 +2029,21 @@ export class AttendanceService {
 
     try {
       await session.withTransaction(async (s: ClientSession) => {
-        let finalDayStatus = dayStatus;
-        // Status safety: If attendance record was linked to an active approved half-day leave, status can never become full-day PRESENT.
+        await this.assertAttendanceDateNotInLockedPayroll(
+          attendance.attendanceDate,
+          'check out',
+          s,
+        );
+
+        // Status safety: If attendance record is covered by an active approved half-day leave, status can never become full-day PRESENT.
         // If leave was cancelled or rejected, it must not downgrade a full working day's attendance to HALF_DAY.
-        if (
-          attendance.leaveRequestId &&
-          finalDayStatus === AttendanceStatus.PRESENT
-        ) {
-          if (this.leaveRequestRepository) {
-            const leaveRequest = await this.leaveRequestRepository.findById(
-              attendance.leaveRequestId,
-              s,
-            );
-            if (
-              leaveRequest &&
-              leaveRequest.status === LeaveRequestStatus.APPROVED &&
-              leaveRequest.isHalfDay
-            ) {
-              finalDayStatus = AttendanceStatus.HALF_DAY;
-            }
-          } else {
-            finalDayStatus = AttendanceStatus.HALF_DAY;
-          }
-        }
+        const finalDayStatus = await this.applyApprovedHalfDayLeaveStatusCap(
+          dayStatus,
+          employee._id,
+          attendance.attendanceDate,
+          attendance.leaveRequestId,
+          s,
+        );
 
         const updateData = AttendanceMapper.toCheckOutUpdateData({
           checkOutTime: now,
@@ -1891,10 +2112,8 @@ export class AttendanceService {
   ): Promise<AttendanceResponse> {
     const now = new Date();
     const employee = await this.getEligibleEmployeeForAttendance(actorId, now);
-    const { attendanceDate } = await this.resolveAttendanceDateForEmployee(
-      employee,
-      now,
-    );
+    const { attendanceDate, timezone: branchTimezone } =
+      await this.resolveAttendanceDateForEmployee(employee, now);
 
     const attendance = await this.resolveActiveOrTodayAttendance(
       employee._id,
@@ -1905,6 +2124,21 @@ export class AttendanceService {
       throw new AppError(
         ErrorCode.VALIDATION_ERROR,
         'Cannot start break without active check-in',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const { expired: sessionExpired } = await this.expireOpenSessionIfExpired(
+      attendance,
+      branchTimezone,
+      now,
+      actorId,
+      metadata,
+    );
+    if (sessionExpired) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Attendance session for ${attendance.attendanceDate} expired without a checkout punch and was marked Incomplete for review. Please submit a regularization request.`,
         HttpStatus.BAD_REQUEST,
       );
     }
@@ -1943,6 +2177,12 @@ export class AttendanceService {
 
     try {
       await session.withTransaction(async (s: ClientSession) => {
+        await this.assertAttendanceDateNotInLockedPayroll(
+          attendance.attendanceDate,
+          'start break',
+          s,
+        );
+
         updated = await this.attendanceRepository.startBreak(
           attendance._id,
           breakSession,
@@ -1987,10 +2227,8 @@ export class AttendanceService {
   ): Promise<AttendanceResponse> {
     const now = new Date();
     const employee = await this.getEligibleEmployeeForAttendance(actorId, now);
-    const { attendanceDate } = await this.resolveAttendanceDateForEmployee(
-      employee,
-      now,
-    );
+    const { attendanceDate, timezone: branchTimezone } =
+      await this.resolveAttendanceDateForEmployee(employee, now);
 
     const attendance = await this.resolveActiveOrTodayAttendance(
       employee._id,
@@ -2001,6 +2239,21 @@ export class AttendanceService {
       throw new AppError(
         ErrorCode.VALIDATION_ERROR,
         'No active break found to end',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const { expired: sessionExpired } = await this.expireOpenSessionIfExpired(
+      attendance,
+      branchTimezone,
+      now,
+      actorId,
+      metadata,
+    );
+    if (sessionExpired) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Attendance session for ${attendance.attendanceDate} expired without a checkout punch and was marked Incomplete for review. Please submit a regularization request.`,
         HttpStatus.BAD_REQUEST,
       );
     }
@@ -2026,6 +2279,12 @@ export class AttendanceService {
 
     try {
       await session.withTransaction(async (s: ClientSession) => {
+        await this.assertAttendanceDateNotInLockedPayroll(
+          attendance.attendanceDate,
+          'end break',
+          s,
+        );
+
         updated = await this.attendanceRepository.endActiveBreak(
           attendance._id,
           now,
@@ -2071,13 +2330,28 @@ export class AttendanceService {
   ): Promise<TodayAttendanceStatusResponse> {
     const now = new Date();
     const employee = await this.getEligibleEmployeeForAttendance(actorId, now);
-    const { attendanceDate, branch } =
-      await this.resolveAttendanceDateForEmployee(employee, now);
+    const {
+      attendanceDate,
+      timezone: branchTimezone,
+      branch,
+    } = await this.resolveAttendanceDateForEmployee(employee, now);
 
-    const attendance = await this.resolveActiveOrTodayAttendance(
+    let attendance = await this.resolveActiveOrTodayAttendance(
       employee._id,
       attendanceDate,
     );
+    const { expired: sessionExpired } = await this.expireOpenSessionIfExpired(
+      attendance,
+      branchTimezone,
+      now,
+      actorId,
+    );
+    if (sessionExpired) {
+      attendance = await this.attendanceRepository.findByEmployeeAndDate(
+        employee._id,
+        attendanceDate,
+      );
+    }
 
     const officeVerificationMode = branch
       ? resolveBranchVerificationMode(branch)
@@ -2313,12 +2587,7 @@ export class AttendanceService {
         );
 
       const mandatoryHoliday = applicableHolidays.find(
-        (h) =>
-          h.isActive &&
-          !h.deletedAt &&
-          (h.type === HolidayType.PUBLIC ||
-            h.type === HolidayType.COMPANY ||
-            h.type === HolidayType.REGIONAL),
+        (h) => h.isActive && !h.deletedAt && isMandatoryHolidayType(h.type),
       );
 
       if (mandatoryHoliday) {
@@ -2396,13 +2665,22 @@ export class AttendanceService {
     }
 
     // ─── Resolve Shift Parameters for Window & Validation ───
-    let shiftParams: ShiftCalculationParams;
+    let shiftParams: ShiftCalculationParams & {
+      breakDurationMinutes?: number;
+    };
+    let capturedShiftId: Types.ObjectId | null = null;
+    let capturedShiftSnapshot: ShiftSnapshot | null = null;
     if (attendance && attendance.shiftSnapshot) {
+      capturedShiftId = attendance.shiftId ?? null;
+      capturedShiftSnapshot = AttendanceMapper.toShiftSnapshot(
+        attendance.shiftSnapshot,
+      );
       shiftParams = {
         startTime: attendance.shiftSnapshot.startTime,
         endTime: attendance.shiftSnapshot.endTime,
         isOvernight: attendance.shiftSnapshot.isOvernight,
         gracePeriodMinutes: attendance.shiftSnapshot.gracePeriodMinutes,
+        breakDurationMinutes: attendance.shiftSnapshot.breakDurationMinutes,
         minWorkMinutesForFullDay:
           attendance.shiftSnapshot.minWorkMinutesForFullDay,
         minWorkMinutesForHalfDay:
@@ -2419,11 +2697,14 @@ export class AttendanceService {
           attendanceDate: dto.attendanceDate,
         },
       );
+      capturedShiftId = resolvedShift._id;
+      capturedShiftSnapshot = AttendanceMapper.toShiftSnapshot(resolvedShift);
       shiftParams = {
         startTime: resolvedShift.startTime,
         endTime: resolvedShift.endTime,
         isOvernight: resolvedShift.isOvernight,
         gracePeriodMinutes: resolvedShift.gracePeriodMinutes,
+        breakDurationMinutes: resolvedShift.breakDurationMinutes,
         minWorkMinutesForFullDay: resolvedShift.minWorkMinutesForFullDay,
         minWorkMinutesForHalfDay: resolvedShift.minWorkMinutesForHalfDay,
         overtimeThresholdMinutes: resolvedShift.overtimeThresholdMinutes,
@@ -2459,21 +2740,10 @@ export class AttendanceService {
       );
     }
 
-    const checkOutTargetDate = shiftParams.isOvernight
-      ? AttendanceCalculationUtil.getNextDateString(dto.attendanceDate)
-      : dto.attendanceDate;
-
     const reqIn = dto.requestedCheckInTime
       ? AttendanceCalculationUtil.parsePunchTimestamp(
           dto.requestedCheckInTime,
           dto.attendanceDate,
-          timeZone,
-        )
-      : null;
-    const reqOut = dto.requestedCheckOutTime
-      ? AttendanceCalculationUtil.parsePunchTimestamp(
-          dto.requestedCheckOutTime,
-          checkOutTargetDate,
           timeZone,
         )
       : null;
@@ -2485,11 +2755,43 @@ export class AttendanceService {
         HttpStatus.BAD_REQUEST,
       );
     }
+
+    const effectiveCheckInForOutResolution = reqIn ?? originalCheckInTime;
+    const isTimeOnlyCheckOut =
+      typeof dto.requestedCheckOutTime === 'string' &&
+      /^\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM))?$/i.test(
+        dto.requestedCheckOutTime.trim(),
+      );
+
+    // Parse checkout against attendanceDate first; advance to next day only on overnight shifts
+    // when time-only checkout is <= check-in (supporting pre-midnight overnight exits like 23:30).
+    let reqOut = dto.requestedCheckOutTime
+      ? AttendanceCalculationUtil.parsePunchTimestamp(
+          dto.requestedCheckOutTime,
+          dto.attendanceDate,
+          timeZone,
+        )
+      : null;
+
     if (dto.requestedCheckOutTime && !reqOut) {
       throw new AppError(
         ErrorCode.VALIDATION_ERROR,
         'requestedCheckOutTime is an invalid date string',
         HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (
+      shiftParams.isOvernight &&
+      reqOut &&
+      isTimeOnlyCheckOut &&
+      effectiveCheckInForOutResolution &&
+      reqOut.getTime() <= effectiveCheckInForOutResolution.getTime()
+    ) {
+      reqOut = AttendanceCalculationUtil.parsePunchTimestamp(
+        dto.requestedCheckOutTime,
+        AttendanceCalculationUtil.getNextDateString(dto.attendanceDate),
+        timeZone,
       );
     }
 
@@ -2614,6 +2916,12 @@ export class AttendanceService {
 
     try {
       await session.withTransaction(async (s: ClientSession) => {
+        await this.assertAttendanceDateNotInLockedPayroll(
+          dto.attendanceDate,
+          'submit attendance regularization',
+          s,
+        );
+
         const createData = AttendanceRegularizationMapper.toCreateData(
           dto,
           employee._id,
@@ -2622,6 +2930,8 @@ export class AttendanceService {
           originalCheckOutTime,
           effectiveCheckIn,
           effectiveCheckOut,
+          capturedShiftId,
+          capturedShiftSnapshot,
         );
 
         created = await this.regularizationRepository.create(createData, s);
@@ -2853,6 +3163,12 @@ export class AttendanceService {
 
     try {
       await session.withTransaction(async (s: ClientSession) => {
+        await this.assertAttendanceDateNotInLockedPayroll(
+          regularization.attendanceDate,
+          'approve attendance regularization',
+          s,
+        );
+
         // 1. Update regularization status to APPROVED
         updatedReg = await this.regularizationRepository.updateStatus(
           id,
@@ -2879,10 +3195,13 @@ export class AttendanceService {
             s,
           );
 
-        // Snapshot Rule: If an attendance record already exists, use its frozen shiftSnapshot!
-        // This guarantees past attendance calculations and historical payroll records
-        // are never corrupted even if HR alters shift configurations in the future.
-        let shiftParams: ShiftCalculationParams;
+        // Snapshot Rule:
+        // 1) If an attendance record already exists, use its frozen shiftSnapshot.
+        // 2) Else if the regularization captured a submission-time shiftSnapshot, use that snapshot.
+        // 3) Else (legacy regularization docs without snapshot), fall back to shift resolution.
+        let shiftParams: ShiftCalculationParams & {
+          breakDurationMinutes?: number;
+        };
         let shift: ShiftSnapshotSource & { _id: Types.ObjectId | string };
 
         if (attendance && attendance.shiftSnapshot) {
@@ -2895,12 +3214,46 @@ export class AttendanceService {
             endTime: attendance.shiftSnapshot.endTime,
             isOvernight: attendance.shiftSnapshot.isOvernight,
             gracePeriodMinutes: attendance.shiftSnapshot.gracePeriodMinutes,
+            breakDurationMinutes: attendance.shiftSnapshot.breakDurationMinutes,
             minWorkMinutesForFullDay:
               attendance.shiftSnapshot.minWorkMinutesForFullDay,
             minWorkMinutesForHalfDay:
               attendance.shiftSnapshot.minWorkMinutesForHalfDay,
             overtimeThresholdMinutes:
               attendance.shiftSnapshot.overtimeThresholdMinutes,
+          };
+        } else if (regularization.shiftSnapshot) {
+          const snapshotShiftId =
+            regularization.shiftId ??
+            requestedEmployee.shiftId ??
+            (
+              await this.shiftService.resolveShift(
+                requestedEmployee.shiftId,
+                null,
+                {
+                  employeeId: requestedEmployee._id,
+                  attendanceDate: regularization.attendanceDate,
+                  isAdminOverride: true,
+                },
+              )
+            )._id;
+          shift = {
+            ...regularization.shiftSnapshot,
+            _id: snapshotShiftId,
+          };
+          shiftParams = {
+            startTime: regularization.shiftSnapshot.startTime,
+            endTime: regularization.shiftSnapshot.endTime,
+            isOvernight: regularization.shiftSnapshot.isOvernight,
+            gracePeriodMinutes: regularization.shiftSnapshot.gracePeriodMinutes,
+            breakDurationMinutes:
+              regularization.shiftSnapshot.breakDurationMinutes,
+            minWorkMinutesForFullDay:
+              regularization.shiftSnapshot.minWorkMinutesForFullDay,
+            minWorkMinutesForHalfDay:
+              regularization.shiftSnapshot.minWorkMinutesForHalfDay,
+            overtimeThresholdMinutes:
+              regularization.shiftSnapshot.overtimeThresholdMinutes,
           };
         } else {
           const resolvedShift = await this.shiftService.resolveShift(
@@ -2918,6 +3271,7 @@ export class AttendanceService {
             endTime: resolvedShift.endTime,
             isOvernight: resolvedShift.isOvernight,
             gracePeriodMinutes: resolvedShift.gracePeriodMinutes,
+            breakDurationMinutes: resolvedShift.breakDurationMinutes,
             minWorkMinutesForFullDay: resolvedShift.minWorkMinutesForFullDay,
             minWorkMinutesForHalfDay: resolvedShift.minWorkMinutesForHalfDay,
             overtimeThresholdMinutes: resolvedShift.overtimeThresholdMinutes,
@@ -2949,51 +3303,28 @@ export class AttendanceService {
           effectiveCheckIn,
           shiftWindow,
         );
-        const earlyCalc = AttendanceCalculationUtil.calculateEarlyDeparture(
-          effectiveCheckOut,
-          shiftWindow,
-        );
 
-        // Regularization Break Deduction Rule:
-        // During regularization, use shiftSnapshot.breakDurationMinutes as the baseline break deduction
-        // when no actual break records exist. For regularized absent days (no attendance record)
-        // or incomplete days (no recorded breaks), using 0 breaks would inflate totalWorkMinutes
-        // and could incorrectly promote HALF_DAY → PRESENT.
-        // If the employee had actual recorded breaks, use whichever is greater:
-        // the recorded breaks or the shift's configured break duration.
-        const actualBreakMinutes = attendance
-          ? AttendanceCalculationUtil.calculateTotalBreakMinutes(
-              attendance.breaks || [],
-            )
-          : 0;
-
-        const shiftBreakMinutes =
-          attendance?.shiftSnapshot?.breakDurationMinutes ??
-          shift.breakDurationMinutes ??
-          ATTENDANCE_CONSTANTS.DEFAULT_BREAK_DURATION_MINUTES;
-
-        // Use the greater of actual recorded breaks vs shift-configured break duration.
-        // This ensures regularized records always deduct at least the shift's standard break,
-        // while respecting longer actual breaks if they were recorded.
-        const totalBreakMinutes = Math.max(
-          actualBreakMinutes,
-          shiftBreakMinutes,
-        );
-
-        const workCalc = AttendanceCalculationUtil.calculateWorkAndOvertime(
-          effectiveCheckIn,
-          effectiveCheckOut,
-          totalBreakMinutes,
-          shiftParams.overtimeThresholdMinutes,
-        );
-
-        // Status Update: Evaluate new totalWorkMinutes against full-day & half-day thresholds
-        // Upgrades status from INCOMPLETE to PRESENT or HALF_DAY
-        const calculatedStatus =
-          AttendanceCalculationUtil.determineAttendanceStatus(
-            workCalc.totalWorkMinutes,
+        const workCalc =
+          AttendanceCalculationUtil.evaluateCompletedAttendanceMetrics({
+            checkInTime: effectiveCheckIn,
+            checkOutTime: effectiveCheckOut,
+            shiftWindow,
             shiftParams,
-          );
+            breaks: attendance?.breaks || [],
+            breakPolicy: 'SHIFT_BASELINE_FLOOR',
+          });
+        const earlyCalc = {
+          isEarlyDeparture: workCalc.isEarlyDeparture,
+          earlyDepartureMinutes: workCalc.earlyDepartureMinutes,
+        };
+        const totalBreakMinutes = workCalc.totalBreakMinutes;
+        const calculatedStatus = await this.applyApprovedHalfDayLeaveStatusCap(
+          workCalc.status,
+          regularization.employeeId,
+          regularization.attendanceDate,
+          attendance?.leaveRequestId,
+          s,
+        );
 
         const regularizedWorkMode =
           regularization.type === RegularizationType.ON_DUTY
@@ -3738,7 +4069,9 @@ export class AttendanceService {
             item.empDate,
             item.emp.branchId,
           );
-          isHoliday = holidays.some((h) => h.isActive && !h.deletedAt);
+          isHoliday = holidays.some(
+            (h) => h.isActive && !h.deletedAt && isMandatoryHolidayType(h.type),
+          );
         }
 
         isNonWorking = isWeeklyOff || isHoliday;

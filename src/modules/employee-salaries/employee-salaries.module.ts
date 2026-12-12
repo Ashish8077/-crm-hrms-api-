@@ -34,7 +34,7 @@ import { AuthorizationModule } from '../authorization/authorization.module';
     ]),
     AuditLogsModule,
     SalaryStructuresModule,
-    EmployeesModule,
+    forwardRef(() => EmployeesModule),
     PayrollConfigurationModule,
     forwardRef(() => PayrollPeriodsModule),
     forwardRef(() => AuthorizationModule),

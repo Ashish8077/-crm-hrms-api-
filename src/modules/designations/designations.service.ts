@@ -1,7 +1,8 @@
-import { Injectable, HttpStatus } from '@nestjs/common';
+import { Injectable, HttpStatus, Optional } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { Connection, Types } from 'mongoose';
 import { DesignationRepository } from './repositories/designation.repository';
+import { EmployeeRepository } from '../employees/repositories/employee.repository';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import {
   AuditAction,
@@ -28,6 +29,7 @@ export class DesignationsService {
     private readonly designationRepository: DesignationRepository,
     private readonly auditLogsService: AuditLogsService,
     @InjectConnection() private readonly connection: Connection,
+    @Optional() private readonly employeeRepository?: EmployeeRepository,
   ) {}
 
   async create(
@@ -266,6 +268,22 @@ export class DesignationsService {
             'Designation not found',
             HttpStatus.NOT_FOUND,
           );
+        }
+
+        if (this.employeeRepository) {
+          const hasActiveEmployees =
+            await this.employeeRepository.existsActiveReference(
+              'designationId',
+              id,
+              session,
+            );
+          if (hasActiveEmployees) {
+            throw new AppError(
+              ErrorCode.VALIDATION_ERROR,
+              'Cannot delete designation because it is currently assigned to active employees',
+              HttpStatus.CONFLICT,
+            );
+          }
         }
 
         await this.designationRepository.softDelete(id, actorId, session);

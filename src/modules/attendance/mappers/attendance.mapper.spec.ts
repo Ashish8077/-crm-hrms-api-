@@ -468,4 +468,23 @@ describe('AttendanceMapper', () => {
       expect(result.attendance).not.toBeNull();
     });
   });
+
+  describe('toCreateData', () => {
+    it('preserves non-default breakDurationMinutes on shiftSnapshot via AttendanceMapper.toShiftSnapshot', () => {
+      const created = AttendanceMapper.toCreateData({
+        employeeId,
+        attendanceDate: '2026-10-21',
+        date: new Date('2026-10-20T18:30:00.000Z'),
+        shiftId,
+        shiftSnapshot: {
+          ...mockShift,
+          breakDurationMinutes: 30,
+        },
+        checkInTime: new Date('2026-10-21T03:30:00.000Z'),
+        status: AttendanceStatus.CHECKED_IN,
+      });
+
+      expect(created.shiftSnapshot?.breakDurationMinutes).toBe(30);
+    });
+  });
 });

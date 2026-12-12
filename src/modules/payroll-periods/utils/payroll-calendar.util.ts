@@ -1,6 +1,10 @@
 import { Types } from 'mongoose';
 import { RegularizationStatus } from '../../attendance/constants/attendance.constant';
-import { LeaveRequestStatus } from '../../leaves/constants/leaves.constant';
+import {
+  HolidayType,
+  LeaveRequestStatus,
+  isMandatoryHolidayType,
+} from '../../leaves/constants/leaves.constant';
 import { WeeklyOffConfigLean } from '../../work-schedules/mappers/weekly-off-config.mapper';
 import { WEEKLY_OFF_CONSTANTS } from '../../work-schedules/constants/weekly-off.constant';
 import { WeeklyOffCalculationUtil } from '../../work-schedules/utils/weekly-off-calculation.util';
@@ -31,13 +35,20 @@ export function roundPayrollDays(value: number): number {
 }
 
 export function buildBranchCalendarLookup(
-  holidays: Array<{ date: string; branchId: Types.ObjectId | null }>,
+  holidays: Array<{
+    date: string;
+    branchId: Types.ObjectId | null;
+    type?: HolidayType | string | null;
+  }>,
   weeklyOffConfigs: WeeklyOffConfigLean[],
 ): BranchCalendarLookup {
   const globalHolidays = new Set<string>();
   const holidaysByBranch = new Map<string, Set<string>>();
 
   for (const holiday of holidays) {
+    if (!isMandatoryHolidayType(holiday.type)) {
+      continue;
+    }
     if (!holiday.branchId) {
       globalHolidays.add(holiday.date);
     } else {

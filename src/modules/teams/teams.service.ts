@@ -1,7 +1,9 @@
-import { HttpStatus, Injectable } from '@nestjs/common';
+import { HttpStatus, Injectable, Optional } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
-import { Connection, Types } from 'mongoose';
+import { ClientSession, Connection, Types } from 'mongoose';
 import { TeamRepository } from './repositories/team.repository';
+import { EmployeeRepository } from '../employees/repositories/employee.repository';
+import { DepartmentRepository } from '../departments/repositories/department.repository';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { CreateTeamDto } from './dto/create-team.dto';
 import { UpdateTeamDto } from './dto/update-team.dto';
@@ -26,30 +28,70 @@ export class TeamsService {
     private readonly departmentsService: DepartmentsService,
     private readonly auditLogsService: AuditLogsService,
     @InjectConnection() private readonly connection: Connection,
+    @Optional() private readonly employeeRepository?: EmployeeRepository,
+    @Optional() private readonly departmentRepository?: DepartmentRepository,
   ) {}
+
+  private async lockActiveDepartment(
+    departmentId: Types.ObjectId,
+    inactiveMessage: string,
+    session: ClientSession,
+  ): Promise<void> {
+    if (this.departmentRepository) {
+      const locked = await this.departmentRepository.lockActiveById(
+        departmentId,
+        session,
+      );
+      if (locked) {
+        return;
+      }
+
+      const existing = await this.departmentRepository.findById(
+        departmentId,
+        session,
+      );
+      if (!existing) {
+        throw new AppError(
+          ErrorCode.RESOURCE_NOT_FOUND,
+          'Department not found',
+          HttpStatus.NOT_FOUND,
+        );
+      }
+
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        inactiveMessage,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const department = await this.departmentsService.getById(departmentId);
+    if (!department.isActive) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        inactiveMessage,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+  }
 
   async create(
     dto: CreateTeamDto,
     actorId: Types.ObjectId,
     clientMetadata: ClientMetadata,
   ) {
-    // Validate Department
-    const department = await this.departmentsService.getById(
-      new Types.ObjectId(dto.departmentId),
-    );
-    if (!department.isActive) {
-      throw new AppError(
-        ErrorCode.VALIDATION_ERROR,
-        'Cannot assign team to an inactive department',
-        HttpStatus.BAD_REQUEST,
-      );
-    }
-
     const session = await this.connection.startSession();
     let teamId: Types.ObjectId | undefined;
 
     try {
       const team = await session.withTransaction(async (ts) => {
+        // Atomically verify & lock parent Department inside transaction to prevent deletion race
+        await this.lockActiveDepartment(
+          new Types.ObjectId(dto.departmentId),
+          'Cannot assign team to an inactive department',
+          ts,
+        );
+
         // Check for duplicate name in same department
         const existing = await this.teamRepository.findByNameAndDepartment(
           dto.name,
@@ -137,22 +179,17 @@ export class TeamsService {
           );
         }
 
-        // Validate department change if present
+        // Validate & lock department change if present
         let targetDepartmentId = team.departmentId;
         if (
           dto.departmentId &&
           dto.departmentId !== team.departmentId.toString()
         ) {
-          const department = await this.departmentsService.getById(
+          await this.lockActiveDepartment(
             new Types.ObjectId(dto.departmentId),
+            'Cannot move team to an inactive department',
+            ts,
           );
-          if (!department.isActive) {
-            throw new AppError(
-              ErrorCode.VALIDATION_ERROR,
-              'Cannot move team to an inactive department',
-              HttpStatus.BAD_REQUEST,
-            );
-          }
           targetDepartmentId = new Types.ObjectId(dto.departmentId);
         }
 
@@ -235,17 +272,12 @@ export class TeamsService {
         }
 
         if (dto.isActive) {
-          // Verify department is active before activating team
-          const department = await this.departmentsService.getById(
+          // Atomically verify & lock department is active before activating team
+          await this.lockActiveDepartment(
             team.departmentId,
+            'Cannot activate team while its department is inactive',
+            ts,
           );
-          if (!department.isActive) {
-            throw new AppError(
-              ErrorCode.VALIDATION_ERROR,
-              'Cannot activate team while its department is inactive',
-              HttpStatus.BAD_REQUEST,
-            );
-          }
         }
 
         const updated = await this.teamRepository.updateStatus(
@@ -292,6 +324,22 @@ export class TeamsService {
             'Team not found',
             HttpStatus.NOT_FOUND,
           );
+        }
+
+        if (this.employeeRepository) {
+          const hasActiveEmployees =
+            await this.employeeRepository.existsActiveReference(
+              'teamId',
+              id,
+              ts,
+            );
+          if (hasActiveEmployees) {
+            throw new AppError(
+              ErrorCode.VALIDATION_ERROR,
+              'Cannot delete team because it is currently assigned to active employees',
+              HttpStatus.CONFLICT,
+            );
+          }
         }
 
         const deleted = await this.teamRepository.softDelete(id, actorId, ts);

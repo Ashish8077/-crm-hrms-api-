@@ -1,8 +1,8 @@
 import {
   IsBoolean,
   IsInt,
-  IsMongoId,
   IsOptional,
+  IsString,
   Matches,
   Max,
   Min,
@@ -24,11 +24,15 @@ export class ListHolidaysQueryDto extends PaginationQueryDto {
   year?: number;
 
   @ApiPropertyOptional({
-    description: 'Filter by specific branch ID or organization-wide (null)',
+    description:
+      'Filter by specific branch ID (includes org-wide + branch holidays), or "company"/"null" for organization-wide holidays only.',
     example: '60d5ecb8b5c9c32b8c8d4e11',
   })
   @IsOptional()
-  @IsMongoId()
+  @IsString()
+  @Matches(/^(company|null|[a-fA-F0-9]{24})$/, {
+    message: 'branchId must be a valid MongoDB ObjectId, "company", or "null"',
+  })
   branchId?: string;
 
   @ApiPropertyOptional({
