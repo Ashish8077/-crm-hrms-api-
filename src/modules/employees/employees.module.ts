@@ -33,6 +33,7 @@ import { RolesModule } from '../roles/roles.module';
 import { PermissionsModule } from '../permissions/permissions.module';
 import { AuthorizationModule } from '../authorization/authorization.module';
 import { StorageModule } from '../storage/storage.module';
+import { PayrollPeriodsModule } from '../payroll-periods/payroll-periods.module';
 
 @Module({
   imports: [
@@ -43,15 +44,16 @@ import { StorageModule } from '../storage/storage.module';
       { name: InvitationToken.name, schema: InvitationTokenSchema },
     ]),
     AuditLogsModule,
-    DepartmentsModule,
-    DesignationsModule,
-    BranchesModule,
-    TeamsModule,
+    forwardRef(() => DepartmentsModule),
+    forwardRef(() => DesignationsModule),
+    forwardRef(() => BranchesModule),
+    forwardRef(() => TeamsModule),
     forwardRef(() => UsersModule),
     RolesModule,
     PermissionsModule,
     forwardRef(() => AuthorizationModule),
     StorageModule,
+    forwardRef(() => PayrollPeriodsModule),
   ],
   controllers: [EmployeesController],
   providers: [

@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { Module, forwardRef } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import {
   WeeklyOffConfig,
@@ -10,6 +10,9 @@ import { WeeklyOffConfigRepository } from './repositories/weekly-off-config.repo
 import { BranchesModule } from '../branches/branches.module';
 import { AuditLogsModule } from '../audit-logs/audit-logs.module';
 import { AuthorizationModule } from '../authorization/authorization.module';
+import { EmployeesModule } from '../employees/employees.module';
+import { AttendanceModule } from '../attendance/attendance.module';
+import { PayrollPeriodsModule } from '../payroll-periods/payroll-periods.module';
 
 @Module({
   imports: [
@@ -19,9 +22,12 @@ import { AuthorizationModule } from '../authorization/authorization.module';
         schema: WeeklyOffConfigSchema,
       },
     ]),
-    BranchesModule,
+    forwardRef(() => BranchesModule),
     AuditLogsModule,
-    AuthorizationModule,
+    forwardRef(() => AuthorizationModule),
+    forwardRef(() => EmployeesModule),
+    forwardRef(() => AttendanceModule),
+    forwardRef(() => PayrollPeriodsModule),
   ],
   controllers: [WeeklyOffController],
   providers: [WeeklyOffService, WeeklyOffConfigRepository],

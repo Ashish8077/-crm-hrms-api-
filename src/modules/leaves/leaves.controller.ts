@@ -325,7 +325,7 @@ export class LeavesController {
     @Req() request: AuthenticatedRequest,
     @Query('year') year?: number,
   ) {
-    const targetYear = year ? Number(year) : new Date().getUTCFullYear();
+    const targetYear = year ? Number(year) : undefined;
     const result = await this.leavesService.getMyBalances(
       request.user.userId,
       targetYear,
@@ -360,7 +360,7 @@ export class LeavesController {
     @Req() request: AuthenticatedRequest,
     @Query('year') year?: number,
   ) {
-    const targetYear = year ? Number(year) : new Date().getUTCFullYear();
+    const targetYear = year ? Number(year) : undefined;
     const result = await this.leavesService.getEmployeeBalances(
       request.user.userId,
       id,

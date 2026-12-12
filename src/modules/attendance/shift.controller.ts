@@ -22,7 +22,10 @@ import {
 import { Types } from 'mongoose';
 import { ParseObjectIdPipe } from '@nestjs/mongoose';
 import { ShiftService } from './services/shift.service';
-import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
+import {
+  RequireAnyPermission,
+  RequirePermissions,
+} from '../../common/decorators/require-permissions.decorator';
 import { PermissionKeys } from '../permissions/constants/permission.constant';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 import { CreateShiftDto } from './dto/create-shift.dto';
@@ -63,7 +66,10 @@ export class ShiftController {
       'List shifts (returns active and inactive shifts; excludes soft-deleted)',
   })
   @ApiOkResponse({ description: 'List of shifts.' })
-  @RequirePermissions(PermissionKeys.ATTENDANCE_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.ATTENDANCE_VIEW,
+    PermissionKeys.ATTENDANCE_EDIT,
+  )
   async listShifts(
     @Query() query: ListShiftsQueryDto,
     @Req() request: AuthenticatedRequest,
@@ -78,7 +84,10 @@ export class ShiftController {
   @ApiOperation({ summary: 'Get shift by ID' })
   @ApiParam({ name: 'id', description: 'Shift ID', type: String })
   @ApiOkResponse({ description: 'Shift details.' })
-  @RequirePermissions(PermissionKeys.ATTENDANCE_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.ATTENDANCE_VIEW,
+    PermissionKeys.ATTENDANCE_EDIT,
+  )
   async getShiftById(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Req() request: AuthenticatedRequest,

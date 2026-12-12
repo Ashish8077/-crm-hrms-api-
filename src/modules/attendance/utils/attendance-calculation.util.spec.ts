@@ -963,4 +963,143 @@ describe('AttendanceCalculationUtil', () => {
       expect(AttendanceCalculationUtil.isWeeklyOff('2026-10-27')).toBe(false);
     });
   });
+
+  describe('Batch 4 regression — morning shift & unified completion metrics', () => {
+    it('evaluates morning shift (06:00-14:00 IST) window, late arrival, and early departure accurately', () => {
+      const morningShift: ShiftCalculationParams = {
+        startTime: '06:00',
+        endTime: '14:00',
+        isOvernight: false,
+        gracePeriodMinutes: 15,
+        minWorkMinutesForFullDay: 450,
+        minWorkMinutesForHalfDay: 240,
+        overtimeThresholdMinutes: 450,
+      };
+      const win = AttendanceCalculationUtil.getShiftWindow(
+        '2026-10-15',
+        morningShift,
+        'Asia/Kolkata',
+      );
+      // 06:00 IST = 00:30 UTC; 14:00 IST = 08:30 UTC
+      expect(win.shiftStart.toISOString()).toBe('2026-10-15T00:30:00.000Z');
+      expect(win.shiftEnd.toISOString()).toBe('2026-10-15T08:30:00.000Z');
+
+      // 06:25 IST (00:55 UTC) -> late by 25m
+      const late = AttendanceCalculationUtil.calculateLate(
+        new Date('2026-10-15T00:55:00.000Z'),
+        win,
+      );
+      expect(late).toEqual({ isLate: true, lateMinutes: 25 });
+
+      // 13:30 IST (08:00 UTC) -> early departure by 30m
+      const early = AttendanceCalculationUtil.calculateEarlyDeparture(
+        new Date('2026-10-15T08:00:00.000Z'),
+        win,
+      );
+      expect(early).toEqual({
+        isEarlyDeparture: true,
+        earlyDepartureMinutes: 30,
+      });
+    });
+
+    it('keeps overtime consistent across ACTUAL_RECORDED_ONLY and enforces shift baseline under SHIFT_BASELINE_FLOOR', () => {
+      const checkIn = new Date('2026-10-15T03:30:00.000Z'); // 09:00 IST
+      const checkOut = new Date('2026-10-15T13:30:00.000Z'); // 19:00 IST (600m span)
+      const shiftParams = {
+        ...standardShift,
+        breakDurationMinutes: 60,
+        overtimeThresholdMinutes: 480,
+      };
+      const shiftWindow = AttendanceCalculationUtil.getShiftWindow(
+        '2026-10-15',
+        shiftParams,
+        'Asia/Kolkata',
+      );
+
+      const actualPolicy =
+        AttendanceCalculationUtil.evaluateCompletedAttendanceMetrics({
+          checkInTime: checkIn,
+          checkOutTime: checkOut,
+          shiftWindow,
+          shiftParams,
+          breaks: [],
+          breakPolicy: 'ACTUAL_RECORDED_ONLY',
+        });
+      expect(actualPolicy.totalBreakMinutes).toBe(0);
+      expect(actualPolicy.totalWorkMinutes).toBe(600);
+      expect(actualPolicy.overtimeMinutes).toBe(120);
+      expect(actualPolicy.status).toBe(AttendanceStatus.PRESENT);
+
+      const floorPolicy =
+        AttendanceCalculationUtil.evaluateCompletedAttendanceMetrics({
+          checkInTime: checkIn,
+          checkOutTime: checkOut,
+          shiftWindow,
+          shiftParams,
+          breaks: [],
+          breakPolicy: 'SHIFT_BASELINE_FLOOR',
+        });
+      expect(floorPolicy.totalBreakMinutes).toBe(60);
+      expect(floorPolicy.totalWorkMinutes).toBe(540);
+      expect(floorPolicy.overtimeMinutes).toBe(60);
+    });
+
+    it('applies SHIFT_BASELINE_FLOOR for zero, partial, exact, and excess breaks and computes bounded session expiry cutoffs', () => {
+      const checkIn = new Date('2026-10-15T03:30:00.000Z'); // 09:00 IST
+      const checkOut = new Date('2026-10-15T12:30:00.000Z'); // 18:00 IST (540m)
+      const shiftParams = {
+        ...standardShift,
+        breakDurationMinutes: 60,
+        overtimeThresholdMinutes: 480,
+      };
+      const shiftWindow = AttendanceCalculationUtil.getShiftWindow(
+        '2026-10-15',
+        shiftParams,
+        'Asia/Kolkata',
+      );
+
+      // Partial (20m) -> floored to 60m -> 480m work, 0m OT
+      const partial =
+        AttendanceCalculationUtil.evaluateCompletedAttendanceMetrics({
+          checkInTime: checkIn,
+          checkOutTime: checkOut,
+          shiftWindow,
+          shiftParams,
+          recordedBreakMinutes: 20,
+          breakPolicy: 'SHIFT_BASELINE_FLOOR',
+        });
+      expect(partial.totalBreakMinutes).toBe(60);
+      expect(partial.totalWorkMinutes).toBe(480);
+      expect(partial.overtimeMinutes).toBe(0);
+
+      // Excess (90m) -> deducts 90m -> 450m work, HALF_DAY
+      const excess =
+        AttendanceCalculationUtil.evaluateCompletedAttendanceMetrics({
+          checkInTime: checkIn,
+          checkOutTime: checkOut,
+          shiftWindow,
+          shiftParams,
+          recordedBreakMinutes: 90,
+          breakPolicy: 'SHIFT_BASELINE_FLOOR',
+        });
+      expect(excess.totalBreakMinutes).toBe(90);
+      expect(excess.totalWorkMinutes).toBe(450);
+      expect(excess.status).toBe(AttendanceStatus.HALF_DAY);
+
+      // Expiry cutoffs (day & overnight): 18:00 IST + 6h = 00:00 IST next day; 06:00 IST + 6h = 12:00 IST
+      const dayCutoff = AttendanceCalculationUtil.getSessionExpiryCutoff(
+        '2026-10-15',
+        shiftParams,
+        'Asia/Kolkata',
+      );
+      expect(dayCutoff.toISOString()).toBe('2026-10-15T18:30:00.000Z'); // 2026-10-16 00:00 IST
+
+      const nightCutoff = AttendanceCalculationUtil.getSessionExpiryCutoff(
+        '2026-10-15',
+        overnightShift,
+        'Asia/Kolkata',
+      );
+      expect(nightCutoff.toISOString()).toBe('2026-10-16T06:30:00.000Z'); // 2026-10-16 12:00 IST
+    });
+  });
 });

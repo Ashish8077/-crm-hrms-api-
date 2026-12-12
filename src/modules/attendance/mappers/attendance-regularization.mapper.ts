@@ -5,6 +5,7 @@ import {
 } from '../constants/attendance.constant';
 import { AttendanceRegularizationLean } from '../repositories/attendance-regularization.repository';
 import { AttendanceRegularization } from '../schemas/attendance-regularization.schema';
+import { ShiftSnapshot } from '../schemas/attendance.schema';
 import { CreateRegularizationDto } from '../dto/create-regularization.dto';
 import { AttendanceCalculationUtil } from '../utils/attendance-calculation.util';
 import type { EmployeeSummaryDto } from '../../employees/dto/employee-lookup-response.dto';
@@ -42,11 +43,15 @@ export class AttendanceRegularizationMapper {
     originalCheckOutTime: Date | null,
     resolvedRequestedCheckInTime: Date | null,
     resolvedRequestedCheckOutTime: Date | null,
+    shiftId?: Types.ObjectId | null,
+    shiftSnapshot?: ShiftSnapshot | null,
   ): Partial<AttendanceRegularization> {
     return {
       employeeId,
       attendanceId,
       attendanceDate: dto.attendanceDate.trim(),
+      ...(shiftId !== undefined ? { shiftId } : {}),
+      ...(shiftSnapshot !== undefined ? { shiftSnapshot } : {}),
       type: dto.type ?? RegularizationType.TIME_CORRECTION,
       originalCheckInTime,
       originalCheckOutTime,

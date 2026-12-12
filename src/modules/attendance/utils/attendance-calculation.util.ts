@@ -18,6 +18,36 @@ export interface ShiftCalculationParams {
   overtimeThresholdMinutes: number;
 }
 
+export type AttendanceBreakPolicy =
+  'ACTUAL_RECORDED_ONLY' | 'SHIFT_BASELINE_FLOOR';
+
+export interface EvaluateShiftCompletionParams {
+  checkInTime: Date;
+  checkOutTime: Date;
+  shiftWindow: ShiftWindow;
+  shiftParams: ShiftCalculationParams & { breakDurationMinutes?: number };
+  breaks?: Array<{
+    startTime: Date;
+    endTime: Date | null;
+    durationMinutes?: number | null;
+  }>;
+  recordedBreakMinutes?: number;
+  breakPolicy: AttendanceBreakPolicy;
+}
+
+export interface EvaluatedShiftCompletionMetrics {
+  totalGrossMinutes: number;
+  totalGrossSeconds: number;
+  totalBreakMinutes: number;
+  totalBreakSeconds: number;
+  totalWorkMinutes: number;
+  totalWorkSeconds: number;
+  overtimeMinutes: number;
+  isEarlyDeparture: boolean;
+  earlyDepartureMinutes: number;
+  status: AttendanceStatus;
+}
+
 export interface ShiftWindow {
   shiftStart: Date;
   shiftEnd: Date;
@@ -332,6 +362,46 @@ export class AttendanceCalculationUtil {
   }
 
   /**
+   * Computes the expiry cutoff timestamp after which an unclosed CHECKED_IN / ON_BREAK
+   * session for `attendanceDate` can no longer be checked out normally and transitions
+   * to INCOMPLETE (`checkoutNeedsReview = true`).
+   * Bounded to min(MAX_POST_SHIFT_CHECKOUT_WINDOW_MINUTES, midpoint to next shift cycle).
+   */
+  static getSessionExpiryCutoff(
+    attendanceDate: string,
+    shift: Pick<
+      ShiftCalculationParams,
+      'startTime' | 'endTime' | 'isOvernight' | 'gracePeriodMinutes'
+    >,
+    timeZone: string = ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
+  ): Date {
+    const windowShift: ShiftCalculationParams = {
+      ...shift,
+      minWorkMinutesForFullDay: 0,
+      minWorkMinutesForHalfDay: 0,
+      overtimeThresholdMinutes: 0,
+    };
+    const currentWindow = this.getShiftWindow(
+      attendanceDate,
+      windowShift,
+      timeZone,
+    );
+    const nextDate = this.getNextDateString(attendanceDate);
+    const nextWindow = this.getShiftWindow(nextDate, windowShift, timeZone);
+
+    const maxPostShiftMs =
+      ATTENDANCE_CONSTANTS.MAX_POST_SHIFT_CHECKOUT_WINDOW_MINUTES * 60 * 1000;
+    const gapToNextShiftMs = Math.max(
+      0,
+      nextWindow.shiftStart.getTime() - currentWindow.shiftEnd.getTime(),
+    );
+    const midpointToNextShiftMs = Math.floor(gapToNextShiftMs / 2);
+    const allowanceMs = Math.min(maxPostShiftMs, midpointToNextShiftMs);
+
+    return new Date(currentWindow.shiftEnd.getTime() + allowanceMs);
+  }
+
+  /**
    * Calculates the rounded duration in minutes between two timestamps.
    * Uses Math.round to avoid downward floor truncation bias (e.g. 3m 55s rounds to 4m, not 3m).
    */
@@ -484,6 +554,69 @@ export class AttendanceCalculationUtil {
       totalWorkMinutes,
       totalWorkSeconds,
       overtimeMinutes,
+    };
+  }
+
+  /**
+   * Unified attendance completion evaluator used across self check-out, manual entry,
+   * and regularization approval.
+   *
+   * Break policy semantics:
+   * - ACTUAL_RECORDED_ONLY (live checkOut / manual entry): deducts only explicitly recorded
+   *   break sessions (never auto-deducts shift.breakDurationMinutes when no break was logged).
+   * - SHIFT_BASELINE_FLOOR (regularization): deducts max(recorded breaks, shift break baseline)
+   *   so missed-punch/absent corrections cannot inflate net work hours.
+   */
+  static evaluateCompletedAttendanceMetrics(
+    params: EvaluateShiftCompletionParams,
+  ): EvaluatedShiftCompletionMetrics {
+    const breakDurations = this.calculateBreakDurations(params.breaks ?? []);
+    const recordedBreakSeconds =
+      typeof params.recordedBreakMinutes === 'number'
+        ? Math.max(
+            breakDurations.totalBreakSeconds,
+            Math.round(Math.max(0, params.recordedBreakMinutes) * 60),
+          )
+        : breakDurations.totalBreakSeconds;
+
+    let effectiveBreakDuration:
+      number | { totalBreakSeconds: number; totalBreakMinutes?: number } =
+      typeof params.recordedBreakMinutes === 'number' &&
+      recordedBreakSeconds > breakDurations.totalBreakSeconds
+        ? { totalBreakSeconds: recordedBreakSeconds }
+        : breakDurations;
+
+    if (params.breakPolicy === 'SHIFT_BASELINE_FLOOR') {
+      const shiftBreakMinutes =
+        params.shiftParams.breakDurationMinutes ??
+        ATTENDANCE_CONSTANTS.DEFAULT_BREAK_DURATION_MINUTES;
+      const shiftBreakSeconds = Math.round(shiftBreakMinutes * 60);
+      effectiveBreakDuration =
+        recordedBreakSeconds > shiftBreakSeconds
+          ? { totalBreakSeconds: recordedBreakSeconds }
+          : shiftBreakMinutes;
+    }
+
+    const earlyCalc = this.calculateEarlyDeparture(
+      params.checkOutTime,
+      params.shiftWindow,
+    );
+    const workCalc = this.calculateWorkAndOvertime(
+      params.checkInTime,
+      params.checkOutTime,
+      effectiveBreakDuration,
+      params.shiftParams.overtimeThresholdMinutes,
+    );
+    const status = this.determineAttendanceStatus(
+      workCalc.totalWorkMinutes,
+      params.shiftParams,
+    );
+
+    return {
+      ...workCalc,
+      isEarlyDeparture: earlyCalc.isEarlyDeparture,
+      earlyDepartureMinutes: earlyCalc.earlyDepartureMinutes,
+      status,
     };
   }
 

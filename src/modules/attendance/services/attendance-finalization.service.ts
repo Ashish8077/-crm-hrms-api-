@@ -20,18 +20,23 @@ import { ShiftService } from './shift.service';
 import { WeeklyOffService } from '../../work-schedules/services/weekly-off.service';
 import { HolidayRepository } from '../../leaves/repositories/holiday.repository';
 import { LeaveRequestRepository } from '../../leaves/repositories/leave-request.repository';
+import { PayrollPeriodRepository } from '../../payroll-periods/repositories/payroll-period.repository';
 import {
   ATTENDANCE_CONSTANTS,
   AttendanceSource,
   AttendanceStatus,
   WorkMode,
 } from '../constants/attendance.constant';
-import { LeaveRequestStatus } from '../../leaves/constants/leaves.constant';
+import {
+  LeaveRequestStatus,
+  isMandatoryHolidayType,
+} from '../../leaves/constants/leaves.constant';
 import {
   ActiveEmploymentStatuses,
   EmploymentStatus,
 } from '../../employees/constants/employee.constant';
 import { AttendanceCalculationUtil } from '../utils/attendance-calculation.util';
+import { AttendanceMapper } from '../mappers/attendance.mapper';
 import { Branch } from '../../branches/schemas/branch.schema';
 
 export interface FinalizationMetrics {
@@ -43,6 +48,8 @@ export interface FinalizationMetrics {
   excludedHolidayCount: number;
   excludedTenureCount: number;
   shiftNotEndedCount: number;
+  expiredSessionsClosedCount?: number;
+  excludedLockedPayrollCount?: number;
   errorCount: number;
   errors: Array<{ employeeId: string; date: string; error: string }>;
   durationMs: number;
@@ -72,6 +79,9 @@ export class AttendanceFinalizationService {
     @Optional()
     @Inject(forwardRef(() => LeaveRequestRepository))
     private readonly leaveRequestRepo?: LeaveRequestRepository,
+    @Optional()
+    @Inject(forwardRef(() => PayrollPeriodRepository))
+    private readonly payrollPeriodRepo?: PayrollPeriodRepository,
   ) {}
 
   /**
@@ -126,6 +136,8 @@ export class AttendanceFinalizationService {
       excludedHolidayCount: 0,
       excludedTenureCount: 0,
       shiftNotEndedCount: 0,
+      expiredSessionsClosedCount: 0,
+      excludedLockedPayrollCount: 0,
       errorCount: 0,
       errors: [],
       durationMs: 0,
@@ -173,6 +185,11 @@ export class AttendanceFinalizationService {
     };
 
     const evaluatedDatesSet = new Set<string>();
+    // Memoize weekly-off, mandatory-holiday, and locked payroll period checks
+    // per unique (branchId, date) or date to avoid repeated DB queries at 2,000-5,000 employee scale.
+    const weeklyOffCache = new Map<string, boolean>();
+    const holidayCache = new Map<string, boolean>();
+    const lockedPayrollCache = new Map<string, boolean>();
 
     // Process each employee independently (isolated error handling)
     for (const employee of employees) {
@@ -207,6 +224,9 @@ export class AttendanceFinalizationService {
             timezone,
             now,
             metrics,
+            weeklyOffCache,
+            holidayCache,
+            lockedPayrollCache,
           );
         }
       } catch (err: unknown) {
@@ -244,6 +264,9 @@ export class AttendanceFinalizationService {
     timezone: string,
     now: Date,
     metrics: FinalizationMetrics,
+    weeklyOffCache: Map<string, boolean>,
+    holidayCache: Map<string, boolean>,
+    lockedPayrollCache: Map<string, boolean>,
   ): Promise<void> {
     // ─── Guard 0: Status & Lifecycle Eligibility ───
     if (!ActiveEmploymentStatuses.includes(employee.employmentStatus)) {
@@ -283,6 +306,26 @@ export class AttendanceFinalizationService {
       }
     }
 
+    // ─── Guard 1B: Locked Payroll Period Protection (APPROVED / FINALIZED) ───
+    let isLockedPayrollDate = lockedPayrollCache.get(attendanceDate);
+    if (isLockedPayrollDate === undefined) {
+      const lockedPeriod =
+        this.payrollPeriodRepo &&
+        typeof this.payrollPeriodRepo.findLockedOverlappingPeriod === 'function'
+          ? await this.payrollPeriodRepo.findLockedOverlappingPeriod(
+              attendanceDate,
+              attendanceDate,
+            )
+          : null;
+      isLockedPayrollDate = Boolean(lockedPeriod);
+      lockedPayrollCache.set(attendanceDate, isLockedPayrollDate);
+    }
+    if (isLockedPayrollDate) {
+      metrics.excludedLockedPayrollCount =
+        (metrics.excludedLockedPayrollCount ?? 0) + 1;
+      return;
+    }
+
     // ─── Guard 2: Shift Window & Grace Period Cutoff (Supports Overnight Shifts) ───
     let shift;
     try {
@@ -315,13 +358,38 @@ export class AttendanceFinalizationService {
       return;
     }
 
-    // ─── Guard 3: Existing Attendance Record (Never Overwrite) ───
+    // ─── Guard 3: Existing Attendance Record (Never Overwrite; Close Expired Open Sessions) ───
     const existing = await this.attendanceRepo.findByEmployeeAndDate(
       employee._id,
       attendanceDate,
     );
 
     if (existing) {
+      if (
+        (existing.status === AttendanceStatus.CHECKED_IN ||
+          existing.status === AttendanceStatus.ON_BREAK) &&
+        existing.checkOutTime === null
+      ) {
+        const expiryCutoff = AttendanceCalculationUtil.getSessionExpiryCutoff(
+          existing.attendanceDate,
+          existing.shiftSnapshot ?? shift,
+          timezone,
+        );
+        if (now.getTime() >= expiryCutoff.getTime()) {
+          const reason = `Checkout window expired after shift end for ${existing.attendanceDate}`;
+          const expired =
+            typeof this.attendanceRepo.expireStaleSession === 'function'
+              ? await this.attendanceRepo.expireStaleSession(
+                  existing._id,
+                  reason,
+                )
+              : null;
+          if (expired) {
+            metrics.expiredSessionsClosedCount =
+              (metrics.expiredSessionsClosedCount ?? 0) + 1;
+          }
+        }
+      }
       metrics.alreadyRecordedCount++;
       return;
     }
@@ -346,37 +414,42 @@ export class AttendanceFinalizationService {
       }
     }
 
-    // ─── Guard 5: Weekly Off Check ───
-    const isWeeklyOff = this.weeklyOffService
-      ? await this.weeklyOffService.isWeeklyOff(
-          attendanceDate,
-          employee.branchId,
-        )
-      : AttendanceCalculationUtil.isWeeklyOff(attendanceDate);
+    // ─── Guard 5: Weekly Off Check (memoized per branch + date) ───
+    const branchDateKey = `${employee.branchId ? employee.branchId.toString() : 'default'}:${attendanceDate}`;
+    let isWeeklyOff = weeklyOffCache.get(branchDateKey);
+    if (isWeeklyOff === undefined) {
+      isWeeklyOff = this.weeklyOffService
+        ? await this.weeklyOffService.isWeeklyOff(
+            attendanceDate,
+            employee.branchId,
+          )
+        : AttendanceCalculationUtil.isWeeklyOff(attendanceDate);
+      weeklyOffCache.set(branchDateKey, isWeeklyOff);
+    }
 
     if (isWeeklyOff) {
       metrics.excludedWeeklyOffCount++;
       return;
     }
 
-    // ─── Guard 6: Holiday Check (Mandatory & Optional Holidays) ───
-    // Production Safety Adjustment:
-    // In addition to mandatory holidays (PUBLIC, COMPANY, REGIONAL), OPTIONAL holidays
-    // must NOT mark employees ABSENT unless an authoritative employee-level holiday
-    // selection/opt-out mechanism exists and confirms the employee was expected to work.
-    // Since no employee-level opt-in/opt-out model exists, OPTIONAL holidays are safely skipped.
+    // ─── Guard 6: Holiday Check (mandatory holidays only; memoized per branch + date) ───
+    // OPTIONAL holidays are excluded because employee-level holiday selection is not supported.
     if (this.holidayRepo) {
-      const holidays = await this.holidayRepo.findApplicableHolidays(
-        attendanceDate,
-        attendanceDate,
-        employee.branchId,
-      );
+      let hasApplicableHoliday = holidayCache.get(branchDateKey);
+      if (hasApplicableHoliday === undefined) {
+        const holidays = await this.holidayRepo.findApplicableHolidays(
+          attendanceDate,
+          attendanceDate,
+          employee.branchId,
+        );
 
-      const applicableHoliday = holidays.find(
-        (h) => h.isActive && !h.deletedAt,
-      );
+        hasApplicableHoliday = holidays.some(
+          (h) => h.isActive && !h.deletedAt && isMandatoryHolidayType(h.type),
+        );
+        holidayCache.set(branchDateKey, hasApplicableHoliday);
+      }
 
-      if (applicableHoliday) {
+      if (hasApplicableHoliday) {
         metrics.excludedHolidayCount++;
         return;
       }
@@ -388,17 +461,7 @@ export class AttendanceFinalizationService {
       attendanceDate,
       date: new Date(`${attendanceDate}T00:00:00.000Z`),
       shiftId: shift._id,
-      shiftSnapshot: {
-        name: shift.name,
-        code: shift.code,
-        startTime: shift.startTime,
-        endTime: shift.endTime,
-        isOvernight: shift.isOvernight,
-        gracePeriodMinutes: shift.gracePeriodMinutes,
-        minWorkMinutesForFullDay: shift.minWorkMinutesForFullDay,
-        minWorkMinutesForHalfDay: shift.minWorkMinutesForHalfDay,
-        overtimeThresholdMinutes: shift.overtimeThresholdMinutes,
-      },
+      shiftSnapshot: AttendanceMapper.toShiftSnapshot(shift),
       status: AttendanceStatus.ABSENT,
       workMode: WorkMode.OFFICE,
       checkInSource: AttendanceSource.SYSTEM,

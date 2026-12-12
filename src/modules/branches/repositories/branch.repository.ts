@@ -34,6 +34,24 @@ export class BranchRepository {
     return query.lean().exec();
   }
 
+  /**
+   * Acquires a document-level write lock on an active, non-deleted branch within a transaction
+   * without modifying business fields or timestamps.
+   */
+  async lockActiveById(
+    id: Types.ObjectId | string,
+    session: ClientSession,
+  ): Promise<Branch | null> {
+    return this.branchModel
+      .findOneAndUpdate(
+        { _id: id, deletedAt: null, isActive: true },
+        { $inc: { _txLock: 1 } },
+        { new: true, timestamps: false, strict: false, session },
+      )
+      .lean()
+      .exec();
+  }
+
   async findByName(
     name: string,
     excludeId?: Types.ObjectId,

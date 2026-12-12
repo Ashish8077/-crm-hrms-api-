@@ -4,6 +4,7 @@ import { getConnectionToken } from '@nestjs/mongoose';
 import { Types } from 'mongoose';
 import { DesignationsService } from './designations.service';
 import { DesignationRepository } from './repositories/designation.repository';
+import { EmployeeRepository } from '../employees/repositories/employee.repository';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { ErrorCode } from '../../common/errors/error-codes';
 import { ClientMetadata } from '../../common/types/client-metadata.type';
@@ -12,6 +13,7 @@ import { Designation } from './schemas/designation.schema';
 describe('DesignationsService', () => {
   let service: DesignationsService;
   let designationRepository: jest.Mocked<DesignationRepository>;
+  let employeeRepository: { existsActiveReference: jest.Mock };
   let auditLogsService: jest.Mocked<AuditLogsService>;
 
   const mockSession = {
@@ -46,6 +48,13 @@ describe('DesignationsService', () => {
             updateStatus: jest.fn(),
             findById: jest.fn(),
             findList: jest.fn(),
+            softDelete: jest.fn(),
+          },
+        },
+        {
+          provide: EmployeeRepository,
+          useValue: {
+            existsActiveReference: jest.fn().mockResolvedValue(false),
           },
         },
         {
@@ -63,9 +72,11 @@ describe('DesignationsService', () => {
 
     service = module.get<DesignationsService>(DesignationsService);
     designationRepository = module.get(DesignationRepository);
+    employeeRepository = module.get(EmployeeRepository);
     auditLogsService = module.get(AuditLogsService);
 
     jest.clearAllMocks();
+    employeeRepository.existsActiveReference.mockResolvedValue(false);
   });
 
   describe('create', () => {
@@ -234,6 +245,44 @@ describe('DesignationsService', () => {
       expect(result.isActive).toBe(true);
       expect(designationRepository.updateStatus).not.toHaveBeenCalled();
       expect(auditLogsService.createAuditLog).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('delete', () => {
+    const designationId = new Types.ObjectId();
+
+    it('blocks soft-delete with 409 when active employees reference the designation', async () => {
+      designationRepository.findById.mockResolvedValue({
+        _id: designationId,
+        name: 'Senior Engineer',
+        isActive: true,
+      } as unknown as Designation & { _id: Types.ObjectId });
+      employeeRepository.existsActiveReference.mockResolvedValue(true);
+
+      await expect(
+        service.delete(designationId, actorId, clientMetadata),
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: ErrorCode.VALIDATION_ERROR,
+      });
+      expect(designationRepository.softDelete).not.toHaveBeenCalled();
+    });
+
+    it('soft-deletes when no active employees reference the designation', async () => {
+      designationRepository.findById.mockResolvedValue({
+        _id: designationId,
+        name: 'Legacy Role',
+        isActive: false,
+      } as unknown as Designation & { _id: Types.ObjectId });
+
+      await service.delete(designationId, actorId, clientMetadata);
+
+      expect(designationRepository.softDelete).toHaveBeenCalledWith(
+        designationId,
+        actorId,
+        mockSession,
+      );
+      expect(auditLogsService.createAuditLog).toHaveBeenCalled();
     });
   });
 });

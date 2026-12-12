@@ -35,6 +35,7 @@ import type { EmployeeSummaryDto } from '../../employees/dto/employee-lookup-res
 import { attachEmployeeSummaries } from '../../employees/utils/employee-summary.util';
 import { BranchRepository } from '../../branches/repositories/branch.repository';
 import { AttendanceRepository } from '../../attendance/repositories/attendance.repository';
+import { AttendanceMapper } from '../../attendance/mappers/attendance.mapper';
 import { ShiftService } from '../../attendance/services/shift.service';
 import { WeeklyOffService } from '../../work-schedules/services/weekly-off.service';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
@@ -50,6 +51,7 @@ import {
   LeaveRequestStatus,
   LeaveTransactionType,
   ReconcileCancellationAction,
+  isMandatoryHolidayType,
 } from '../constants/leaves.constant';
 import {
   ATTENDANCE_CONSTANTS,
@@ -503,6 +505,66 @@ export class LeavesService {
     return branchObjectId;
   }
 
+  private async assertHolidayHistoricalAttendanceCompatible(
+    dates: string[],
+    branchId: Types.ObjectId | null,
+    actionDescription: string,
+    session?: ClientSession,
+  ): Promise<void> {
+    if (
+      dates.length === 0 ||
+      !this.attendanceRepo ||
+      typeof this.attendanceRepo.findFinalizedDatesInRange !== 'function'
+    ) {
+      return;
+    }
+
+    let timezone: string = ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE;
+    if (branchId) {
+      const branch = await this.branchRepo.findById(branchId, session);
+      if (branch?.timezone) {
+        timezone = branch.timezone;
+      }
+    }
+    const todayStr = AttendanceCalculationUtil.getAttendanceDateString(
+      new Date(),
+      timezone,
+    );
+    const historicalDates = Array.from(
+      new Set(dates.filter((d) => d <= todayStr)),
+    ).sort();
+    if (historicalDates.length === 0) {
+      return;
+    }
+
+    let employeeIds: Types.ObjectId[] | undefined;
+    if (branchId && typeof this.employeeRepo?.findIdsByFilter === 'function') {
+      employeeIds = await this.employeeRepo.findIdsByFilter({
+        branchId: branchId.toString(),
+      });
+      if (employeeIds.length === 0) {
+        return;
+      }
+    }
+
+    const finalizedDates = await this.attendanceRepo.findFinalizedDatesInRange(
+      historicalDates[0],
+      historicalDates[historicalDates.length - 1],
+      employeeIds,
+      session,
+    );
+    const conflicting = finalizedDates.filter((d) =>
+      historicalDates.includes(d),
+    );
+    if (conflicting.length > 0) {
+      throw new AppError(
+        ErrorCode.CONCURRENT_MODIFICATION,
+        `Cannot ${actionDescription}: finalized historical attendance records already exist for ${conflicting.join(', ')}. Reconcile existing attendance before altering holiday status on finalized dates.`,
+        HttpStatus.CONFLICT,
+      );
+    }
+  }
+
   async createHoliday(
     actorId: Types.ObjectId,
     dto: CreateHolidayDto,
@@ -532,10 +594,28 @@ export class LeavesService {
       );
     }
 
+    const isEffectiveMandatory =
+      dto.isActive !== false && isMandatoryHolidayType(dto.type);
+
     const session = await this.connection.startSession();
     try {
       let created!: HolidayLean;
       await session.withTransaction(async (s: ClientSession) => {
+        await this.assertNoLockedPayrollPeriod(
+          dto.date,
+          dto.date,
+          'create holiday',
+          s,
+        );
+        if (isEffectiveMandatory) {
+          await this.assertHolidayHistoricalAttendanceCompatible(
+            [dto.date],
+            branchObjectId,
+            'create holiday',
+            s,
+          );
+        }
+
         created = await this.holidayRepo.create(
           {
             ...dto,
@@ -580,10 +660,24 @@ export class LeavesService {
   ): Promise<PaginatedResult<HolidayLean>> {
     const filter: Record<string, unknown> = {};
     if (query.year) filter.year = query.year;
-    if (query.branchId) {
-      filter.branchId = {
-        $in: [null, new Types.ObjectId(query.branchId)],
-      };
+    if (query.branchId !== undefined) {
+      if (
+        query.branchId === 'company' ||
+        query.branchId === 'null' ||
+        query.branchId === ''
+      ) {
+        filter.branchId = null;
+      } else if (Types.ObjectId.isValid(query.branchId)) {
+        filter.branchId = {
+          $in: [null, new Types.ObjectId(query.branchId)],
+        };
+      } else {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          `Invalid branchId filter '${query.branchId}'`,
+          HttpStatus.BAD_REQUEST,
+        );
+      }
     }
     if (query.startDate || query.endDate) {
       const dateFilter: Record<string, string> = {};
@@ -659,10 +753,60 @@ export class LeavesService {
       }
     }
 
+    const targetIsActive =
+      dto.isActive !== undefined ? dto.isActive : holiday.isActive;
+    const targetType = dto.type !== undefined ? dto.type : holiday.type;
+    const oldWasEffectiveMandatory =
+      holiday.isActive && isMandatoryHolidayType(holiday.type);
+    const newIsEffectiveMandatory =
+      targetIsActive && isMandatoryHolidayType(targetType);
+    const dateChanged = targetDate !== holiday.date;
+    const branchChanged =
+      (targetBranchId?.toString() ?? null) !==
+      (holiday.branchId?.toString() ?? null);
+    const mandatoryStatusChanged =
+      oldWasEffectiveMandatory !== newIsEffectiveMandatory;
+
     const session = await this.connection.startSession();
     try {
       let updated!: HolidayLean;
       await session.withTransaction(async (s: ClientSession) => {
+        await this.assertNoLockedPayrollPeriod(
+          holiday.date,
+          holiday.date,
+          'update holiday',
+          s,
+        );
+        if (dateChanged) {
+          await this.assertNoLockedPayrollPeriod(
+            targetDate,
+            targetDate,
+            'update holiday',
+            s,
+          );
+        }
+        if (
+          (oldWasEffectiveMandatory || newIsEffectiveMandatory) &&
+          (dateChanged || branchChanged || mandatoryStatusChanged)
+        ) {
+          if (oldWasEffectiveMandatory) {
+            await this.assertHolidayHistoricalAttendanceCompatible(
+              [holiday.date],
+              holiday.branchId,
+              'update holiday',
+              s,
+            );
+          }
+          if (newIsEffectiveMandatory) {
+            await this.assertHolidayHistoricalAttendanceCompatible(
+              [targetDate],
+              targetBranchId,
+              'update holiday',
+              s,
+            );
+          }
+        }
+
         const updateData: Partial<HolidayLean> = {
           ...dto,
           ...(trimmedName !== undefined ? { name: trimmedName } : {}),
@@ -705,11 +849,26 @@ export class LeavesService {
     id: Types.ObjectId,
     metadata?: ClientMetadata,
   ): Promise<void> {
-    await this.getHolidayById(id);
+    const holiday = await this.getHolidayById(id);
 
     const session = await this.connection.startSession();
     try {
       await session.withTransaction(async (s: ClientSession) => {
+        await this.assertNoLockedPayrollPeriod(
+          holiday.date,
+          holiday.date,
+          'delete holiday',
+          s,
+        );
+        if (holiday.isActive && isMandatoryHolidayType(holiday.type)) {
+          await this.assertHolidayHistoricalAttendanceCompatible(
+            [holiday.date],
+            holiday.branchId,
+            'delete holiday',
+            s,
+          );
+        }
+
         await this.holidayRepo.softDelete(id, actorId, s);
 
         await this.auditLogsService.createAuditLog(
@@ -738,16 +897,31 @@ export class LeavesService {
     year?: number,
   ): Promise<LeaveBalanceLean[]> {
     const employee = await this.getEmployeeForUser(userId);
-    const targetYear = year || new Date().getFullYear();
-    return this.leaveBalanceRepo.findAllByEmployeeAndYear(
+    const branchTimezone = await this.resolveEmployeeBranchTimezone(
+      employee.branchId,
+    );
+    const currentBranchYear = Number(
+      AttendanceCalculationUtil.getAttendanceDateString(
+        new Date(),
+        branchTimezone,
+      ).slice(0, 4),
+    );
+    const targetYear = year || currentBranchYear;
+    const balances = await this.leaveBalanceRepo.findAllByEmployeeAndYear(
       employee._id,
       targetYear,
+    );
+    return this.mergeCrossYearCompOffBalance(
+      employee._id,
+      targetYear,
+      balances,
+      branchTimezone,
     );
   }
 
   async getLeaveDashboardSummary(
     employeeId: Types.ObjectId,
-    year: number,
+    year?: number,
   ): Promise<{
     totalAvailableDays: number;
     totalPendingDays: number;
@@ -761,8 +935,23 @@ export class LeavesService {
       available: number;
     }>;
   }> {
-    const [balances, pendingRequests, leaveTypes] = await Promise.all([
-      this.leaveBalanceRepo.findAllByEmployeeAndYear(employeeId, year),
+    const employee =
+      typeof this.employeeRepo?.findById === 'function'
+        ? await this.employeeRepo.findById(employeeId)
+        : null;
+    const branchTimezone = await this.resolveEmployeeBranchTimezone(
+      employee?.branchId,
+    );
+    const currentBranchYear = Number(
+      AttendanceCalculationUtil.getAttendanceDateString(
+        new Date(),
+        branchTimezone,
+      ).slice(0, 4),
+    );
+    const targetYear = year || currentBranchYear;
+
+    const [rawBalances, pendingRequests, leaveTypes] = await Promise.all([
+      this.leaveBalanceRepo.findAllByEmployeeAndYear(employeeId, targetYear),
       this.leaveRequestRepo.findList(
         { employeeId, status: LeaveRequestStatus.PENDING },
         1,
@@ -770,6 +959,13 @@ export class LeavesService {
       ),
       this.leaveTypeRepo.findAllActive(),
     ]);
+
+    const balances = await this.mergeCrossYearCompOffBalance(
+      employeeId,
+      targetYear,
+      rawBalances,
+      branchTimezone,
+    );
 
     const typeMap = new Map(
       leaveTypes.map((t: LeaveTypeLean) => [t._id.toString(), t.name]),
@@ -854,10 +1050,25 @@ export class LeavesService {
       );
     }
 
-    const targetYear = year || new Date().getFullYear();
-    return this.leaveBalanceRepo.findAllByEmployeeAndYear(
+    const branchTimezone = await this.resolveEmployeeBranchTimezone(
+      targetEmployee.branchId,
+    );
+    const currentBranchYear = Number(
+      AttendanceCalculationUtil.getAttendanceDateString(
+        new Date(),
+        branchTimezone,
+      ).slice(0, 4),
+    );
+    const targetYear = year || currentBranchYear;
+    const balances = await this.leaveBalanceRepo.findAllByEmployeeAndYear(
       employeeId,
       targetYear,
+    );
+    return this.mergeCrossYearCompOffBalance(
+      employeeId,
+      targetYear,
+      balances,
+      branchTimezone,
     );
   }
 
@@ -1486,13 +1697,19 @@ export class LeavesService {
       );
     }
 
-    // 4. Resolve applicable holidays for employee's branch
+    // 4. Resolve applicable mandatory holidays for employee's branch (OPTIONAL holidays are excluded)
     const applicableHolidays = await this.holidayRepo.findApplicableHolidays(
       dto.startDate,
       dto.endDate,
       employee.branchId,
     );
-    const holidayDates = new Set(applicableHolidays.map((h) => h.date));
+    const holidayDates = new Set(
+      applicableHolidays
+        .filter(
+          (h) => h.isActive && !h.deletedAt && isMandatoryHolidayType(h.type),
+        )
+        .map((h) => h.date),
+    );
 
     // Resolve dynamic weekly-off dates from the centralized organizational policy
     const weeklyOffDates = this.weeklyOffService
@@ -1602,19 +1819,41 @@ export class LeavesService {
             .sort((a, b) => a.year - b.year);
 
           if (availableYearBalances.length > 0) {
-            let remainingUnitsToAllocate = requestedUnits;
-            const allocatedSplits: Array<{ year: number; days: number }> = [];
+            const availableUnitsByYear = new Map<number, number>();
             for (const bal of availableYearBalances) {
+              availableUnitsByYear.set(
+                bal.year,
+                (availableUnitsByYear.get(bal.year) ?? 0) +
+                  toHalfDayUnits(bal.availableBalance ?? 0),
+              );
+            }
+
+            let remainingUnitsToAllocate = requestedUnits;
+            const allocatedUnitsByYear = new Map<number, number>();
+
+            // Allocate reservation splits in exact FIFO CompOffRecord order so
+            // un-swept prior-year expired LeaveBalance rows cannot steal capacity
+            // from valid newer credits or desync applyLeave vs approveLeave splits.
+            for (const co of availableCompOffs) {
               if (remainingUnitsToAllocate <= 0) break;
-              const balUnits = toHalfDayUnits(bal.availableBalance ?? 0);
-              if (balUnits <= 0) continue;
-              const takeUnits = Math.min(remainingUnitsToAllocate, balUnits);
-              allocatedSplits.push({
-                year: bal.year,
-                days: fromHalfDayUnits(takeUnits),
-              });
+              const lotYear = Number(co.attendanceDate.slice(0, 4));
+              const lotUnits = toHalfDayUnits(resolveCompOffRemainingDays(co));
+              const yearCapUnits = availableUnitsByYear.get(lotYear) ?? 0;
+              const takeUnits = Math.min(
+                remainingUnitsToAllocate,
+                lotUnits,
+                yearCapUnits,
+              );
+              if (takeUnits <= 0) continue;
+
+              allocatedUnitsByYear.set(
+                lotYear,
+                (allocatedUnitsByYear.get(lotYear) ?? 0) + takeUnits,
+              );
+              availableUnitsByYear.set(lotYear, yearCapUnits - takeUnits);
               remainingUnitsToAllocate -= takeUnits;
             }
+
             if (remainingUnitsToAllocate > 0) {
               throw new AppError(
                 ErrorCode.VALIDATION_ERROR,
@@ -1622,7 +1861,13 @@ export class LeavesService {
                 HttpStatus.BAD_REQUEST,
               );
             }
-            balanceYearSplits = allocatedSplits;
+
+            balanceYearSplits = Array.from(allocatedUnitsByYear.entries()).map(
+              ([year, units]) => ({
+                year,
+                days: fromHalfDayUnits(units),
+              }),
+            );
           }
         }
 
@@ -2223,16 +2468,13 @@ export class LeavesService {
         );
 
         for (const dStr of dateList) {
-          // If the date was explicitly excluded during leave calculation (weekly-off or holiday), do not mark ON_LEAVE
-          if (request.excludedDates && request.excludedDates.includes(dStr)) {
-            continue;
-          }
-
-          // Fallback for legacy requests without excludedDates (or hydrated as empty array [])
-          if (
-            !Array.isArray(request.excludedDates) ||
-            request.excludedDates.length === 0
-          ) {
+          // Honor saved excludedDates snapshot (including [] when leave spanned working days only);
+          // only recompute dynamically for legacy requests where excludedDates is absent/null.
+          if (Array.isArray(request.excludedDates)) {
+            if (request.excludedDates.includes(dStr)) {
+              continue;
+            }
+          } else {
             const isWeeklyOff = this.weeklyOffService
               ? await this.weeklyOffService.isWeeklyOff(
                   dStr,
@@ -2244,16 +2486,21 @@ export class LeavesService {
               continue;
             }
 
-            const isHoliday =
-              (
-                await this.holidayRepo.findApplicableHolidays(
-                  dStr,
-                  dStr,
-                  targetEmployee.branchId,
-                )
-              ).length > 0;
+            const applicableHolidays =
+              await this.holidayRepo.findApplicableHolidays(
+                dStr,
+                dStr,
+                targetEmployee.branchId,
+              );
+            const hasMandatoryHoliday = applicableHolidays.some(
+              (h) =>
+                h.isActive && !h.deletedAt && isMandatoryHolidayType(h.type),
+            );
 
-            if (isHoliday && !request.leaveTypeSnapshot.deductHolidays) {
+            if (
+              hasMandatoryHoliday &&
+              !request.leaveTypeSnapshot.deductHolidays
+            ) {
               continue;
             }
           }
@@ -2267,17 +2514,7 @@ export class LeavesService {
             dStr,
             attStatus,
             shift._id,
-            {
-              name: shift.name,
-              code: shift.code,
-              startTime: shift.startTime,
-              endTime: shift.endTime,
-              isOvernight: shift.isOvernight,
-              gracePeriodMinutes: shift.gracePeriodMinutes,
-              minWorkMinutesForFullDay: shift.minWorkMinutesForFullDay,
-              minWorkMinutesForHalfDay: shift.minWorkMinutesForHalfDay,
-              overtimeThresholdMinutes: shift.overtimeThresholdMinutes,
-            },
+            AttendanceMapper.toShiftSnapshot(shift),
             request._id,
             s,
           );
@@ -2417,6 +2654,9 @@ export class LeavesService {
         updatedRequest = updated;
 
         // Release reservations back to available balance (forfeiting expired COMP_OFF credits)
+        const branchTimezone = await this.resolveEmployeeBranchTimezone(
+          targetEmployee.branchId,
+        );
         const yearSplits = this.resolveBalanceYearSplits(request);
         await this.releasePendingSplitsWithCompOffExpiryCheck(
           request,
@@ -2424,6 +2664,7 @@ export class LeavesService {
           actorId,
           `Reservation released due to rejection: ${dto.reason}`,
           s,
+          branchTimezone,
         );
 
         await this.auditLogsService.createAuditLog(
@@ -2482,8 +2723,15 @@ export class LeavesService {
       );
     }
 
+    const targetEmployee = isOwner
+      ? currentEmployee
+      : await this.employeeRepo.findById(request.employeeId);
+    const branchTimezone = await this.resolveEmployeeBranchTimezone(
+      targetEmployee?.branchId,
+    );
     const todayStr = AttendanceCalculationUtil.getAttendanceDateString(
       new Date(),
+      branchTimezone,
     );
 
     // Case 1: Pending request cancellation
@@ -2530,6 +2778,7 @@ export class LeavesService {
             userId,
             `Reservation released due to cancellation: ${dto.reason}`,
             s,
+            branchTimezone,
           );
 
           await this.auditLogsService.createAuditLog(
@@ -2594,46 +2843,21 @@ export class LeavesService {
           }
           cancelled = updated;
 
-          // Restore balance across ledger years
+          // Restore balance across ledger years (or forfeit expired COMP_OFF lots)
           const approvedYearSplits = this.resolveBalanceYearSplits(request);
-
-          for (const split of approvedYearSplits) {
-            const restored = await this.leaveBalanceRepo.creditCancelledBalance(
-              request.employeeId,
-              request.leaveTypeId,
-              split.year,
-              split.days,
-              userId,
-              s,
-            );
-
-            if (!restored) {
-              throw new AppError(
-                ErrorCode.INTERNAL_SERVER_ERROR,
-                `Failed to restore cancelled leave balance for year ${split.year}`,
-                HttpStatus.INTERNAL_SERVER_ERROR,
-              );
-            }
-
-            if (restored) {
-              await this.leaveTransactionRepo.create(
-                {
-                  employeeId: request.employeeId,
-                  leaveTypeId: request.leaveTypeId,
-                  year: split.year,
-                  transactionType: LeaveTransactionType.CANCELLATION_CREDIT,
-                  days: split.days,
-                  previousAvailable: restored.availableBalance - split.days,
-                  newAvailable: restored.availableBalance,
-                  referenceId: request._id,
-                  referenceType: 'LeaveRequest',
-                  remarks: `Approved leave cancelled; balance restored: ${dto.reason}`,
-                  actorId: userId,
-                },
-                s,
-              );
-            }
-          }
+          await this.restoreOrForfeitApprovedLeaveBalances({
+            request,
+            splitsToProcess: approvedYearSplits,
+            actorId: userId,
+            todayStr,
+            isFullCancellation: true,
+            totalRefundedDays: request.totalDays,
+            creditRemark: `Approved leave cancelled; balance restored: ${dto.reason}`,
+            forfeitRemark: `Expired compensatory off credit forfeited upon cancellation: ${dto.reason}`,
+            creditErrorCode: ErrorCode.INTERNAL_SERVER_ERROR,
+            creditHttpStatus: HttpStatus.INTERNAL_SERVER_ERROR,
+            session: s,
+          });
 
           // Clear future attendance records
           await this.attendanceRepo.removeFutureLeaveAttendance(
@@ -2641,10 +2865,6 @@ export class LeavesService {
             todayStr,
             s,
           );
-
-          if (request.leaveTypeSnapshot?.code === 'COMP_OFF') {
-            await this.compOffRepo.revertCompOffRedemption(request._id, s);
-          }
 
           await this.auditLogsService.createAuditLog(
             {
@@ -2826,8 +3046,12 @@ export class LeavesService {
       );
     }
 
+    const branchTimezone = await this.resolveEmployeeBranchTimezone(
+      targetEmployee.branchId,
+    );
     const todayStr = AttendanceCalculationUtil.getAttendanceDateString(
       new Date(),
+      branchTimezone,
     );
     const startUtc = new Date(`${request.startDate}T00:00:00.000Z`).getTime();
     const todayUtc = new Date(`${todayStr}T00:00:00.000Z`).getTime();
@@ -2969,7 +3193,7 @@ export class LeavesService {
             targetEmployee.branchId,
           );
           if (
-            holidays.length > 0 &&
+            holidays.some((h) => isMandatoryHolidayType(h.type)) &&
             !request.leaveTypeSnapshot.deductHolidays
           ) {
             dynamicallyExcluded.add(d);
@@ -3274,7 +3498,11 @@ export class LeavesService {
               targetEmployee.branchId,
             )
           : [];
-        const holidayDateSet = new Set(applicableHolidays.map((h) => h.date));
+        const holidayDateSet = new Set(
+          applicableHolidays
+            .filter((h) => isMandatoryHolidayType(h.type))
+            .map((h) => h.date),
+        );
         for (const d of allDates) {
           let isWeeklyOff = false;
           if (!request.leaveTypeSnapshot?.deductWeekends) {
@@ -3401,65 +3629,20 @@ export class LeavesService {
         }
         reconciledRequest = updated;
 
-        // Restore verified balance per balance year
-        for (const split of balanceSplitsToRefund) {
-          if (split.days > 0) {
-            const restored = await this.leaveBalanceRepo.creditCancelledBalance(
-              request.employeeId,
-              request.leaveTypeId,
-              split.year,
-              split.days,
-              actorId,
-              s,
-            );
-
-            if (!restored) {
-              throw new AppError(
-                ErrorCode.VALIDATION_ERROR,
-                `Cannot refund ${split.days} days for year ${split.year}: insufficient used balance to credit`,
-                HttpStatus.BAD_REQUEST,
-              );
-            }
-
-            // Append-only immutable ledger entry
-            await this.leaveTransactionRepo.create(
-              {
-                employeeId: request.employeeId,
-                leaveTypeId: request.leaveTypeId,
-                year: split.year,
-                transactionType: LeaveTransactionType.CANCELLATION_CREDIT,
-                days: split.days,
-                previousAvailable: restored.availableBalance - split.days,
-                newAvailable: restored.availableBalance,
-                referenceId: request._id,
-                referenceType: 'LeaveRequest',
-                remarks: `Reconciled cancellation credit: ${dto.remarks}`,
-                actorId,
-              },
-              s,
-            );
-          }
-        }
-
-        // Revert comp-off if applicable (full vs partial reversion)
-        if (
-          request.leaveTypeSnapshot?.code === 'COMP_OFF' &&
-          totalRefundedDays > 0
-        ) {
-          if (
-            !isFullCancellation &&
-            typeof this.compOffRepo.revertPartialCompOffRedemption ===
-              'function'
-          ) {
-            await this.compOffRepo.revertPartialCompOffRedemption(
-              request._id,
-              totalRefundedDays,
-              s,
-            );
-          } else {
-            await this.compOffRepo.revertCompOffRedemption(request._id, s);
-          }
-        }
+        // Restore verified balance per balance year (or forfeit expired COMP_OFF lots)
+        await this.restoreOrForfeitApprovedLeaveBalances({
+          request,
+          splitsToProcess: balanceSplitsToRefund,
+          actorId,
+          todayStr,
+          isFullCancellation,
+          totalRefundedDays,
+          creditRemark: `Reconciled cancellation credit: ${dto.remarks}`,
+          forfeitRemark: `Expired compensatory off credit forfeited upon reconciliation: ${dto.remarks}`,
+          creditErrorCode: ErrorCode.VALIDATION_ERROR,
+          creditHttpStatus: HttpStatus.BAD_REQUEST,
+          session: s,
+        });
 
         // Attendance synchronization
         // Only clear remaining future ON_LEAVE rows when the entire request is cancelled
@@ -3934,13 +4117,10 @@ export class LeavesService {
       );
     }
 
-    const employeesResult = await this.employeeRepo.findList({
-      page: 1,
-      limit: 1000,
+    const matchedEmployeeIds = await this.employeeRepo.findIdsByFilter({
       branchId: query.branchId,
       departmentId: query.departmentId,
     });
-    const matchedEmployeeIds = employeesResult.data.map((e) => e._id);
 
     const [leavesResult, holidays] = await Promise.all([
       matchedEmployeeIds.length > 0
@@ -3958,7 +4138,7 @@ export class LeavesService {
               },
             },
             1,
-            1000,
+            5000,
           )
         : Promise.resolve({ data: [] }),
       this.holidayRepo.findApplicableHolidays(
@@ -4142,6 +4322,356 @@ export class LeavesService {
     ];
   }
 
+  private async mergeCrossYearCompOffBalance(
+    employeeId: Types.ObjectId,
+    targetYear: number,
+    balances: LeaveBalanceLean[],
+    branchTimezone: string,
+  ): Promise<LeaveBalanceLean[]> {
+    if (
+      typeof this.leaveTypeRepo?.findByCode !== 'function' ||
+      typeof this.compOffRepo?.findAvailableCompOffs !== 'function' ||
+      typeof this.leaveBalanceRepo?.findByEmployeeAndLeaveTypeAllYears !==
+        'function'
+    ) {
+      return balances;
+    }
+
+    const compOffType = await this.leaveTypeRepo.findByCode('COMP_OFF');
+    if (!compOffType) {
+      return balances;
+    }
+
+    const todayStr = AttendanceCalculationUtil.getAttendanceDateString(
+      new Date(),
+      branchTimezone,
+    );
+    const currentBranchYear = Number(todayStr.slice(0, 4));
+    if (targetYear !== currentBranchYear) {
+      return balances;
+    }
+
+    const [activeCompOffsRaw, allCompOffBalancesRaw] = await Promise.all([
+      this.compOffRepo.findAvailableCompOffs(employeeId, todayStr),
+      this.leaveBalanceRepo.findByEmployeeAndLeaveTypeAllYears(
+        employeeId,
+        compOffType._id,
+      ),
+    ]);
+
+    const activeCompOffs = Array.isArray(activeCompOffsRaw)
+      ? activeCompOffsRaw
+      : [];
+    const allCompOffBalances = Array.isArray(allCompOffBalancesRaw)
+      ? allCompOffBalancesRaw
+      : [];
+
+    if (activeCompOffs.length === 0 && allCompOffBalances.length === 0) {
+      return balances;
+    }
+
+    const activeRemainingUnits = activeCompOffs.reduce(
+      (sum, co) => sum + toHalfDayUnits(resolveCompOffRemainingDays(co)),
+      0,
+    );
+    const priorYearActiveRemainingUnits = activeCompOffs.reduce((sum, co) => {
+      const lotYear = Number(co.attendanceDate.slice(0, 4));
+      return lotYear < targetYear
+        ? sum + toHalfDayUnits(resolveCompOffRemainingDays(co))
+        : sum;
+    }, 0);
+    const totalPendingUnits = allCompOffBalances.reduce(
+      (sum, b) => sum + toHalfDayUnits(Math.max(0, b.pendingDays ?? 0)),
+      0,
+    );
+
+    const compOffTypeIdStr = compOffType._id.toString();
+    const targetYearRow =
+      balances.find((b) => b.leaveTypeId.toString() === compOffTypeIdStr) ??
+      allCompOffBalances.find((b) => b.year === targetYear);
+
+    if (
+      !targetYearRow &&
+      activeRemainingUnits === 0 &&
+      totalPendingUnits === 0
+    ) {
+      return balances;
+    }
+
+    const mergedAvailableBalance = fromHalfDayUnits(
+      Math.max(0, activeRemainingUnits - totalPendingUnits),
+    );
+    const mergedPendingDays = fromHalfDayUnits(totalPendingUnits);
+    const mergedCreditedDays = fromHalfDayUnits(
+      toHalfDayUnits(targetYearRow?.creditedDays ?? 0) +
+        priorYearActiveRemainingUnits,
+    );
+
+    const baseRow: LeaveBalanceLean = targetYearRow ?? {
+      _id: allCompOffBalances[0]?._id ?? new Types.ObjectId(),
+      employeeId,
+      leaveTypeId: compOffType._id,
+      year: targetYear,
+      allocatedDays: 0,
+      carriedForwardDays: 0,
+      creditedDays: 0,
+      debitedDays: 0,
+      pendingDays: 0,
+      usedDays: 0,
+      availableBalance: 0,
+      deletedAt: null,
+      updatedBy: null,
+      createdAt: allCompOffBalances[0]?.createdAt ?? new Date(),
+      updatedAt: allCompOffBalances[0]?.updatedAt ?? new Date(),
+    };
+
+    const mergedRow: LeaveBalanceLean = {
+      ...baseRow,
+      year: targetYear,
+      creditedDays: mergedCreditedDays,
+      pendingDays: mergedPendingDays,
+      availableBalance: mergedAvailableBalance,
+    };
+
+    const existingIndex = balances.findIndex(
+      (b) => b.leaveTypeId.toString() === compOffTypeIdStr,
+    );
+    if (existingIndex >= 0) {
+      const updated = [...balances];
+      updated[existingIndex] = mergedRow;
+      return updated;
+    }
+
+    return [...balances, mergedRow];
+  }
+
+  /**
+   * Restores unexpired approved leave balances or forfeits expired COMP_OFF credits
+   * across cancellation and HR reconciliation without creating phantom availableBalance.
+   */
+  private async restoreOrForfeitApprovedLeaveBalances(params: {
+    request: LeaveRequestLean;
+    splitsToProcess: Array<{ year: number; days: number }>;
+    actorId: Types.ObjectId;
+    todayStr: string;
+    isFullCancellation: boolean;
+    totalRefundedDays: number;
+    creditRemark: string;
+    forfeitRemark: string;
+    creditErrorCode: ErrorCode;
+    creditHttpStatus: HttpStatus;
+    session: ClientSession;
+  }): Promise<void> {
+    const {
+      request,
+      splitsToProcess,
+      actorId,
+      todayStr,
+      isFullCancellation,
+      totalRefundedDays,
+      creditRemark,
+      forfeitRemark,
+      creditErrorCode,
+      creditHttpStatus,
+      session,
+    } = params;
+
+    const isCompOff = request.leaveTypeSnapshot?.code === 'COMP_OFF';
+
+    if (
+      isCompOff &&
+      totalRefundedDays > 0 &&
+      typeof this.compOffRepo?.revertCompOffRedemptionDetailed === 'function' &&
+      typeof this.leaveBalanceRepo?.forfeitCancelledUsedBalance === 'function'
+    ) {
+      const summary = await this.compOffRepo.revertCompOffRedemptionDetailed(
+        request._id,
+        isFullCancellation ? null : totalRefundedDays,
+        session,
+        { businessDate: todayStr },
+      );
+
+      if (summary.restoredUnits + summary.expiredUnits > 0) {
+        const remainingFallbackByYear = new Map<number, number>();
+        for (const sp of splitsToProcess) {
+          const u = toHalfDayUnits(sp.days);
+          if (u > 0) {
+            remainingFallbackByYear.set(
+              sp.year,
+              (remainingFallbackByYear.get(sp.year) ?? 0) + u,
+            );
+          }
+        }
+
+        const consumeFallbackYearUnits = (
+          preferredYear: number,
+          neededUnits: number,
+        ): Array<{ year: number; units: number }> => {
+          const allocations: Array<{ year: number; units: number }> = [];
+          let rem = neededUnits;
+          const prefAvail = remainingFallbackByYear.get(preferredYear) ?? 0;
+          if (prefAvail > 0) {
+            const take = Math.min(rem, prefAvail);
+            allocations.push({ year: preferredYear, units: take });
+            remainingFallbackByYear.set(preferredYear, prefAvail - take);
+            rem -= take;
+          }
+          for (const [yr, avail] of remainingFallbackByYear.entries()) {
+            if (rem <= 0) break;
+            if (avail <= 0) continue;
+            const take = Math.min(rem, avail);
+            allocations.push({ year: yr, units: take });
+            remainingFallbackByYear.set(yr, avail - take);
+            rem -= take;
+          }
+          if (rem > 0) {
+            allocations.push({ year: preferredYear, units: rem });
+          }
+          return allocations;
+        };
+
+        for (const [lotYear, units] of summary.restoredByYear.entries()) {
+          if (units <= 0) continue;
+          const yearAllocations = consumeFallbackYearUnits(lotYear, units);
+          for (const alloc of yearAllocations) {
+            const days = fromHalfDayUnits(alloc.units);
+            const restored = await this.leaveBalanceRepo.creditCancelledBalance(
+              request.employeeId,
+              request.leaveTypeId,
+              alloc.year,
+              days,
+              actorId,
+              session,
+            );
+            if (!restored) {
+              throw new AppError(
+                creditErrorCode,
+                creditErrorCode === ErrorCode.VALIDATION_ERROR
+                  ? `Cannot refund ${days} days for year ${alloc.year}: insufficient used balance to credit`
+                  : `Failed to restore cancelled leave balance for year ${alloc.year}`,
+                creditHttpStatus,
+              );
+            }
+            await this.leaveTransactionRepo.create(
+              {
+                employeeId: request.employeeId,
+                leaveTypeId: request.leaveTypeId,
+                year: alloc.year,
+                transactionType: LeaveTransactionType.CANCELLATION_CREDIT,
+                days,
+                previousAvailable: restored.availableBalance - days,
+                newAvailable: restored.availableBalance,
+                referenceId: request._id,
+                referenceType: 'LeaveRequest',
+                remarks: creditRemark,
+                actorId,
+              },
+              session,
+            );
+          }
+        }
+
+        for (const [lotYear, units] of summary.expiredByYear.entries()) {
+          if (units <= 0) continue;
+          const yearAllocations = consumeFallbackYearUnits(lotYear, units);
+          for (const alloc of yearAllocations) {
+            const days = fromHalfDayUnits(alloc.units);
+            const forfeited =
+              await this.leaveBalanceRepo.forfeitCancelledUsedBalance(
+                request.employeeId,
+                request.leaveTypeId,
+                alloc.year,
+                days,
+                actorId,
+                session,
+              );
+            if (!forfeited) {
+              throw new AppError(
+                creditErrorCode,
+                creditErrorCode === ErrorCode.VALIDATION_ERROR
+                  ? `Cannot forfeit ${days} expired comp-off days for year ${alloc.year}: insufficient used balance`
+                  : `Failed to forfeit expired cancelled leave balance for year ${alloc.year}`,
+                creditHttpStatus,
+              );
+            }
+            await this.leaveTransactionRepo.create(
+              {
+                employeeId: request.employeeId,
+                leaveTypeId: request.leaveTypeId,
+                year: alloc.year,
+                transactionType: LeaveTransactionType.EXPIRY,
+                days: -days,
+                previousAvailable: forfeited.availableBalance,
+                newAvailable: forfeited.availableBalance,
+                referenceId: request._id,
+                referenceType: 'LeaveRequest',
+                remarks: forfeitRemark,
+                actorId,
+              },
+              session,
+            );
+          }
+        }
+
+        return;
+      }
+    }
+
+    for (const split of splitsToProcess) {
+      if (split.days <= 0) continue;
+      const restored = await this.leaveBalanceRepo.creditCancelledBalance(
+        request.employeeId,
+        request.leaveTypeId,
+        split.year,
+        split.days,
+        actorId,
+        session,
+      );
+
+      if (!restored) {
+        throw new AppError(
+          creditErrorCode,
+          creditErrorCode === ErrorCode.VALIDATION_ERROR
+            ? `Cannot refund ${split.days} days for year ${split.year}: insufficient used balance to credit`
+            : `Failed to restore cancelled leave balance for year ${split.year}`,
+          creditHttpStatus,
+        );
+      }
+
+      await this.leaveTransactionRepo.create(
+        {
+          employeeId: request.employeeId,
+          leaveTypeId: request.leaveTypeId,
+          year: split.year,
+          transactionType: LeaveTransactionType.CANCELLATION_CREDIT,
+          days: split.days,
+          previousAvailable: restored.availableBalance - split.days,
+          newAvailable: restored.availableBalance,
+          referenceId: request._id,
+          referenceType: 'LeaveRequest',
+          remarks: creditRemark,
+          actorId,
+        },
+        session,
+      );
+    }
+
+    if (isCompOff && totalRefundedDays > 0) {
+      if (
+        !isFullCancellation &&
+        typeof this.compOffRepo.revertPartialCompOffRedemption === 'function'
+      ) {
+        await this.compOffRepo.revertPartialCompOffRedemption(
+          request._id,
+          totalRefundedDays,
+          session,
+        );
+      } else {
+        await this.compOffRepo.revertCompOffRedemption(request._id, session);
+      }
+    }
+  }
+
   /**
    * Releases pending LeaveBalance reservations upon rejection or pending cancellation.
    * For COMP_OFF requests, checks active non-expired CompOffRecords so any expired
@@ -4153,6 +4683,7 @@ export class LeavesService {
     actorId: Types.ObjectId,
     releaseRemark: string,
     session: ClientSession,
+    branchTimezone?: string,
   ): Promise<void> {
     let remainingHeadroomUnits: number | null = null;
     if (
@@ -4162,8 +4693,14 @@ export class LeavesService {
         'function' &&
       typeof this.leaveBalanceRepo.forfeitExpiredReservation === 'function'
     ) {
+      const resolvedTimezone =
+        branchTimezone ??
+        (await this.resolveEmployeeBranchTimezone(
+          (await this.employeeRepo.findById(request.employeeId))?.branchId,
+        ));
       const todayStr = AttendanceCalculationUtil.getAttendanceDateString(
         new Date(),
+        resolvedTimezone,
       );
       const activeCompOffs = await this.compOffRepo.findAvailableCompOffs(
         request.employeeId,

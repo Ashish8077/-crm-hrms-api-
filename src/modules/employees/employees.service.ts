@@ -1,4 +1,11 @@
-import { Injectable, HttpStatus, Logger, Optional } from '@nestjs/common';
+import {
+  Injectable,
+  HttpStatus,
+  Logger,
+  Optional,
+  Inject,
+  forwardRef,
+} from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { Types, Connection, ClientSession } from 'mongoose';
 import { EmployeeRepository } from './repositories/employee.repository';
@@ -67,6 +74,11 @@ import {
   normalizeBankDetailsInput,
   toMaskedBankDetailsResponse,
 } from './utils/bank-details.util';
+import { PayrollPeriodRepository } from '../payroll-periods/repositories/payroll-period.repository';
+import { PayrollPeriodStatus } from '../payroll-periods/constants/payroll-period.constant';
+import { ATTENDANCE_CONSTANTS } from '../attendance/constants/attendance.constant';
+import { AttendanceCalculationUtil } from '../attendance/utils/attendance-calculation.util';
+import { evaluateEmployeePayrollPeriodEligibility } from './utils/payroll-eligibility.util';
 
 @Injectable()
 export class EmployeesService {
@@ -88,7 +100,150 @@ export class EmployeesService {
     @InjectConnection() private readonly connection: Connection,
     @Optional()
     private readonly authorizationService?: AuthorizationService,
+    @Optional()
+    @Inject(forwardRef(() => PayrollPeriodRepository))
+    private readonly payrollPeriodRepository?: PayrollPeriodRepository,
   ) {}
+
+  private async assertBranchTransferAllowedByPayroll(
+    employeeBefore: {
+      employeeCode: string;
+      branchId: Types.ObjectId;
+      deletedAt?: Date | null;
+      employmentStatus: EmploymentStatus;
+      dateOfJoining?: Date | null;
+      lastWorkingDate?: Date | null;
+      terminationDate?: Date | null;
+    },
+    session: ClientSession,
+  ): Promise<void> {
+    if (!this.payrollPeriodRepository) {
+      return;
+    }
+
+    const now = new Date();
+    // Pad by -2 days in UTC so we avoid an extra branch DB lookup when no candidate periods exist
+    const paddedDateStr = new Date(now.getTime() - 2 * 86_400_000)
+      .toISOString()
+      .slice(0, 10);
+
+    const [candidateLockedPeriods, candidateCompletedPeriods] =
+      await Promise.all([
+        typeof this.payrollPeriodRepository
+          .findLockedPeriodsForEmployeeMutation === 'function'
+          ? this.payrollPeriodRepository.findLockedPeriodsForEmployeeMutation(
+              paddedDateStr,
+              session,
+            )
+          : typeof this.payrollPeriodRepository.findLockedOverlappingPeriod ===
+              'function'
+            ? (async () => {
+                const utcToday = now.toISOString().slice(0, 10);
+                const single =
+                  await this.payrollPeriodRepository!.findLockedOverlappingPeriod(
+                    utcToday,
+                    utcToday,
+                    session,
+                  );
+                return single ? [single] : [];
+              })()
+            : Promise.resolve([]),
+        typeof this.payrollPeriodRepository.findCompletedPeriods === 'function'
+          ? this.payrollPeriodRepository.findCompletedPeriods(session)
+          : Promise.resolve([]),
+      ]);
+
+    if (
+      candidateLockedPeriods.length === 0 &&
+      candidateCompletedPeriods.length === 0
+    ) {
+      return;
+    }
+
+    const currentBranch = employeeBefore.branchId
+      ? await this.branchRepository.findById(employeeBefore.branchId, session)
+      : null;
+    const branchTimezone =
+      currentBranch?.timezone?.trim() || ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE;
+    const transferDateStr = AttendanceCalculationUtil.getAttendanceDateString(
+      now,
+      branchTimezone,
+    );
+
+    for (const period of candidateLockedPeriods) {
+      const periodStartStr = period.startDate.toISOString().slice(0, 10);
+      const periodEndStr = period.endDate.toISOString().slice(0, 10);
+      // Skip FINALIZED periods whose endDate precedes transferDateStr in the employee's branch timezone
+      if (
+        period.status !== PayrollPeriodStatus.APPROVED &&
+        periodEndStr < transferDateStr
+      ) {
+        continue;
+      }
+      const decision = evaluateEmployeePayrollPeriodEligibility(
+        employeeBefore,
+        periodStartStr,
+        periodEndStr,
+        branchTimezone,
+      );
+      if (decision.eligible) {
+        throw new AppError(
+          ErrorCode.CONCURRENT_MODIFICATION,
+          `Cannot change branch for employee '${employeeBefore.employeeCode}': branch transfer overlaps ${period.status} payroll period '${period.periodCode}' (${periodStartStr} to ${periodEndStr}). Branch transfers are blocked while an affected payroll period is ${period.status}.`,
+          HttpStatus.CONFLICT,
+        );
+      }
+    }
+
+    if (
+      typeof this.payrollPeriodRepository.lockCompletedPeriodById === 'function'
+    ) {
+      for (const period of candidateCompletedPeriods) {
+        const periodStartStr = period.startDate.toISOString().slice(0, 10);
+        const periodEndStr = period.endDate.toISOString().slice(0, 10);
+        const decision = evaluateEmployeePayrollPeriodEligibility(
+          employeeBefore,
+          periodStartStr,
+          periodEndStr,
+          branchTimezone,
+        );
+        if (decision.eligible) {
+          const locked =
+            await this.payrollPeriodRepository.lockCompletedPeriodById(
+              period._id,
+              session,
+            );
+          if (!locked) {
+            throw new AppError(
+              ErrorCode.CONCURRENT_MODIFICATION,
+              `Cannot change branch for employee '${employeeBefore.employeeCode}': payroll period '${period.periodCode}' was modified concurrently. Please retry.`,
+              HttpStatus.CONFLICT,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  private async lockOrFindActive<T extends { isActive: boolean }>(
+    repo: {
+      findById: (
+        id: Types.ObjectId,
+        session?: ClientSession,
+      ) => Promise<T | null>;
+      lockActiveById?: (
+        id: Types.ObjectId,
+        session: ClientSession,
+      ) => Promise<T | null>;
+    },
+    id: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<T | null> {
+    if (session && typeof repo.lockActiveById === 'function') {
+      return repo.lockActiveById(id, session);
+    }
+    return repo.findById(id, session);
+  }
 
   private async validateRelationships(
     departmentId: Types.ObjectId,
@@ -97,38 +252,75 @@ export class EmployeesService {
     teamId?: Types.ObjectId | null,
     reportingManagerId?: Types.ObjectId | null,
     employeeId?: Types.ObjectId,
+    options?: {
+      checkDepartment?: boolean;
+      checkDesignation?: boolean;
+      checkBranch?: boolean;
+      checkTeam?: boolean;
+      checkTeamDepartmentMatch?: boolean;
+      checkManager?: boolean;
+      session?: ClientSession;
+    },
   ): Promise<void> {
-    const [department, designation, branch] = await Promise.all([
-      this.departmentRepository.findById(departmentId),
-      this.designationRepository.findById(designationId),
-      this.branchRepository.findById(branchId),
-    ]);
+    const checkDepartment = options?.checkDepartment ?? true;
+    const checkDesignation = options?.checkDesignation ?? true;
+    const checkBranch = options?.checkBranch ?? true;
+    const checkTeam = options?.checkTeam ?? true;
+    const checkTeamDepartmentMatch =
+      options?.checkTeamDepartmentMatch ?? checkTeam;
+    const checkManager = options?.checkManager ?? true;
+    const session = options?.session;
 
-    if (!department || !department.isActive) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Department not found or inactive',
-        HttpStatus.NOT_FOUND,
+    if (checkDepartment) {
+      const department = await this.lockOrFindActive(
+        this.departmentRepository,
+        departmentId,
+        session,
       );
-    }
-    if (!designation || !designation.isActive) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Designation not found or inactive',
-        HttpStatus.NOT_FOUND,
-      );
-    }
-    if (!branch || !branch.isActive) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Branch not found or inactive',
-        HttpStatus.NOT_FOUND,
-      );
+      if (!department || !department.isActive) {
+        throw new AppError(
+          ErrorCode.RESOURCE_NOT_FOUND,
+          'Department not found or inactive',
+          HttpStatus.NOT_FOUND,
+        );
+      }
     }
 
-    if (teamId) {
-      const team = await this.teamRepository.findById(teamId);
-      if (!team || !team.isActive) {
+    if (checkDesignation) {
+      const designation = await this.lockOrFindActive(
+        this.designationRepository,
+        designationId,
+        session,
+      );
+      if (!designation || !designation.isActive) {
+        throw new AppError(
+          ErrorCode.RESOURCE_NOT_FOUND,
+          'Designation not found or inactive',
+          HttpStatus.NOT_FOUND,
+        );
+      }
+    }
+
+    if (checkBranch) {
+      const branch = await this.lockOrFindActive(
+        this.branchRepository,
+        branchId,
+        session,
+      );
+      if (!branch || !branch.isActive) {
+        throw new AppError(
+          ErrorCode.RESOURCE_NOT_FOUND,
+          'Branch not found or inactive',
+          HttpStatus.NOT_FOUND,
+        );
+      }
+    }
+
+    if (teamId && (checkTeam || checkTeamDepartmentMatch)) {
+      const team = checkTeam
+        ? await this.lockOrFindActive(this.teamRepository, teamId, session)
+        : await this.teamRepository.findById(teamId, session);
+      if (!team || (checkTeam && !team.isActive)) {
         throw new AppError(
           ErrorCode.RESOURCE_NOT_FOUND,
           'Team not found or inactive',
@@ -144,14 +336,19 @@ export class EmployeesService {
       }
     }
 
-    if (reportingManagerId) {
-      await this.validateReportingManager(reportingManagerId, employeeId);
+    if (checkManager && reportingManagerId) {
+      await this.validateReportingManager(
+        reportingManagerId,
+        employeeId,
+        session,
+      );
     }
   }
 
   private async validateReportingManager(
     managerId: Types.ObjectId,
     employeeId?: Types.ObjectId,
+    session?: ClientSession,
   ): Promise<void> {
     if (employeeId && managerId.equals(employeeId)) {
       throw new AppError(
@@ -161,7 +358,7 @@ export class EmployeesService {
       );
     }
 
-    const manager = await this.employeeRepository.findById(managerId);
+    const manager = await this.employeeRepository.findById(managerId, session);
     if (
       !manager ||
       !ActiveEmploymentStatuses.includes(manager.employmentStatus)
@@ -189,8 +386,10 @@ export class EmployeesService {
           );
         }
 
-        const currentManager =
-          await this.employeeRepository.findById(currentManagerId);
+        const currentManager = await this.employeeRepository.findById(
+          currentManagerId,
+          session,
+        );
         if (!currentManager) break;
 
         if (visited.has(currentManager._id.toString())) break;
@@ -217,21 +416,23 @@ export class EmployeesService {
       );
     }
 
-    await this.validateRelationships(
-      new Types.ObjectId(dto.departmentId),
-      new Types.ObjectId(dto.designationId),
-      new Types.ObjectId(dto.branchId),
-      dto.teamId ? new Types.ObjectId(dto.teamId) : null,
-      dto.reportingManagerId
-        ? new Types.ObjectId(dto.reportingManagerId)
-        : null,
-    );
-
     const session = await this.connection.startSession();
     let result: EmployeeResponse;
 
     try {
       await session.withTransaction(async (session: ClientSession) => {
+        await this.validateRelationships(
+          new Types.ObjectId(dto.departmentId),
+          new Types.ObjectId(dto.designationId),
+          new Types.ObjectId(dto.branchId),
+          dto.teamId ? new Types.ObjectId(dto.teamId) : null,
+          dto.reportingManagerId
+            ? new Types.ObjectId(dto.reportingManagerId)
+            : null,
+          undefined,
+          { session },
+        );
+
         const createData = EmployeeMapper.toCreateData(dto);
         createData.employeeCode =
           await this.employeeRepository.getNextEmployeeCode();
@@ -766,79 +967,105 @@ export class EmployeesService {
     actorId: Types.ObjectId,
     metadata: ClientMetadata,
   ): Promise<EmployeeResponse> {
-    const employeeBefore = await this.employeeRepository.findById(id);
-    if (!employeeBefore) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Employee not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
-
-    if (dto.workEmail && dto.workEmail !== employeeBefore.workEmail) {
-      const existingEmail = await this.employeeRepository.findByWorkEmail(
-        dto.workEmail,
-        id,
-      );
-      if (existingEmail) {
-        throw new AppError(
-          ErrorCode.RESOURCE_ALREADY_EXISTS,
-          'Work email already exists',
-          HttpStatus.CONFLICT,
-        );
-      }
-    }
-
-    const updateData = EmployeeMapper.toUpdateData(dto);
-    const changedFields = getChangedFields(
-      updateData,
-      employeeBefore as unknown as Record<string, unknown>,
-    );
-
-    if (Object.keys(changedFields).length === 0) {
-      return EmployeeMapper.toResponse(employeeBefore);
-    }
-
-    // Validate relationships if any relational fields changed
-    if (
-      changedFields.departmentId !== undefined ||
-      changedFields.designationId !== undefined ||
-      changedFields.branchId !== undefined ||
-      changedFields.teamId !== undefined ||
-      changedFields.reportingManagerId !== undefined
-    ) {
-      const targetDepartmentId =
-        (changedFields.departmentId as Types.ObjectId) ||
-        employeeBefore.departmentId;
-      const targetDesignationId =
-        (changedFields.designationId as Types.ObjectId) ||
-        employeeBefore.designationId;
-      const targetBranchId =
-        (changedFields.branchId as Types.ObjectId) || employeeBefore.branchId;
-      const targetTeamId =
-        changedFields.teamId !== undefined
-          ? (changedFields.teamId as Types.ObjectId | null)
-          : employeeBefore.teamId;
-      const targetManagerId =
-        changedFields.reportingManagerId !== undefined
-          ? (changedFields.reportingManagerId as Types.ObjectId | null)
-          : employeeBefore.reportingManagerId;
-
-      await this.validateRelationships(
-        targetDepartmentId,
-        targetDesignationId,
-        targetBranchId,
-        targetTeamId,
-        targetManagerId,
-        employeeBefore._id,
-      );
-    }
-
     const session = await this.connection.startSession();
     let result: EmployeeResponse;
 
     try {
       await session.withTransaction(async (session: ClientSession) => {
+        const employeeBefore = await this.employeeRepository.findById(
+          id,
+          session,
+        );
+        if (!employeeBefore) {
+          throw new AppError(
+            ErrorCode.RESOURCE_NOT_FOUND,
+            'Employee not found',
+            HttpStatus.NOT_FOUND,
+          );
+        }
+
+        if (dto.workEmail && dto.workEmail !== employeeBefore.workEmail) {
+          const existingEmail = await this.employeeRepository.findByWorkEmail(
+            dto.workEmail,
+            id,
+            session,
+          );
+          if (existingEmail) {
+            throw new AppError(
+              ErrorCode.RESOURCE_ALREADY_EXISTS,
+              'Work email already exists',
+              HttpStatus.CONFLICT,
+            );
+          }
+        }
+
+        const updateData = EmployeeMapper.toUpdateData(dto);
+        const changedFields = getChangedFields(
+          updateData,
+          employeeBefore as unknown as Record<string, unknown>,
+        );
+
+        if (Object.keys(changedFields).length === 0) {
+          result = EmployeeMapper.toResponse(employeeBefore);
+          return;
+        }
+
+        // Validate & lock only relationships that actually changed (plus team-department consistency if either changed)
+        const departmentChanged = changedFields.departmentId !== undefined;
+        const designationChanged = changedFields.designationId !== undefined;
+        const branchChanged = changedFields.branchId !== undefined;
+        const teamChanged = changedFields.teamId !== undefined;
+        const managerChanged = changedFields.reportingManagerId !== undefined;
+
+        if (branchChanged) {
+          await this.assertBranchTransferAllowedByPayroll(
+            employeeBefore,
+            session,
+          );
+        }
+
+        if (
+          departmentChanged ||
+          designationChanged ||
+          branchChanged ||
+          teamChanged ||
+          managerChanged
+        ) {
+          const targetDepartmentId =
+            (changedFields.departmentId as Types.ObjectId) ||
+            employeeBefore.departmentId;
+          const targetDesignationId =
+            (changedFields.designationId as Types.ObjectId) ||
+            employeeBefore.designationId;
+          const targetBranchId =
+            (changedFields.branchId as Types.ObjectId) ||
+            employeeBefore.branchId;
+          const targetTeamId = teamChanged
+            ? (changedFields.teamId as Types.ObjectId | null)
+            : employeeBefore.teamId;
+          const targetManagerId = managerChanged
+            ? (changedFields.reportingManagerId as Types.ObjectId | null)
+            : employeeBefore.reportingManagerId;
+
+          await this.validateRelationships(
+            targetDepartmentId,
+            targetDesignationId,
+            targetBranchId,
+            targetTeamId,
+            targetManagerId,
+            employeeBefore._id,
+            {
+              checkDepartment: departmentChanged,
+              checkDesignation: designationChanged,
+              checkBranch: branchChanged,
+              checkTeam: teamChanged,
+              checkTeamDepartmentMatch: teamChanged || departmentChanged,
+              checkManager: managerChanged,
+              session,
+            },
+          );
+        }
+
         const shouldInvalidatePendingInvites =
           changedFields.workEmail !== undefined && !employeeBefore.userId;
 

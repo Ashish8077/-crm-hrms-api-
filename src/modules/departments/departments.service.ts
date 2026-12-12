@@ -1,7 +1,9 @@
-import { Injectable, HttpStatus } from '@nestjs/common';
+import { Injectable, HttpStatus, Optional } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { Connection, Types } from 'mongoose';
 import { DepartmentRepository } from './repositories/department.repository';
+import { EmployeeRepository } from '../employees/repositories/employee.repository';
+import { TeamRepository } from '../teams/repositories/team.repository';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import {
   AuditAction,
@@ -29,6 +31,8 @@ export class DepartmentsService {
     private readonly departmentRepository: DepartmentRepository,
     private readonly auditLogsService: AuditLogsService,
     @InjectConnection() private readonly connection: Connection,
+    @Optional() private readonly employeeRepository?: EmployeeRepository,
+    @Optional() private readonly teamRepository?: TeamRepository,
   ) {}
 
   async create(
@@ -269,7 +273,33 @@ export class DepartmentsService {
           );
         }
 
-        // NOTE: Soft deletion cascade logic is also deferred based on business rules.
+        if (this.teamRepository) {
+          const hasActiveTeams =
+            await this.teamRepository.existsActiveByDepartment(id, session);
+          if (hasActiveTeams) {
+            throw new AppError(
+              ErrorCode.VALIDATION_ERROR,
+              'Cannot delete department because it has active teams',
+              HttpStatus.CONFLICT,
+            );
+          }
+        }
+
+        if (this.employeeRepository) {
+          const hasActiveEmployees =
+            await this.employeeRepository.existsActiveReference(
+              'departmentId',
+              id,
+              session,
+            );
+          if (hasActiveEmployees) {
+            throw new AppError(
+              ErrorCode.VALIDATION_ERROR,
+              'Cannot delete department because it is currently assigned to active employees',
+              HttpStatus.CONFLICT,
+            );
+          }
+        }
 
         await this.departmentRepository.softDelete(id, actorId, session);
 

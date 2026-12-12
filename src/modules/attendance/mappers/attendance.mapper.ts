@@ -357,17 +357,7 @@ export class AttendanceMapper {
         input.shiftId instanceof Types.ObjectId
           ? input.shiftId
           : new Types.ObjectId(input.shiftId),
-      shiftSnapshot: {
-        name: input.shiftSnapshot.name,
-        code: input.shiftSnapshot.code,
-        startTime: input.shiftSnapshot.startTime,
-        endTime: input.shiftSnapshot.endTime,
-        isOvernight: input.shiftSnapshot.isOvernight,
-        gracePeriodMinutes: input.shiftSnapshot.gracePeriodMinutes,
-        minWorkMinutesForFullDay: input.shiftSnapshot.minWorkMinutesForFullDay,
-        minWorkMinutesForHalfDay: input.shiftSnapshot.minWorkMinutesForHalfDay,
-        overtimeThresholdMinutes: input.shiftSnapshot.overtimeThresholdMinutes,
-      },
+      shiftSnapshot: AttendanceMapper.toShiftSnapshot(input.shiftSnapshot),
       checkInTime: input.checkInTime,
       checkOutTime: null,
       status: input.status ?? AttendanceStatus.CHECKED_IN,

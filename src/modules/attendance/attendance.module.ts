@@ -28,6 +28,7 @@ import { AuditLogsModule } from '../audit-logs/audit-logs.module';
 import { AuthorizationModule } from '../authorization/authorization.module';
 import { WorkSchedulesModule } from '../work-schedules/work-schedules.module';
 import { LeavesModule } from '../leaves/leaves.module';
+import { PayrollPeriodsModule } from '../payroll-periods/payroll-periods.module';
 
 @Module({
   imports: [
@@ -43,12 +44,13 @@ import { LeavesModule } from '../leaves/leaves.module';
         schema: WorkModeRequestSchema,
       },
     ]),
-    EmployeesModule,
-    BranchesModule,
+    forwardRef(() => EmployeesModule),
+    forwardRef(() => BranchesModule),
     AuditLogsModule,
-    AuthorizationModule,
-    WorkSchedulesModule,
+    forwardRef(() => AuthorizationModule),
+    forwardRef(() => WorkSchedulesModule),
     forwardRef(() => LeavesModule),
+    forwardRef(() => PayrollPeriodsModule),
   ],
   controllers: [
     AttendanceController,
