@@ -8897,6 +8897,13 @@ describe('LeavesService', () => {
       ).toBe('EMP-102');
 
       findSummariesMock.mockClear();
+      employeeRepo.findByReportingManager.mockResolvedValueOnce([
+        {
+          _id: empId2,
+          employmentStatus: EmploymentStatus.ACTIVE,
+          deletedAt: null,
+        } as never,
+      ]);
       leaveRequestRepo.findPendingApprovalsByManager.mockResolvedValueOnce({
         data: [makeReq(empId2)] as never,
         meta: {
@@ -10150,6 +10157,156 @@ describe('LeavesService', () => {
       } finally {
         jest.useRealTimers();
       }
+    });
+  });
+
+  describe('Manager direct report eligibility & reassignment consistency', () => {
+    it('getTeamCalendar excludes RESIGNED/TERMINATED employees and self while keeping active direct reports', async () => {
+      const activeReportId = new Types.ObjectId();
+      const resignedReportId = new Types.ObjectId();
+      const terminatedReportId = new Types.ObjectId();
+
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      employeeRepo.findByReportingManager.mockResolvedValueOnce([
+        mockManager,
+        {
+          _id: activeReportId,
+          employeeCode: 'EMP-0039',
+          firstName: 'Disha',
+          lastName: 'Tiwari',
+          employmentStatus: EmploymentStatus.ACTIVE,
+          deletedAt: null,
+        } as never,
+        {
+          _id: resignedReportId,
+          employeeCode: 'EMP-0041',
+          firstName: 'Old',
+          lastName: 'Resigned',
+          employmentStatus: EmploymentStatus.RESIGNED,
+          deletedAt: null,
+        } as never,
+        {
+          _id: terminatedReportId,
+          employeeCode: 'EMP-0042',
+          firstName: 'Old',
+          lastName: 'Terminated',
+          employmentStatus: EmploymentStatus.TERMINATED,
+          deletedAt: null,
+        } as never,
+      ]);
+      leaveRequestRepo.findList.mockResolvedValueOnce({
+        data: [],
+        meta: {
+          total: 0,
+          page: 1,
+          limit: 500,
+          totalPages: 0,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+      holidayRepo.findApplicableHolidays.mockResolvedValueOnce([]);
+
+      const teamCalendar = await service.getTeamCalendar(managerUserId, {
+        startDate: '2026-12-01',
+        endDate: '2026-12-31',
+      });
+
+      expect(teamCalendar.teamMembers).toEqual([
+        {
+          _id: activeReportId,
+          employeeCode: 'EMP-0039',
+          firstName: 'Disha',
+          lastName: 'Tiwari',
+        },
+      ]);
+      expect(leaveRequestRepo.findList).toHaveBeenCalledWith(
+        expect.objectContaining({
+          employeeId: { $in: [activeReportId] },
+        }),
+        1,
+        500,
+      );
+    });
+
+    it('getPendingApprovals scopes by live active direct reports (handles pre-assignment requests and prevents cross-manager leakage)', async () => {
+      const dishaId = new Types.ObjectId();
+      const resignedId = new Types.ObjectId();
+      const unrelatedId = new Types.ObjectId();
+
+      employeeRepo.findByUserId.mockResolvedValue(mockManager);
+      employeeRepo.findByReportingManager.mockResolvedValue([
+        {
+          _id: dishaId,
+          reportingManagerId: mockManager._id,
+          employmentStatus: EmploymentStatus.ACTIVE,
+          deletedAt: null,
+        } as never,
+        {
+          _id: resignedId,
+          reportingManagerId: mockManager._id,
+          employmentStatus: EmploymentStatus.RESIGNED,
+          deletedAt: null,
+        } as never,
+      ]);
+      leaveRequestRepo.findPendingApprovalsByManager.mockResolvedValueOnce({
+        data: [
+          {
+            _id: new Types.ObjectId(),
+            employeeId: dishaId,
+            leaveTypeId: new Types.ObjectId(),
+            leaveTypeSnapshot: {
+              name: 'Casual Leave',
+              code: 'CL',
+              isPaid: true,
+              allowHalfDay: true,
+              deductWeekends: false,
+              deductHolidays: false,
+            },
+            startDate: '2026-12-21',
+            endDate: '2026-12-21',
+            totalDays: 1,
+            isHalfDay: false,
+            halfDaySession: null,
+            yearBreakdown: [{ year: 2026, days: 1 }],
+            reason: 'Pre-assignment leave',
+            reportingManagerId: null,
+            status: LeaveRequestStatus.PENDING,
+            approvalTimeline: [],
+            appliedAt: new Date('2026-12-10T00:00:00.000Z'),
+          } as never,
+        ],
+        meta: {
+          total: 1,
+          page: 1,
+          limit: 10,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const res = await service.getPendingApprovals(managerUserId, {
+        page: 1,
+        limit: 10,
+      });
+
+      expect(res.data).toHaveLength(1);
+      expect(
+        leaveRequestRepo.findPendingApprovalsByManager,
+      ).toHaveBeenCalledWith(mockManager._id, 1, 10, {}, [dishaId]);
+
+      leaveRequestRepo.findPendingApprovalsByManager.mockClear();
+      const leakedRes = await service.getPendingApprovals(managerUserId, {
+        employeeId: unrelatedId.toString(),
+        page: 1,
+        limit: 10,
+      });
+      expect(leakedRes.data).toEqual([]);
+      expect(leakedRes.meta.total).toBe(0);
+      expect(
+        leaveRequestRepo.findPendingApprovalsByManager,
+      ).not.toHaveBeenCalled();
     });
   });
 });

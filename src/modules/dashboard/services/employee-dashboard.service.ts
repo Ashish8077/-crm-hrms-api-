@@ -168,6 +168,7 @@ export class EmployeeDashboardService {
         attendanceDate: att?.attendanceDate ?? null,
         officeVerificationMode: todayAttendance.officeVerificationMode ?? null,
         workMode: att?.workMode ?? null,
+        isRemoteAllowed: Boolean(employee.isRemoteAllowed),
         ...(todayAttendance.approvedWorkMode !== undefined
           ? { approvedWorkMode: todayAttendance.approvedWorkMode }
           : {}),

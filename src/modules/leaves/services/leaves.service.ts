@@ -64,6 +64,7 @@ import {
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
+import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
 import { LeaveCalculationUtil } from '../utils/leave-calculation.util';
 import { AttendanceCalculationUtil } from '../../attendance/utils/attendance-calculation.util';
 import { CreateLeaveTypeDto } from '../dto/create-leave-type.dto';
@@ -2204,10 +2205,34 @@ export class LeavesService {
     }
 
     const currentEmployee = await this.getEmployeeForUser(userId);
+    const page = query.page || 1;
+    const limit = query.limit || 20;
+
+    const directReports = await this.getActiveDirectReports(
+      currentEmployee._id,
+    );
+    const directReportIds = directReports.map((emp) => emp._id);
+    if (directReportIds.length === 0) {
+      return {
+        data: [],
+        meta: buildPaginationMeta(0, page, limit),
+      };
+    }
+
     const filter: Record<string, unknown> = {};
 
     if (query.employeeId) {
-      filter.employeeId = new Types.ObjectId(query.employeeId);
+      const targetEmpId = query.employeeId;
+      const isDirectReport = directReportIds.some(
+        (id) => id.toString() === targetEmpId,
+      );
+      if (!isDirectReport) {
+        return {
+          data: [],
+          meta: buildPaginationMeta(0, page, limit),
+        };
+      }
+      filter.employeeId = new Types.ObjectId(targetEmpId);
     }
     if (query.leaveTypeId) {
       filter.leaveTypeId = new Types.ObjectId(query.leaveTypeId);
@@ -2224,9 +2249,10 @@ export class LeavesService {
 
     const result = await this.leaveRequestRepo.findPendingApprovalsByManager(
       currentEmployee._id,
-      query.page || 1,
-      query.limit || 20,
+      page,
+      limit,
       filter,
+      directReportIds,
     );
 
     return {
@@ -4054,9 +4080,7 @@ export class LeavesService {
     }
     const manager = await this.getEmployeeForUser(userId);
 
-    const directReports = await this.employeeRepo.findByReportingManager(
-      manager._id,
-    );
+    const directReports = await this.getActiveDirectReports(manager._id);
     const teamMemberIds = directReports.map((emp) => emp._id);
 
     const [leavesResult, holidays] = await Promise.all([
@@ -4175,6 +4199,25 @@ export class LeavesService {
       );
     }
     return employee;
+  }
+
+  private async getActiveDirectReports(
+    managerEmployeeId: Types.ObjectId,
+  ): Promise<EmployeeLean[]> {
+    const directReports =
+      typeof this.employeeRepo.findActiveByReportingManager === 'function'
+        ? await this.employeeRepo.findActiveByReportingManager(
+            managerEmployeeId,
+          )
+        : await this.employeeRepo.findByReportingManager(managerEmployeeId);
+
+    const managerIdStr = managerEmployeeId.toString();
+    return directReports.filter(
+      (emp) =>
+        !emp.deletedAt &&
+        emp._id.toString() !== managerIdStr &&
+        ActiveEmploymentStatuses.includes(emp.employmentStatus),
+    );
   }
 
   /**
