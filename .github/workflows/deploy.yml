@@ -12,6 +12,29 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Validate SSH Private Key
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          set -e
+
+          if [ -z "$SSH_PRIVATE_KEY" ]; then
+            echo "ERROR: VPS_SSH_KEY secret is empty"
+            exit 1
+          fi
+
+          printf '%s\n' "$SSH_PRIVATE_KEY" > /tmp/deploy_key
+          chmod 600 /tmp/deploy_key
+
+          if ssh-keygen -y -P "" -f /tmp/deploy_key > /dev/null 2>&1; then
+            echo "SSH PRIVATE KEY IS VALID"
+          else
+            echo "ERROR: SSH PRIVATE KEY FORMAT INVALID"
+            exit 1
+          fi
+
+          rm -f /tmp/deploy_key
+
       - name: Deploy Backend to Hostinger VPS
         uses: appleboy/ssh-action@v1.2.0
         with:
@@ -19,11 +42,32 @@ jobs:
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
           port: 22
+          timeout: 30s
+          command_timeout: 15m
+
           script: |
             set -e
+
+            echo "Starting HRMS Backend Deployment"
+
             cd /var/www/hrms/backend
+
+            echo "Pulling latest main branch code"
             git pull --ff-only origin main
+
+            echo "Installing dependencies"
             pnpm install --frozen-lockfile
+
+            echo "Building backend"
             pnpm run build
+
+            echo "Restarting HRMS API"
             pm2 restart hrms-api --update-env
+
             pm2 save
+
+            echo "Checking application status"
+            pm2 status hrms-api
+
+            echo "HRMS Backend Deployment Completed Successfully"
+
