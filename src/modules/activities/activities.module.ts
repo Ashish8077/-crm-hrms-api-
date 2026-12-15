@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { Module, forwardRef } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import {
   CrmActivity,
@@ -13,6 +13,7 @@ import { DealsModule } from '../deals/deals.module';
 import { EmployeesModule } from '../employees/employees.module';
 import { LeadsModule } from '../leads/leads.module';
 import { RolesModule } from '../roles/roles.module';
+import { AuthorizationModule } from '../authorization/authorization.module';
 import { TasksModule } from '../tasks/tasks.module';
 import { UsersModule } from '../users/users.module';
 import { ActivitiesController } from './activities.controller';
@@ -26,6 +27,7 @@ import { ActivitiesService } from './activities.service';
     TasksModule,
     UsersModule,
     RolesModule,
+    forwardRef(() => AuthorizationModule),
     EmployeesModule,
     AuditLogsModule,
     LeadsModule,

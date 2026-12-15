@@ -6,6 +6,11 @@ export const DEAL_MAX_NOTES = 100;
 export const DEAL_MAX_DOCUMENTS = 50;
 export const DEAL_HIGH_VALUE_APPROVAL_THRESHOLD = 100000;
 
+export const DEAL_APPROVAL_LIMITS = {
+  TIER_1_MANAGER_MAX: 500_000,
+  TIER_2_HEAD_FINANCE_MAX: 2_500_000,
+} as const;
+
 export enum DealPriority {
   LOW = 'LOW',
   MEDIUM = 'MEDIUM',

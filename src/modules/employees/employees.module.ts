@@ -23,7 +23,13 @@ import {
   InvitationToken,
   InvitationTokenSchema,
 } from './schemas/invitation-token.schema';
+import {
+  EmployeeTransferHistory,
+  EmployeeTransferHistorySchema,
+} from './schemas/employee-transfer-history.schema';
+import { EmployeeTransferHistoryRepository } from './repositories/employee-transfer-history.repository';
 import { AuditLogsModule } from '../audit-logs/audit-logs.module';
+import { AuthModule } from '../auth/auth.module';
 import { DepartmentsModule } from '../departments/departments.module';
 import { DesignationsModule } from '../designations/designations.module';
 import { BranchesModule } from '../branches/branches.module';
@@ -33,6 +39,7 @@ import { RolesModule } from '../roles/roles.module';
 import { PermissionsModule } from '../permissions/permissions.module';
 import { AuthorizationModule } from '../authorization/authorization.module';
 import { StorageModule } from '../storage/storage.module';
+import { DashboardCoreModule } from '../dashboard/dashboard-core.module';
 import { PayrollPeriodsModule } from '../payroll-periods/payroll-periods.module';
 
 @Module({
@@ -42,8 +49,13 @@ import { PayrollPeriodsModule } from '../payroll-periods/payroll-periods.module'
       { name: EmployeeStatusHistory.name, schema: EmployeeStatusHistorySchema },
       { name: EmployeeDocument.name, schema: EmployeeDocumentSchema },
       { name: InvitationToken.name, schema: InvitationTokenSchema },
+      {
+        name: EmployeeTransferHistory.name,
+        schema: EmployeeTransferHistorySchema,
+      },
     ]),
     AuditLogsModule,
+    forwardRef(() => AuthModule),
     forwardRef(() => DepartmentsModule),
     forwardRef(() => DesignationsModule),
     forwardRef(() => BranchesModule),
@@ -53,6 +65,7 @@ import { PayrollPeriodsModule } from '../payroll-periods/payroll-periods.module'
     PermissionsModule,
     forwardRef(() => AuthorizationModule),
     StorageModule,
+    DashboardCoreModule,
     forwardRef(() => PayrollPeriodsModule),
   ],
   controllers: [EmployeesController],
@@ -64,6 +77,7 @@ import { PayrollPeriodsModule } from '../payroll-periods/payroll-periods.module'
     EmployeeStatusHistoryRepository,
     EmployeeDocumentRepository,
     InvitationTokenRepository,
+    EmployeeTransferHistoryRepository,
     InvitationEmailService,
     HrmsAccessGuard,
   ],
@@ -75,6 +89,7 @@ import { PayrollPeriodsModule } from '../payroll-periods/payroll-periods.module'
     EmployeeStatusHistoryRepository,
     EmployeeDocumentRepository,
     InvitationTokenRepository,
+    EmployeeTransferHistoryRepository,
     InvitationEmailService,
     HrmsAccessGuard,
   ],

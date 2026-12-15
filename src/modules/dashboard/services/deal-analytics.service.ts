@@ -27,6 +27,10 @@ export class DealAnalyticsService {
     return { createdAt: dateFilter };
   }
 
+  private buildScopeOwnerMatch(scope: DataScope): Record<string, unknown> {
+    return buildOwnerIdScopeFilter(scope, 'ownerId');
+  }
+
   async getDealKpiSummary(
     scope: DataScope,
     startDate?: string,
@@ -34,7 +38,7 @@ export class DealAnalyticsService {
     currencyFilter?: string,
   ) {
     const matchFilter: Record<string, unknown> = {
-      ...buildOwnerIdScopeFilter(scope, 'ownerId'),
+      ...this.buildScopeOwnerMatch(scope),
       deletedAt: null,
       ...this.buildDateFilter(startDate, endDate),
     };
@@ -164,7 +168,7 @@ export class DealAnalyticsService {
     currencyFilter?: string,
   ) {
     const matchFilter: Record<string, unknown> = {
-      ...buildOwnerIdScopeFilter(scope, 'ownerId'),
+      ...this.buildScopeOwnerMatch(scope),
       deletedAt: null,
       ...this.buildDateFilter(startDate, endDate),
     };
@@ -255,7 +259,7 @@ export class DealAnalyticsService {
     currencyFilter?: string,
   ) {
     const matchFilter: Record<string, unknown> = {
-      ...buildOwnerIdScopeFilter(scope, 'ownerId'),
+      ...this.buildScopeOwnerMatch(scope),
       deletedAt: null,
       ...this.buildDateFilter(startDate, endDate),
     };
@@ -308,7 +312,10 @@ export class DealAnalyticsService {
       },
       {
         $group: {
-          _id: '$period',
+          _id: {
+            period: '$period',
+            currency: { $ifNull: ['$currency', DEFAULT_CURRENCY] },
+          },
           dealsCreated: { $sum: 1 },
           dealsWon: {
             $sum: { $cond: [{ $eq: ['$status', DealStatus.WON] }, 1, 0] },
@@ -329,12 +336,12 @@ export class DealAnalyticsService {
           },
         },
       },
-      { $sort: { _id: 1 } },
+      { $sort: { '_id.period': 1, '_id.currency': 1 } },
     ];
 
     const results = await this.dealModel
       .aggregate<{
-        _id: string;
+        _id: { period: string; currency: string };
         dealsCreated: number;
         dealsWon: number;
         dealsClosed: number;
@@ -342,26 +349,75 @@ export class DealAnalyticsService {
       }>(pipeline)
       .exec();
 
+    const currenciesSeen = new Set<string>();
+    const periodMap = new Map<
+      string,
+      {
+        dealsCreated: number;
+        dealsWon: number;
+        dealsClosed: number;
+        revenueByCurrency: Record<string, number>;
+      }
+    >();
+    const totalRevenueByCurrency: Record<string, number> = {};
+
+    for (const r of results) {
+      const periodKey = r._id.period;
+      const curr = (r._id.currency || DEFAULT_CURRENCY).toUpperCase();
+      currenciesSeen.add(curr);
+      const entry = periodMap.get(periodKey) || {
+        dealsCreated: 0,
+        dealsWon: 0,
+        dealsClosed: 0,
+        revenueByCurrency: {},
+      };
+      entry.dealsCreated += r.dealsCreated;
+      entry.dealsWon += r.dealsWon;
+      entry.dealsClosed += r.dealsClosed;
+      const rev = scope.canViewFinancial
+        ? Number((r.revenueWon || 0).toFixed(2))
+        : 0;
+      if (scope.canViewFinancial) {
+        entry.revenueByCurrency[curr] = Number(
+          ((entry.revenueByCurrency[curr] || 0) + rev).toFixed(2),
+        );
+        totalRevenueByCurrency[curr] = Number(
+          ((totalRevenueByCurrency[curr] || 0) + rev).toFixed(2),
+        );
+      }
+      periodMap.set(periodKey, entry);
+    }
+
+    const currencyList = Array.from(currenciesSeen).sort();
+    const resolvedCurrency = currencyFilter
+      ? currencyFilter.toUpperCase()
+      : currencyList.length === 1
+        ? currencyList[0]
+        : currencyList.includes(DEFAULT_CURRENCY)
+          ? DEFAULT_CURRENCY
+          : currencyList[0] || DEFAULT_CURRENCY;
+
     let totalRevenueWon = 0;
     let peakPeriod = '';
     let peakPeriodRevenue = 0;
 
-    const trends = results.map((r) => {
+    const trends = Array.from(periodMap.entries()).map(([periodKey, p]) => {
       const revenue = scope.canViewFinancial
-        ? Number(r.revenueWon.toFixed(2))
+        ? Number((p.revenueByCurrency[resolvedCurrency] || 0).toFixed(2))
         : 0;
       totalRevenueWon += revenue;
       if (revenue > peakPeriodRevenue) {
         peakPeriodRevenue = revenue;
-        peakPeriod = r._id;
+        peakPeriod = periodKey;
       }
 
       return {
-        period: r._id,
-        dealsCreated: r.dealsCreated,
-        dealsWon: r.dealsWon,
-        dealsClosed: r.dealsClosed,
+        period: periodKey,
+        dealsCreated: p.dealsCreated,
+        dealsWon: p.dealsWon,
+        dealsClosed: p.dealsClosed,
         revenueWon: revenue,
+        revenueByCurrency: scope.canViewFinancial ? p.revenueByCurrency : null,
       };
     });
 
@@ -372,11 +428,16 @@ export class DealAnalyticsService {
 
     return {
       granularity,
-      currency: currencyFilter || DEFAULT_CURRENCY,
+      currency: resolvedCurrency,
+      isMixedCurrency: !currencyFilter && currencyList.length > 1,
+      currencies: currencyList,
       financialDataHidden: !scope.canViewFinancial,
       trends,
       summary: {
         totalRevenueWon: Number(totalRevenueWon.toFixed(2)),
+        totalRevenueByCurrency: scope.canViewFinancial
+          ? totalRevenueByCurrency
+          : null,
         avgPeriodRevenue: avgRevenue,
         peakPeriod,
         peakPeriodRevenue: Number(peakPeriodRevenue.toFixed(2)),
@@ -402,7 +463,7 @@ export class DealAnalyticsService {
     );
 
     const matchFilter: Record<string, unknown> = {
-      ...buildOwnerIdScopeFilter(scope, 'ownerId'),
+      ...this.buildScopeOwnerMatch(scope),
       deletedAt: null,
       status: DealStatus.OPEN,
     };
@@ -419,6 +480,33 @@ export class DealAnalyticsService {
       .lean()
       .exec();
 
+    const currenciesSeen = new Set<string>();
+    const pipelineByCurrency: Record<string, number> = {};
+    const weightedByCurrency: Record<string, number> = {};
+
+    for (const deal of openDeals) {
+      const dealCurrency = (deal.currency || DEFAULT_CURRENCY).toUpperCase();
+      currenciesSeen.add(dealCurrency);
+      if (scope.canViewFinancial) {
+        const prob = deal.probability || 10;
+        pipelineByCurrency[dealCurrency] = Number(
+          ((pipelineByCurrency[dealCurrency] || 0) + deal.amount).toFixed(2),
+        );
+        weightedByCurrency[dealCurrency] = Number(
+          (
+            (weightedByCurrency[dealCurrency] || 0) +
+            (deal.amount * prob) / 100
+          ).toFixed(2),
+        );
+      }
+    }
+
+    const resolvedCurrency = currencyFilter
+      ? currencyFilter.toUpperCase()
+      : currenciesSeen.size === 1
+        ? Array.from(currenciesSeen)[0]
+        : DEFAULT_CURRENCY;
+
     let pipelineValue = 0;
     let weightedForecast = 0;
     let closingThisQuarterCount = 0;
@@ -431,22 +519,30 @@ export class DealAnalyticsService {
       name: string;
       expectedCloseDate: string | null;
       daysStalled: number;
-      amount: number;
+      amount: number | null;
+      currency: string;
       stage: string;
     }> = [];
 
     for (const deal of openDeals) {
+      const dealCurrency = (deal.currency || DEFAULT_CURRENCY).toUpperCase();
+      const inResolvedCurrency = dealCurrency === resolvedCurrency;
       const amt = scope.canViewFinancial ? deal.amount : 0;
       const prob = deal.probability || 10;
-      pipelineValue += amt;
-      weightedForecast += (amt * prob) / 100;
+
+      if (inResolvedCurrency) {
+        pipelineValue += amt;
+        weightedForecast += (amt * prob) / 100;
+      }
 
       if (deal.expectedCloseDate) {
         const closeDate = new Date(deal.expectedCloseDate);
         if (closeDate >= quarterStartDate && closeDate <= quarterEndDate) {
           closingThisQuarterCount++;
-          closingThisQuarterAmount += amt;
-          closingThisQuarterWeighted += (amt * prob) / 100;
+          if (inResolvedCurrency) {
+            closingThisQuarterAmount += amt;
+            closingThisQuarterWeighted += (amt * prob) / 100;
+          }
         }
 
         // Stalled detection: expectedCloseDate in past OR updatedAt > 14 days ago in early stage
@@ -466,7 +562,8 @@ export class DealAnalyticsService {
               ? deal.expectedCloseDate.toISOString().slice(0, 10)
               : null,
             daysStalled,
-            amount: amt,
+            amount: scope.canViewFinancial ? amt : null,
+            currency: dealCurrency,
             stage: deal.stage,
           });
         }
@@ -486,14 +583,24 @@ export class DealAnalyticsService {
 
     return {
       forecastPeriod: `Q${targetQuarter}-${targetYear}`,
-      currency: currencyFilter || DEFAULT_CURRENCY,
+      currency: resolvedCurrency,
       financialDataHidden: !scope.canViewFinancial,
-      pipelineValue: Number(pipelineValue.toFixed(2)),
-      weightedForecast: Number(weightedForecast.toFixed(2)),
+      pipelineValue: scope.canViewFinancial
+        ? Number(pipelineValue.toFixed(2))
+        : null,
+      weightedForecast: scope.canViewFinancial
+        ? Number(weightedForecast.toFixed(2))
+        : null,
+      pipelineByCurrency: scope.canViewFinancial ? pipelineByCurrency : null,
+      weightedByCurrency: scope.canViewFinancial ? weightedByCurrency : null,
       closingThisQuarter: {
         count: closingThisQuarterCount,
-        pipelineAmount: Number(closingThisQuarterAmount.toFixed(2)),
-        weightedAmount: Number(closingThisQuarterWeighted.toFixed(2)),
+        pipelineAmount: scope.canViewFinancial
+          ? Number(closingThisQuarterAmount.toFixed(2))
+          : null,
+        weightedAmount: scope.canViewFinancial
+          ? Number(closingThisQuarterWeighted.toFixed(2))
+          : null,
       },
       atRiskDeals: atRiskDeals.slice(0, 10),
       confidence,
@@ -508,7 +615,7 @@ export class DealAnalyticsService {
 
     return this.dealModel
       .countDocuments({
-        ...buildOwnerIdScopeFilter(scope, 'ownerId'),
+        ...this.buildScopeOwnerMatch(scope),
         status: DealStatus.OPEN,
         deletedAt: null,
         expectedCloseDate: { $gte: today, $lte: nextWeek },
@@ -520,11 +627,13 @@ export class DealAnalyticsService {
     scope: DataScope,
     startDate?: string,
     endDate?: string,
+    currencyFilter?: string,
   ) {
+    const targetCurrency = (currencyFilter || DEFAULT_CURRENCY).toUpperCase();
     const pipeline: PipelineStage[] = [
       {
         $match: {
-          ...buildOwnerIdScopeFilter(scope, 'ownerId'),
+          ...this.buildScopeOwnerMatch(scope),
           status: DealStatus.WON,
           deletedAt: null,
           ...this.buildDateFilter(startDate, endDate),
@@ -532,7 +641,10 @@ export class DealAnalyticsService {
       },
       {
         $group: {
-          _id: '$ownerId',
+          _id: {
+            ownerId: '$ownerId',
+            currency: { $ifNull: ['$currency', DEFAULT_CURRENCY] },
+          },
           dealsWon: { $sum: 1 },
           revenueGenerated: { $sum: '$amount' },
         },
@@ -541,20 +653,46 @@ export class DealAnalyticsService {
 
     const results = await this.dealModel
       .aggregate<{
-        _id: Types.ObjectId;
+        _id: { ownerId: Types.ObjectId; currency: string };
         dealsWon: number;
         revenueGenerated: number;
       }>(pipeline)
       .exec();
-    return new Map<string, { dealsWon: number; revenueGenerated: number }>(
-      results.map((r) => [
-        r._id.toString(),
-        { dealsWon: r.dealsWon, revenueGenerated: r.revenueGenerated },
-      ]),
-    );
+
+    const byOwner = new Map<
+      string,
+      {
+        dealsWon: number;
+        revenueGenerated: number;
+        revenueByCurrency: Record<string, number>;
+      }
+    >();
+
+    for (const row of results) {
+      const ownerStr = row._id.ownerId.toString();
+      const cur = (row._id.currency || DEFAULT_CURRENCY).toUpperCase();
+      const entry = byOwner.get(ownerStr) ?? {
+        dealsWon: 0,
+        revenueGenerated: 0,
+        revenueByCurrency: {},
+      };
+      entry.dealsWon += row.dealsWon;
+      entry.revenueByCurrency[cur] = Number(
+        ((entry.revenueByCurrency[cur] || 0) + row.revenueGenerated).toFixed(2),
+      );
+      if (cur === targetCurrency) {
+        entry.revenueGenerated = entry.revenueByCurrency[cur];
+      }
+      byOwner.set(ownerStr, entry);
+    }
+
+    return byOwner;
   }
 
-  async getWonDealsByOwnerForRep(ownerId: Types.ObjectId) {
+  async getWonDealsByOwnerForRep(
+    ownerId: Types.ObjectId,
+    preferredCurrency?: string,
+  ) {
     const deals = await this.dealModel
       .find({
         ownerId,
@@ -568,15 +706,16 @@ export class DealAnalyticsService {
     let won = 0;
     let lost = 0;
     let open = 0;
-    let wonRevenue = 0;
-    let currency = DEFAULT_CURRENCY;
+    const wonRevenueByCurrency: Record<string, number> = {};
 
     for (const d of deals) {
       total++;
       if (d.status === DealStatus.WON) {
         won++;
-        wonRevenue += d.amount;
-        if (d.currency) currency = d.currency;
+        const cur = (d.currency || DEFAULT_CURRENCY).toUpperCase();
+        wonRevenueByCurrency[cur] = Number(
+          ((wonRevenueByCurrency[cur] || 0) + d.amount).toFixed(2),
+        );
       } else if (d.status === DealStatus.LOST) {
         lost++;
       } else {
@@ -584,13 +723,23 @@ export class DealAnalyticsService {
       }
     }
 
+    const wonCurrencies = Object.keys(wonRevenueByCurrency);
+    const normalizedPreferred = preferredCurrency?.toUpperCase();
+    const currency =
+      normalizedPreferred && normalizedPreferred in wonRevenueByCurrency
+        ? normalizedPreferred
+        : wonCurrencies.includes(DEFAULT_CURRENCY)
+          ? DEFAULT_CURRENCY
+          : wonCurrencies[0] || normalizedPreferred || DEFAULT_CURRENCY;
+
     return {
       total,
       won,
       lost,
       open,
-      wonRevenue: Number(wonRevenue.toFixed(2)),
+      wonRevenue: wonRevenueByCurrency[currency] ?? 0,
       currency,
+      wonRevenueByCurrency,
     };
   }
 }

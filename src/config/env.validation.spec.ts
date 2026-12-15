@@ -122,6 +122,8 @@ describe('envValidationSchema', () => {
         SMTP_USER: 'apikey',
         SMTP_PASS: 'SG.valid_production_secret_key',
         SMTP_FROM: '"HR Team" <hr@company.com>',
+        FRONTEND_URL: 'https://app.company.com',
+        EMAIL_WEBHOOK_SECRET: 'c'.repeat(32),
       };
 
       const result = envValidationSchema.validate(prodEnv);
@@ -132,6 +134,32 @@ describe('envValidationSchema', () => {
       expect(value.SMTP_USER).toBe('apikey');
       expect(value.SMTP_PASS).toBe('SG.valid_production_secret_key');
       expect(value.SMTP_FROM).toBe('"HR Team" <hr@company.com>');
+    });
+
+    it('P1.4: enforces EMAIL_WEBHOOK_SECRET and FRONTEND_URL/APP_BASE_URL in production', () => {
+      const missingSecret = {
+        ...baseValidEnv,
+        NODE_ENV: 'production',
+        SMTP_HOST: 'smtp.sendgrid.net',
+        SMTP_USER: 'apikey',
+        SMTP_PASS: 'SG.valid',
+        APP_BASE_URL: 'https://crm.company.com',
+      };
+      expect(
+        envValidationSchema.validate(missingSecret).error?.message,
+      ).toContain('"EMAIL_WEBHOOK_SECRET" is required');
+
+      const missingPortalBase = {
+        ...baseValidEnv,
+        NODE_ENV: 'production',
+        SMTP_HOST: 'smtp.sendgrid.net',
+        SMTP_USER: 'apikey',
+        SMTP_PASS: 'SG.valid',
+        EMAIL_WEBHOOK_SECRET: 'c'.repeat(32),
+      };
+      expect(
+        envValidationSchema.validate(missingPortalBase).error?.message,
+      ).toContain('FRONTEND_URL or APP_BASE_URL');
     });
   });
 
@@ -170,6 +198,8 @@ describe('envValidationSchema', () => {
         SMTP_HOST: 'smtp.sendgrid.net',
         SMTP_USER: 'apikey',
         SMTP_PASS: 'SG.valid',
+        APP_BASE_URL: 'https://crm.company.com',
+        EMAIL_WEBHOOK_SECRET: 'c'.repeat(32),
       };
       const prodValidation = envValidationSchema.validate(prodEnv);
       expect(prodValidation.error).toBeUndefined();
@@ -197,6 +227,8 @@ describe('envValidationSchema', () => {
         SMTP_HOST: 'smtp.sendgrid.net',
         SMTP_USER: 'apikey',
         SMTP_PASS: 'SG.valid',
+        APP_BASE_URL: 'https://crm.company.com',
+        EMAIL_WEBHOOK_SECRET: 'c'.repeat(32),
         COOKIE_SECURE: 'false',
         TRUST_PROXY: 'loopback',
         TRUSTED_PROXY_IPS: '10.0.0.5, 172.16.0.0/12',
@@ -341,6 +373,8 @@ describe('envValidationSchema', () => {
         SMTP_HOST: 'smtp.sendgrid.net',
         SMTP_USER: 'apikey',
         SMTP_PASS: 'SG.valid',
+        FRONTEND_URL: 'https://app.company.com',
+        EMAIL_WEBHOOK_SECRET: 'c'.repeat(32),
       };
 
       const validation = envValidationSchema.validate(prodEnv);
@@ -437,6 +471,8 @@ describe('envValidationSchema', () => {
           SMTP_HOST: 'smtp.sendgrid.net',
           SMTP_USER: 'apikey',
           SMTP_PASS: 'SG.valid',
+          APP_BASE_URL: 'https://crm.company.com',
+          EMAIL_WEBHOOK_SECRET: 'c'.repeat(32),
           ATTENDANCE_IP_SIMULATION_ENABLED: 'true',
         }).error?.message,
       ).toContain('cannot be enabled outside development');

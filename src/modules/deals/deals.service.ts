@@ -46,7 +46,10 @@ import {
   isOwnerIdAllowedInScope,
   isUnrestrictedOrgScope,
 } from '../dashboard/types/data-scope.types';
+import { isEntityWithinDataScope } from '../dashboard/services/hierarchy-scope.helper';
 import { DashboardCacheService } from '../dashboard/services/dashboard-cache.service';
+import { CrmNotificationsService } from '../dashboard/services/crm-notifications.service';
+import { NotificationCategory } from '../tasks/schemas/activity-notification.schema';
 import { TaskAutomationService } from '../tasks/services/task-automation.service';
 import { AuthorizationService } from '../authorization/authorization.service';
 import { PermissionKeys } from '../permissions/constants/permission.constant';
@@ -72,6 +75,7 @@ import {
   DEFAULT_CURRENCY,
   DEFAULT_PIPELINE,
   DEFAULT_STAGE_FORECAST_MAP,
+  DEAL_APPROVAL_LIMITS,
   DEAL_CACHE_KEYS,
   DEAL_HIGH_VALUE_APPROVAL_THRESHOLD,
   DEAL_MAX_DOCUMENTS,
@@ -103,14 +107,11 @@ import { UpdateDealActivityDto } from './dto/update-deal-activity.dto';
 import { ForecastQueryDto } from './dto/forecast-query.dto';
 import { ApproveDealDto, DealApprovalDecision } from './dto/approve-deal.dto';
 import { UploadDealDocumentDto } from './dto/upload-deal-document.dto';
-
-const ALLOWED_DOCUMENT_MIME_TYPES = [
-  'application/pdf',
-  'image/jpeg',
-  'image/png',
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-];
-const MAX_DOCUMENT_FILE_SIZE = 10 * 1024 * 1024; // 10MB
+import {
+  assertValidCrmUploadFile,
+  CRM_DOCUMENT_MAX_BYTES,
+  CRM_DOCUMENT_MIME_TYPES,
+} from '../../common/utils/crm-document-upload.util';
 
 export interface DealRelatedSummary {
   company: {
@@ -195,6 +196,8 @@ export class DealsService {
     @Optional()
     @Inject(forwardRef(() => TaskAutomationService))
     private readonly taskAutomationService?: TaskAutomationService,
+    @Optional()
+    private readonly crmNotificationsService?: CrmNotificationsService,
   ) {}
 
   private async normalizeCaller(
@@ -278,7 +281,7 @@ export class DealsService {
       createdBy?: Types.ObjectId | string | null;
     },
     scope: DataScope,
-    usesRealScope: boolean,
+    usesRealScope = true,
   ): boolean {
     if (!usesRealScope && scope.scopeLevel === 'ORGANIZATION') {
       return true;
@@ -423,6 +426,7 @@ export class DealsService {
 
   private async validateCompany(
     companyId: Types.ObjectId,
+    scope: DataScope,
     session?: ClientSession,
   ): Promise<void> {
     const company = await this.companyRepository.findById(companyId, session);
@@ -433,11 +437,19 @@ export class DealsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    if (!isEntityWithinDataScope(company, scope)) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Associated company is outside your authorized scope',
+        HttpStatus.FORBIDDEN,
+      );
+    }
   }
 
   private async validateContact(
     contactId: Types.ObjectId,
-    expectedCompanyId?: Types.ObjectId | null,
+    expectedCompanyId: Types.ObjectId | null | undefined,
+    scope: DataScope,
     session?: ClientSession,
   ): Promise<void> {
     const contact = await this.contactRepository.findById(contactId, session);
@@ -446,6 +458,13 @@ export class DealsService {
         ErrorCode.RESOURCE_NOT_FOUND,
         'Associated contact not found',
         HttpStatus.NOT_FOUND,
+      );
+    }
+    if (!isEntityWithinDataScope(contact, scope)) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Associated contact is outside your authorized scope',
+        HttpStatus.FORBIDDEN,
       );
     }
     if (
@@ -461,11 +480,14 @@ export class DealsService {
     }
   }
 
-  private async validateLead(leadId: Types.ObjectId): Promise<void> {
+  private async validateLead(
+    leadId: Types.ObjectId,
+    scope: DataScope,
+  ): Promise<void> {
     if (!this.leadModel) return;
     const lead = await this.leadModel
       .findOne({ _id: leadId, deletedAt: null })
-      .select('_id')
+      .select('_id ownerId createdBy')
       .lean()
       .exec();
     if (!lead) {
@@ -473,6 +495,13 @@ export class DealsService {
         ErrorCode.RESOURCE_NOT_FOUND,
         'Associated lead not found',
         HttpStatus.NOT_FOUND,
+      );
+    }
+    if (!isEntityWithinDataScope(lead, scope)) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Associated lead is outside your authorized scope',
+        HttpStatus.FORBIDDEN,
       );
     }
   }
@@ -521,12 +550,19 @@ export class DealsService {
     const contactId = dto.contactId ? new Types.ObjectId(dto.contactId) : null;
     const leadId = dto.leadId ? new Types.ObjectId(dto.leadId) : null;
 
-    if (companyId) await this.validateCompany(companyId);
-    if (contactId) await this.validateContact(contactId, companyId);
-    if (leadId) await this.validateLead(leadId);
+    if (companyId) await this.validateCompany(companyId, scope);
+    if (contactId) await this.validateContact(contactId, companyId, scope);
+    if (leadId) await this.validateLead(leadId, scope);
 
     const currency = (dto.currency || DEFAULT_CURRENCY).toUpperCase();
     const stage = dto.stage || DealStage.NEW;
+    if (stage === DealStage.CLOSED_WON || stage === DealStage.CLOSED_LOST) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Deals cannot be created directly in a closed stage. Create an open deal and close it via the deal closure workflow.',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
     const status = STAGE_STATUS_MAP[stage] || DealStatus.OPEN;
     const probability =
       dto.probability !== undefined
@@ -651,7 +687,9 @@ export class DealsService {
     const populated = await this.dealRepository.findByIdPopulated(
       createdDeal!._id,
     );
-    return DealMapper.toResponse(populated || createdDeal!);
+    return DealMapper.toResponse(populated || createdDeal!, {
+      canViewFinancial: scope.canViewFinancial,
+    });
   }
 
   async findAll(
@@ -669,7 +707,9 @@ export class DealsService {
 
     const result = await this.dealRepository.findList(queryDto, scopeArg);
     return {
-      data: DealMapper.toResponseList(result.data),
+      data: DealMapper.toResponseList(result.data, {
+        canViewFinancial: scope.canViewFinancial,
+      }),
       meta: result.meta,
     };
   }
@@ -678,7 +718,7 @@ export class DealsService {
     id: Types.ObjectId,
     actorOrCaller: AuthenticatedUser | Types.ObjectId | string,
   ): Promise<DealResponse> {
-    await this.verifyDealAccess(id, actorOrCaller);
+    const { scope } = await this.verifyDealAccess(id, actorOrCaller);
     const deal = await this.dealRepository.findByIdPopulated(id);
     if (!deal) {
       throw new AppError(
@@ -690,6 +730,7 @@ export class DealsService {
     return DealMapper.toResponse(deal, {
       includeNotes: true,
       includeDocuments: true,
+      canViewFinancial: scope.canViewFinancial,
     });
   }
 
@@ -739,55 +780,69 @@ export class DealsService {
 
     const ownerScopeMatch = buildCrmRecordScopeCondition(scope);
 
-    const [company, contact, lead, quotations, tasks] = await Promise.all([
-      canCompanies && existing.companyId
-        ? this.companyRepository.findById(existing.companyId)
-        : Promise.resolve(null),
-      canContacts && existing.contactId
-        ? this.contactRepository.findById(existing.contactId)
-        : Promise.resolve(null),
-      canLeads && existing.leadId && this.leadModel
-        ? this.leadModel
-            .findOne({ _id: existing.leadId, deletedAt: null })
-            .select('_id firstName lastName email phone status source')
-            .lean()
-            .exec()
-        : Promise.resolve(null),
-      canQuotations && this.quotationModel
-        ? this.quotationModel
-            .find({
-              $and: [{ dealId: id, deletedAt: null }, ownerScopeMatch],
-            })
-            .select(
-              '_id quoteNumber revisionNumber title status approvalStatus grandTotalMinor currency expiryDate createdAt',
-            )
-            .sort({ createdAt: -1 })
-            .limit(50)
-            .lean()
-            .exec()
-        : Promise.resolve([]),
-      canTasks && this.taskModel
-        ? this.taskModel
-            .find({
-              deletedAt: null,
-              relatedToType: TaskRelatedEntityType.DEAL,
-              relatedToId: id,
-              ...(scope.scopeLevel === 'ORGANIZATION'
-                ? {}
-                : {
-                    $or: [
-                      { assignedTo: { $in: scope.ownerIds } },
-                      { createdBy: { $in: scope.ownerIds } },
-                    ],
-                  }),
-            })
-            .select('_id title status priority dueDate assignedTo createdAt')
-            .sort({ dueDate: 1 })
-            .limit(50)
-            .lean()
-            .exec()
-        : Promise.resolve([]),
-    ]);
+    const [rawCompany, rawContact, rawLead, quotations, tasks] =
+      await Promise.all([
+        canCompanies && existing.companyId
+          ? this.companyRepository.findById(existing.companyId)
+          : Promise.resolve(null),
+        canContacts && existing.contactId
+          ? this.contactRepository.findById(existing.contactId)
+          : Promise.resolve(null),
+        canLeads && existing.leadId && this.leadModel
+          ? this.leadModel
+              .findOne({ _id: existing.leadId, deletedAt: null })
+              .select(
+                '_id firstName lastName email phone status source ownerId createdBy',
+              )
+              .lean()
+              .exec()
+          : Promise.resolve(null),
+        canQuotations && this.quotationModel
+          ? this.quotationModel
+              .find({
+                $and: [{ dealId: id, deletedAt: null }, ownerScopeMatch],
+              })
+              .select(
+                '_id quoteNumber revisionNumber title status approvalStatus grandTotalMinor currency expiryDate createdAt',
+              )
+              .sort({ createdAt: -1 })
+              .limit(50)
+              .lean()
+              .exec()
+          : Promise.resolve([]),
+        canTasks && this.taskModel
+          ? this.taskModel
+              .find({
+                deletedAt: null,
+                relatedToType: TaskRelatedEntityType.DEAL,
+                relatedToId: id,
+                ...(scope.scopeLevel === 'ORGANIZATION'
+                  ? {}
+                  : {
+                      $or: [
+                        { assignedTo: { $in: scope.ownerIds } },
+                        { createdBy: { $in: scope.ownerIds } },
+                      ],
+                    }),
+              })
+              .select('_id title status priority dueDate assignedTo createdAt')
+              .sort({ dueDate: 1 })
+              .limit(50)
+              .lean()
+              .exec()
+          : Promise.resolve([]),
+      ]);
+
+    const company =
+      rawCompany && isEntityWithinDataScope(rawCompany, scope)
+        ? rawCompany
+        : null;
+    const contact =
+      rawContact && isEntityWithinDataScope(rawContact, scope)
+        ? rawContact
+        : null;
+    const lead =
+      rawLead && isEntityWithinDataScope(rawLead, scope) ? rawLead : null;
 
     return {
       company: company
@@ -942,18 +997,19 @@ export class DealsService {
         : (existing.companyId ?? null);
 
     if (dto.companyId !== undefined && dto.companyId) {
-      await this.validateCompany(new Types.ObjectId(dto.companyId));
+      await this.validateCompany(new Types.ObjectId(dto.companyId), scope);
     }
 
     if (dto.contactId !== undefined && dto.contactId) {
       await this.validateContact(
         new Types.ObjectId(dto.contactId),
         effectiveCompanyId,
+        scope,
       );
     }
 
     if (dto.leadId !== undefined && dto.leadId) {
-      await this.validateLead(new Types.ObjectId(dto.leadId));
+      await this.validateLead(new Types.ObjectId(dto.leadId), scope);
     }
 
     const updateData: Record<string, unknown> = { updatedBy: actorId };
@@ -1062,13 +1118,25 @@ export class DealsService {
     const effectiveStrategic =
       (updateData.strategicAccount as boolean | undefined) ??
       Boolean(existing.strategicAccount);
+    const amountIncreasedAboveApproved =
+      updateData.amount !== undefined &&
+      (updateData.amount as number) > existing.amount;
+    const becameStrategic =
+      updateData.strategicAccount === true && !existing.strategicAccount;
+    const requiresDealApproval =
+      effectiveAmount >= DEAL_HIGH_VALUE_APPROVAL_THRESHOLD ||
+      effectiveStrategic;
     if (
-      (effectiveAmount >= DEAL_HIGH_VALUE_APPROVAL_THRESHOLD ||
-        effectiveStrategic) &&
+      requiresDealApproval &&
       (!existing.approvalStatus ||
-        existing.approvalStatus === DealApprovalStatus.NOT_REQUIRED)
+        existing.approvalStatus === DealApprovalStatus.NOT_REQUIRED ||
+        amountIncreasedAboveApproved ||
+        becameStrategic)
     ) {
       updateData.approvalStatus = DealApprovalStatus.PENDING_APPROVAL;
+      updateData.approvedBy = null;
+      updateData.approvedAt = null;
+      updateData.approvalRemarks = null;
     }
 
     const changedFields = getChangedFields(
@@ -1119,6 +1187,7 @@ export class DealsService {
     return DealMapper.toResponse(populated || updatedDeal!, {
       includeNotes: true,
       includeDocuments: true,
+      canViewFinancial: scope.canViewFinancial,
     });
   }
 
@@ -1128,10 +1197,11 @@ export class DealsService {
     actorOrCaller: AuthenticatedUser | Types.ObjectId | string,
     metadata: ClientMetadata,
   ): Promise<DealResponse> {
-    const { deal: existing, actorId } = await this.verifyDealAccess(
-      id,
-      actorOrCaller,
-    );
+    const {
+      deal: existing,
+      actorId,
+      scope,
+    } = await this.verifyDealAccess(id, actorOrCaller);
 
     if (
       existing.status === DealStatus.WON ||
@@ -1239,6 +1309,7 @@ export class DealsService {
     return DealMapper.toResponse(populated || updatedDeal!, {
       includeNotes: true,
       includeDocuments: true,
+      canViewFinancial: scope.canViewFinancial,
     });
   }
 
@@ -1248,10 +1319,23 @@ export class DealsService {
     actorOrCaller: AuthenticatedUser | Types.ObjectId | string,
     metadata: ClientMetadata,
   ): Promise<DealResponse> {
-    const { deal: existing, actorId } = await this.verifyDealAccess(
-      id,
-      actorOrCaller,
-    );
+    const {
+      deal: existing,
+      actorId,
+      scope,
+    } = await this.verifyDealAccess(id, actorOrCaller);
+
+    if (
+      dto.stage === DealStage.CLOSED_WON &&
+      (existing.approvalStatus === DealApprovalStatus.PENDING_APPROVAL ||
+        existing.approvalStatus === DealApprovalStatus.REJECTED)
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Cannot close deal as WON while approvalStatus is ${existing.approvalStatus}`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
 
     if (
       dto.stage === DealStage.CLOSED_LOST &&
@@ -1349,6 +1433,7 @@ export class DealsService {
     return DealMapper.toResponse(populated || closedDeal!, {
       includeNotes: true,
       includeDocuments: true,
+      canViewFinancial: scope.canViewFinancial,
     });
   }
 
@@ -1358,10 +1443,11 @@ export class DealsService {
     actorOrCaller: AuthenticatedUser | Types.ObjectId | string,
     metadata: ClientMetadata,
   ): Promise<DealResponse> {
-    const { deal: existing, actorId } = await this.verifyDealAccess(
-      id,
-      actorOrCaller,
-    );
+    const {
+      deal: existing,
+      actorId,
+      scope,
+    } = await this.verifyDealAccess(id, actorOrCaller);
 
     if (existing.status === DealStatus.OPEN) {
       throw new AppError(
@@ -1443,6 +1529,7 @@ export class DealsService {
     return DealMapper.toResponse(populated || reopenedDeal!, {
       includeNotes: true,
       includeDocuments: true,
+      canViewFinancial: scope.canViewFinancial,
     });
   }
 
@@ -1504,14 +1591,25 @@ export class DealsService {
     }
 
     await this.invalidateDealAndAnalyticsCaches(id.toString());
+    await this.crmNotificationsService?.notifyUserSafe({
+      recipientUserId: newOwnerId,
+      actorUserId: actorId,
+      category: NotificationCategory.WORKFLOW_AUTOMATION,
+      title: `Deal Assigned: ${existing.title}`,
+      message: dto.reason?.trim()
+        ? `Assigned to you (${dto.reason.trim()}).`
+        : 'This deal has been assigned to you.',
+      entityType: 'Deal',
+      entityId: id,
+    });
 
     const populated = await this.dealRepository.findByIdPopulated(id);
     return DealMapper.toResponse(populated || updatedDeal!, {
       includeNotes: true,
       includeDocuments: true,
+      canViewFinancial: scope.canViewFinancial,
     });
   }
-
   async bulkAssign(
     dto: BulkAssignDealsDto,
     actorOrCaller: AuthenticatedUser | Types.ObjectId | string,
@@ -1572,6 +1670,17 @@ export class DealsService {
       }
     }
     await this.invalidateDealAndAnalyticsCaches();
+    if (assignedCount > 0) {
+      await this.crmNotificationsService?.notifyUserSafe({
+        recipientUserId: newOwnerId,
+        actorUserId: actorId,
+        category: NotificationCategory.WORKFLOW_AUTOMATION,
+        title: `${assignedCount} Deal(s) Assigned`,
+        message: `${assignedCount} deal(s) have been assigned to you.`,
+        entityType: 'Deal',
+        entityId: dealObjectIds[0],
+      });
+    }
 
     return { assignedCount };
   }
@@ -1585,17 +1694,55 @@ export class DealsService {
     const {
       deal: existing,
       actorId,
+      caller,
       scope,
     } = await this.verifyDealAccess(id, actorOrCaller);
 
+    const roles = caller.roleIds?.length
+      ? await this.roleRepository.findActiveByIds(caller.roleIds)
+      : [];
+    const roleKeys = new Set(roles.map((r) => r.key.toLowerCase()));
+
+    if (existing.ownerId && existing.ownerId.equals(actorId)) {
+      const isSuperAdmin = roleKeys.has(SystemRole.SUPER_ADMIN);
+      if (!isSuperAdmin) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'You cannot approve or reject your own deal',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    }
+
+    const resolveApprovalLimit = (): number => {
+      if (
+        roleKeys.has(SystemRole.SUPER_ADMIN) ||
+        roleKeys.has(SystemRole.ADMIN) ||
+        roleKeys.has(SystemRole.BUSINESS_HEAD)
+      ) {
+        return Number.POSITIVE_INFINITY;
+      }
+      if (
+        roleKeys.has(SystemRole.SALES_HEAD) ||
+        roleKeys.has(SystemRole.FINANCE)
+      ) {
+        return DEAL_APPROVAL_LIMITS.TIER_2_HEAD_FINANCE_MAX;
+      }
+      if (roleKeys.has(SystemRole.SALES_MANAGER)) {
+        return DEAL_APPROVAL_LIMITS.TIER_1_MANAGER_MAX;
+      }
+      return 0;
+    };
+
+    const approvalAmountLimit = resolveApprovalLimit();
+    const dealAmount = Number(existing.amount || 0);
     if (
-      existing.ownerId &&
-      existing.ownerId.equals(actorId) &&
-      scope.scopeLevel !== 'ORGANIZATION'
+      dto.decision === DealApprovalDecision.APPROVE &&
+      dealAmount > approvalAmountLimit
     ) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
-        'You cannot approve or reject your own deal outside organization governance scope',
+        `Your role approval authority limit (${approvalAmountLimit.toLocaleString()}) is insufficient for this deal amount (${dealAmount.toLocaleString()}). Escalate to a higher sales authority.`,
         HttpStatus.FORBIDDEN,
       );
     }
@@ -1645,6 +1792,10 @@ export class DealsService {
               note: dto.note ?? null,
               forecastCategoryOverride: dto.forecastCategoryOverride ?? null,
               scopeLevel: scope.scopeLevel,
+              dealAmount,
+              actorApprovalLimit: Number.isFinite(approvalAmountLimit)
+                ? approvalAmountLimit
+                : 'UNLIMITED',
             },
             ipAddress: metadata.ipAddress,
             userAgent: metadata.userAgent,
@@ -1657,11 +1808,26 @@ export class DealsService {
     }
 
     await this.invalidateDealAndAnalyticsCaches(id.toString());
+    await this.crmNotificationsService?.notifyUserSafe({
+      recipientUserId: existing.ownerId,
+      actorUserId: actorId,
+      category: NotificationCategory.DEAL_APPROVAL,
+      title:
+        dto.decision === DealApprovalDecision.APPROVE
+          ? `Deal Approved: ${existing.title}`
+          : `Deal Rejected: ${existing.title}`,
+      message: dto.note?.trim()
+        ? `${dto.decision}: ${dto.note.trim()}`
+        : `Deal approval status updated to ${approvalStatus}.`,
+      entityType: 'Deal',
+      entityId: id,
+    });
 
     const populated = await this.dealRepository.findByIdPopulated(id);
     return DealMapper.toResponse(populated || updatedDeal!, {
       includeNotes: true,
       includeDocuments: true,
+      canViewFinancial: scope.canViewFinancial,
     });
   }
 
@@ -1672,8 +1838,9 @@ export class DealsService {
     Array<{
       stage: DealStage;
       count: number;
-      totalAmount: number;
+      totalAmount: number | null;
       deals: DealResponse[];
+      financialDataHidden?: boolean;
     }>
   > {
     const { actorId, caller } = await this.normalizeCaller(actorOrCaller);
@@ -1692,8 +1859,11 @@ export class DealsService {
     return kanban.map((column) => ({
       stage: column.stage,
       count: column.count,
-      totalAmount: column.totalAmount,
-      deals: DealMapper.toResponseList(column.deals),
+      totalAmount: scope.canViewFinancial ? column.totalAmount : null,
+      deals: DealMapper.toResponseList(column.deals, {
+        canViewFinancial: scope.canViewFinancial,
+      }),
+      ...(scope.canViewFinancial ? {} : { financialDataHidden: true }),
     }));
   }
 
@@ -1702,20 +1872,21 @@ export class DealsService {
     actorOrCaller: AuthenticatedUser | Types.ObjectId | string,
   ): Promise<{
     currency: string;
-    totalPipeline: number;
-    weightedPipeline: number;
+    totalPipeline: number | null;
+    weightedPipeline: number | null;
     count: number;
+    financialDataHidden?: boolean;
     byStage: Array<{
       stage: DealStage;
       count: number;
-      totalAmount: number;
-      weightedAmount: number;
+      totalAmount: number | null;
+      weightedAmount: number | null;
     }>;
     byForecastCategory?: Array<{
       forecastCategory: ForecastCategory;
       count: number;
-      totalAmount: number;
-      weightedAmount: number;
+      totalAmount: number | null;
+      weightedAmount: number | null;
     }>;
   }> {
     if (queryDto.startDate && queryDto.endDate) {
@@ -1740,7 +1911,33 @@ export class DealsService {
         ? undefined
         : actorId;
 
-    return this.dealRepository.getForecast(queryDto, scopeArg);
+    const rawForecast = await this.dealRepository.getForecast(
+      queryDto,
+      scopeArg,
+    );
+    if (scope.canViewFinancial) {
+      return rawForecast;
+    }
+
+    return {
+      currency: rawForecast.currency,
+      count: rawForecast.count,
+      totalPipeline: null,
+      weightedPipeline: null,
+      financialDataHidden: true,
+      byStage: rawForecast.byStage.map((s) => ({
+        stage: s.stage,
+        count: s.count,
+        totalAmount: null,
+        weightedAmount: null,
+      })),
+      byForecastCategory: rawForecast.byForecastCategory?.map((c) => ({
+        forecastCategory: c.forecastCategory,
+        count: c.count,
+        totalAmount: null,
+        weightedAmount: null,
+      })),
+    };
   }
 
   async exportDeals(
@@ -1777,7 +1974,9 @@ export class DealsService {
       userAgent: metadata.userAgent,
     });
 
-    return DealMapper.toResponseList(deals);
+    return DealMapper.toResponseList(deals, {
+      canViewFinancial: scope.canViewFinancial,
+    });
   }
 
   async exportDealsCsv(
@@ -1800,7 +1999,9 @@ export class DealsService {
       scopeArg,
       1000,
     );
-    const mapped = DealMapper.toResponseList(deals);
+    const mapped = DealMapper.toResponseList(deals, {
+      canViewFinancial: scope.canViewFinancial,
+    });
 
     await this.auditLogsService.createAuditLog({
       actorId,
@@ -1928,10 +2129,11 @@ export class DealsService {
     actorOrCaller: AuthenticatedUser | Types.ObjectId | string,
     metadata: ClientMetadata,
   ): Promise<DealResponse> {
-    const { deal: existing, actorId } = await this.verifyDealAccess(
-      dealId,
-      actorOrCaller,
-    );
+    const {
+      deal: existing,
+      actorId,
+      scope,
+    } = await this.verifyDealAccess(dealId, actorOrCaller);
 
     const activeNotesCount = (existing.notes || []).filter(
       (n) => !n.deletedAt,
@@ -1994,6 +2196,7 @@ export class DealsService {
     return DealMapper.toResponse(populated || updatedDeal!, {
       includeNotes: true,
       includeDocuments: true,
+      canViewFinancial: scope.canViewFinancial,
     });
   }
 
@@ -2074,6 +2277,7 @@ export class DealsService {
     return DealMapper.toResponse(populated || updatedDeal!, {
       includeNotes: true,
       includeDocuments: true,
+      canViewFinancial: scope.canViewFinancial,
     });
   }
 
@@ -2115,11 +2319,14 @@ export class DealsService {
       );
     }
 
+    const trustedExtension = assertValidCrmUploadFile(file);
+
     const { key: fileKey } = await this.storageService.uploadFile(
       file,
       `crm/deals/${dealId.toString()}`,
-      ALLOWED_DOCUMENT_MIME_TYPES,
-      MAX_DOCUMENT_FILE_SIZE,
+      [...CRM_DOCUMENT_MIME_TYPES],
+      CRM_DOCUMENT_MAX_BYTES,
+      trustedExtension,
     );
 
     const session = await this.connection.startSession();
@@ -2199,6 +2406,7 @@ export class DealsService {
     return DealMapper.toResponse(populated || updatedDeal!, {
       includeNotes: true,
       includeDocuments: true,
+      canViewFinancial: scope.canViewFinancial,
     });
   }
 
@@ -2228,6 +2436,8 @@ export class DealsService {
     const url = await this.storageService.getSignedDownloadUrl(
       doc.fileKey,
       3600,
+      undefined,
+      { originalFileName: doc.fileName, disposition: 'attachment' },
     );
     return { url, fileName: doc.fileName };
   }

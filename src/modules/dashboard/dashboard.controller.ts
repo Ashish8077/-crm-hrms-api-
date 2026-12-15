@@ -20,6 +20,7 @@ import {
   ApiBearerAuth,
 } from '@nestjs/swagger';
 import type { Response } from 'express';
+import { ParseObjectIdPipe } from '@nestjs/mongoose';
 import { Types } from 'mongoose';
 import {
   RequirePermissions,
@@ -31,8 +32,14 @@ import { ErrorCode } from '../../common/errors/error-codes';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 import { DataScopeService } from './services/data-scope.service';
 import { isOwnerIdAllowedInScope } from './types/data-scope.types';
+import { DEFAULT_CURRENCY } from '../deals/constants/deal.constant';
 import { DashboardService } from './dashboard.service';
 import { ProductAnalyticsService } from './services/product-analytics.service';
+import { AuditLogsService } from '../audit-logs/audit-logs.service';
+import {
+  AuditAction,
+  AuditTargetModel,
+} from '../audit-logs/constants/audit-log.constant';
 import {
   KpiQueryDto,
   FunnelQueryDto,
@@ -46,6 +53,7 @@ import {
   ExportQueryDto,
   SalesDashboardQueryDto,
   ProductsDashboardQueryDto,
+  ContactsCompaniesDashboardQueryDto,
 } from './dto';
 
 @ApiTags('CRM - Analytics & Reports')
@@ -57,7 +65,61 @@ export class DashboardController {
     private readonly dashboardService: DashboardService,
     @Optional()
     private readonly productAnalyticsService?: ProductAnalyticsService,
+    @Optional()
+    private readonly auditLogsService?: AuditLogsService,
   ) {}
+
+  private async recordAuditSafe(
+    actorId: Types.ObjectId | string,
+    action: AuditAction,
+    details: Record<string, unknown>,
+    req?: AuthenticatedRequest,
+    targetId?: Types.ObjectId | string | null,
+  ): Promise<void> {
+    if (!this.auditLogsService) return;
+    try {
+      await this.auditLogsService.createAuditLog({
+        actorId:
+          typeof actorId === 'string' ? new Types.ObjectId(actorId) : actorId,
+        action,
+        targetModel: AuditTargetModel.USER,
+        targetId:
+          targetId && Types.ObjectId.isValid(targetId)
+            ? typeof targetId === 'string'
+              ? new Types.ObjectId(targetId)
+              : targetId
+            : null,
+        details,
+        ipAddress: req?.ip ?? null,
+        userAgent: req?.headers['user-agent'] ?? null,
+      });
+    } catch {
+      // Best-effort analytics audit trail; never fail dashboard reads on audit errors
+    }
+  }
+
+  @Get('sales-hierarchy')
+  @ApiOperation({
+    summary:
+      'Authorized scoped Sales reporting hierarchy nodes without pagination truncation or HR employees.view requirement',
+  })
+  @ApiOkResponse({
+    description:
+      'Flat list of active Sales users in caller DataScope with reportingManagerEmployeeId and reportingManagerUserId links',
+  })
+  @RequireAnyPermission(
+    PermissionKeys.DEALS_VIEW,
+    PermissionKeys.LEADS_VIEW,
+    PermissionKeys.REPORTS_VIEW,
+    PermissionKeys.SALES_REPORTS_VIEW,
+    PermissionKeys.SALES_TARGETS_VIEW,
+  )
+  async getSalesHierarchy(@Req() req: AuthenticatedRequest) {
+    const data = await this.dataScopeService.resolveScopedAssigneeSummaries(
+      req.user,
+    );
+    return { success: true, data };
+  }
 
   @Get('kpis')
   @ApiOperation({ summary: 'Executive KPI summary across all CRM modules' })
@@ -164,11 +226,18 @@ export class DashboardController {
     PermissionKeys.SALES_REPORTS_VIEW,
   )
   async getRepDashboard(
-    @Param('userId') userId: string,
+    @Param('userId', ParseObjectIdPipe) userId: string,
     @Req() req: AuthenticatedRequest,
   ) {
     const scope = await this.dataScopeService.resolveCallerDataScope(req.user);
     const data = await this.dashboardService.getRepDashboard(scope, userId);
+    await this.recordAuditSafe(
+      req.user.userId,
+      AuditAction.DASHBOARD_DRILLDOWN_ACCESSED,
+      { view: 'rep', targetUserId: userId, scopeLevel: scope.scopeLevel },
+      req,
+      userId,
+    );
     return { success: true, data };
   }
 
@@ -210,6 +279,22 @@ export class DashboardController {
 
     const callerUserId = new Types.ObjectId(req.user.userId);
     const data = await this.dashboardService.setQuota(callerUserId, dto);
+    await this.recordAuditSafe(
+      callerUserId,
+      AuditAction.SALES_QUOTA_UPDATED,
+      {
+        targetUserId: dto.userId,
+        year: dto.year,
+        month: dto.month ?? null,
+        quotaAmount: dto.quotaAmount,
+        currency:
+          (data as { currency?: string } | null)?.currency ??
+          dto.currency ??
+          DEFAULT_CURRENCY,
+      },
+      req,
+      dto.userId,
+    );
     return { success: true, data };
   }
 
@@ -297,13 +382,25 @@ export class DashboardController {
     @Res() res: Response,
   ) {
     const scope = await this.dataScopeService.resolveCallerDataScope(req.user);
+    await this.recordAuditSafe(
+      req.user.userId,
+      AuditAction.DASHBOARD_REPORT_EXPORTED,
+      {
+        exportType: 'custom',
+        entity: query.entity,
+        format: query.format ?? 'csv',
+        scopeLevel: scope.scopeLevel,
+        canViewFinancial: scope.canViewFinancial,
+      },
+      req,
+    );
     await this.dashboardService.exportReport(scope, query, res);
   }
 
   @Get('contacts-companies')
   @ApiOperation({
     summary:
-      'Role-scoped Contacts & Companies dashboard analytics (SELF / TEAM / SALES_DEPARTMENT / ORGANIZATION)',
+      'Role-scoped Contacts & Companies dashboard analytics (SELF / TEAM / SALES_DEPARTMENT / SALES_ORGANIZATION / ORGANIZATION)',
   })
   @ApiOkResponse({
     description:
@@ -315,19 +412,38 @@ export class DashboardController {
     PermissionKeys.SALES_REPORTS_VIEW,
     PermissionKeys.REPORTS_VIEW,
   )
-  async getContactsCompaniesDashboard(@Req() req: AuthenticatedRequest) {
+  async getContactsCompaniesDashboard(
+    @Req() req: AuthenticatedRequest,
+    @Query() query: ContactsCompaniesDashboardQueryDto = {},
+  ) {
     const scope = await this.dataScopeService.resolveCallerDataScope(req.user, {
       includeOrgOwnerIds: true,
     });
-    const data =
-      await this.dashboardService.getContactsCompaniesDashboard(scope);
+    const hasFilter = Boolean(query?.ownerId || query?.scopeMode);
+    const data = hasFilter
+      ? await this.dashboardService.getContactsCompaniesDashboard(scope, query)
+      : await this.dashboardService.getContactsCompaniesDashboard(scope);
+    if (query?.ownerId) {
+      await this.recordAuditSafe(
+        req.user.userId,
+        AuditAction.DASHBOARD_DRILLDOWN_ACCESSED,
+        {
+          view: 'contacts-companies',
+          targetUserId: query.ownerId,
+          scopeMode: query.scopeMode ?? 'SUBTREE',
+          scopeLevel: scope.scopeLevel,
+        },
+        req,
+        query.ownerId,
+      );
+    }
     return { success: true, data };
   }
 
   @Get('sales-dashboard')
   @ApiOperation({
     summary:
-      'Role-scoped Sales & Deals dashboard analytics (SELF / TEAM / SALES_DEPARTMENT / ORGANIZATION)',
+      'Role-scoped Sales & Deals dashboard analytics (SELF / TEAM / SALES_DEPARTMENT / SALES_ORGANIZATION / ORGANIZATION)',
   })
   @ApiOkResponse({
     description:
@@ -347,13 +463,27 @@ export class DashboardController {
       includeOrgOwnerIds: true,
     });
     const data = await this.dashboardService.getSalesDashboard(scope, query);
+    if (query.ownerId) {
+      await this.recordAuditSafe(
+        req.user.userId,
+        AuditAction.DASHBOARD_DRILLDOWN_ACCESSED,
+        {
+          view: 'sales-dashboard',
+          targetUserId: query.ownerId,
+          scopeMode: query.scopeMode ?? 'SUBTREE',
+          scopeLevel: scope.scopeLevel,
+        },
+        req,
+        query.ownerId,
+      );
+    }
     return { success: true, data };
   }
 
   @Get('products-dashboard')
   @ApiOperation({
     summary:
-      'Role-scoped Products & CPQ Performance Dashboard (SELF / TEAM / SALES_DEPARTMENT / ORGANIZATION)',
+      'Role-scoped Products & CPQ Performance Dashboard (SELF / TEAM / SALES_DEPARTMENT / SALES_ORGANIZATION / ORGANIZATION)',
   })
   @ApiOkResponse({
     description:
@@ -380,6 +510,20 @@ export class DashboardController {
       query,
       fieldPerms,
     );
+    if (query.ownerId) {
+      await this.recordAuditSafe(
+        req.user.userId,
+        AuditAction.DASHBOARD_DRILLDOWN_ACCESSED,
+        {
+          view: 'products-dashboard',
+          targetUserId: query.ownerId,
+          scopeMode: query.scopeMode ?? 'SUBTREE',
+          scopeLevel: scope.scopeLevel,
+        },
+        req,
+        query.ownerId,
+      );
+    }
     return { success: true, data };
   }
 
@@ -408,6 +552,17 @@ export class DashboardController {
           canViewFloorPrice: false,
           canApproveDiscount: false,
         };
+    await this.recordAuditSafe(
+      req.user.userId,
+      AuditAction.DASHBOARD_REPORT_EXPORTED,
+      {
+        exportType: 'products-dashboard-csv',
+        targetUserId: query.ownerId ?? null,
+        scopeLevel: scope.scopeLevel,
+        canViewFinancial: scope.canViewFinancial,
+      },
+      req,
+    );
     await this.dashboardService.exportProductsDashboardCsv(
       scope,
       query,

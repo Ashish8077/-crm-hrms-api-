@@ -14,31 +14,32 @@ export class SalesOrderSequenceRepository {
   ) {}
 
   async getNextOrderNumber(
-    companyId: Types.ObjectId,
+    _legacyCompanyId?: Types.ObjectId | null,
     year = new Date().getFullYear(),
     session?: ClientSession,
   ): Promise<string> {
-    const key = `SO-${companyId.toString()}-${year}`;
+    const key = `SO-ORG-${year}`;
 
     const query = this.sequenceModel.findOneAndUpdate(
       { key },
       { $inc: { seq: 1 } },
-      { upsert: true, new: true, setDefaultsOnInsert: true },
+      { upsert: true, returnDocument: 'after' },
     );
     if (session) query.session(session);
 
     const doc = await query.exec();
-    return `SO-${year}-${doc.seq}`;
+    return `SO-ORG-${year}-${String(doc.seq).padStart(4, '0')}`;
   }
 
   async getNextSequence(
-    companyId: Types.ObjectId,
-    session?: ClientSession,
+    companyIdOrSession?: Types.ObjectId | ClientSession | null,
+    sessionArg?: ClientSession,
   ): Promise<string> {
-    return this.getNextOrderNumber(
-      companyId,
-      new Date().getFullYear(),
-      session,
-    );
+    const isClientSession =
+      companyIdOrSession &&
+      typeof companyIdOrSession === 'object' &&
+      'inTransaction' in companyIdOrSession;
+    const session = isClientSession ? companyIdOrSession : sessionArg;
+    return this.getNextOrderNumber(null, new Date().getFullYear(), session);
   }
 }

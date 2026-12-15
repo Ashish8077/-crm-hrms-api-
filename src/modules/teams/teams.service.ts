@@ -20,6 +20,7 @@ import { TeamMapper, TeamResponse } from './mappers/team.mapper';
 import { PaginatedResult } from '../../common/pagination/types/pagination.types';
 import { ClientMetadata } from '../../common/types/client-metadata.type';
 import { getChangedFields } from '../../common/utils/change-detection.util';
+import { assertNoActiveEmployeesInOrgUnit } from '../../common/utils/org-reference-guard.util';
 
 @Injectable()
 export class TeamsService {
@@ -278,6 +279,14 @@ export class TeamsService {
             'Cannot activate team while its department is inactive',
             ts,
           );
+        } else {
+          await assertNoActiveEmployeesInOrgUnit(
+            this.connection,
+            'teamId',
+            id,
+            'Team',
+            ts,
+          );
         }
 
         const updated = await this.teamRepository.updateStatus(
@@ -336,11 +345,19 @@ export class TeamsService {
           if (hasActiveEmployees) {
             throw new AppError(
               ErrorCode.VALIDATION_ERROR,
-              'Cannot delete team because it is currently assigned to active employees',
+              'Cannot delete team while active employees are assigned',
               HttpStatus.CONFLICT,
             );
           }
         }
+
+        await assertNoActiveEmployeesInOrgUnit(
+          this.connection,
+          'teamId',
+          id,
+          'Team',
+          ts,
+        );
 
         const deleted = await this.teamRepository.softDelete(id, actorId, ts);
 

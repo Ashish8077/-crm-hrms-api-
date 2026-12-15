@@ -39,6 +39,8 @@ import { EmployeeOnboardingService } from './services/employee-onboarding.servic
 import { CreateEmployeeDto } from './dto/create-employee.dto';
 import { UpdateEmployeeDto } from './dto/update-employee.dto';
 import { UpdateEmploymentStatusDto } from './dto/update-employment-status.dto';
+import { TransferEmployeeDto } from './dto/transfer-employee.dto';
+import { ReassignDirectReportsDto } from './dto/reassign-direct-reports.dto';
 import { ListEmployeesQueryDto } from './dto/list-employees-query.dto';
 import { LookupEmployeesQueryDto } from './dto/lookup-employees-query.dto';
 import { EmployeeLookupItemDto } from './dto/employee-lookup-response.dto';
@@ -613,6 +615,78 @@ export class EmployeesController {
   ) {
     const result = await this.employeesService.getStatusHistory(id, query);
     return { success: true, data: result.data, meta: result.meta };
+  }
+
+  @Post(':id/transfer')
+  @ApiOperation({
+    summary:
+      'Transfer employee across department, team, branch, reporting manager, or role with audit history',
+  })
+  @ApiParam({ name: 'id', description: 'Employee ID', type: String })
+  @ApiOkResponse({
+    description: 'The employee has been successfully transferred.',
+  })
+  @RequirePermissions(
+    PermissionKey.of(PermissionModule.EMPLOYEES, PermissionAction.TRANSFER),
+  )
+  async transferEmployee(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Body() dto: TransferEmployeeDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const employee = await this.employeesService.transferEmployee(
+      id,
+      dto,
+      request.user.userId,
+      { ipAddress, userAgent, actorRoleIds: request.user.roleIds },
+    );
+    return { success: true, data: employee };
+  }
+
+  @Post(':id/reassign-reports')
+  @ApiOperation({
+    summary:
+      'Reassign active direct reports from one reporting manager to another',
+  })
+  @ApiParam({
+    name: 'id',
+    description: 'Source Manager Employee ID',
+    type: String,
+  })
+  @ApiOkResponse({
+    description: 'Active direct reports have been reassigned.',
+  })
+  @RequirePermissions(
+    PermissionKey.of(PermissionModule.EMPLOYEES, PermissionAction.TRANSFER),
+  )
+  async reassignDirectReports(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Body() dto: ReassignDirectReportsDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = request.ip ?? null;
+    const userAgent = request.headers['user-agent'] ?? null;
+    const result = await this.employeesService.reassignDirectReports(
+      id,
+      dto,
+      request.user.userId,
+      { ipAddress, userAgent, actorRoleIds: request.user.roleIds },
+    );
+    return { success: true, data: result };
+  }
+
+  @Get(':id/transfer-history')
+  @ApiOperation({ summary: 'Get employee transfer and handover history' })
+  @ApiParam({ name: 'id', description: 'Employee ID', type: String })
+  @ApiOkResponse({ description: 'The employee transfer history.' })
+  @RequirePermissions(
+    PermissionKey.of(PermissionModule.EMPLOYEES, PermissionAction.VIEW),
+  )
+  async getTransferHistory(@Param('id', ParseObjectIdPipe) id: Types.ObjectId) {
+    const history = await this.employeesService.getTransferHistory(id);
+    return { success: true, data: history };
   }
 
   @Delete(':id')

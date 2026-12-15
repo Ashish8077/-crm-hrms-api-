@@ -59,7 +59,7 @@ export class ExportService {
     } else {
       str = Object.prototype.toString.call(val);
     }
-    if (/^[=+\-@]/.test(str)) {
+    if (/^[=+\-@\t\r]/.test(str)) {
       str = `\t${str}`;
     }
     return str;
@@ -93,14 +93,16 @@ export class ExportService {
     }
 
     // Build query filter
-    const filter: Record<string, unknown> = { deletedAt: null };
-    if (entity === 'leads' || entity === 'deals') {
-      Object.assign(filter, buildOwnerIdScopeFilter(scope, 'ownerId'));
-    } else if (entity === 'activities') {
-      Object.assign(filter, buildOwnerIdScopeFilter(scope, 'performedBy'));
-    } else if (entity === 'tasks') {
-      Object.assign(filter, buildOwnerIdScopeFilter(scope, 'assignedTo'));
-    }
+    const ownerField =
+      entity === 'activities'
+        ? 'performedBy'
+        : entity === 'tasks'
+          ? 'assignedTo'
+          : 'ownerId';
+    const filter: Record<string, unknown> = {
+      deletedAt: null,
+      ...buildOwnerIdScopeFilter(scope, ownerField),
+    };
 
     if (dto.startDate || dto.endDate) {
       const dateField = entity === 'activities' ? 'activityDate' : 'createdAt';
@@ -117,36 +119,49 @@ export class ExportService {
     // Maximum export safety limit
     const MAX_EXPORT_ROWS = 10000;
 
-    let cursor;
-    if (entity === 'leads') {
-      cursor = this.leadModel
-        .find(filter)
-        .select(selectedFields.join(' '))
-        .limit(MAX_EXPORT_ROWS)
-        .lean()
-        .cursor();
-    } else if (entity === 'deals') {
-      cursor = this.dealModel
-        .find(filter)
-        .select(selectedFields.join(' '))
-        .limit(MAX_EXPORT_ROWS)
-        .lean()
-        .cursor();
-    } else if (entity === 'activities') {
-      cursor = this.activityModel
-        .find(filter)
-        .select(selectedFields.join(' '))
-        .limit(MAX_EXPORT_ROWS)
-        .lean()
-        .cursor();
-    } else {
-      cursor = this.taskModel
-        .find(filter)
-        .select(selectedFields.join(' '))
-        .limit(MAX_EXPORT_ROWS)
-        .lean()
-        .cursor();
+    type ExportableModel = {
+      find: (query: Record<string, unknown>) => {
+        select: (fields: string) => {
+          limit: (n: number) => {
+            lean: () => {
+              cursor: () => AsyncIterable<Record<string, unknown>>;
+            };
+          };
+        };
+      };
+      countDocuments?: (query: Record<string, unknown>) => {
+        exec: () => Promise<number>;
+      };
+    };
+
+    const getModel = (): ExportableModel => {
+      if (entity === 'leads') {
+        return this.leadModel;
+      }
+      if (entity === 'deals') {
+        return this.dealModel;
+      }
+      if (entity === 'activities') {
+        return this.activityModel;
+      }
+      return this.taskModel;
+    };
+    const targetModel = getModel();
+
+    let estimatedRowCount: number | null = null;
+    if (typeof targetModel.countDocuments === 'function') {
+      estimatedRowCount = Math.min(
+        MAX_EXPORT_ROWS,
+        await targetModel.countDocuments(filter).exec(),
+      );
     }
+
+    const cursor = targetModel
+      .find(filter)
+      .select(selectedFields.join(' '))
+      .limit(MAX_EXPORT_ROWS)
+      .lean()
+      .cursor();
 
     const timestamp = new Date().toISOString().slice(0, 10);
     const filename = `crm-${entity}-export-${timestamp}`;
@@ -157,6 +172,9 @@ export class ExportService {
         'Content-Disposition',
         `attachment; filename="${filename}.csv"`,
       );
+      if (estimatedRowCount !== null && !res.headersSent) {
+        res.setHeader('X-Row-Count', estimatedRowCount.toString());
+      }
       // BOM for Excel compatibility
       res.write('\uFEFF');
       res.write(
@@ -164,17 +182,13 @@ export class ExportService {
           '\r\n',
       );
 
-      let rowCount = 0;
-      for await (const doc of cursor) {
-        const row = doc as unknown as Record<string, unknown>;
+      for await (const row of cursor) {
         const line = selectedFields
           .map((f: string) => this.escapeCsvCell(this.sanitizeValue(row[f])))
           .join(',');
         res.write(line + '\r\n');
-        rowCount++;
       }
 
-      res.setHeader('X-Row-Count', rowCount.toString());
       res.end();
     } else {
       // XLSX streaming export via exceljs
@@ -186,6 +200,9 @@ export class ExportService {
         'Content-Disposition',
         `attachment; filename="${filename}.xlsx"`,
       );
+      if (estimatedRowCount !== null && !res.headersSent) {
+        res.setHeader('X-Row-Count', estimatedRowCount.toString());
+      }
 
       const workbook = new ExcelJS.stream.xlsx.WorkbookWriter({
         stream: res,
@@ -195,17 +212,13 @@ export class ExportService {
       const worksheet = workbook.addWorksheet(`${entity.toUpperCase()}`);
       worksheet.addRow(selectedFields).commit();
 
-      let rowCount = 0;
-      for await (const doc of cursor) {
-        const row = doc as unknown as Record<string, unknown>;
+      for await (const row of cursor) {
         const rowValues = selectedFields.map((f: string) =>
           this.sanitizeValue(row[f]),
         );
         worksheet.addRow(rowValues).commit();
-        rowCount++;
       }
 
-      res.setHeader('X-Row-Count', rowCount.toString());
       worksheet.commit();
       await workbook.commit();
     }

@@ -25,21 +25,27 @@ export function buildDashboardCacheKey(
   queryParams?: Record<string, unknown>,
   epoch = '0',
 ): string {
-  // 1. Sort ownerIds before hashing for consistency (skip sorting thousands of IDs on unrestricted ORG)
-  const scopeSource = isUnrestrictedOrgScope(scope)
-    ? `ORG_UNRESTRICTED:${scope.canViewFinancial ? 'fin1' : 'fin0'}`
-    : `${
-        scope.ownerIds
-          .map((id) => id.toString())
-          .sort()
-          .join(',') || 'EMPTY_SCOPE'
-      }:${scope.canViewFinancial ? 'fin1' : 'fin0'}`;
+  // 1. Sort ownerIds before hashing and fold in authorization/visibility dimensions
+  //    so users with identical ownerIds (e.g. HR vs Super Admin/Finance) NEVER collide.
+  const scopeSubject = isUnrestrictedOrgScope(scope)
+    ? 'ORG_UNRESTRICTED'
+    : scope.ownerIds
+        .map((id) => id.toString())
+        .sort()
+        .join(',') || 'EMPTY_SCOPE';
+
+  const visibilitySignature = [
+    `fin=${scope.canViewFinancial ? '1' : '0'}`,
+    `hr=${scope.canAccessHRData ? '1' : '0'}`,
+    `scope=${scope.scopeLevel}`,
+    scopeSubject,
+  ].join('|');
 
   const scopeHash = crypto
     .createHash('sha256')
-    .update(scopeSource)
+    .update(visibilitySignature)
     .digest('hex')
-    .slice(0, 8);
+    .slice(0, 12);
 
   // 2. Query hash
   const queryStr = queryParams
@@ -55,5 +61,6 @@ export function buildDashboardCacheKey(
     .digest('hex')
     .slice(0, 8);
 
-  return `crm:analytics:${scope.scopeLevel}:${scopeHash}:e${epoch}:${endpoint}:${queryHash}`;
+  const finFlag = scope.canViewFinancial ? 'f1' : 'f0';
+  return `crm:analytics:${scope.scopeLevel}:${finFlag}:${scopeHash}:e${epoch}:${endpoint}:${queryHash}`;
 }

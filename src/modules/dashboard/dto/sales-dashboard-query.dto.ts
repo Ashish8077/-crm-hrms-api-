@@ -41,4 +41,14 @@ export class SalesDashboardQueryDto {
   @IsMongoId()
   @IsOptional()
   ownerId?: string;
+
+  @ApiPropertyOptional({
+    enum: ['SELF', 'SUBTREE'],
+    default: 'SUBTREE',
+    description:
+      'When ownerId is provided, SUBTREE includes authorized reporting subordinates and SELF scopes strictly to ownerId',
+  })
+  @IsIn(['SELF', 'SUBTREE'])
+  @IsOptional()
+  scopeMode?: 'SELF' | 'SUBTREE';
 }

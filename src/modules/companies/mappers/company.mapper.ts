@@ -47,7 +47,7 @@ export interface CompanyResponse {
   billingAddress?: Record<string, unknown>;
   shippingAddress?: Record<string, unknown>;
   socialLinks?: Record<string, unknown>;
-  annualRevenue: number;
+  annualRevenue: number | null;
   currency: string;
   employeeCount?: number | null;
   employeeCountRange?: string | null;
@@ -247,7 +247,9 @@ export class CompanyMapper {
     primaryContact?: PrimaryContactRef | null,
     owner?: CompanyOwnerRef | null,
     parentCompany?: ParentCompanyRef | null,
+    options?: { canViewFinancial?: boolean },
   ): CompanyResponse {
+    const canViewFinancial = options?.canViewFinancial ?? true;
     const activeNotes = (company.notes || []).filter((n) => !n.deletedAt);
     const activeDocuments = (company.documents || []).filter(
       (d) => !d.deletedAt,
@@ -276,7 +278,7 @@ export class CompanyMapper {
         unknown
       >,
       socialLinks: (company.socialLinks || {}) as Record<string, unknown>,
-      annualRevenue: company.annualRevenue ?? 0,
+      annualRevenue: canViewFinancial ? (company.annualRevenue ?? 0) : null,
       currency: company.currency || 'USD',
       employeeCount: company.employeeCount ?? null,
       employeeCountRange: company.employeeCountRange ?? null,

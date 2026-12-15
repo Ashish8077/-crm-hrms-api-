@@ -481,6 +481,36 @@ describe('AuthService', () => {
       );
     });
 
+    it('F-09: revokes all active user sessions when a previously revoked refresh token is replayed', async () => {
+      const revokeAllSpy = jest.fn().mockResolvedValue(2);
+      sessionRepository.findSessionByRefreshTokenHash = jest
+        .fn()
+        .mockResolvedValue({
+          _id: mockSession._id,
+          userId: mockSession.userId,
+          revokedAt: new Date('2026-12-01T00:00:00Z'),
+        } as any);
+      sessionRepository.revokeAllSessionsForUser = revokeAllSpy;
+      sessionRepository.findValidSessionByRefreshTokenHash.mockResolvedValue(
+        null,
+      );
+
+      await expect(
+        service.refresh(refreshToken, clientMetadata),
+      ).rejects.toThrow(AppError);
+
+      expect(revokeAllSpy).toHaveBeenCalledWith(
+        mockSession.userId,
+        expect.any(Date),
+      );
+      expect(auditLogsService.recordRefreshFailure).toHaveBeenCalledWith(
+        'refresh_token_reuse',
+        clientMetadata.ipAddress,
+        clientMetadata.userAgent,
+        mockSession.userId,
+      );
+    });
+
     it('TC-16: Active User refreshes session successfully with token rotation regardless of HRMS offboarding', async () => {
       sessionRepository.findValidSessionByRefreshTokenHash.mockResolvedValue(
         mockSession as any,

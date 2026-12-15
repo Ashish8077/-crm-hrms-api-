@@ -1,6 +1,8 @@
-import { Injectable } from '@nestjs/common';
+import { ForbiddenException, Injectable, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
+import { DataScopeService } from './data-scope.service';
+import { ContactsCompaniesDashboardQueryDto } from '../dto/contacts-companies-dashboard-query.dto';
 import {
   Company,
   CompanyDocumentType,
@@ -78,9 +80,25 @@ export interface FollowUpItem {
   isOverdue: boolean;
 }
 
+export type ContactsCompaniesRoleView =
+  | 'PERSONAL'
+  | 'TEAM'
+  | 'DEPARTMENT'
+  | 'BUSINESS_HEAD'
+  | 'ORGANIZATION'
+  | 'RESTRICTED';
+
 export interface ContactsCompaniesDashboardResponse {
   scopeLevel: ScopeLevel;
+  roleView?: ContactsCompaniesRoleView;
   financialDataHidden: boolean;
+  drillDownContext?: {
+    targetUserId: string;
+    targetName: string;
+    targetEmail: string;
+    scopeMode: 'SELF' | 'SUBTREE';
+    effectiveOwnerIdsCount: number;
+  };
   kpis: {
     totalContacts: number;
     totalCompanies: number;
@@ -234,29 +252,51 @@ export class ContactCompanyAnalyticsService {
     private readonly employeeModel: Model<EmployeeDocument>,
     @InjectModel(Role.name)
     private readonly roleModel: Model<RoleDocument>,
+    @Optional()
+    private readonly dataScopeService?: DataScopeService,
   ) {}
 
-  private buildScopeMatch(scope: DataScope): Record<string, unknown> {
-    if (scope.ownerIds.length === 0) {
+  private resolveRoleView(scope: DataScope): ContactsCompaniesRoleView {
+    if (!scope.canViewFinancial) return 'RESTRICTED';
+    switch (scope.scopeLevel) {
+      case 'SELF':
+        return 'PERSONAL';
+      case 'TEAM':
+        return 'TEAM';
+      case 'SALES_DEPARTMENT':
+        return 'DEPARTMENT';
+      case 'SALES_ORGANIZATION':
+        return 'BUSINESS_HEAD';
+      case 'ORGANIZATION':
+        return 'ORGANIZATION';
+      default:
+        return 'PERSONAL';
+    }
+  }
+
+  private buildScopeMatch(
+    scope: DataScope,
+    effectiveOwnerIds: Types.ObjectId[] = scope.ownerIds,
+    hasExplicitOwnerFilter = false,
+  ): Record<string, unknown> {
+    if (effectiveOwnerIds.length === 0) {
       return { ownerId: { $in: [] } };
     }
-    if (scope.scopeLevel === 'ORGANIZATION') {
-      return {
-        $or: [{ ownerId: { $in: scope.ownerIds } }, { ownerId: null }],
-      };
+    if (scope.scopeLevel === 'ORGANIZATION' && !hasExplicitOwnerFilter) {
+      return {};
     }
-    if (scope.scopeLevel === 'SELF') {
+    if (scope.scopeLevel === 'SELF' || hasExplicitOwnerFilter) {
       return {
         $or: [
-          { ownerId: { $in: scope.ownerIds } },
-          { ownerId: null, createdBy: { $in: scope.ownerIds } },
+          { ownerId: { $in: effectiveOwnerIds } },
+          { ownerId: null, createdBy: { $in: effectiveOwnerIds } },
         ],
       };
     }
     return {
       $or: [
-        { ownerId: { $in: scope.ownerIds } },
-        { ownerId: null, createdBy: { $in: scope.ownerIds } },
+        { ownerId: { $in: effectiveOwnerIds } },
+        { ownerId: null, createdBy: { $in: effectiveOwnerIds } },
       ],
     };
   }
@@ -287,21 +327,52 @@ export class ContactCompanyAnalyticsService {
 
   async getDashboard(
     scope: DataScope,
+    query?: ContactsCompaniesDashboardQueryDto,
   ): Promise<ContactsCompaniesDashboardResponse> {
     const isSelfOnly = scope.scopeLevel === 'SELF';
     const isHeadOrOrg =
       scope.scopeLevel === 'SALES_DEPARTMENT' ||
+      scope.scopeLevel === 'SALES_ORGANIZATION' ||
       scope.scopeLevel === 'ORGANIZATION';
+    const scopeMode: 'SELF' | 'SUBTREE' = query?.scopeMode ?? 'SUBTREE';
 
-    if (scope.ownerIds.length === 0) {
+    let requestedOwner: Types.ObjectId | null = null;
+    let effectiveOwnerIds = scope.ownerIds;
+    if (query?.ownerId) {
+      const targetOwnerId = new Types.ObjectId(query.ownerId);
+      requestedOwner = targetOwnerId;
+      if (!scope.ownerIds.some((id) => id.equals(targetOwnerId))) {
+        throw new ForbiddenException(
+          'Requested ownerId is outside your authorized data scope.',
+        );
+      }
+      if (scopeMode === 'SUBTREE' && this.dataScopeService) {
+        const subtreeIds =
+          await this.dataScopeService.resolveAuthorizedSubtreeForTarget(
+            scope,
+            targetOwnerId,
+          );
+        effectiveOwnerIds =
+          subtreeIds.length > 0 ? subtreeIds : [targetOwnerId];
+      } else {
+        effectiveOwnerIds = [targetOwnerId];
+      }
+    }
+
+    if (effectiveOwnerIds.length === 0) {
       return this.emptyResponse(scope);
     }
 
+    const scopeMatch = this.buildScopeMatch(
+      scope,
+      effectiveOwnerIds,
+      Boolean(requestedOwner),
+    );
     const baseContactMatch: Record<string, unknown> = {
-      $and: [{ deletedAt: null }, this.buildScopeMatch(scope)],
+      $and: [{ deletedAt: null }, scopeMatch],
     };
     const baseCompanyMatch: Record<string, unknown> = {
-      $and: [{ deletedAt: null }, this.buildScopeMatch(scope)],
+      $and: [{ deletedAt: null }, scopeMatch],
     };
 
     const sixMonthsAgo = new Date();
@@ -615,7 +686,9 @@ export class ContactCompanyAnalyticsService {
       this.companyModel
         .find(baseCompanyMatch)
         .select(
-          '_id name industry type tier status annualRevenue ownerId createdAt',
+          scope.canViewFinancial
+            ? '_id name industry type tier status annualRevenue ownerId createdAt'
+            : '_id name industry type tier status ownerId createdAt',
         )
         .sort({ createdAt: -1 })
         .limit(8)
@@ -623,11 +696,7 @@ export class ContactCompanyAnalyticsService {
         .exec(),
       this.contactModel
         .find({
-          $and: [
-            { deletedAt: null },
-            this.buildScopeMatch(scope),
-            { companyId: null },
-          ],
+          $and: [{ deletedAt: null }, scopeMatch, { companyId: null }],
         })
         .select('_id firstName lastName email decisionRole ownerId')
         .sort({ createdAt: -1 })
@@ -637,7 +706,7 @@ export class ContactCompanyAnalyticsService {
       this.activityModel
         .find({
           deletedAt: null,
-          performedBy: { $in: scope.ownerIds },
+          performedBy: { $in: effectiveOwnerIds },
           entityType: {
             $in: [ActivityEntityType.CONTACT, ActivityEntityType.COMPANY],
           },
@@ -653,7 +722,7 @@ export class ContactCompanyAnalyticsService {
       this.taskModel
         .find({
           deletedAt: null,
-          assignedTo: { $in: scope.ownerIds },
+          assignedTo: { $in: effectiveOwnerIds },
           relatedToType: {
             $in: [TaskRelatedEntityType.CONTACT, TaskRelatedEntityType.COMPANY],
           },
@@ -669,7 +738,7 @@ export class ContactCompanyAnalyticsService {
       this.activityModel
         .find({
           deletedAt: null,
-          performedBy: { $in: scope.ownerIds },
+          performedBy: { $in: effectiveOwnerIds },
           entityType: {
             $in: [ActivityEntityType.CONTACT, ActivityEntityType.COMPANY],
           },
@@ -693,7 +762,7 @@ export class ContactCompanyAnalyticsService {
           {
             $match: {
               deletedAt: null,
-              ownerId: { $in: scope.ownerIds },
+              ownerId: { $in: effectiveOwnerIds },
               'followUps.0': { $exists: true },
             },
           },
@@ -788,6 +857,7 @@ export class ContactCompanyAnalyticsService {
 
     const baseResponse: ContactsCompaniesDashboardResponse = {
       scopeLevel: scope.scopeLevel,
+      roleView: this.resolveRoleView(scope),
       financialDataHidden: !scope.canViewFinancial,
       kpis: {
         totalContacts,
@@ -923,11 +993,7 @@ export class ContactCompanyAnalyticsService {
     ] = await Promise.all([
       this.contactModel
         .find({
-          $and: [
-            { deletedAt: null },
-            this.buildScopeMatch(scope),
-            { ownerId: null },
-          ],
+          $and: [{ deletedAt: null }, scopeMatch, { ownerId: null }],
         })
         .select('_id firstName lastName email createdBy createdAt')
         .sort({ createdAt: -1 })
@@ -936,11 +1002,7 @@ export class ContactCompanyAnalyticsService {
         .exec(),
       this.companyModel
         .find({
-          $and: [
-            { deletedAt: null },
-            this.buildScopeMatch(scope),
-            { ownerId: null },
-          ],
+          $and: [{ deletedAt: null }, scopeMatch, { ownerId: null }],
         })
         .select('_id name industry type createdBy createdAt')
         .sort({ createdAt: -1 })
@@ -949,8 +1011,16 @@ export class ContactCompanyAnalyticsService {
         .exec(),
       this.companyModel
         .find(baseCompanyMatch)
-        .select('_id name industry tier annualRevenue currency ownerId')
-        .sort({ annualRevenue: -1 })
+        .select(
+          scope.canViewFinancial
+            ? '_id name industry tier annualRevenue currency ownerId'
+            : '_id name industry tier currency ownerId createdAt',
+        )
+        .sort(
+          scope.canViewFinancial
+            ? { annualRevenue: -1 }
+            : { tier: 1, createdAt: -1 },
+        )
         .limit(10)
         .lean()
         .exec(),
@@ -1008,7 +1078,7 @@ export class ContactCompanyAnalyticsService {
           {
             $match: {
               deletedAt: null,
-              performedBy: { $in: scope.ownerIds },
+              performedBy: { $in: effectiveOwnerIds },
               entityType: {
                 $in: [ActivityEntityType.CONTACT, ActivityEntityType.COMPANY],
               },
@@ -1030,7 +1100,7 @@ export class ContactCompanyAnalyticsService {
           {
             $match: {
               deletedAt: null,
-              performedBy: { $in: scope.ownerIds },
+              performedBy: { $in: effectiveOwnerIds },
               entityType: {
                 $in: [ActivityEntityType.CONTACT, ActivityEntityType.COMPANY],
               },
@@ -1053,7 +1123,7 @@ export class ContactCompanyAnalyticsService {
           {
             $match: {
               deletedAt: null,
-              performedBy: { $in: scope.ownerIds },
+              performedBy: { $in: effectiveOwnerIds },
               entityType: {
                 $in: [ActivityEntityType.CONTACT, ActivityEntityType.COMPANY],
               },
@@ -1064,7 +1134,7 @@ export class ContactCompanyAnalyticsService {
         .exec(),
       this.userModel
         .find({
-          _id: { $in: scope.ownerIds },
+          _id: { $in: effectiveOwnerIds },
           status: UserStatus.ACTIVE,
           deletedAt: null,
         })
@@ -1073,7 +1143,7 @@ export class ContactCompanyAnalyticsService {
         .exec(),
       this.employeeModel
         .find({
-          userId: { $in: scope.ownerIds },
+          userId: { $in: effectiveOwnerIds },
           deletedAt: null,
         })
         .select('_id userId firstName lastName reportingManagerId')
@@ -1139,7 +1209,7 @@ export class ContactCompanyAnalyticsService {
       }
     }
 
-    const executivePerformance: RepDistributionRow[] = scope.ownerIds.map(
+    const executivePerformance: RepDistributionRow[] = effectiveOwnerIds.map(
       (uid) => {
         const uidStr = uid.toString();
         const info = userDisplayMap.get(uidStr);
@@ -1186,16 +1256,26 @@ export class ContactCompanyAnalyticsService {
       >();
 
       for (const row of executivePerformance) {
-        const emp = empByUserId.get(row.userId);
-        const userMeta = userDisplayMap.get(row.userId);
         let managerUserId = row.userId;
-
-        if (userMeta?.roleKeys.includes(SystemRole.SALES_MANAGER)) {
-          managerUserId = row.userId;
-        } else if (emp?.reportingManagerId) {
-          const mgrEmp = empById.get(emp.reportingManagerId.toString());
-          if (mgrEmp?.userId) {
-            managerUserId = mgrEmp.userId.toString();
+        const userMeta = userDisplayMap.get(row.userId);
+        if (!userMeta?.roleKeys.includes(SystemRole.SALES_MANAGER)) {
+          let cursorEmp = empByUserId.get(row.userId);
+          const visited = new Set<string>([row.userId]);
+          while (cursorEmp?.reportingManagerId) {
+            const mgrEmp = empById.get(cursorEmp.reportingManagerId.toString());
+            if (!mgrEmp?.userId) break;
+            const mUid = mgrEmp.userId.toString();
+            if (visited.has(mUid)) break;
+            visited.add(mUid);
+            const mgrMeta = userDisplayMap.get(mUid);
+            if (
+              mgrMeta?.roleKeys.includes(SystemRole.SALES_MANAGER) ||
+              mgrMeta?.roleKeys.includes(SystemRole.SALES_HEAD)
+            ) {
+              managerUserId = mUid;
+              break;
+            }
+            cursorEmp = mgrEmp;
           }
         }
 
@@ -1294,12 +1374,25 @@ export class ContactCompanyAnalyticsService {
       byOutcome: actByOutcome,
     };
 
+    if (requestedOwner) {
+      const targetStr = requestedOwner.toString();
+      const targetMeta = userDisplayMap.get(targetStr);
+      baseResponse.drillDownContext = {
+        targetUserId: targetStr,
+        targetName: targetMeta?.name ?? `User ${targetStr.slice(-6)}`,
+        targetEmail: targetMeta?.email ?? '',
+        scopeMode,
+        effectiveOwnerIdsCount: effectiveOwnerIds.length,
+      };
+    }
+
     return baseResponse;
   }
 
   private emptyResponse(scope: DataScope): ContactsCompaniesDashboardResponse {
     return {
       scopeLevel: scope.scopeLevel,
+      roleView: this.resolveRoleView(scope),
       financialDataHidden: !scope.canViewFinancial,
       kpis: {
         totalContacts: 0,

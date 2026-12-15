@@ -4,7 +4,8 @@ export enum SystemRole {
   HR = 'hr',
   HR_MANAGER = 'hr-manager',
   FINANCE = 'finance',
-  /** Sales role hierarchy — Head > Manager > Executive */
+  /** Sales role hierarchy — Business Head > Sales Head > Manager > Executive */
+  BUSINESS_HEAD = 'business-head',
   SALES_HEAD = 'sales-head',
   SALES_MANAGER = 'sales-manager',
   SALES_EXECUTIVE = 'sales-executive',

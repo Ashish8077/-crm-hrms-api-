@@ -41,16 +41,10 @@ export class EmailOutboxRepository {
   }
 
   async findByQuotationId(
-    arg1: Types.ObjectId,
-    arg2: Types.ObjectId,
+    quotationId: Types.ObjectId,
   ): Promise<EmailOutboxLean[]> {
     return this.outboxModel
-      .find({
-        $or: [
-          { quotationId: arg1, companyId: arg2 },
-          { quotationId: arg2, companyId: arg1 },
-        ],
-      })
+      .find({ quotationId })
       .sort({ createdAt: -1 })
       .lean<EmailOutboxLean[]>()
       .exec();

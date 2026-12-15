@@ -89,7 +89,7 @@ describe('TasksController', () => {
 
     const result = await controller.create(dto, mockReq);
     expect(result).toEqual(mockTaskResponse);
-    expect(mockTasksService.create).toHaveBeenCalledWith(dto, actorId);
+    expect(mockTasksService.create).toHaveBeenCalledWith(dto, mockReq.user);
   });
 
   it('should call findAll on tasksService', async () => {

@@ -17,6 +17,7 @@ import { ErrorCode } from '../../common/errors/error-codes';
 import { ClientMetadata } from '../../common/types/client-metadata.type';
 import { PaginatedResult } from '../../common/pagination/types/pagination.types';
 import { getChangedFields } from '../../common/utils/change-detection.util';
+import { assertNoActiveEmployeesInOrgUnit } from '../../common/utils/org-reference-guard.util';
 import {
   BranchMapper,
   BranchResponse,
@@ -223,6 +224,16 @@ export class BranchesService {
         if (branch.isActive === dto.isActive) {
           updatedBranch = branch as BranchDocument;
           return;
+        }
+
+        if (!dto.isActive) {
+          await assertNoActiveEmployeesInOrgUnit(
+            this.connection,
+            'branchId',
+            id,
+            'Branch',
+            session,
+          );
         }
 
         updatedBranch = (await this.branchRepository.updateStatus(

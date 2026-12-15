@@ -64,6 +64,30 @@ export const EXPECTED_TEST_DATABASE = 'crm_hrms_test';
  * Resolves the dedicated test database URI exclusively from `.env.test`.
  * Never reads `.env` or `process.env.MONGODB_URI` so development/production DBs are unreachable.
  */
+export function validateAndNormalizeTestMongoUri(uri: string): string {
+  let parsedUrl: URL;
+  let databaseName: string;
+  try {
+    parsedUrl = new URL(uri);
+    databaseName = decodeURIComponent(parsedUrl.pathname.replace(/^\/+/, ''));
+  } catch {
+    throw new Error('Invalid test MongoDB URI in .env.test.');
+  }
+
+  if (databaseName !== EXPECTED_TEST_DATABASE) {
+    throw new Error(
+      `Unsafe test database "${databaseName}". Expected "${EXPECTED_TEST_DATABASE}".`,
+    );
+  }
+
+  parsedUrl.pathname = `/${encodeURIComponent(databaseName)}`;
+  return parsedUrl.toString();
+}
+
+/**
+ * Strictly reads MONGODB_URI from `.env.test` (not `.env`) and verifies the DB name is `crm_hrms_test`.
+ * Never reads `.env` or `process.env.MONGODB_URI` so development/production DBs are unreachable.
+ */
 export function resolveTestMongoUri(): string | null {
   const testEnvPath = path.resolve(process.cwd(), '.env.test');
   if (!fs.existsSync(testEnvPath)) {
@@ -77,20 +101,7 @@ export function resolveTestMongoUri(): string | null {
     return null;
   }
 
-  let databaseName: string;
-  try {
-    databaseName = decodeURIComponent(new URL(uri).pathname.slice(1));
-  } catch {
-    throw new Error('Invalid test MongoDB URI in .env.test.');
-  }
-
-  if (databaseName !== EXPECTED_TEST_DATABASE) {
-    throw new Error(
-      `Unsafe test database "${databaseName}". Expected "${EXPECTED_TEST_DATABASE}".`,
-    );
-  }
-
-  return uri;
+  return validateAndNormalizeTestMongoUri(uri);
 }
 
 export async function assertMongoSrvReachable(uri: string): Promise<void> {

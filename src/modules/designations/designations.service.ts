@@ -17,6 +17,7 @@ import { ErrorCode } from '../../common/errors/error-codes';
 import { ClientMetadata } from '../../common/types/client-metadata.type';
 import { PaginatedResult } from '../../common/pagination/types/pagination.types';
 import { getChangedFields } from '../../common/utils/change-detection.util';
+import { assertNoActiveEmployeesInOrgUnit } from '../../common/utils/org-reference-guard.util';
 import {
   DesignationMapper,
   DesignationMapperInput,
@@ -221,6 +222,16 @@ export class DesignationsService {
           return;
         }
 
+        if (!dto.isActive) {
+          await assertNoActiveEmployeesInOrgUnit(
+            this.connection,
+            'designationId',
+            id,
+            'Designation',
+            session,
+          );
+        }
+
         updatedDesignation = (await this.designationRepository.updateStatus(
           id,
           dto.isActive,
@@ -285,6 +296,13 @@ export class DesignationsService {
             );
           }
         }
+        await assertNoActiveEmployeesInOrgUnit(
+          this.connection,
+          'designationId',
+          id,
+          'Designation',
+          session,
+        );
 
         await this.designationRepository.softDelete(id, actorId, session);
 

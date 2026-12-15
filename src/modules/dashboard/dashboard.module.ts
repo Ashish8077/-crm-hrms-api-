@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { Module, forwardRef } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { RedisModule } from '../../common/redis/redis.module';
 import { SalesQuota, SalesQuotaSchema } from './schemas/sales-quota.schema';
@@ -32,8 +32,7 @@ import {
   Permission,
   PermissionSchema,
 } from '../permissions/schemas/permission.schema';
-import { DataScopeService } from './services/data-scope.service';
-import { DashboardCacheService } from './services/dashboard-cache.service';
+import { DashboardCoreModule } from './dashboard-core.module';
 import { LeadAnalyticsService } from './services/lead-analytics.service';
 import { DealAnalyticsService } from './services/deal-analytics.service';
 import { ActivityAnalyticsService } from './services/activity-analytics.service';
@@ -56,6 +55,7 @@ import { ExpensesModule } from '../expenses/expenses.module';
 import { PayslipsModule } from '../payslips/payslips.module';
 import { PayrollPeriodsModule } from '../payroll-periods/payroll-periods.module';
 import { AuthorizationModule } from '../authorization/authorization.module';
+import { AuditLogsModule } from '../audit-logs/audit-logs.module';
 
 @Module({
   imports: [
@@ -77,7 +77,8 @@ import { AuthorizationModule } from '../authorization/authorization.module';
       { name: Permission.name, schema: PermissionSchema },
     ]),
     RedisModule,
-    EmployeesModule,
+    DashboardCoreModule,
+    forwardRef(() => EmployeesModule),
     EmployeeSalariesModule,
     AttendanceModule,
     LeavesModule,
@@ -85,6 +86,7 @@ import { AuthorizationModule } from '../authorization/authorization.module';
     PayslipsModule,
     PayrollPeriodsModule,
     AuthorizationModule,
+    AuditLogsModule,
   ],
   controllers: [
     DashboardController,
@@ -93,8 +95,6 @@ import { AuthorizationModule } from '../authorization/authorization.module';
   ],
   providers: [
     SalesQuotaRepository,
-    DataScopeService,
-    DashboardCacheService,
     LeadAnalyticsService,
     DealAnalyticsService,
     ActivityAnalyticsService,
@@ -109,8 +109,7 @@ import { AuthorizationModule } from '../authorization/authorization.module';
   ],
   exports: [
     DashboardService,
-    DataScopeService,
-    DashboardCacheService,
+    DashboardCoreModule,
     ProductAnalyticsService,
     EmployeeDashboardService,
     HrDashboardService,

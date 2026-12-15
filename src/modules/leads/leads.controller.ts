@@ -446,7 +446,7 @@ export class LeadsController {
   @ApiOperation({ summary: 'Get lead activity timeline (audit events)' })
   @ApiParam({ name: 'id', description: 'Lead ID', type: String })
   @ApiOkResponse({ description: 'Lead timeline returned successfully.' })
-  @RequirePermissions(PermissionKeys.LEADS_VIEW)
+  @RequirePermissions(PermissionKeys.LEADS_VIEW, PermissionKeys.AUDIT_LOGS_VIEW)
   async getTimeline(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Req() request: AuthenticatedRequest,

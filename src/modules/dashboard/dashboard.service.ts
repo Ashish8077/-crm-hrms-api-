@@ -9,7 +9,16 @@ import { Model, Types, PipelineStage } from 'mongoose';
 import { Response } from 'express';
 import { Lead, LeadDocumentType } from '../leads/schemas/lead.schema';
 import { Deal, DealDocumentType } from '../deals/schemas/deal.schema';
+import { DEFAULT_CURRENCY } from '../deals/constants/deal.constant';
 import { LeadStatus } from '../leads/constants/lead-status.constant';
+import {
+  CrmActivity,
+  CrmActivityDocument,
+} from '../../common/schemas/crm-activity.schema';
+import { Task, TaskDocument } from '../tasks/schemas/task.schema';
+import { User, UserDocument } from '../users/schemas/user.schema';
+import { UserStatus } from '../users/constants/user-status.constant';
+import { EmploymentStatus } from '../employees/constants/employee.constant';
 import {
   Employee,
   EmployeeDocument,
@@ -55,6 +64,7 @@ import {
   ExportQueryDto,
   SalesDashboardQueryDto,
   ProductsDashboardQueryDto,
+  ContactsCompaniesDashboardQueryDto,
 } from './dto';
 
 @Injectable()
@@ -77,6 +87,15 @@ export class DashboardService {
     private readonly salesDashboardAnalyticsService?: SalesDashboardAnalyticsService,
     @Optional()
     private readonly productAnalyticsService?: ProductAnalyticsService,
+    @Optional()
+    @InjectModel(CrmActivity.name)
+    private readonly activityModel?: Model<CrmActivityDocument>,
+    @Optional()
+    @InjectModel(Task.name)
+    private readonly taskModel?: Model<TaskDocument>,
+    @Optional()
+    @InjectModel(User.name)
+    private readonly userModel?: Model<UserDocument>,
   ) {}
 
   private async getCurrentDealsEpoch(): Promise<string> {
@@ -203,10 +222,12 @@ export class DashboardService {
 
   // ── 4. Activities & Task Analytics ─────────────────────────────────────────
   async getActivities(scope: DataScope, query: ActivityQueryDto) {
+    const epoch = await this.getCurrentDealsEpoch();
     const cacheKey = buildDashboardCacheKey(
       scope,
       'activities',
       query as unknown as Record<string, unknown>,
+      epoch,
     );
 
     return this.cacheService.getOrSet(
@@ -237,6 +258,10 @@ export class DashboardService {
       cacheKey,
       DASHBOARD_CACHE_TTLS.LEADERBOARD,
       async () => {
+        const targetCurrency = (
+          query.currency || DEFAULT_CURRENCY
+        ).toUpperCase();
+
         // Gather stats by owner concurrently
         const [dealStatsMap, activityStatsMap, leadWonStatsMap, employees] =
           await Promise.all([
@@ -244,6 +269,7 @@ export class DashboardService {
               scope,
               query.startDate,
               query.endDate,
+              targetCurrency,
             ),
             this.activityAnalyticsService.getActivitiesByOwnerForLeaderboard(
               scope,
@@ -252,7 +278,7 @@ export class DashboardService {
             ),
             this.getWonLeadsByOwner(scope, query.startDate, query.endDate),
             this.employeeModel
-              .find({ userId: { $in: scope.ownerIds } })
+              .find({ userId: { $in: scope.ownerIds }, deletedAt: null })
               .select('userId firstName lastName workEmail')
               .lean()
               .exec(),
@@ -269,7 +295,12 @@ export class DashboardService {
         }
 
         const year = new Date().getFullYear();
-        const quotas = await this.quotaService.getQuotaComparison(scope, year);
+        const quotas = await this.quotaService.getQuotaComparison(
+          scope,
+          year,
+          undefined,
+          targetCurrency,
+        );
         const quotaMap = new Map<string, number | null>(
           quotas.quotaRecords.map((q) => [q.userId, q.attainmentPercent]),
         );
@@ -279,17 +310,24 @@ export class DashboardService {
           const dealStat = dealStatsMap.get(uIdStr) || {
             dealsWon: 0,
             revenueGenerated: 0,
+            revenueByCurrency: {},
           };
           const activitiesCount = activityStatsMap.get(uIdStr) || 0;
           const leadsConverted = leadWonStatsMap.get(uIdStr) || 0;
-          const quotaAttainment = quotaMap.get(uIdStr) ?? null;
+          const quotaAttainment = scope.canViewFinancial
+            ? (quotaMap.get(uIdStr) ?? null)
+            : null;
 
           return {
             userId: uIdStr,
             name: nameMap.get(uIdStr) || `User ${uIdStr.slice(-6)}`,
             dealsWon: dealStat.dealsWon,
+            currency: targetCurrency,
             revenueGenerated: scope.canViewFinancial
               ? Number(dealStat.revenueGenerated.toFixed(2))
+              : null,
+            revenueByCurrency: scope.canViewFinancial
+              ? (dealStat.revenueByCurrency ?? {})
               : null,
             leadsConverted,
             activitiesCompleted: activitiesCount,
@@ -297,8 +335,13 @@ export class DashboardService {
           };
         });
 
-        // Sort
-        const sortBy = query.sortBy || LeaderboardSortBy.DEALS_WON;
+        // Sort (never sort by hidden revenue when financial visibility is restricted)
+        const requestedSortBy = query.sortBy || LeaderboardSortBy.DEALS_WON;
+        const sortBy =
+          !scope.canViewFinancial &&
+          requestedSortBy === LeaderboardSortBy.REVENUE
+            ? LeaderboardSortBy.DEALS_WON
+            : requestedSortBy;
         rankings.sort((a, b) => {
           if (sortBy === LeaderboardSortBy.REVENUE) {
             return (b.revenueGenerated || 0) - (a.revenueGenerated || 0);
@@ -319,6 +362,7 @@ export class DashboardService {
         }));
 
         return {
+          currency: targetCurrency,
           rankings: sliced,
           financialDataHidden: !scope.canViewFinancial,
         };
@@ -366,6 +410,9 @@ export class DashboardService {
 
   // ── 6. Individual Sales Rep Dashboard ──────────────────────────────────────
   async getRepDashboard(scope: DataScope, targetUserIdStr: string) {
+    if (!Types.ObjectId.isValid(targetUserIdStr)) {
+      throw new BadRequestException('Invalid sales representative userId.');
+    }
     const targetUserId = new Types.ObjectId(targetUserIdStr);
 
     // Data Scope Enforcement: Target must be in permitted ownerIds or unrestricted ORG scope
@@ -373,6 +420,41 @@ export class DashboardService {
     if (!isPermitted) {
       throw new ForbiddenException(
         'Target user is outside of your authorized data scope.',
+      );
+    }
+
+    if (this.userModel) {
+      const targetUser = await this.userModel
+        .findOne({
+          _id: targetUserId,
+          deletedAt: null,
+          status: UserStatus.ACTIVE,
+        })
+        .select('_id')
+        .lean()
+        .exec();
+      if (!targetUser) {
+        throw new ForbiddenException(
+          'Target sales representative is inactive or not found.',
+        );
+      }
+    }
+
+    const employee = await this.employeeModel
+      .findOne({ userId: targetUserId })
+      .select('firstName lastName workEmail employmentStatus deletedAt')
+      .lean()
+      .exec();
+
+    if (
+      employee &&
+      (employee.deletedAt ||
+        employee.employmentStatus === EmploymentStatus.RESIGNED ||
+        employee.employmentStatus === EmploymentStatus.TERMINATED ||
+        employee.employmentStatus === EmploymentStatus.PENDING_APPROVAL)
+    ) {
+      throw new ForbiddenException(
+        'Target employee is inactive, offboarded, or soft-deleted.',
       );
     }
 
@@ -390,7 +472,7 @@ export class DashboardService {
       async () => {
         const year = new Date().getFullYear();
 
-        const [leadStats, dealStats, activityCount, repQuota, employee] =
+        const [leadStats, dealStats, activityCount, repQuota] =
           await Promise.all([
             this.leadModel
               .aggregate<{ _id: string; count: number }>([
@@ -411,11 +493,6 @@ export class DashboardService {
               ownerIds: [targetUserId],
             }),
             this.quotaService.getRepQuotaAttainment(targetUserId, year),
-            this.employeeModel
-              .findOne({ userId: targetUserId })
-              .select('firstName lastName workEmail')
-              .lean()
-              .exec(),
           ]);
 
         const leadCountMap = new Map<string, number>(
@@ -432,14 +509,30 @@ export class DashboardService {
             employee.workEmail
           : `User ${targetUserIdStr.slice(-6)}`;
 
+        const wonRevenueByCurrency = (
+          dealStats as {
+            wonRevenueByCurrency?: Record<string, number>;
+          }
+        ).wonRevenueByCurrency ?? {
+          [dealStats.currency]: dealStats.wonRevenue,
+        };
+        const quotaCurrency = (
+          (repQuota as { currency?: string }).currency ||
+          dealStats.currency ||
+          DEFAULT_CURRENCY
+        ).toUpperCase();
+        const revenueInQuotaCurrency =
+          wonRevenueByCurrency[quotaCurrency] ?? dealStats.wonRevenue;
+
         let attainment: number | null = null;
         if (
+          scope.canViewFinancial &&
           repQuota.quotaExists &&
           repQuota.quotaAmount &&
           repQuota.quotaAmount > 0
         ) {
           attainment = Number(
-            ((dealStats.wonRevenue / repQuota.quotaAmount) * 100).toFixed(2),
+            ((revenueInQuotaCurrency / repQuota.quotaAmount) * 100).toFixed(2),
           );
         }
 
@@ -459,8 +552,9 @@ export class DashboardService {
             open: dealStats.open,
           },
           revenueStats: {
-            currency: dealStats.currency,
-            total: scope.canViewFinancial ? dealStats.wonRevenue : null,
+            currency: quotaCurrency,
+            total: scope.canViewFinancial ? revenueInQuotaCurrency : null,
+            byCurrency: scope.canViewFinancial ? wonRevenueByCurrency : null,
             quota: scope.canViewFinancial ? repQuota.quotaAmount : null,
             attainment,
           },
@@ -552,10 +646,12 @@ export class DashboardService {
 
   // ── 9. Conversion Rate Analysis ────────────────────────────────────────────
   async getConversion(scope: DataScope, query: KpiQueryDto) {
+    const epoch = await this.getCurrentDealsEpoch();
     const cacheKey = buildDashboardCacheKey(
       scope,
       'conversion',
       query as unknown as Record<string, unknown>,
+      epoch,
     );
 
     return this.cacheService.getOrSet(
@@ -624,15 +720,36 @@ export class DashboardService {
       }
     }
 
-    // Base query filter
-    const filter: Record<string, unknown> = { deletedAt: null };
-    if (entity === 'leads' || entity === 'deals') {
-      Object.assign(filter, buildOwnerIdScopeFilter(scope, 'ownerId'));
-    } else if (entity === 'activities') {
-      Object.assign(filter, buildOwnerIdScopeFilter(scope, 'performedBy'));
-    } else if (entity === 'tasks') {
-      Object.assign(filter, buildOwnerIdScopeFilter(scope, 'assignedTo'));
+    if (selectedFields.length === 0) {
+      throw new BadRequestException(
+        'No permitted fields selected for custom report.',
+      );
     }
+
+    if (dto.sortBy) {
+      if (!allowed.includes(dto.sortBy)) {
+        throw new BadRequestException(
+          `Sort field "${dto.sortBy}" is not permitted for entity "${entity}".`,
+        );
+      }
+      if (!scope.canViewFinancial && FINANCIAL_FIELDS.has(dto.sortBy)) {
+        throw new BadRequestException(
+          `Sorting by financial field "${dto.sortBy}" is not permitted for your role.`,
+        );
+      }
+    }
+
+    // Base query filter (preserve offboarded owners for ORGANIZATION historical analytics, fail closed on empty ownerIds)
+    const ownerField =
+      entity === 'activities'
+        ? 'performedBy'
+        : entity === 'tasks'
+          ? 'assignedTo'
+          : 'ownerId';
+    const filter: Record<string, unknown> = {
+      deletedAt: null,
+      ...buildOwnerIdScopeFilter(scope, ownerField),
+    };
 
     if (dto.startDate || dto.endDate) {
       const dateField = entity === 'activities' ? 'activityDate' : 'createdAt';
@@ -649,11 +766,21 @@ export class DashboardService {
     const limit = Math.min(dto.limit || 100, 1000);
 
     if (dto.groupBy) {
+      const splitDealsByCurrency =
+        entity === 'deals' &&
+        selectedFields.includes('amount') &&
+        dto.groupBy !== 'currency';
+
       const groupPipeline: PipelineStage[] = [
         { $match: filter },
         {
           $group: {
-            _id: `$${dto.groupBy}`,
+            _id: splitDealsByCurrency
+              ? {
+                  groupKey: `$${dto.groupBy}`,
+                  currency: { $ifNull: ['$currency', DEFAULT_CURRENCY] },
+                }
+              : `$${dto.groupBy}`,
             count: { $sum: 1 },
             ...(selectedFields.includes('amount')
               ? { totalAmount: { $sum: '$amount' } }
@@ -665,7 +792,8 @@ export class DashboardService {
         {
           $project: {
             _id: 0,
-            [dto.groupBy]: '$_id',
+            [dto.groupBy]: splitDealsByCurrency ? '$_id.groupKey' : '$_id',
+            ...(splitDealsByCurrency ? { currency: '$_id.currency' } : {}),
             count: 1,
             ...(selectedFields.includes('amount') ? { totalAmount: 1 } : {}),
           },
@@ -677,6 +805,10 @@ export class DashboardService {
         results = await this.leadModel.aggregate(groupPipeline).exec();
       } else if (entity === 'deals') {
         results = await this.dealModel.aggregate(groupPipeline).exec();
+      } else if (entity === 'activities' && this.activityModel) {
+        results = await this.activityModel.aggregate(groupPipeline).exec();
+      } else if (entity === 'tasks' && this.taskModel) {
+        results = await this.taskModel.aggregate(groupPipeline).exec();
       }
 
       return {
@@ -692,12 +824,18 @@ export class DashboardService {
     // Tabular projection
     const sortField = dto.sortBy || 'createdAt';
     const sortDirection = dto.sortOrder === 'asc' ? 1 : -1;
+    const projectionFields =
+      entity === 'deals' &&
+      selectedFields.includes('amount') &&
+      !selectedFields.includes('currency')
+        ? [...selectedFields, 'currency']
+        : selectedFields;
 
     let rows: unknown[] = [];
     if (entity === 'leads') {
       rows = await this.leadModel
         .find(filter)
-        .select(selectedFields.join(' '))
+        .select(projectionFields.join(' '))
         .sort({ [sortField]: sortDirection })
         .limit(limit)
         .lean()
@@ -705,7 +843,23 @@ export class DashboardService {
     } else if (entity === 'deals') {
       rows = await this.dealModel
         .find(filter)
-        .select(selectedFields.join(' '))
+        .select(projectionFields.join(' '))
+        .sort({ [sortField]: sortDirection })
+        .limit(limit)
+        .lean()
+        .exec();
+    } else if (entity === 'activities' && this.activityModel) {
+      rows = await this.activityModel
+        .find(filter)
+        .select(projectionFields.join(' '))
+        .sort({ [sortField]: sortDirection })
+        .limit(limit)
+        .lean()
+        .exec();
+    } else if (entity === 'tasks' && this.taskModel) {
+      rows = await this.taskModel
+        .find(filter)
+        .select(projectionFields.join(' '))
         .sort({ [sortField]: sortDirection })
         .limit(limit)
         .lean()
@@ -727,13 +881,25 @@ export class DashboardService {
   }
 
   // ── 13. Contacts & Companies Role-Scoped Dashboard ────────────────────────
-  async getContactsCompaniesDashboard(scope: DataScope) {
-    const cacheKey = buildDashboardCacheKey(scope, 'contacts-companies');
+  async getContactsCompaniesDashboard(
+    scope: DataScope,
+    query?: ContactsCompaniesDashboardQueryDto,
+  ) {
+    const epoch = await this.getCurrentDealsEpoch();
+    const cacheKey = buildDashboardCacheKey(
+      scope,
+      'contacts-companies',
+      query ? (query as unknown as Record<string, unknown>) : undefined,
+      epoch,
+    );
 
     return this.cacheService.getOrSet(
       cacheKey,
       DASHBOARD_CACHE_TTLS.CONTACTS_COMPANIES,
-      async () => this.contactCompanyAnalyticsService.getDashboard(scope),
+      async () =>
+        query?.ownerId || query?.scopeMode
+          ? this.contactCompanyAnalyticsService.getDashboard(scope, query)
+          : this.contactCompanyAnalyticsService.getDashboard(scope),
     );
   }
 
@@ -777,6 +943,7 @@ export class DashboardService {
       'products-dashboard',
       {
         ...(query as unknown as Record<string, unknown>),
+        _caller: scope.callerUserId.toString(),
         _cost: fieldPermissions.canViewCost,
         _margin: fieldPermissions.canViewMargin,
         _floor: fieldPermissions.canViewFloorPrice,

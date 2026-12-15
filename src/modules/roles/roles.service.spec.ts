@@ -1544,5 +1544,30 @@ describe('RolesService — Role Management & Superadmin Protection', () => {
         mockSession,
       );
     });
+
+    it('F-09: rejects non-Super Admin attempts to create a role using a reserved SystemRole key (e.g. admin)', async () => {
+      roleRepository.findByKey.mockResolvedValue(null);
+      permissionRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: heldEmpPermId,
+          key: 'employees.view',
+          isActive: true,
+        } as any,
+      ]);
+
+      await expect(
+        service.create(
+          {
+            name: 'Spoofed Admin',
+            key: 'admin',
+            permissionIds: [heldEmpPermId],
+          },
+          actorId,
+          hrAdminMeta,
+        ),
+      ).rejects.toThrow(AppError);
+
+      expect(roleRepository.createCustomRole).not.toHaveBeenCalled();
+    });
   });
 });

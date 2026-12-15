@@ -20,9 +20,9 @@ export interface DealProductResponse {
   name: string;
   sku?: string | null;
   quantity: number;
-  unitPrice: number;
+  unitPrice: number | null;
   discount?: number;
-  total: number;
+  total: number | null;
   description?: string | null;
 }
 
@@ -76,10 +76,11 @@ export interface DealResponse {
   pipeline: string;
   stage: string;
   status: string;
-  amount: number;
+  amount: number | null;
   currency: string;
   probability: number;
-  weightedAmount: number;
+  weightedAmount: number | null;
+  financialDataHidden?: boolean;
   expectedCloseDate?: Date | null;
   actualCloseDate?: Date | null;
   companyId?: string | null;
@@ -249,17 +250,21 @@ export class DealMapper {
 
   static toResponse(
     deal: DealLean,
-    options?: { includeNotes?: boolean; includeDocuments?: boolean },
+    options?: {
+      includeNotes?: boolean;
+      includeDocuments?: boolean;
+      canViewFinancial?: boolean;
+    },
   ): DealResponse {
+    const canViewFinancial = options?.canViewFinancial !== false;
     const dealId = deal._id ? deal._id.toString() : '';
     const currency = deal.currency ?? 'USD';
     const probability = deal.probability ?? 0;
-    const amount = deal.amount ?? 0;
-    const weightedAmount = this.calculateWeightedAmount(
-      amount,
-      probability,
-      currency,
-    );
+    const rawAmount = deal.amount ?? 0;
+    const amount = canViewFinancial ? rawAmount : null;
+    const weightedAmount = canViewFinancial
+      ? this.calculateWeightedAmount(rawAmount, probability, currency)
+      : null;
 
     const activeNotes = (deal.notes ?? []).filter((n) => !n.deletedAt);
     const activeDocuments = (deal.documents ?? []).filter((d) => !d.deletedAt);
@@ -353,6 +358,7 @@ export class DealMapper {
       currency,
       probability,
       weightedAmount,
+      ...(canViewFinancial ? {} : { financialDataHidden: true }),
       expectedCloseDate: deal.expectedCloseDate ?? null,
       actualCloseDate: deal.actualCloseDate ?? null,
       companyId: companyIdStr,
@@ -368,9 +374,9 @@ export class DealMapper {
         name: p.name,
         sku: p.sku ?? null,
         quantity: p.quantity,
-        unitPrice: p.unitPrice,
-        discount: p.discount ?? 0,
-        total: p.total,
+        unitPrice: canViewFinancial ? p.unitPrice : null,
+        discount: canViewFinancial ? (p.discount ?? 0) : 0,
+        total: canViewFinancial ? p.total : null,
         description: p.description ?? null,
       })),
       notesCount: activeNotes.length,
@@ -452,7 +458,14 @@ export class DealMapper {
     return response;
   }
 
-  static toResponseList(deals: DealLean[]): DealResponse[] {
-    return deals.map((d) => this.toResponse(d));
+  static toResponseList(
+    deals: DealLean[],
+    options?: {
+      includeNotes?: boolean;
+      includeDocuments?: boolean;
+      canViewFinancial?: boolean;
+    },
+  ): DealResponse[] {
+    return deals.map((d) => this.toResponse(d, options));
   }
 }

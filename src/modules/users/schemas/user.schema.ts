@@ -49,6 +49,12 @@ export class User {
   lastLoginAt!: Date | null;
 
   @Prop({
+    type: Boolean,
+    default: false,
+  })
+  isActiveBusinessHead?: boolean;
+
+  @Prop({
     type: Date,
     default: null,
   })
@@ -97,4 +103,13 @@ UserSchema.index(
 UserSchema.index(
   { deletedAt: 1, createdAt: -1 },
   { name: 'idx_users_deleted_created' },
+);
+
+UserSchema.index(
+  { isActiveBusinessHead: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { isActiveBusinessHead: true, deletedAt: null },
+    name: 'uq_users_single_active_business_head',
+  },
 );

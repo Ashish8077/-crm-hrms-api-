@@ -573,6 +573,76 @@ export class EmployeeRepository {
     return result.modifiedCount;
   }
 
+  async countActiveDirectReports(
+    managerId: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<number> {
+    const resolvedId =
+      typeof managerId === 'string' ? new Types.ObjectId(managerId) : managerId;
+    const query = this.employeeModel.countDocuments({
+      reportingManagerId: resolvedId,
+      deletedAt: null,
+      employmentStatus: {
+        $in: [...ActiveEmploymentStatuses, EmploymentStatus.PENDING_APPROVAL],
+      },
+    });
+    if (session) {
+      query.session(session);
+    }
+    return query.exec();
+  }
+
+  async findActiveDirectReports(
+    managerId: Types.ObjectId | string,
+    employeeIds?: Types.ObjectId[],
+    session?: ClientSession,
+  ): Promise<EmployeeLean[]> {
+    const resolvedId =
+      typeof managerId === 'string' ? new Types.ObjectId(managerId) : managerId;
+    const filter: Record<string, unknown> = {
+      reportingManagerId: resolvedId,
+      deletedAt: null,
+      employmentStatus: { $in: ActiveEmploymentStatuses },
+    };
+    if (employeeIds && employeeIds.length > 0) {
+      filter._id = { $in: employeeIds };
+    }
+    const query = this.employeeModel.find(filter);
+    if (session) {
+      query.session(session);
+    }
+    return query.lean<EmployeeLean[]>().exec();
+  }
+
+  async reassignReportingManagerForDirectReports(
+    fromManagerId: Types.ObjectId,
+    toManagerId: Types.ObjectId | null,
+    updatedBy: Types.ObjectId,
+    employeeIds?: Types.ObjectId[],
+    session?: ClientSession,
+  ): Promise<number> {
+    const filter: Record<string, unknown> = {
+      reportingManagerId: fromManagerId,
+      deletedAt: null,
+      employmentStatus: { $in: ActiveEmploymentStatuses },
+    };
+    if (employeeIds && employeeIds.length > 0) {
+      filter._id = { $in: employeeIds };
+    }
+    const query = this.employeeModel.updateMany(filter, {
+      $set: {
+        reportingManagerId: toManagerId,
+        updatedBy,
+        updatedAt: new Date(),
+      },
+    });
+    if (session) {
+      query.session(session);
+    }
+    const result = await query.exec();
+    return result.modifiedCount;
+  }
+
   async getNextEmployeeCode(): Promise<string> {
     const collection = this.employeeModel.db.collection<{
       _id: string;

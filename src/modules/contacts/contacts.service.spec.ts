@@ -135,6 +135,7 @@ describe('ContactsService', () => {
             deleteNote: jest.fn(),
             softDeleteNote: jest.fn(),
             addDocument: jest.fn(),
+            findDocumentById: jest.fn(),
             deleteDocument: jest.fn(),
           },
         },
@@ -171,6 +172,7 @@ describe('ContactsService', () => {
             uploadFile: jest.fn(),
             getPresignedUploadUrl: jest.fn(),
             getPresignedDownloadUrl: jest.fn(),
+            getSignedDownloadUrl: jest.fn(),
             deleteFile: jest.fn(),
           },
         },
@@ -778,6 +780,147 @@ describe('ContactsService', () => {
           action: AuditAction.CONTACT_EXPORTED,
         }),
       );
+    });
+
+    it('Phase 1.6: getById cache stores canonical company so restricted reader cannot poison manager read', async () => {
+      const store = new Map<string, string>();
+      redisService.get.mockImplementation((k: string) =>
+        Promise.resolve(store.get(k) ?? null),
+      );
+      redisService.set.mockImplementation((k: string, v: string) => {
+        store.set(k, v);
+        return Promise.resolve('OK');
+      });
+
+      contactRepository.findById.mockResolvedValue({
+        ...mockContactLean,
+        ownerId: actorId,
+        createdBy: actorId,
+      });
+      companyRepository.findById.mockResolvedValue({
+        _id: companyId,
+        name: 'Foreign Exec Co',
+        domain: 'foreign.io',
+        ownerId: otherExecId,
+        createdBy: otherExecId,
+        deletedAt: null,
+      } as unknown as CompanyLean);
+      userRepository.findById.mockResolvedValue({
+        _id: actorId,
+        email: 'exec@test.com',
+      } as unknown as UserLean);
+
+      // Step 1: Restricted exec reads first -> company hidden (null), canonical stored in Redis
+      dataScopeService.resolveCallerDataScope.mockResolvedValueOnce({
+        scopeLevel: 'SELF',
+        ownerIds: [actorId],
+        callerUserId: actorId,
+        canViewFinancial: true,
+        canAccessHRData: false,
+      });
+      const restrictedRes = await service.getById(contactId, execUser);
+      expect(restrictedRes.company).toBeNull();
+      expect(store.size).toBe(1);
+
+      // Step 2: Manager reads cached entry -> still gets company populated from canonical cache
+      dataScopeService.resolveCallerDataScope.mockResolvedValueOnce({
+        scopeLevel: 'TEAM',
+        ownerIds: [actorId, otherExecId],
+        callerUserId: new Types.ObjectId(),
+        canViewFinancial: true,
+        canAccessHRData: false,
+      });
+      const managerRes = await service.getById(contactId, {
+        userId: new Types.ObjectId(),
+        roleIds: [new Types.ObjectId()],
+        sessionId: new Types.ObjectId(),
+      });
+      expect(managerRes.company).toMatchObject({
+        id: companyId.toString(),
+        name: 'Foreign Exec Co',
+      });
+    });
+
+    it('P0 CRM File Security: blocks MIME-spoofed uploads before S3 and blocks unauthorized cross-scope document downloads', async () => {
+      const docId = new Types.ObjectId();
+      contactRepository.findById.mockResolvedValue({
+        ...mockContactLean,
+        ownerId: actorId,
+        createdBy: actorId,
+        documents: [
+          {
+            _id: docId,
+            fileName: 'nda.pdf',
+            fileKey: `crm/contacts/${contactId.toString()}/nda.pdf`,
+            fileType: 'application/pdf',
+            fileSize: 512,
+            uploadedBy: actorId,
+            uploadedAt: new Date(),
+            deletedAt: null,
+          } as unknown as NonNullable<ContactLean['documents']>[number],
+        ],
+      });
+
+      // Authorized caller gets pre-signed attachment URL
+      contactRepository.findDocumentById.mockResolvedValue({
+        _id: docId,
+        fileName: 'nda.pdf',
+        fileKey: `crm/contacts/${contactId.toString()}/nda.pdf`,
+        fileType: 'application/pdf',
+        fileSize: 512,
+        uploadedBy: actorId,
+        uploadedAt: new Date(),
+        deletedAt: null,
+      } as unknown as NonNullable<ContactLean['documents']>[number]);
+      storageService.getSignedDownloadUrl.mockResolvedValue(
+        'https://s3.test/signed-nda.pdf',
+      );
+      const dlRes = await service.getDocumentDownloadUrl(
+        contactId,
+        docId,
+        execUser,
+      );
+      expect(dlRes.downloadUrl).toBe('https://s3.test/signed-nda.pdf');
+      expect(storageService.getSignedDownloadUrl).toHaveBeenCalledWith(
+        `crm/contacts/${contactId.toString()}/nda.pdf`,
+        3600,
+        undefined,
+        { originalFileName: 'nda.pdf', disposition: 'attachment' },
+      );
+
+      // Cross-scope unauthorized caller is blocked from downloading
+      dataScopeService.resolveCallerDataScope.mockResolvedValueOnce({
+        scopeLevel: 'SELF',
+        ownerIds: [otherExecId],
+        callerUserId: otherExecId,
+        canViewFinancial: false,
+        canAccessHRData: false,
+      });
+      await expect(
+        service.getDocumentDownloadUrl(contactId, docId, {
+          userId: otherExecId,
+          roleIds: [new Types.ObjectId()],
+          sessionId: new Types.ObjectId(),
+        }),
+      ).rejects.toMatchObject({ code: ErrorCode.FORBIDDEN });
+
+      // Spoofed executable disguised as PDF is rejected before calling StorageService
+      storageService.uploadFile.mockClear();
+      await expect(
+        service.uploadDocument(
+          contactId,
+          {
+            originalname: 'fake.pdf',
+            mimetype: 'application/pdf',
+            size: 16,
+            buffer: Buffer.from('MZ\x90\x00not-a-pdf'),
+          } as Express.Multer.File,
+          { fileName: 'fake.pdf' },
+          execUser,
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({ code: ErrorCode.VALIDATION_ERROR });
+      expect(storageService.uploadFile).not.toHaveBeenCalled();
     });
   });
 });

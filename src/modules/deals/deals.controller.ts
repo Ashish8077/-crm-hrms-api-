@@ -11,6 +11,7 @@ import {
   Query,
   UseInterceptors,
   UploadedFile,
+  VERSION_NEUTRAL,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import {
@@ -54,10 +55,11 @@ import {
   PermissionKeys,
 } from '../permissions/constants/permission.constant';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
+import { CRM_DOCUMENT_MULTER_OPTIONS } from '../../common/utils/crm-document-upload.util';
 
 @ApiTags('CRM - Deals')
 @ApiBearerAuth('access-token')
-@Controller('deals')
+@Controller({ path: 'deals', version: [VERSION_NEUTRAL, '1'] })
 export class DealsController {
   constructor(private readonly dealsService: DealsService) {}
 
@@ -480,7 +482,7 @@ export class DealsController {
   }
 
   @Post(':id/documents')
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(FileInterceptor('file', CRM_DOCUMENT_MULTER_OPTIONS))
   @ApiConsumes('multipart/form-data')
   @ApiOperation({ summary: 'Upload an attachment document to a deal' })
   @ApiParam({ name: 'id', description: 'Deal ID', type: String })

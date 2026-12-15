@@ -12,7 +12,7 @@ export class SalesOrderSequence {
   @Prop({ type: String, required: true, unique: true })
   key!: string; // Format: 'SO-{companyId}-{YYYY}'
 
-  @Prop({ type: Number, required: true, default: 1000 })
+  @Prop({ type: Number, required: true })
   seq!: number;
 }
 
