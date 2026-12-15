@@ -1,6 +1,7 @@
 import { Transform, Type } from 'class-transformer';
 import {
   IsEnum,
+  IsIn,
   IsInt,
   IsMongoId,
   IsNotEmpty,
@@ -171,6 +172,15 @@ export class ListWorkModeRequestQueryDto {
     message: 'endDate must be in YYYY-MM-DD format',
   })
   endDate?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Explicit scope: team (authenticated manager active direct reports only) or org (HR organization-wide)',
+    enum: ['team', 'org'],
+  })
+  @IsOptional()
+  @IsIn(['team', 'org'])
+  scope?: 'team' | 'org';
 }
 
 export class ReviewWorkModeRequestDto {

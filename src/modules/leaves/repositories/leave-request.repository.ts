@@ -134,7 +134,27 @@ export class LeaveRequestRepository implements OnModuleInit {
     page: number = 1,
     limit: number = 20,
     filter: Record<string, unknown> = {},
+    directReportIds?: Types.ObjectId[],
   ): Promise<PaginatedResult<LeaveRequestLean>> {
+    if (Array.isArray(directReportIds)) {
+      if (directReportIds.length === 0) {
+        return {
+          data: [],
+          meta: buildPaginationMeta(0, page, limit),
+        };
+      }
+
+      const scopedFilter: Record<string, unknown> = {
+        ...filter,
+        status: LeaveRequestStatus.PENDING,
+      };
+      if (!scopedFilter.employeeId) {
+        scopedFilter.employeeId = { $in: directReportIds };
+      }
+
+      return this.findList(scopedFilter, page, limit, { createdAt: -1 });
+    }
+
     const mId =
       typeof managerEmployeeId === 'string'
         ? new Types.ObjectId(managerEmployeeId)

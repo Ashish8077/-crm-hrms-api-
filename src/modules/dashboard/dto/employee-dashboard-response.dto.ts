@@ -71,6 +71,9 @@ export class DashboardAttendanceSummaryDto {
     nullable: true,
   })
   approvedWorkMode?: WorkMode | null;
+
+  @ApiPropertyOptional({ example: false, default: false })
+  isRemoteAllowed?: boolean;
 }
 
 export class DashboardLeaveBalanceItemDto {

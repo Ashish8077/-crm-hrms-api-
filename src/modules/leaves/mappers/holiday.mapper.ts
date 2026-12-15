@@ -13,19 +13,35 @@ export interface HolidayResponse {
   updatedAt?: string;
 }
 
+function toIsoDateString(value: Date | string | undefined): string | undefined {
+  if (!value) return undefined;
+  if (typeof value === 'string') return value;
+  return typeof value.toISOString === 'function'
+    ? value.toISOString()
+    : undefined;
+}
+
+function resolveHolidayYear(doc: HolidayLean): number {
+  if (typeof doc.year === 'number' && Number.isFinite(doc.year)) {
+    return doc.year;
+  }
+  const parsed = Number(doc.date?.slice(0, 4));
+  return Number.isInteger(parsed) ? parsed : new Date().getUTCFullYear();
+}
+
 export class HolidayMapper {
   static toResponse(doc: HolidayLean): HolidayResponse {
     return {
       id: doc._id.toString(),
       name: doc.name,
       date: doc.date,
-      year: doc.year,
+      year: resolveHolidayYear(doc),
       type: doc.type,
       branchId: doc.branchId ? doc.branchId.toString() : null,
       description: doc.description,
-      isActive: doc.isActive,
-      createdAt: doc.createdAt?.toISOString(),
-      updatedAt: doc.updatedAt?.toISOString(),
+      isActive: doc.isActive ?? true,
+      createdAt: toIsoDateString(doc.createdAt),
+      updatedAt: toIsoDateString(doc.updatedAt),
     };
   }
 

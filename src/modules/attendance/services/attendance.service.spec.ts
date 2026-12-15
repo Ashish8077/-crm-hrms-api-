@@ -1814,6 +1814,67 @@ describe('AttendanceService', () => {
         expect(todayStatus.officeVerificationMode).toBe(
           OfficeVerificationMode.GPS_ONLY,
         );
+        expect(todayStatus.isRemoteAllowed).toBe(false);
+      });
+
+      it('getTodayStatus exposes isRemoteAllowed true/false and approvedWorkMode only for approved requests', async () => {
+        const wfhId = new Types.ObjectId();
+        employeeRepo.findByUserId.mockResolvedValue({
+          ...mockEmployee,
+          isRemoteAllowed: true,
+        });
+        branchRepo.findById.mockResolvedValue(mockBranch);
+        attendanceRepo.findByEmployeeAndDate.mockResolvedValue(null);
+        attendanceRepo.findActiveSessionByEmployee.mockResolvedValue(null);
+        workModeRequestService.findAnyApprovedRemoteForAttendanceDate.mockResolvedValueOnce(
+          null,
+        );
+
+        const enabledWithoutApproval =
+          await service.getTodayStatus(actorUserId);
+        expect(enabledWithoutApproval.isRemoteAllowed).toBe(true);
+        expect(enabledWithoutApproval.approvedWorkMode).toBeNull();
+
+        workModeRequestService.findAnyApprovedRemoteForAttendanceDate.mockResolvedValueOnce(
+          {
+            _id: wfhId,
+            employeeId,
+            requestType: WorkModeRequestType.WFH,
+            startDate: '2026-10-15',
+            endDate: '2026-10-15',
+            status: WorkModeRequestStatus.APPROVED,
+          } as never,
+        );
+
+        const enabledWithWfh = await service.getTodayStatus(actorUserId);
+        expect(enabledWithWfh.isRemoteAllowed).toBe(true);
+        expect(enabledWithWfh.approvedWorkMode).toBe(WorkMode.WORK_FROM_HOME);
+        expect(enabledWithWfh.approvedWorkModeRequest?.id).toBe(
+          wfhId.toString(),
+        );
+      });
+
+      it('OFFICE check-in still enforces branch IP verification when employee isRemoteAllowed is true', async () => {
+        employeeRepo.findByUserId.mockResolvedValue({
+          ...mockEmployee,
+          isRemoteAllowed: true,
+        });
+        branchRepo.findById.mockResolvedValue({
+          ...mockBranch,
+          verificationMode: OfficeVerificationMode.IP_ONLY,
+          allowedIps: ['192.168.1.50'],
+        });
+
+        await expect(
+          service.checkIn(
+            actorUserId,
+            { workMode: WorkMode.OFFICE },
+            { ipAddress: '198.51.100.20', userAgent: 'Jest/1.0' },
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+        });
       });
     });
   });

@@ -2357,8 +2357,16 @@ export class AttendanceService {
       ? resolveBranchVerificationMode(branch)
       : null;
 
+    const isRemoteAllowed = Boolean(employee.isRemoteAllowed);
+
     if (!this.workModeRequestService) {
-      return AttendanceMapper.toTodayStatus(attendance, officeVerificationMode);
+      return AttendanceMapper.toTodayStatus(
+        attendance,
+        officeVerificationMode,
+        undefined,
+        undefined,
+        isRemoteAllowed,
+      );
     }
 
     const approvedRemoteRequest =
@@ -2385,6 +2393,7 @@ export class AttendanceService {
       officeVerificationMode,
       approvedWorkMode,
       approvedWorkModeRequest,
+      isRemoteAllowed,
     );
   }
 

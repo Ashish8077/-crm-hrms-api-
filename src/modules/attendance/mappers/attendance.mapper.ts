@@ -201,6 +201,7 @@ export interface ApprovedWorkModeRequestSummary {
 export interface TodayAttendanceStatusResponse {
   isCheckedIn: boolean;
   isOnBreak: boolean;
+  isRemoteAllowed?: boolean;
   officeVerificationMode?: OfficeVerificationMode | null;
   approvedWorkMode?: WorkMode | null;
   approvedWorkModeRequest?: ApprovedWorkModeRequestSummary | null;
@@ -593,9 +594,12 @@ export class AttendanceMapper {
     officeVerificationMode?: OfficeVerificationMode | null,
     approvedWorkMode?: WorkMode | null,
     approvedWorkModeRequest?: ApprovedWorkModeRequestSummary | null,
+    isRemoteAllowed?: boolean,
   ): TodayAttendanceStatusResponse {
     const modeField =
       officeVerificationMode !== undefined ? { officeVerificationMode } : {};
+    const remoteAllowedField =
+      isRemoteAllowed !== undefined ? { isRemoteAllowed } : {};
     const approvedModeFields =
       approvedWorkMode !== undefined
         ? {
@@ -609,6 +613,7 @@ export class AttendanceMapper {
       return {
         isCheckedIn: false,
         isOnBreak: false,
+        ...remoteAllowedField,
         ...modeField,
         ...approvedModeFields,
         attendance: null,
@@ -620,6 +625,7 @@ export class AttendanceMapper {
         attendance.status === AttendanceStatus.CHECKED_IN ||
         attendance.status === AttendanceStatus.ON_BREAK,
       isOnBreak: attendance.status === AttendanceStatus.ON_BREAK,
+      ...remoteAllowedField,
       ...modeField,
       ...approvedModeFields,
       attendance: AttendanceMapper.toResponse(attendance),
