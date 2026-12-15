@@ -27,6 +27,7 @@ import { QuotationActivityLogRepository } from './repositories/quotation-activit
 import { PdfGeneratorService } from './services/pdf-generator.service';
 import { EmailOutboxProcessorService } from './services/email-outbox-processor.service';
 import { QuotationExpiryScheduler } from './schedulers/quotation-expiry.scheduler';
+import { QuotationWebhookGuard } from './guards/quotation-webhook.guard';
 import { ProductsModule } from '../products/products.module';
 import { DealsModule } from '../deals/deals.module';
 import { ContactsModule } from '../contacts/contacts.module';
@@ -75,6 +76,7 @@ import { DashboardModule } from '../dashboard/dashboard.module';
     PdfGeneratorService,
     EmailOutboxProcessorService,
     QuotationExpiryScheduler,
+    QuotationWebhookGuard,
   ],
   exports: [QuotationsService, QuotationRepository],
 })

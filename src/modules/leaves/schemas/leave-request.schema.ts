@@ -108,7 +108,7 @@ export class LeaveRequest {
   @Prop({ type: [YearSplit], default: undefined })
   balanceYearBreakdown?: YearSplit[]; // Balance ledger year breakdown (e.g. Dec Comp-Off consumed in Jan)
 
-  @Prop({ type: [String], default: [] })
+  @Prop({ type: [String], default: undefined })
   excludedDates?: string[]; // Non-deductible weekly off and holiday dates preserved at time of application
 
   @Prop({ type: String, required: true, trim: true })

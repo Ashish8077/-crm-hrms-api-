@@ -14,7 +14,11 @@ import {
   CrmActivityDocument,
 } from '../../common/schemas/crm-activity.schema';
 import { DataScopeService } from '../dashboard/services/data-scope.service';
-import { DataScope } from '../dashboard/types/data-scope.types';
+import {
+  DataScope,
+  isOwnerIdAllowedInScope,
+  isUnrestrictedOrgScope,
+} from '../dashboard/types/data-scope.types';
 import { DASHBOARD_DEALS_EPOCH_KEY } from '../dashboard/constants/dashboard-cache.constant';
 import { RedisService } from '../../common/redis/redis.service';
 import { isEntityWithinDataScope } from '../dashboard/services/hierarchy-scope.helper';
@@ -227,11 +231,11 @@ export class TasksService {
   ): Promise<Record<string, unknown>> {
     if (this.dataScopeService) {
       const scope = await this.dataScopeService.resolveCallerDataScope(user);
+      if (isUnrestrictedOrgScope(scope)) {
+        return {};
+      }
       if (scope.ownerIds.length === 0) {
         return { assignedTo: { $in: [] } };
-      }
-      if (scope.scopeLevel === 'ORGANIZATION') {
-        return {};
       }
       return {
         $or: [
@@ -262,15 +266,15 @@ export class TasksService {
   ): Promise<void> {
     if (this.dataScopeService) {
       const scope = await this.dataScopeService.resolveCallerDataScope(user);
+      if (isUnrestrictedOrgScope(scope)) {
+        return;
+      }
       if (scope.ownerIds.length === 0) {
         throw new AppError(
           ErrorCode.FORBIDDEN,
           'You do not have access to this task',
           HttpStatus.FORBIDDEN,
         );
-      }
-      if (scope.scopeLevel === 'ORGANIZATION') {
-        return;
       }
       if (
         (task.assignedTo &&
@@ -416,15 +420,12 @@ export class TasksService {
       );
     }
 
-    if (scope && scope.scopeLevel !== 'ORGANIZATION') {
-      const allowed = scope.ownerIds.some((id) => id.equals(assignedToId));
-      if (!allowed) {
-        throw new AppError(
-          ErrorCode.FORBIDDEN,
-          'Assigned user is outside your authorized team or department scope',
-          HttpStatus.FORBIDDEN,
-        );
-      }
+    if (scope && !isOwnerIdAllowedInScope(assignedToId, scope)) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Assigned user is outside your authorized team or department scope',
+        HttpStatus.FORBIDDEN,
+      );
     }
 
     const employee = await this.employeeRepository.findByUserId(
@@ -1997,7 +1998,13 @@ export class TasksService {
 
   async getProductivityDashboard(user: AuthenticatedUser) {
     const scopeCtx = await this.resolveScopeContext(user);
-    const scope = scopeCtx?.scope;
+    const rawScope = scopeCtx?.scope;
+    const scope =
+      rawScope && isUnrestrictedOrgScope(rawScope) && this.dataScopeService
+        ? await this.dataScopeService.resolveCallerDataScope(user, {
+            includeOrgOwnerIds: true,
+          })
+        : rawScope;
     const ownerIds = scope?.ownerIds ?? [user.userId];
     const now = new Date();
     const startOfToday = new Date(now);
@@ -2099,7 +2106,11 @@ export class TasksService {
             },
           ])
           .exec(),
-        Promise.all(ownerIds.map((uid) => this.userRepository.findById(uid))),
+        typeof this.userRepository.findActiveByIds === 'function'
+          ? this.userRepository.findActiveByIds(ownerIds)
+          : Promise.all(
+              ownerIds.map((uid) => this.userRepository.findById(uid)),
+            ),
         this.employeeRepository.findAllByUserIds
           ? this.employeeRepository.findAllByUserIds(ownerIds)
           : Promise.resolve([]),

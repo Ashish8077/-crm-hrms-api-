@@ -1,5 +1,5 @@
 import * as crypto from 'crypto';
-import { DataScope } from '../types/data-scope.types';
+import { DataScope, isUnrestrictedOrgScope } from '../types/data-scope.types';
 
 export const DASHBOARD_CACHE_TTLS = {
   KPIS: 300, // 5 min
@@ -48,9 +48,9 @@ export function buildDashboardCacheKey(
   // 2. Query hash
   const queryStr = queryParams
     ? Object.keys(queryParams)
-        .sort()
-        .map((k) => `${k}=${String(queryParams[k])}`)
-        .join('&')
+      .sort()
+      .map((k) => `${k}=${String(queryParams[k])}`)
+      .join('&')
     : '';
 
   const queryHash = crypto

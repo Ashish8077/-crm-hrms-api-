@@ -5,6 +5,7 @@ import { Types } from 'mongoose';
 import { TeamsService } from './teams.service';
 import { TeamRepository, TeamLean } from './repositories/team.repository';
 import { DepartmentsService } from '../departments/departments.service';
+import { EmployeeRepository } from '../employees/repositories/employee.repository';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { ErrorCode } from '../../common/errors/error-codes';
 import { ClientMetadata } from '../../common/types/client-metadata.type';
@@ -13,6 +14,7 @@ describe('TeamsService', () => {
   let service: TeamsService;
   let teamRepository: jest.Mocked<TeamRepository>;
   let departmentsService: jest.Mocked<DepartmentsService>;
+  let employeeRepository: { existsActiveReference: jest.Mock };
   let auditLogsService: jest.Mocked<AuditLogsService>;
 
   const mockSession = {
@@ -47,6 +49,13 @@ describe('TeamsService', () => {
             updateStatus: jest.fn(),
             findById: jest.fn(),
             findList: jest.fn(),
+            softDelete: jest.fn(),
+          },
+        },
+        {
+          provide: EmployeeRepository,
+          useValue: {
+            existsActiveReference: jest.fn().mockResolvedValue(false),
           },
         },
         {
@@ -71,9 +80,11 @@ describe('TeamsService', () => {
     service = module.get<TeamsService>(TeamsService);
     teamRepository = module.get(TeamRepository);
     departmentsService = module.get(DepartmentsService);
+    employeeRepository = module.get(EmployeeRepository);
     auditLogsService = module.get(AuditLogsService);
 
     jest.clearAllMocks();
+    employeeRepository.existsActiveReference.mockResolvedValue(false);
   });
 
   describe('create', () => {
@@ -575,6 +586,100 @@ describe('TeamsService', () => {
       expect(result.isActive).toBe(true);
       expect(teamRepository.updateStatus).not.toHaveBeenCalled();
       expect(auditLogsService.createAuditLog).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('delete', () => {
+    const teamId = new Types.ObjectId();
+
+    it('blocks soft-delete with 409 when active employees reference the team', async () => {
+      teamRepository.findById.mockResolvedValue({
+        _id: teamId,
+        name: 'Backend',
+        departmentId: new Types.ObjectId(),
+        isActive: true,
+      } as unknown as TeamLean);
+      employeeRepository.existsActiveReference.mockResolvedValue(true);
+
+      await expect(
+        service.delete(teamId, actorId, clientMetadata),
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: ErrorCode.VALIDATION_ERROR,
+      });
+      expect(teamRepository.softDelete).not.toHaveBeenCalled();
+    });
+
+    it('soft-deletes when no active employees reference the team', async () => {
+      const deletedDoc = {
+        _id: teamId,
+        name: 'Old Team',
+        departmentId: new Types.ObjectId(),
+        isActive: false,
+      } as unknown as TeamLean;
+      teamRepository.findById.mockResolvedValue(deletedDoc);
+      teamRepository.softDelete.mockResolvedValue(deletedDoc);
+
+      await service.delete(teamId, actorId, clientMetadata);
+
+      expect(teamRepository.softDelete).toHaveBeenCalledWith(
+        teamId,
+        actorId,
+        mockSession,
+      );
+      expect(auditLogsService.createAuditLog).toHaveBeenCalled();
+    });
+  });
+
+  describe('transactional department locking', () => {
+    it('locks active parent department inside transaction when DepartmentRepository is injected', async () => {
+      const mockDeptRepo = {
+        lockActiveById: jest.fn(),
+        findById: jest.fn(),
+      };
+      const mockTeamRepo = {
+        findByNameAndDepartment: jest.fn().mockResolvedValue(null),
+        create: jest.fn(),
+        updateById: jest.fn(),
+        updateStatus: jest.fn(),
+        findById: jest.fn(),
+        findList: jest.fn(),
+        softDelete: jest.fn(),
+      };
+      const lockedDeptId = new Types.ObjectId();
+      const teamId = new Types.ObjectId();
+
+      const svc = new TeamsService(
+        mockTeamRepo as never,
+        departmentsService,
+        auditLogsService,
+        mockConnection as never,
+        employeeRepository as never,
+        mockDeptRepo as never,
+      );
+
+      mockDeptRepo.lockActiveById.mockResolvedValue({
+        _id: lockedDeptId,
+        name: 'Engineering',
+        isActive: true,
+      });
+      mockTeamRepo.create.mockResolvedValue({
+        _id: teamId,
+        name: 'Platform',
+        departmentId: lockedDeptId,
+        isActive: true,
+      });
+
+      await svc.create(
+        { name: 'Platform', departmentId: lockedDeptId.toString() },
+        actorId,
+        clientMetadata,
+      );
+
+      expect(mockDeptRepo.lockActiveById).toHaveBeenCalledWith(
+        lockedDeptId,
+        mockSession,
+      );
     });
   });
 });

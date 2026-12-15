@@ -220,6 +220,7 @@ describe('TasksService', () => {
         if (caller.userId.equals(adminUserId)) {
           return {
             scopeLevel: 'ORGANIZATION',
+            isOrganizationUnrestricted: true,
             ownerIds: [adminUserId, salesRepId, otherRepId],
             callerUserId: adminUserId,
             canViewFinancial: true,
@@ -520,6 +521,72 @@ describe('TasksService', () => {
       expect(passedFilter.$and).toContainEqual({
         assignedTo: { $in: [salesRepId, otherRepId] },
       });
+    });
+  });
+
+  describe('DataScope ORGANIZATION unrestricted vs restricted', () => {
+    it('allows findById when isOrganizationUnrestricted: true and fails closed when isOrganizationUnrestricted: false with empty ownerIds', async () => {
+      const mockScopeService = {
+        resolveCallerDataScope: jest.fn(),
+      };
+      const scopedTask = createMockTask({
+        assignedTo: otherRepId,
+        createdBy: otherRepId,
+        followerIds: [],
+      });
+
+      const scopedModule: TestingModule = await Test.createTestingModule({
+        providers: [
+          TasksService,
+          {
+            provide: TaskRepository,
+            useValue: {
+              findById: jest.fn().mockResolvedValue(scopedTask),
+            },
+          },
+          {
+            provide: EmployeeRepository,
+            useValue: { findByUserId: jest.fn() },
+          },
+          { provide: UserRepository, useValue: { findById: jest.fn() } },
+          { provide: RoleRepository, useValue: { findActiveByIds: jest.fn() } },
+          { provide: AuditLogsService, useValue: {} },
+          { provide: LeadRepository, useValue: {} },
+          { provide: ContactRepository, useValue: {} },
+          { provide: CompanyRepository, useValue: {} },
+          { provide: DealRepository, useValue: {} },
+          { provide: getConnectionToken(), useValue: mockConnection },
+          { provide: DataScopeService, useValue: mockScopeService },
+        ],
+      }).compile();
+
+      const scopedService = scopedModule.get(TasksService);
+
+      mockScopeService.resolveCallerDataScope.mockResolvedValueOnce({
+        scopeLevel: 'ORGANIZATION',
+        ownerIds: [],
+        isOrganizationUnrestricted: false,
+        callerUserId: salesRepId,
+        canViewFinancial: true,
+        canAccessHRData: false,
+      });
+      await expect(
+        scopedService.findById(taskId.toString(), repUser),
+      ).rejects.toThrow(AppError);
+
+      mockScopeService.resolveCallerDataScope.mockResolvedValueOnce({
+        scopeLevel: 'ORGANIZATION',
+        ownerIds: [],
+        isOrganizationUnrestricted: true,
+        callerUserId: adminUserId,
+        canViewFinancial: true,
+        canAccessHRData: true,
+      });
+      const allowed = await scopedService.findById(
+        taskId.toString(),
+        adminUser,
+      );
+      expect(allowed.id).toBe(taskId.toString());
     });
   });
 });

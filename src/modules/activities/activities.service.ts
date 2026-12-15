@@ -71,7 +71,7 @@ export class ActivitiesService {
     @Optional() private readonly dataScopeService?: DataScopeService,
     @Optional() private readonly authorizationService?: AuthorizationService,
     @Optional() private readonly redisService?: RedisService,
-  ) {}
+  ) { }
 
   private async bumpAnalyticsEpoch(): Promise<void> {
     if (typeof this.redisService?.incr !== 'function') return;
@@ -112,11 +112,11 @@ export class ActivitiesService {
   ): Promise<Record<string, unknown>> {
     if (this.dataScopeService) {
       const scope = await this.dataScopeService.resolveCallerDataScope(user);
+      if (isUnrestrictedOrgScope(scope)) {
+        return {};
+      }
       if (scope.ownerIds.length === 0) {
         return { performedBy: { $in: [] } };
-      }
-      if (scope.scopeLevel === 'ORGANIZATION') {
-        return {};
       }
       return { performedBy: { $in: scope.ownerIds } };
     }
@@ -134,15 +134,15 @@ export class ActivitiesService {
   ): Promise<void> {
     if (this.dataScopeService) {
       const scope = await this.dataScopeService.resolveCallerDataScope(user);
+      if (isUnrestrictedOrgScope(scope)) {
+        return;
+      }
       if (scope.ownerIds.length === 0) {
         throw new AppError(
           ErrorCode.FORBIDDEN,
           'You do not have access to this activity record',
           HttpStatus.FORBIDDEN,
         );
-      }
-      if (scope.scopeLevel === 'ORGANIZATION') {
-        return;
       }
       if (
         activity.performedBy &&
@@ -371,12 +371,12 @@ export class ActivitiesService {
 
     const resolvedOrganizerId = dto.organizerId
       ? (
-          await this.validateActiveScopedUserIds(
-            [dto.organizerId],
-            scopeCtx?.scope,
-            'organizerId',
-          )
-        )[0]
+        await this.validateActiveScopedUserIds(
+          [dto.organizerId],
+          scopeCtx?.scope,
+          'organizerId',
+        )
+      )[0]
       : actorId;
 
     const resolvedAttendeeIds = await this.validateActiveScopedUserIds(
@@ -1068,11 +1068,7 @@ export class ActivitiesService {
         );
       }
       const candidate = new Types.ObjectId(targetUserId);
-      if (
-        scopeCtx &&
-        scopeCtx.scope.scopeLevel !== 'ORGANIZATION' &&
-        !scopeCtx.scope.ownerIds.some((id) => id.equals(candidate))
-      ) {
+      if (scopeCtx && !isOwnerIdAllowedInScope(candidate, scopeCtx.scope)) {
         throw new AppError(
           ErrorCode.FORBIDDEN,
           'Cannot inspect meeting availability outside your authorized scope',
@@ -1099,12 +1095,12 @@ export class ActivitiesService {
       (item) =>
         inspectingOtherUser
           ? {
-              ...item,
-              subject: 'Busy',
-              description: null,
-              meetingNotes: null,
-              agenda: null,
-            }
+            ...item,
+            subject: 'Busy',
+            description: null,
+            meetingNotes: null,
+            agenda: null,
+          }
           : item,
     );
 

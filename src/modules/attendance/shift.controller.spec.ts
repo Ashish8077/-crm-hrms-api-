@@ -8,7 +8,10 @@ import { AttendanceController } from './attendance.controller';
 import { PermissionsGuard } from '../authorization/guards/permissions.guard';
 import { AuthorizationService } from '../authorization/authorization.service';
 import { AppError } from '../../common/errors/app-error';
-import { REQUIRE_PERMISSIONS_KEY } from '../../common/decorators/require-permissions.decorator';
+import {
+  REQUIRE_ANY_PERMISSION_KEY,
+  REQUIRE_PERMISSIONS_KEY,
+} from '../../common/decorators/require-permissions.decorator';
 import { PermissionKeys } from '../permissions/constants/permission.constant';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 
@@ -183,27 +186,35 @@ describe('ShiftController', () => {
       ).toEqual([PermissionKeys.ATTENDANCE_EDIT]);
       expect(
         reflector.get<string[]>(
-          REQUIRE_PERMISSIONS_KEY,
+          REQUIRE_ANY_PERMISSION_KEY,
           ShiftController.prototype.listShifts,
         ),
-      ).toEqual([PermissionKeys.ATTENDANCE_VIEW]);
+      ).toEqual([
+        PermissionKeys.ATTENDANCE_VIEW,
+        PermissionKeys.ATTENDANCE_EDIT,
+      ]);
       expect(
         reflector.get<string[]>(
-          REQUIRE_PERMISSIONS_KEY,
+          REQUIRE_ANY_PERMISSION_KEY,
           ShiftController.prototype.getShiftById,
         ),
-      ).toEqual([PermissionKeys.ATTENDANCE_VIEW]);
+      ).toEqual([
+        PermissionKeys.ATTENDANCE_VIEW,
+        PermissionKeys.ATTENDANCE_EDIT,
+      ]);
     });
 
     it('blocks standard Employee (ATTENDANCE_CREATE only) via PermissionsGuard on all shift, roster, and manual attendance routes while allowing granular HR permissions', async () => {
       const reflector = new Reflector();
       const employeeRoleId = new Types.ObjectId();
       const hrViewerRoleId = new Types.ObjectId();
+      const hrEditOnlyRoleId = new Types.ObjectId();
       const hrEditorRoleId = new Types.ObjectId();
 
       const permMap = new Map<string, string[]>([
         [employeeRoleId.toString(), [PermissionKeys.ATTENDANCE_CREATE]],
         [hrViewerRoleId.toString(), [PermissionKeys.ATTENDANCE_VIEW]],
+        [hrEditOnlyRoleId.toString(), [PermissionKeys.ATTENDANCE_EDIT]],
         [
           hrEditorRoleId.toString(),
           [PermissionKeys.ATTENDANCE_VIEW, PermissionKeys.ATTENDANCE_EDIT],
@@ -356,6 +367,33 @@ describe('ShiftController', () => {
           guard.canActivate(makeCtx(h.cls, h.fn, [hrEditorRoleId])),
         ).resolves.toBe(true);
       }
+
+      // 5. Role with ATTENDANCE_EDIT (without ATTENDANCE_VIEW) can read shifts, mutate shifts, assign shifts, and record manual attendance
+      for (const h of [
+        { cls: ShiftController, fn: ShiftController.prototype.listShifts },
+        { cls: ShiftController, fn: ShiftController.prototype.getShiftById },
+        { cls: ShiftController, fn: ShiftController.prototype.createShift },
+        { cls: ShiftController, fn: ShiftController.prototype.updateShift },
+        { cls: ShiftController, fn: ShiftController.prototype.deleteShift },
+        { cls: ShiftController, fn: ShiftController.prototype.assignShift },
+        {
+          cls: AttendanceController,
+          fn: AttendanceController.prototype.recordManualAttendance,
+        },
+      ]) {
+        await expect(
+          guard.canActivate(makeCtx(h.cls, h.fn, [hrEditOnlyRoleId])),
+        ).resolves.toBe(true);
+      }
+      await expect(
+        guard.canActivate(
+          makeCtx(
+            AttendanceController,
+            AttendanceController.prototype.listReports,
+            [hrEditOnlyRoleId],
+          ),
+        ),
+      ).rejects.toThrow(AppError);
     });
   });
 });

@@ -40,6 +40,9 @@ import {
   LeaveRequestStatus,
 } from '../../leaves/constants/leaves.constant';
 import { EmploymentStatus } from '../../employees/constants/employee.constant';
+import { PayrollPeriodRepository } from '../../payroll-periods/repositories/payroll-period.repository';
+import { PayrollPeriodStatus } from '../../payroll-periods/constants/payroll-period.constant';
+import { PayrollPeriodLean } from '../../payroll-periods/schemas/payroll-period.schema';
 import { Branch } from '../../branches/schemas/branch.schema';
 
 describe('Attendance Absence Finalization Workflow (Simplified)', () => {
@@ -53,6 +56,7 @@ describe('Attendance Absence Finalization Workflow (Simplified)', () => {
   let weeklyOffService: jest.Mocked<WeeklyOffService>;
   let holidayRepo: jest.Mocked<HolidayRepository>;
   let leaveRequestRepo: jest.Mocked<LeaveRequestRepository>;
+  let payrollPeriodRepo: jest.Mocked<PayrollPeriodRepository>;
 
   const branchId = new Types.ObjectId();
   const employeeId = new Types.ObjectId();
@@ -119,6 +123,7 @@ describe('Attendance Absence Finalization Workflow (Simplified)', () => {
           provide: AttendanceRepository,
           useValue: {
             findByEmployeeAndDate: jest.fn().mockResolvedValue(null),
+            expireStaleSession: jest.fn().mockResolvedValue(null),
             createAbsentRecord: jest.fn().mockResolvedValue({
               created: true,
               attendance: { _id: new Types.ObjectId() } as AttendanceLean,
@@ -165,6 +170,12 @@ describe('Attendance Absence Finalization Workflow (Simplified)', () => {
             findOverlappingRequests: jest.fn().mockResolvedValue([]),
           },
         },
+        {
+          provide: PayrollPeriodRepository,
+          useValue: {
+            findLockedOverlappingPeriod: jest.fn().mockResolvedValue(null),
+          },
+        },
       ],
     }).compile();
 
@@ -181,6 +192,7 @@ describe('Attendance Absence Finalization Workflow (Simplified)', () => {
     weeklyOffService = module.get(WeeklyOffService);
     holidayRepo = module.get(HolidayRepository);
     leaveRequestRepo = module.get(LeaveRequestRepository);
+    payrollPeriodRepo = module.get(PayrollPeriodRepository);
   });
 
   afterEach(() => {
@@ -431,7 +443,7 @@ describe('Attendance Absence Finalization Workflow (Simplified)', () => {
     }
   });
 
-  it('TC-AF-08: Excludes both mandatory and optional holidays when no employee opt-out mechanism exists', async () => {
+  it('TC-AF-08: Excludes mandatory holidays (PUBLIC/REGIONAL/COMPANY) but evaluates OPTIONAL holidays as working days', async () => {
     jest.useFakeTimers();
     try {
       jest.setSystemTime(new Date('2026-10-02T14:00:00.000Z'));
@@ -441,11 +453,10 @@ describe('Attendance Absence Finalization Workflow (Simplified)', () => {
         {
           _id: new Types.ObjectId(),
           name: 'Gandhi Jayanti',
+          date: '2026-10-02',
           type: HolidayType.PUBLIC,
           isActive: true,
           deletedAt: null,
-          startDate: '2026-10-02',
-          endDate: '2026-10-02',
         } as unknown as HolidayLean,
       ]);
 
@@ -458,16 +469,15 @@ describe('Attendance Absence Finalization Workflow (Simplified)', () => {
       expect(metrics.absentCreatedCount).toBe(0);
       expect(attendanceRepo.createAbsentRecord).not.toHaveBeenCalled();
 
-      // Test 2: OPTIONAL holiday -> safely skipped without marking ABSENT because no employee opt-in/opt-out exists
+      // Test 2: OPTIONAL holiday -> NOT treated as mandatory holiday when employee selection is not supported
       holidayRepo.findApplicableHolidays.mockResolvedValue([
         {
           _id: new Types.ObjectId(),
           name: 'Optional Cultural Festival',
+          date: '2026-10-05',
           type: HolidayType.OPTIONAL,
           isActive: true,
           deletedAt: null,
-          startDate: '2026-10-05',
-          endDate: '2026-10-05',
         } as unknown as HolidayLean,
       ]);
 
@@ -478,9 +488,48 @@ describe('Attendance Absence Finalization Workflow (Simplified)', () => {
         employeeId,
       });
 
-      expect(metrics.excludedHolidayCount).toBe(1);
-      expect(metrics.absentCreatedCount).toBe(0);
-      expect(attendanceRepo.createAbsentRecord).not.toHaveBeenCalled();
+      expect(metrics.excludedHolidayCount).toBe(0);
+      expect(metrics.absentCreatedCount).toBe(1);
+      expect(attendanceRepo.createAbsentRecord).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('TC-AF-08B: Memoizes weekly-off and holiday lookups across multiple employees in the same branch and date', async () => {
+    jest.useFakeTimers();
+    try {
+      jest.setSystemTime(new Date('2026-10-06T14:00:00.000Z'));
+
+      const otherBranchId = new Types.ObjectId();
+      const emp1 = { ...mockEmployee, _id: new Types.ObjectId(), branchId };
+      const emp2 = { ...mockEmployee, _id: new Types.ObjectId(), branchId };
+      const emp3 = { ...mockEmployee, _id: new Types.ObjectId(), branchId };
+      const empOtherBranch = {
+        ...mockEmployee,
+        _id: new Types.ObjectId(),
+        branchId: otherBranchId,
+      };
+
+      employeeRepo.findEligibleForFinalization.mockResolvedValue([
+        emp1,
+        emp2,
+        emp3,
+        empOtherBranch,
+      ]);
+      branchRepo.findById.mockResolvedValue(mockBranch);
+      weeklyOffService.isWeeklyOff.mockResolvedValue(false);
+      holidayRepo.findApplicableHolidays.mockResolvedValue([]);
+
+      const metrics = await service.finalizeAbsences({
+        targetDate: '2026-10-06',
+      });
+
+      expect(metrics.totalEmployeesEvaluated).toBe(4);
+      expect(metrics.absentCreatedCount).toBe(4);
+      // 3 employees in branchId + 1 employee in otherBranchId => only 2 unique (branchId, date) lookups
+      expect(weeklyOffService.isWeeklyOff).toHaveBeenCalledTimes(2);
+      expect(holidayRepo.findApplicableHolidays).toHaveBeenCalledTimes(2);
     } finally {
       jest.useRealTimers();
     }
@@ -736,6 +785,181 @@ describe('Attendance Absence Finalization Workflow (Simplified)', () => {
       expect(metricsAfterTenure.absentCreatedCount).toBe(0);
       expect(metricsAfterTenure.excludedTenureCount).toBe(1);
       expect(attendanceRepo.createAbsentRecord).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('TC-AF-17: Finalizing absence preserves custom breakDurationMinutes (30m) on absent shiftSnapshot', async () => {
+    jest.useFakeTimers();
+    try {
+      shiftService.resolveShift.mockResolvedValue({
+        ...mockDayShift,
+        breakDurationMinutes: 30,
+      });
+      jest.setSystemTime(new Date('2026-10-15T14:00:00.000Z'));
+
+      await service.finalizeAbsences({
+        targetDate: '2026-10-15',
+        employeeId,
+      });
+
+      expect(attendanceRepo.createAbsentRecord).toHaveBeenCalledWith(
+        expect.objectContaining({
+          shiftSnapshot: expect.objectContaining({
+            breakDurationMinutes: 30,
+          }),
+        }),
+      );
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('TC-AF-18: Transitions expired CHECKED_IN / ON_BREAK sessions to INCOMPLETE while keeping active overnight morning overtime sessions open', async () => {
+    jest.useFakeTimers();
+    try {
+      const openDocId = new Types.ObjectId();
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+        _id: openDocId,
+        employeeId,
+        attendanceDate: '2026-10-15',
+        status: AttendanceStatus.CHECKED_IN,
+        checkOutTime: null,
+        shiftSnapshot: {
+          name: mockDayShift.name,
+          code: mockDayShift.code,
+          startTime: '09:00',
+          endTime: '18:00',
+          isOvernight: false,
+          gracePeriodMinutes: 15,
+          breakDurationMinutes: 60,
+          minWorkMinutesForFullDay: 480,
+          minWorkMinutesForHalfDay: 240,
+          overtimeThresholdMinutes: 480,
+        },
+      } as unknown as AttendanceLean);
+      attendanceRepo.expireStaleSession.mockResolvedValue({
+        _id: openDocId,
+        status: AttendanceStatus.INCOMPLETE,
+      } as unknown as AttendanceLean);
+
+      // Next morning 08:00 AM IST (02:30Z): Day shift ended at 18:00 + 6h expiry = 00:00 -> EXPIRED
+      jest.setSystemTime(new Date('2026-10-16T02:30:00.000Z'));
+      const expiredMetrics = await service.finalizeAbsences({
+        targetDate: '2026-10-15',
+        employeeId,
+      });
+      expect(attendanceRepo.expireStaleSession).toHaveBeenCalledWith(
+        openDocId,
+        expect.stringContaining('2026-10-15'),
+      );
+      expect(expiredMetrics.expiredSessionsClosedCount).toBe(1);
+
+      // Overnight shift (22:00-07:00) at 08:00 AM IST next morning: within 6h overtime cutoff (13:00 IST) -> NOT expired
+      attendanceRepo.expireStaleSession.mockClear();
+      shiftService.resolveShift.mockResolvedValue({
+        ...mockOvernightShift,
+        endTime: '07:00',
+      });
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+        _id: openDocId,
+        employeeId,
+        attendanceDate: '2026-10-15',
+        status: AttendanceStatus.CHECKED_IN,
+        checkOutTime: null,
+        shiftSnapshot: {
+          name: 'Night Shift',
+          code: 'NIGHT',
+          startTime: '22:00',
+          endTime: '07:00',
+          isOvernight: true,
+          gracePeriodMinutes: 15,
+          breakDurationMinutes: 60,
+          minWorkMinutesForFullDay: 480,
+          minWorkMinutesForHalfDay: 240,
+          overtimeThresholdMinutes: 480,
+        },
+      } as unknown as AttendanceLean);
+
+      const activeOvernightMetrics = await service.finalizeAbsences({
+        targetDate: '2026-10-15',
+        employeeId,
+      });
+      expect(attendanceRepo.expireStaleSession).not.toHaveBeenCalled();
+      expect(activeOvernightMetrics.expiredSessionsClosedCount).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('TC-AF-19 (P1-03): Skips absence creation and stale-session closure on dates overlapping APPROVED or FINALIZED payroll periods', async () => {
+    jest.useFakeTimers();
+    try {
+      jest.setSystemTime(new Date('2026-10-16T13:00:00.000Z'));
+
+      payrollPeriodRepo.findLockedOverlappingPeriod.mockImplementation(
+        (startDate: string) => {
+          if (startDate === '2026-10-14') {
+            return Promise.resolve({
+              _id: new Types.ObjectId(),
+              periodCode: 'PR-2026-10-A',
+              status: PayrollPeriodStatus.APPROVED,
+            } as unknown as PayrollPeriodLean);
+          }
+          if (startDate === '2026-10-15') {
+            return Promise.resolve({
+              _id: new Types.ObjectId(),
+              periodCode: 'PR-2026-10-F',
+              status: PayrollPeriodStatus.FINALIZED,
+            } as unknown as PayrollPeriodLean);
+          }
+          return Promise.resolve(null);
+        },
+      );
+
+      attendanceRepo.findByEmployeeAndDate.mockImplementation(
+        (_empId, dateStr) => {
+          if (dateStr === '2026-10-15') {
+            return Promise.resolve({
+              _id: new Types.ObjectId(),
+              employeeId,
+              attendanceDate: '2026-10-15',
+              status: AttendanceStatus.CHECKED_IN,
+              checkOutTime: null,
+              shiftSnapshot: {
+                name: mockDayShift.name,
+                code: mockDayShift.code,
+                startTime: '09:00',
+                endTime: '18:00',
+                isOvernight: false,
+                gracePeriodMinutes: 15,
+                breakDurationMinutes: 60,
+                minWorkMinutesForFullDay: 480,
+                minWorkMinutesForHalfDay: 240,
+                overtimeThresholdMinutes: 480,
+              },
+            } as unknown as AttendanceLean);
+          }
+          return Promise.resolve(null);
+        },
+      );
+
+      // 2026-10-14 (APPROVED), 2026-10-15 (FINALIZED open session), 2026-10-16 (unlocked -> absent created)
+      const metrics = await service.finalizeAbsences({
+        lookbackDays: 2,
+        employeeId,
+      });
+
+      expect(metrics.excludedLockedPayrollCount).toBe(2);
+      expect(metrics.absentCreatedCount).toBe(1);
+      expect(attendanceRepo.expireStaleSession).not.toHaveBeenCalled();
+      expect(attendanceRepo.createAbsentRecord).toHaveBeenCalledTimes(1);
+      expect(attendanceRepo.createAbsentRecord).toHaveBeenCalledWith(
+        expect.objectContaining({
+          attendanceDate: '2026-10-16',
+        }),
+      );
     } finally {
       jest.useRealTimers();
     }

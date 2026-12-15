@@ -96,5 +96,10 @@ export default () => {
       pass: process.env.SMTP_PASS,
       from: process.env.SMTP_FROM,
     },
+
+    quotations: {
+      emailWebhookSecret:
+        process.env.QUOTATION_EMAIL_WEBHOOK_SECRET?.trim() || '',
+    },
   };
 };

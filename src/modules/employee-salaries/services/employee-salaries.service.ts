@@ -21,7 +21,7 @@ import {
 } from '../../employees/schemas/employee.schema';
 import {
   ActiveEmploymentStatuses,
-  EmploymentStatus,
+  EssSelfServiceAllowedStatuses,
 } from '../../employees/constants/employee.constant';
 import {
   SalaryStructure,
@@ -51,6 +51,7 @@ import { AssignSalaryDto } from '../dto/assign-salary.dto';
 import { PayrollPeriodRepository } from '../../payroll-periods/repositories/payroll-period.repository';
 import { PayrollSettingsRepository } from '../../payroll-configuration/repositories/payroll-settings.repository';
 import { PayrollFrequency } from '../../payroll-configuration/constants/payroll-configuration.constant';
+import { AuthorizationService } from '../../authorization/authorization.service';
 
 @Injectable()
 export class EmployeeSalariesService {
@@ -69,6 +70,8 @@ export class EmployeeSalariesService {
     private readonly payrollPeriodRepository?: PayrollPeriodRepository,
     @Optional()
     private readonly payrollSettingsRepository?: PayrollSettingsRepository,
+    @Optional()
+    private readonly authorizationService?: AuthorizationService,
   ) {}
 
   /**
@@ -511,9 +514,32 @@ export class EmployeeSalariesService {
   async getMyCurrentSalary(
     userId: Types.ObjectId | string,
     asOfDate?: string | Date,
+    roleIds?: Types.ObjectId[],
   ): Promise<EmployeeSalaryLean | null> {
     const normalizedUserId =
       typeof userId === 'string' ? new Types.ObjectId(userId) : userId;
+
+    if (!this.authorizationService) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'HRMS authorization service unavailable.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const access = roleIds
+      ? await this.authorizationService.resolveUserModuleAccess(roleIds)
+      : await this.authorizationService.resolveUserModuleAccessByUserId(
+          normalizedUserId,
+        );
+
+    if (!access?.hasHrmsAccess) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'HRMS module access is required to view salary assignment.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
 
     const employee = await this.employeeModel
       .findOne({
@@ -547,11 +573,9 @@ export class EmployeeSalariesService {
       );
     }
 
-    const isAllowedStatus =
-      ActiveEmploymentStatuses.includes(employee.employmentStatus) ||
-      employee.employmentStatus === EmploymentStatus.RESIGNED ||
-      employee.employmentStatus === EmploymentStatus.TERMINATED ||
-      employee.employmentStatus === EmploymentStatus.PENDING_APPROVAL;
+    const isAllowedStatus = EssSelfServiceAllowedStatuses.includes(
+      employee.employmentStatus,
+    );
 
     if (!isAllowedStatus) {
       throw new AppError(

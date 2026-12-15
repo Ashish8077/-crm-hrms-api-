@@ -48,7 +48,7 @@ export class DataScopeService {
     @Optional()
     @InjectModel(Permission.name)
     private readonly permissionModel?: Model<PermissionDocument>,
-  ) {}
+  ) { }
 
   /**
    * Resolves the caller's RBAC scope and allowed user/owner IDs.
@@ -63,7 +63,7 @@ export class DataScopeService {
 
     const activeRoles = await this.roleModel
       .find({
-        _id: { $in: caller.roleIds },
+        _id: { $in: roleIds },
         isActive: true,
       })
       .lean()
@@ -459,7 +459,9 @@ export class DataScopeService {
       roles: Array<{ key: string; name: string }>;
     }>
   > {
-    const scope = await this.resolveCallerDataScope(caller);
+    const scope = await this.resolveCallerDataScope(caller, {
+      includeOrgOwnerIds: true,
+    });
     if (scope.ownerIds.length === 0) {
       return [];
     }

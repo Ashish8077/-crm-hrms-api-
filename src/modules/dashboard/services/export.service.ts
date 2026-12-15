@@ -15,7 +15,7 @@ import {
   FINANCIAL_FIELDS,
   AllowedEntity,
 } from '../constants/dashboard-allowlist.constant';
-import { DataScope } from '../types/data-scope.types';
+import { DataScope, buildOwnerIdScopeFilter } from '../types/data-scope.types';
 import { ExportQueryDto } from '../dto/export-query.dto';
 
 @Injectable()
@@ -29,7 +29,7 @@ export class ExportService {
     private readonly activityModel: Model<CrmActivityDocument>,
     @InjectModel(Task.name)
     private readonly taskModel: Model<TaskDocument>,
-  ) {}
+  ) { }
 
   /**
    * Sanitizes string values to prevent formula injection in CSV/Excel.
@@ -181,7 +181,7 @@ export class ExportService {
       res.write('\uFEFF');
       res.write(
         selectedFields.map((f: string) => this.escapeCsvCell(f)).join(',') +
-          '\r\n',
+        '\r\n',
       );
 
       for await (const row of cursor) {

@@ -66,6 +66,7 @@ describe('EmployeeDashboardService', () => {
     reportingManagerName: null,
     employmentType: EmploymentType.FULL_TIME,
     employmentStatus: EmploymentStatus.ACTIVE,
+    hasDirectReports: false,
     onboardingStatus: OnboardingStatus.COMPLETED,
   };
 
@@ -251,6 +252,11 @@ describe('EmployeeDashboardService', () => {
 
   describe('1. Authentication and Ownership', () => {
     it('throws 404 RESOURCE_NOT_FOUND if user has no linked employee profile', async () => {
+      authorizationService.resolveUserModuleAccess.mockResolvedValue({
+        hasCrmAccess: false,
+        hasHrmsAccess: true,
+        defaultRoute: '/hrms',
+      });
       employeeRepo.findByUserId.mockResolvedValue(null);
 
       await expect(
@@ -262,7 +268,12 @@ describe('EmployeeDashboardService', () => {
       });
     });
 
-    it('throws 404 RESOURCE_NOT_FOUND if linked employee profile is soft-deleted', async () => {
+    it('throws 403 FORBIDDEN if linked employee profile is soft-deleted', async () => {
+      authorizationService.resolveUserModuleAccess.mockResolvedValue({
+        hasCrmAccess: false,
+        hasHrmsAccess: true,
+        defaultRoute: '/hrms',
+      });
       employeeRepo.findByUserId.mockResolvedValue({
         ...mockEmployeeLean,
         deletedAt: new Date(),
@@ -271,9 +282,8 @@ describe('EmployeeDashboardService', () => {
       await expect(
         service.getEmployeeDashboard(actorUserId, roleIds),
       ).rejects.toMatchObject({
-        code: ErrorCode.RESOURCE_NOT_FOUND,
-        statusCode: HttpStatus.NOT_FOUND,
-        message: 'No linked employee profile found for user',
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
       });
     });
 
@@ -308,32 +318,49 @@ describe('EmployeeDashboardService', () => {
       expect(result.employee.employmentStatus).toBe(EmploymentStatus.ACTIVE);
     });
 
-    it('CRM-only user receives profile and salary, while HRMS operational sections are null', async () => {
+    it('denies CRM-only user (!hasHrmsAccess) from employee dashboard with 403 FORBIDDEN (M2)', async () => {
       employeeRepo.findByUserId.mockResolvedValue(mockEmployeeLean as any);
       authorizationService.resolveUserModuleAccess.mockResolvedValue({
         hasCrmAccess: true,
         hasHrmsAccess: false, // CRM only
         defaultRoute: '/crm',
       });
-      employeesService.getOwnProfile.mockResolvedValue(mockProfile);
-      employeeSalariesService.getCurrentSalary.mockResolvedValue(
-        mockSalaryAssignment,
-      );
 
-      const result = await service.getEmployeeDashboard(actorUserId, roleIds);
+      await expect(
+        service.getEmployeeDashboard(actorUserId, roleIds),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
 
-      expect(result.employee.profile).toBeDefined();
-      expect(result.salary).toBeDefined();
-      expect(result.attendance).toBeNull();
-      expect(result.leave).toBeNull();
-      expect(result.expenses).toBeNull();
-      expect(result.payroll).toBeNull();
-      expect(result.onboarding).toBeNull();
-
+      expect(employeesService.getOwnProfile).not.toHaveBeenCalled();
+      expect(employeeSalariesService.getCurrentSalary).not.toHaveBeenCalled();
       expect(attendanceService.getTodayStatus).not.toHaveBeenCalled();
       expect(leavesService.getLeaveDashboardSummary).not.toHaveBeenCalled();
       expect(expensesService.getEmployeeExpenseSummary).not.toHaveBeenCalled();
       expect(payslipsService.getLatestPayslipSummary).not.toHaveBeenCalled();
+    });
+
+    it('denies INACTIVE / unsupported employmentStatus from employee dashboard with 403 FORBIDDEN (M2)', async () => {
+      authorizationService.resolveUserModuleAccess.mockResolvedValue({
+        hasCrmAccess: false,
+        hasHrmsAccess: true,
+        defaultRoute: '/hrms',
+      });
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockEmployeeLean,
+        employmentStatus: 'inactive' as EmploymentStatus,
+      } as any);
+
+      await expect(
+        service.getEmployeeDashboard(actorUserId, roleIds),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      expect(employeesService.getOwnProfile).not.toHaveBeenCalled();
+      expect(employeeSalariesService.getCurrentSalary).not.toHaveBeenCalled();
     });
   });
 
@@ -369,10 +396,7 @@ describe('EmployeeDashboardService', () => {
       expect(result.onboarding).toBeDefined();
       expect(result.onboarding?.profileCompleted).toBe(true);
       expect(result.onboarding?.bankDetailsSubmitted).toBe(false);
-      expect(result.onboarding?.incompleteSections).toEqual([
-        'bank_details',
-        'documents',
-      ]);
+      expect(result.onboarding?.incompleteSections).toEqual(['documents']);
       expect(result.attendance).toBeNull();
       expect(result.leave).toBeNull();
       expect(result.expenses).toBeNull();

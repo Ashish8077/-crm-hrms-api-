@@ -5,7 +5,7 @@ import { Deal, DealDocumentType } from '../../deals/schemas/deal.schema';
 import { DealStage } from '../../deals/constants/deal-stage.constant';
 import { DealStatus } from '../../deals/constants/deal-status.constant';
 import { DEFAULT_CURRENCY } from '../../deals/constants/deal.constant';
-import { DataScope } from '../types/data-scope.types';
+import { DataScope, buildOwnerIdScopeFilter } from '../types/data-scope.types';
 import { PerformanceGranularity } from '../dto/performance-query.dto';
 
 @Injectable()
@@ -13,7 +13,7 @@ export class DealAnalyticsService {
   constructor(
     @InjectModel(Deal.name)
     private readonly dealModel: Model<DealDocumentType>,
-  ) {}
+  ) { }
 
   private buildDateFilter(startDate?: string, endDate?: string) {
     if (!startDate && !endDate) return {};
@@ -158,10 +158,10 @@ export class DealAnalyticsService {
       },
       financialMetrics: scope.canViewFinancial
         ? {
-            totalRevenue,
-            avgDealSize,
-            pipelineValue,
-          }
+          totalRevenue,
+          avgDealSize,
+          pipelineValue,
+        }
         : null,
       financialDataHidden: !scope.canViewFinancial,
     };

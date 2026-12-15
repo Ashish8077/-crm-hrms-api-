@@ -14,6 +14,7 @@ import {
   HttpCode,
   Ip,
   VERSION_NEUTRAL,
+  UseGuards,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -22,16 +23,22 @@ import {
   ApiParam,
   ApiBearerAuth,
 } from '@nestjs/swagger';
-import type { Response } from 'express';
+import type { Request, Response } from 'express';
 import { Types } from 'mongoose';
 import { ParseObjectIdPipe } from '@nestjs/mongoose';
-import { Public } from '../../common/decorators/public.decorator';
-import { SkipCsrf } from '../../common/decorators/skip-csrf.decorator';
+import {
+  Public,
+  SkipCsrfForVerifiedWebhook,
+} from '../../common/decorators/public.decorator';
 import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
 import { PermissionKeys } from '../permissions/constants/permission.constant';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 import type { ClientMetadata } from '../../common/types/client-metadata.type';
 import { QuotationsService } from './services/quotations.service';
+import {
+  QuotationWebhookGuard,
+  VERIFIED_WEBHOOK_REQUESTS,
+} from './guards/quotation-webhook.guard';
 import { CreateQuotationDto } from './dto/create-quotation.dto';
 import { UpdateQuotationDto } from './dto/update-quotation.dto';
 import { UpdateQuotationStatusDto } from './dto/update-quotation-status.dto';
@@ -76,7 +83,6 @@ export class QuotationsController {
   }
 
   @Public()
-  @SkipCsrf()
   @Post('portal/:token/respond')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -96,7 +102,8 @@ export class QuotationsController {
   }
 
   @Public()
-  @SkipCsrf()
+  @SkipCsrfForVerifiedWebhook()
+  @UseGuards(QuotationWebhookGuard)
   @Post('webhooks/email-delivery')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -106,7 +113,11 @@ export class QuotationsController {
     @Body() payload: EmailWebhookDto,
     @Headers('x-webhook-signature') signature?: string,
     @Headers('x-webhook-timestamp') timestamp?: string,
+    @Req() req?: Request,
   ) {
+    if (req && VERIFIED_WEBHOOK_REQUESTS.has(req)) {
+      return this.quotationsService.handleEmailWebhook(payload);
+    }
     return this.quotationsService.handleEmailWebhook(
       payload,
       signature,
@@ -232,7 +243,7 @@ export class QuotationsController {
     @Req() req: AuthenticatedRequest,
   ) {
     await this.quotationsService.generatePdf(id, req.user);
-    return { message: 'PDF generated successfully' };
+    return { success: true, message: 'PDF generated successfully' };
   }
 
   @Get(':id/pdf')

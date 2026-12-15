@@ -158,8 +158,9 @@ export class OnboardingDetailsResponseDto {
   onboardingChecklist!: OnboardingChecklistResponseDto;
 
   @ApiProperty({
-    description: 'List of remaining onboarding sections to be submitted',
-    example: ['profile', 'bank_details', 'documents'],
+    description:
+      'List of remaining mandatory onboarding sections to be submitted',
+    example: ['profile', 'documents'],
   })
   incompleteSections!: string[];
 

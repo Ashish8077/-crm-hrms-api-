@@ -28,6 +28,7 @@ import {
   CompOffStatus,
   LEAVES_CONSTANTS,
   LeaveTransactionType,
+  isMandatoryHolidayType,
 } from '../constants/leaves.constant';
 import { AttendanceStatus } from '../../attendance/constants/attendance.constant';
 import {
@@ -36,6 +37,7 @@ import {
 } from '../../employees/constants/employee.constant';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
+import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import { LeaveCalculationUtil } from '../utils/leave-calculation.util';
 import { AttendanceCalculationUtil } from '../../attendance/utils/attendance-calculation.util';
@@ -44,6 +46,8 @@ import { ReviewCompOffDto } from '../dto/review-comp-off.dto';
 import { ListCompOffQueryDto } from '../dto/list-comp-off-query.dto';
 import { UpdateCompOffConfigDto } from '../dto/update-comp-off-config.dto';
 import { CompOffConfigurationRepository } from '../repositories/comp-off-configuration.repository';
+import { BranchRepository } from '../../branches/repositories/branch.repository';
+import { ATTENDANCE_CONSTANTS } from '../../attendance/constants/attendance.constant';
 
 export interface CompOffConfigurationResponse {
   id: string | null;
@@ -81,6 +85,8 @@ export class CompOffService {
     @Optional() private readonly weeklyOffService?: WeeklyOffService,
     @Optional()
     private readonly compOffConfigRepo?: CompOffConfigurationRepository,
+    @Optional()
+    private readonly branchRepo?: BranchRepository,
   ) {}
 
   private getDefaultConfigurationValues() {
@@ -320,11 +326,16 @@ export class CompOffService {
     const overtimeMinutes = attendance.overtimeMinutes || 0;
     const workingMinutes = attendance.totalWorkMinutes || 0;
 
-    // Check active, non-deleted holiday matching either employee branch or organization-wide (branchId: null)
-    const applicableHolidays = await this.holidayRepo.findApplicableHolidays(
-      dto.attendanceDate,
-      dto.attendanceDate,
-      employee.branchId ?? null,
+    // Check active, non-deleted mandatory holiday matching employee branch or organization-wide (branchId: null).
+    // OPTIONAL holidays are excluded because employee-level holiday selection is not supported.
+    const applicableHolidays = (
+      await this.holidayRepo.findApplicableHolidays(
+        dto.attendanceDate,
+        dto.attendanceDate,
+        employee.branchId ?? null,
+      )
+    ).filter(
+      (h) => h.isActive && !h.deletedAt && isMandatoryHolidayType(h.type),
     );
     const branchHoliday = employee.branchId
       ? applicableHolidays.find(
@@ -713,68 +724,146 @@ export class CompOffService {
     actorId: Types.ObjectId,
     query: ListCompOffQueryDto,
   ): Promise<PaginatedResult<CompOffRecordLean>> {
-    const currentEmployee = await this.employeeRepo.findByUserId(actorId);
-    const hasOrgViewPermission =
-      (await this.authorizationService.hasPermission(
-        actorId,
-        PermissionKeys.COMP_OFF_VIEW,
-      )) ||
-      (await this.authorizationService.hasPermission(
-        actorId,
-        PermissionKeys.LEAVES_VIEW,
-      ));
-
+    const page = query.page || 1;
+    const limit = query.limit || 20;
     const filter: Record<string, unknown> = {};
     if (query.status) filter.status = query.status;
 
-    if (query.employeeId) {
-      const targetEmpId = new Types.ObjectId(query.employeeId);
-      const isSelf = currentEmployee?._id.toString() === targetEmpId.toString();
-
-      const targetEmployee = await this.employeeRepo.findById(targetEmpId);
-      const isReportingManager =
-        currentEmployee &&
-        targetEmployee?.reportingManagerId &&
-        targetEmployee.reportingManagerId.toString() ===
-          currentEmployee._id.toString();
-
-      if (!isSelf && !isReportingManager && !hasOrgViewPermission) {
+    if (query.scope === 'team') {
+      const hasTeamViewPermission =
+        await this.authorizationService.hasPermission(
+          actorId,
+          PermissionKeys.COMP_OFF_VIEW_TEAM,
+        );
+      if (!hasTeamViewPermission) {
         throw new AppError(
           ErrorCode.FORBIDDEN,
-          'Insufficient permissions to view comp-off records for this employee',
+          'Insufficient permissions to view team comp-off records',
           HttpStatus.FORBIDDEN,
         );
       }
 
-      filter.employeeId = targetEmpId;
-    } else {
-      if (hasOrgViewPermission) {
-        // HR with organization-wide permission can see all records
-      } else if (currentEmployee) {
-        // Team manager can see direct reports + self only
+      const currentEmployee = await this.employeeRepo.findByUserId(actorId);
+      if (!currentEmployee) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Linked employee profile required to view team comp-off records',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      if (query.employeeId) {
+        const targetEmpId = new Types.ObjectId(query.employeeId);
+        const isSelf =
+          currentEmployee._id.toString() === targetEmpId.toString();
+        const targetEmployee = await this.employeeRepo.findById(targetEmpId);
+        const isDirectReport = Boolean(
+          targetEmployee?.reportingManagerId &&
+          targetEmployee.reportingManagerId.toString() ===
+            currentEmployee._id.toString(),
+        );
+
+        if (isSelf || !isDirectReport) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Insufficient permissions to view comp-off records for this employee',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+
+        filter.employeeId = targetEmpId;
+      } else {
         const directReports = await this.employeeRepo.findByReportingManager(
           currentEmployee._id,
         );
-        const allowedIds = [
-          currentEmployee._id,
-          ...directReports.map((r: EmployeeLean) => r._id),
-        ];
-        filter.employeeId = { $in: allowedIds };
+        const directReportIds = directReports
+          .map((r: EmployeeLean) => r._id)
+          .filter((id) => id.toString() !== currentEmployee._id.toString());
+
+        if (directReportIds.length === 0) {
+          return {
+            data: [],
+            meta: buildPaginationMeta(0, page, limit),
+          };
+        }
+
+        filter.employeeId = { $in: directReportIds };
+      }
+    } else {
+      const hasOrgViewPermission =
+        (await this.authorizationService.hasPermission(
+          actorId,
+          PermissionKeys.COMP_OFF_VIEW,
+        )) ||
+        (await this.authorizationService.hasPermission(
+          actorId,
+          PermissionKeys.LEAVES_VIEW,
+        ));
+
+      if (query.scope === 'org') {
+        if (!hasOrgViewPermission) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Insufficient permissions to view organization comp-off records',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+
+        if (query.employeeId) {
+          filter.employeeId = new Types.ObjectId(query.employeeId);
+        }
       } else {
-        throw new AppError(
-          ErrorCode.FORBIDDEN,
-          'Insufficient permissions to view comp-off records',
-          HttpStatus.FORBIDDEN,
-        );
+        const currentEmployee = await this.employeeRepo.findByUserId(actorId);
+
+        if (query.employeeId) {
+          const targetEmpId = new Types.ObjectId(query.employeeId);
+          const isSelf =
+            currentEmployee?._id.toString() === targetEmpId.toString();
+
+          const targetEmployee = await this.employeeRepo.findById(targetEmpId);
+          const isReportingManager =
+            currentEmployee &&
+            targetEmployee?.reportingManagerId &&
+            targetEmployee.reportingManagerId.toString() ===
+              currentEmployee._id.toString();
+
+          if (!isSelf && !isReportingManager && !hasOrgViewPermission) {
+            throw new AppError(
+              ErrorCode.FORBIDDEN,
+              'Insufficient permissions to view comp-off records for this employee',
+              HttpStatus.FORBIDDEN,
+            );
+          }
+
+          filter.employeeId = targetEmpId;
+        } else {
+          if (hasOrgViewPermission) {
+            // HR with organization-wide permission can see all records
+          } else if (currentEmployee) {
+            // Team manager can see direct reports + self only (legacy default when scope omitted)
+            const directReports =
+              await this.employeeRepo.findByReportingManager(
+                currentEmployee._id,
+              );
+            const allowedIds = [
+              currentEmployee._id,
+              ...directReports.map((r: EmployeeLean) => r._id),
+            ];
+            filter.employeeId = { $in: allowedIds };
+          } else {
+            throw new AppError(
+              ErrorCode.FORBIDDEN,
+              'Insufficient permissions to view comp-off records',
+              HttpStatus.FORBIDDEN,
+            );
+          }
+        }
       }
     }
 
-    const result = await this.compOffRepo.findList(
-      filter,
-      query.page || 1,
-      query.limit || 20,
-      { createdAt: -1 },
-    );
+    const result = await this.compOffRepo.findList(filter, page, limit, {
+      createdAt: -1,
+    });
 
     return {
       ...result,
@@ -843,8 +932,15 @@ export class CompOffService {
     skippedCount: number;
     errorCount: number;
   }> {
+    const now = new Date();
     const businessDate =
-      asOfDate || AttendanceCalculationUtil.getAttendanceDateString(new Date());
+      asOfDate || AttendanceCalculationUtil.getAttendanceDateString(now);
+    const queryCutoffDate =
+      asOfDate ||
+      AttendanceCalculationUtil.getAttendanceDateString(
+        now,
+        'Pacific/Kiritimati',
+      );
 
     const batchSize = 500;
     const seenIds = new Set<string>();
@@ -859,12 +955,12 @@ export class CompOffService {
       const candidates =
         excludeIds.length > 0
           ? await this.compOffRepo.findExpiredApprovedCompOffs(
-              businessDate,
+              queryCutoffDate,
               batchSize,
               excludeIds,
             )
           : await this.compOffRepo.findExpiredApprovedCompOffs(
-              businessDate,
+              queryCutoffDate,
               batchSize,
             );
 
@@ -873,10 +969,57 @@ export class CompOffService {
         break;
       }
 
+      const empBusinessDateMap = new Map<string, string>();
+      if (!asOfDate) {
+        const empBranchMap =
+          typeof this.employeeRepo.findBranchIdsByEmployeeIds === 'function'
+            ? await this.employeeRepo.findBranchIdsByEmployeeIds(
+                batch.map((c) => c.employeeId),
+              )
+            : new Map<string, Types.ObjectId>();
+        const branchTzMap = new Map<string, string>();
+        if (
+          empBranchMap.size > 0 &&
+          typeof this.branchRepo?.findByIds === 'function'
+        ) {
+          const branches = await this.branchRepo.findByIds(
+            Array.from(empBranchMap.values()),
+          );
+          for (const branch of branches) {
+            branchTzMap.set(
+              branch._id.toString(),
+              branch.timezone?.trim() || ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
+            );
+          }
+        }
+        for (const candidate of batch) {
+          const empIdStr = candidate.employeeId.toString();
+          if (empBusinessDateMap.has(empIdStr)) continue;
+          const bId = empBranchMap.get(empIdStr);
+          const tz =
+            (bId ? branchTzMap.get(bId.toString()) : undefined) ??
+            ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE;
+          empBusinessDateMap.set(
+            empIdStr,
+            AttendanceCalculationUtil.getAttendanceDateString(now, tz),
+          );
+        }
+      }
+
       for (const candidate of batch) {
         seenIds.add(candidate._id.toString());
         excludeIds.push(candidate._id);
         evaluatedCount += 1;
+
+        const candidateBusinessDate =
+          asOfDate ??
+          empBusinessDateMap.get(candidate.employeeId.toString()) ??
+          businessDate;
+
+        if (candidate.expiryDate >= candidateBusinessDate) {
+          skippedCount += 1;
+          continue;
+        }
 
         const session = await this.connection.startSession();
         try {
@@ -895,7 +1038,7 @@ export class CompOffService {
             const activeCandidate = fresh ?? candidate;
             if (
               activeCandidate.status !== CompOffStatus.APPROVED ||
-              activeCandidate.expiryDate >= businessDate
+              activeCandidate.expiryDate >= candidateBusinessDate
             ) {
               return;
             }
@@ -1033,7 +1176,7 @@ export class CompOffService {
                   redeemedDays: activeCandidate.redeemedDays ?? 0,
                   expiredDays: unredeemedDays,
                   balanceReconciledDays,
-                  businessDate,
+                  businessDate: candidateBusinessDate,
                   reason: reconciliationNote,
                 },
               },

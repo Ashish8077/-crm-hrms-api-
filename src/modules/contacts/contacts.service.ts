@@ -80,11 +80,11 @@ interface CachedContactDetail {
   _v: 2;
   contact: ContactLean;
   company:
-    | (ContactCompanyRef & {
-        ownerId?: string | null;
-        createdBy?: string | null;
-      })
-    | null;
+  | (ContactCompanyRef & {
+    ownerId?: string | null;
+    createdBy?: string | null;
+  })
+  | null;
   owner: { id: string; email?: string } | null;
 }
 
@@ -141,7 +141,7 @@ export class ContactsService {
     @InjectModel(Deal.name)
     private readonly dealModel: Model<DealDocumentType>,
     @InjectConnection() private readonly connection: Connection,
-  ) {}
+  ) { }
 
   private async normalizeCaller(
     actorOrCaller: AuthenticatedUser | Types.ObjectId,
@@ -245,6 +245,10 @@ export class ContactsService {
   ): Promise<void> {
     await this.validateOwnerUser(targetOwnerId);
 
+    if (isUnrestrictedOrgScope(scope)) {
+      return;
+    }
+
     if (scope.ownerIds.length === 0) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
@@ -253,9 +257,7 @@ export class ContactsService {
       );
     }
 
-    const isAllowed = scope.ownerIds.some(
-      (id) => id.toString() === targetOwnerId.toString(),
-    );
+    const isAllowed = isOwnerIdAllowedInScope(targetOwnerId, scope);
 
     if (!isAllowed) {
       throw new AppError(
@@ -509,9 +511,9 @@ export class ContactsService {
     const normalizedDto: CreateContactDto =
       resolvedOwnerId !== undefined
         ? {
-            ...dto,
-            ownerId: resolvedOwnerId ? resolvedOwnerId.toString() : undefined,
-          }
+          ...dto,
+          ownerId: resolvedOwnerId ? resolvedOwnerId.toString() : undefined,
+        }
         : dto;
 
     const targetCompanyId = normalizedDto.companyId
@@ -763,10 +765,10 @@ export class ContactsService {
       contact,
       company: canonicalCompany.companyRef
         ? {
-            ...canonicalCompany.companyRef,
-            ownerId: canonicalCompany.companyOwnerId,
-            createdBy: canonicalCompany.companyCreatedBy,
-          }
+          ...canonicalCompany.companyRef,
+          ownerId: canonicalCompany.companyOwnerId,
+          createdBy: canonicalCompany.companyCreatedBy,
+        }
         : null,
       owner: ownerRef,
     };
@@ -840,11 +842,11 @@ export class ContactsService {
         : scope.scopeLevel === 'ORGANIZATION'
           ? {}
           : {
-              $or: [
-                { ownerId: { $in: scope.ownerIds } },
-                { ownerId: null, createdBy: { $in: scope.ownerIds } },
-              ],
-            };
+            $or: [
+              { ownerId: { $in: scope.ownerIds } },
+              { ownerId: null, createdBy: { $in: scope.ownerIds } },
+            ],
+          };
 
     const leadOrConditions: Array<Record<string, unknown>> = [];
     if (contact.leadId) {
@@ -859,44 +861,44 @@ export class ContactsService {
     const [leads, deals] = await Promise.all([
       canLeads && leadOrConditions.length > 0
         ? this.leadModel
-            .find({
-              $and: [
-                { deletedAt: null },
-                ownerScopeMatch,
-                { $or: leadOrConditions },
-              ],
-            })
-            .select(
-              '_id firstName lastName email phone status source priority companyName estimatedValue ownerId createdAt',
-            )
-            .sort({ createdAt: -1 })
-            .limit(20)
-            .lean()
-            .exec()
+          .find({
+            $and: [
+              { deletedAt: null },
+              ownerScopeMatch,
+              { $or: leadOrConditions },
+            ],
+          })
+          .select(
+            '_id firstName lastName email phone status source priority companyName estimatedValue ownerId createdAt',
+          )
+          .sort({ createdAt: -1 })
+          .limit(20)
+          .lean()
+          .exec()
         : Promise.resolve([]),
       canDeals
         ? this.dealModel
-            .find({
-              $and: [{ deletedAt: null }, ownerScopeMatch, { contactId }],
-            })
-            .select(
-              '_id title stage status amount currency probability expectedCloseDate ownerId createdAt',
-            )
-            .sort({ createdAt: -1 })
-            .limit(50)
-            .lean()
-            .exec()
+          .find({
+            $and: [{ deletedAt: null }, ownerScopeMatch, { contactId }],
+          })
+          .select(
+            '_id title stage status amount currency probability expectedCloseDate ownerId createdAt',
+          )
+          .sort({ createdAt: -1 })
+          .limit(50)
+          .lean()
+          .exec()
         : Promise.resolve([]),
     ]);
 
     return {
       company: visibleCompanyRef
         ? {
-            id: visibleCompanyRef._id.toString(),
-            name: visibleCompanyRef.name,
-            domain: visibleCompanyRef.domain ?? null,
-            isDeleted: !!visibleCompanyRef.deletedAt,
-          }
+          id: visibleCompanyRef._id.toString(),
+          name: visibleCompanyRef.name,
+          domain: visibleCompanyRef.domain ?? null,
+          isDeleted: !!visibleCompanyRef.deletedAt,
+        }
         : null,
       leads: leads.map((l) => ({
         id: l._id.toString(),

@@ -10,7 +10,10 @@ import { LeavesService } from '../../leaves/services/leaves.service';
 import { ExpensesService } from '../../expenses/services/expenses.service';
 import { PayslipsService } from '../../payslips/services/payslips.service';
 import { AuthorizationService } from '../../authorization/authorization.service';
-import { EmploymentStatus } from '../../employees/constants/employee.constant';
+import {
+  EmploymentStatus,
+  EssSelfServiceAllowedStatuses,
+} from '../../employees/constants/employee.constant';
 import { OnboardingStatus } from '../../employees/constants/onboarding.constant';
 import {
   EmployeeDashboardResponseDto,
@@ -42,9 +45,36 @@ export class EmployeeDashboardService {
     userId: Types.ObjectId,
     roleIds: Types.ObjectId[],
   ): Promise<EmployeeDashboardResponseDto> {
-    // 1. Resolve employee strictly via authenticated userId
+    // 1. Enforce HRMS module access boundary before exposing any ESS profile or salary data
+    const userAccess =
+      await this.authorizationService.resolveUserModuleAccess(roleIds);
+    const hasHrmsAccess = Boolean(userAccess?.hasHrmsAccess);
+
+    if (!hasHrmsAccess) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'HRMS module access is required for employee self-service dashboard.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    // 2. Resolve employee strictly via authenticated userId
     const employee = await this.employeeRepository.findByUserId(userId);
     if (!employee || employee.deletedAt) {
+      const deletedEmployee = employee?.deletedAt
+        ? employee
+        : typeof this.employeeRepository.findSoftDeletedByUserId === 'function'
+          ? await this.employeeRepository.findSoftDeletedByUserId(userId)
+          : null;
+
+      if (deletedEmployee) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Employee self-service dashboard access is not permitted because your linked employee record has been deleted.',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
         'No linked employee profile found for user',
@@ -52,26 +82,25 @@ export class EmployeeDashboardService {
       );
     }
 
-    // 2. Resolve module access boundaries
-    const userAccess =
-      await this.authorizationService.resolveUserModuleAccess(roleIds);
-    const hasHrmsAccess = Boolean(userAccess?.hasHrmsAccess);
-
     const status = employee.employmentStatus;
+    if (!EssSelfServiceAllowedStatuses.includes(status)) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        `Employee self-service dashboard access is not permitted for employees with employment status '${String(status)}'.`,
+        HttpStatus.FORBIDDEN,
+      );
+    }
 
     // Operational eligibility: ACTIVE, PROBATION, NOTICE_PERIOD with HRMS suite access
     const isOperationalEligible =
-      hasHrmsAccess &&
-      (status === EmploymentStatus.ACTIVE ||
-        status === EmploymentStatus.PROBATION ||
-        status === EmploymentStatus.NOTICE_PERIOD);
+      status === EmploymentStatus.ACTIVE ||
+      status === EmploymentStatus.PROBATION ||
+      status === EmploymentStatus.NOTICE_PERIOD;
 
     // Separated status: RESIGNED or TERMINATED (historical read access only)
     const isSeparated =
       status === EmploymentStatus.RESIGNED ||
       status === EmploymentStatus.TERMINATED;
-
-    const currentYear = new Date().getFullYear();
 
     // 3. Concurrently fetch all permitted independent sections
     const [
@@ -82,10 +111,8 @@ export class EmployeeDashboardService {
       expenseSummary,
       latestPayslip,
     ] = await Promise.all([
-      // Profile: Universal Employee Identity (accessible to both CRM & HRMS)
       this.employeesService.getOwnProfile(userId),
 
-      // Salary: Universal Employee Identity (accessible to both CRM & HRMS)
       this.employeeSalariesService.getCurrentSalary(employee._id),
 
       // Attendance: Operational only
@@ -95,7 +122,7 @@ export class EmployeeDashboardService {
 
       // Leave: Operational only
       isOperationalEligible
-        ? this.leavesService.getLeaveDashboardSummary(employee._id, currentYear)
+        ? this.leavesService.getLeaveDashboardSummary(employee._id)
         : Promise.resolve(null),
 
       // Expenses: Operational + Separated employees (historical read-only)
@@ -115,9 +142,6 @@ export class EmployeeDashboardService {
       const checklist = employee.onboardingChecklist;
       const incompleteSections: string[] = [];
       if (!checklist?.profileCompleted) incompleteSections.push('profile');
-      if (!checklist?.bankDetailsSubmitted) {
-        incompleteSections.push('bank_details');
-      }
       if (!checklist?.documentsSubmitted) incompleteSections.push('documents');
 
       onboardingSummary = {
@@ -144,6 +168,7 @@ export class EmployeeDashboardService {
         attendanceDate: att?.attendanceDate ?? null,
         officeVerificationMode: todayAttendance.officeVerificationMode ?? null,
         workMode: att?.workMode ?? null,
+        isRemoteAllowed: Boolean(employee.isRemoteAllowed),
         ...(todayAttendance.approvedWorkMode !== undefined
           ? { approvedWorkMode: todayAttendance.approvedWorkMode }
           : {}),
@@ -177,6 +202,7 @@ export class EmployeeDashboardService {
         employmentStatus: status,
         onboardingStatus: employee.onboardingStatus ?? null,
       },
+
       attendance: attendanceSummary,
       leave: leaveSummary,
       salary: salarySummary,

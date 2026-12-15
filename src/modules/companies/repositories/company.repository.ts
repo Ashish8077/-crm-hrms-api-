@@ -8,7 +8,10 @@ import { CompanyNote } from '../schemas/company-note.schema';
 import { CompanyDocument } from '../schemas/company-document.schema';
 import { ListCompaniesQueryDto } from '../dto/list-companies-query.dto';
 import { ExportCompaniesQueryDto } from '../dto/export-companies-query.dto';
-import { DataScope } from '../../dashboard/types/data-scope.types';
+import {
+  DataScope,
+  buildCrmRecordScopeCondition,
+} from '../../dashboard/types/data-scope.types';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import { escapeRegExp } from '../../../common/utils/regex.util';
 import {
@@ -22,7 +25,7 @@ export class CompanyRepository {
   constructor(
     @InjectModel(Company.name)
     private readonly companyModel: Model<CompanyDocumentType>,
-  ) {}
+  ) { }
 
   async create(
     data: Partial<Company>,

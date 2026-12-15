@@ -2,12 +2,18 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getModelToken } from '@nestjs/mongoose';
 import { Types } from 'mongoose';
 import { DataScopeService } from '../services/data-scope.service';
+import {
+  buildCrmRecordScopeCondition,
+  buildOwnerIdScopeFilter,
+  isOwnerIdAllowedInScope,
+} from '../types/data-scope.types';
 import { Role } from '../../roles/schemas/role.schema';
 import { SystemRole } from '../../roles/constants/role.constant';
 import { User } from '../../users/schemas/user.schema';
 import { Employee } from '../../employees/schemas/employee.schema';
 import { Permission } from '../../permissions/schemas/permission.schema';
 import { AuthenticatedUser } from '../../auth/types/auth-request.type';
+import { AuthorizationService } from '../../authorization/authorization.service';
 
 describe('DataScopeService', () => {
   let service: DataScopeService;
@@ -68,7 +74,7 @@ describe('DataScopeService', () => {
     service = module.get<DataScopeService>(DataScopeService);
   });
 
-  it('should resolve ORGANIZATION scope for SUPER_ADMIN with full permissions', async () => {
+  it('should resolve ORGANIZATION scope for SUPER_ADMIN without scanning User collection by default', async () => {
     const callerId = new Types.ObjectId();
     const roleId = new Types.ObjectId();
     const allUser1 = new Types.ObjectId();
@@ -90,12 +96,22 @@ describe('DataScopeService', () => {
     const scope = await service.resolveCallerDataScope(caller);
 
     expect(scope.scopeLevel).toBe('ORGANIZATION');
-    expect(scope.ownerIds).toHaveLength(2);
+    expect(scope.isOrganizationUnrestricted).toBe(true);
+    expect(scope.ownerIds).toEqual([]);
+    expect(mockUserModel.find).not.toHaveBeenCalled();
     expect(scope.canViewFinancial).toBe(true);
     expect(scope.callerUserId.equals(callerId)).toBe(true);
+
+    const hydratedScope = await service.resolveCallerDataScope(caller, {
+      includeOrgOwnerIds: true,
+    });
+    expect(hydratedScope.scopeLevel).toBe('ORGANIZATION');
+    expect(hydratedScope.isOrganizationUnrestricted).toBe(true);
+    expect(hydratedScope.ownerIds).toHaveLength(2);
+    expect(mockUserModel.find).toHaveBeenCalledTimes(1);
   });
 
-  it('should resolve ORGANIZATION scope with financialDataHidden for HR_MANAGER', async () => {
+  it('should resolve ORGANIZATION scope with financialDataHidden for pure HR_MANAGER', async () => {
     const callerId = new Types.ObjectId();
     const roleId = new Types.ObjectId();
 
@@ -299,7 +315,7 @@ describe('DataScopeService', () => {
     expect(mixedScope.canAccessHRData).toBe(true);
   });
 
-  it('CRITICAL: empty ownerIds never results in unrestricted access', async () => {
+  it('CRITICAL: empty ownerIds never results in unrestricted access unless isOrganizationUnrestricted is true', async () => {
     const callerId = new Types.ObjectId();
     const roleId = new Types.ObjectId();
 

@@ -20,7 +20,7 @@ import { mapValidationErrors } from './common/validation/validation-error.mapper
 import type { ExpressTrustProxySetting } from './common/utils/ip-validation.util';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create(AppModule, { rawBody: true });
 
   app.enableShutdownHooks();
 

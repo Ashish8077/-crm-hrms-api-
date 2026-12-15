@@ -119,6 +119,7 @@ describe('WorkModeRequestService', () => {
             findSoftDeletedByUserId: jest.fn().mockResolvedValue(null),
             findSummariesByIds: jest.fn().mockResolvedValue(new Map()),
             findByReportingManager: jest.fn().mockResolvedValue([]),
+            findActiveByReportingManager: jest.fn().mockResolvedValue([]),
           },
         },
         {
@@ -372,5 +373,328 @@ describe('WorkModeRequestService', () => {
     );
     expect(rejected.status).toBe(WorkModeRequestStatus.REJECTED);
     expect(rejected.approvalHistory[0].isOverride).toBe(true);
+  });
+
+  describe('Manager Workspace live direct-report scoping (Phase D)', () => {
+    it('shows historical pending request submitted before manager reassignment when using live active direct reports', async () => {
+      const staleHistoricalPending = {
+        _id: requestId,
+        employeeId,
+        reportingManagerId: null, // Created before Disha was assigned to Ashish
+        requestType: WorkModeRequestType.WFH,
+        startDate: '2026-12-18',
+        endDate: '2026-12-18',
+        totalDays: 1,
+        reason: 'Historical WFH request before manager update',
+        status: WorkModeRequestStatus.PENDING,
+        appliedAt: new Date(),
+        approvalHistory: [],
+        deletedAt: null,
+        deletedBy: null,
+      } as unknown as WorkModeRequestLean;
+
+      employeeRepo.findByUserId.mockResolvedValue(mockManager);
+      employeeRepo.findActiveByReportingManager.mockResolvedValue([
+        mockEmployee,
+      ]);
+      employeeRepo.findSummariesByIds.mockResolvedValue(
+        new Map([
+          [
+            employeeId.toString(),
+            {
+              id: employeeId.toString(),
+              employeeId: employeeId.toString(),
+              employeeCode: 'EMP-101',
+              firstName: 'Asha',
+              lastName: 'Rao',
+              workEmail: 'asha@company.com',
+            },
+          ],
+        ]),
+      );
+      repo.findList.mockResolvedValue({
+        data: [staleHistoricalPending],
+        meta: {
+          total: 1,
+          page: 1,
+          limit: 10,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const res = await service.getPendingApprovals(managerUserId, {
+        scope: 'team',
+        page: 1,
+        limit: 10,
+      });
+
+      expect(employeeRepo.findActiveByReportingManager).toHaveBeenCalledWith(
+        managerEmployeeId,
+      );
+      expect(repo.findList).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: WorkModeRequestStatus.PENDING,
+          employeeId: { $in: [employeeId] },
+        }),
+        1,
+        10,
+      );
+      expect(res.data).toHaveLength(1);
+      expect(res.data[0].id).toBe(requestId.toString());
+    });
+
+    it('removes pending request visibility from former manager after employee reassignment', async () => {
+      employeeRepo.findByUserId.mockResolvedValue(mockOtherEmployee);
+      employeeRepo.findActiveByReportingManager.mockResolvedValue([]);
+
+      const res = await service.getPendingApprovals(otherManagerUserId, {
+        scope: 'team',
+        page: 1,
+        limit: 10,
+      });
+
+      expect(res.data).toEqual([]);
+      expect(res.meta.total).toBe(0);
+      expect(repo.findList).not.toHaveBeenCalled();
+    });
+
+    it('restricts dual HR + Manager user to active direct reports under scope=team while preserving org scope', async () => {
+      employeeRepo.findByUserId.mockResolvedValue(mockManager);
+      employeeRepo.findActiveByReportingManager.mockResolvedValue([
+        mockEmployee,
+      ]);
+      authorizationService.hasPermission.mockImplementation((_id, key) =>
+        Promise.resolve(
+          key === PermissionKeys.ATTENDANCE_APPROVE ||
+            key === PermissionKeys.ATTENDANCE_VIEW,
+        ),
+      );
+      repo.findList.mockResolvedValue({
+        data: [],
+        meta: {
+          total: 0,
+          page: 1,
+          limit: 10,
+          totalPages: 0,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      await service.getPendingApprovals(managerUserId, {
+        scope: 'team',
+        page: 1,
+        limit: 10,
+      });
+
+      expect(repo.findList).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          status: WorkModeRequestStatus.PENDING,
+          employeeId: { $in: [employeeId] },
+        }),
+        1,
+        10,
+      );
+
+      await service.getPendingApprovals(managerUserId, {
+        scope: 'org',
+        page: 1,
+        limit: 20,
+      });
+
+      expect(repo.findList).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          status: WorkModeRequestStatus.PENDING,
+          employeeId: { $ne: managerEmployeeId },
+        }),
+        1,
+        20,
+      );
+    });
+
+    it('blocks unauthorized manager from calling scope=org in getPendingApprovals and listRequests', async () => {
+      employeeRepo.findByUserId.mockResolvedValue(mockManager);
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.getPendingApprovals(managerUserId, { scope: 'org' }),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      await expect(
+        service.listRequests(managerUserId, { scope: 'org' }),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+    });
+
+    it('blocks non-direct-report employeeId filter under listRequests?scope=team and returns empty under pending', async () => {
+      employeeRepo.findByUserId.mockResolvedValue(mockManager);
+      employeeRepo.findActiveByReportingManager.mockResolvedValue([
+        mockEmployee,
+      ]);
+
+      const pendingRes = await service.getPendingApprovals(managerUserId, {
+        scope: 'team',
+        employeeId: otherManagerEmployeeId.toString(),
+      });
+      expect(pendingRes.data).toEqual([]);
+      expect(repo.findList).not.toHaveBeenCalled();
+
+      await expect(
+        service.listRequests(managerUserId, {
+          scope: 'team',
+          employeeId: otherManagerEmployeeId.toString(),
+        }),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+    });
+
+    it('allows current live reporting manager to approve and reject even when WorkModeRequest.reportingManagerId snapshot is stale', async () => {
+      const staleSnapshotDoc = {
+        _id: requestId,
+        employeeId,
+        reportingManagerId: otherManagerEmployeeId, // Stale old manager snapshot
+        requestType: WorkModeRequestType.ON_DUTY,
+        startDate: '2026-12-20',
+        endDate: '2026-12-20',
+        totalDays: 1,
+        reason: 'Client deployment visit',
+        purpose: 'Production rollout support',
+        destination: 'Mumbai Client Office',
+        status: WorkModeRequestStatus.PENDING,
+        appliedAt: new Date(),
+        approvalHistory: [],
+        deletedAt: null,
+        deletedBy: null,
+      } as unknown as WorkModeRequestLean;
+
+      repo.findById.mockResolvedValue(staleSnapshotDoc);
+      employeeRepo.findByUserId.mockResolvedValue(mockManager);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      authorizationService.hasPermission.mockResolvedValue(false);
+      repo.updateStatusAtomic.mockResolvedValue({
+        ...staleSnapshotDoc,
+        status: WorkModeRequestStatus.APPROVED,
+        reviewedBy: managerUserId,
+        reviewedAt: new Date(),
+        approvalHistory: [
+          {
+            actorId: managerUserId,
+            fromStatus: WorkModeRequestStatus.PENDING,
+            toStatus: WorkModeRequestStatus.APPROVED,
+            remarks: 'Approved by live manager',
+            timestamp: new Date(),
+            isOverride: false,
+          },
+        ],
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+
+      const approved = await service.approveRequest(
+        requestId,
+        managerUserId,
+        { reviewRemarks: 'Approved by live manager' },
+        clientMeta,
+      );
+      expect(approved.status).toBe(WorkModeRequestStatus.APPROVED);
+      expect(approved.approvalHistory[0].isOverride).toBe(false);
+
+      // Former manager in stale snapshot is still blocked from approving or viewing
+      employeeRepo.findByUserId.mockResolvedValue(mockOtherEmployee);
+      await expect(
+        service.approveRequest(requestId, otherManagerUserId, {}, clientMeta),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+      await expect(
+        service.getRequestById(otherManagerUserId, requestId),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+    });
+
+    it('blocks manager decision and view when applicant is non-active (resigned/terminated)', async () => {
+      const inactiveEmp = {
+        ...mockEmployee,
+        employmentStatus: EmploymentStatus.RESIGNED,
+      } as unknown as EmployeeLean;
+
+      const doc = {
+        _id: requestId,
+        employeeId,
+        reportingManagerId: managerEmployeeId,
+        requestType: WorkModeRequestType.WFH,
+        startDate: '2026-12-22',
+        endDate: '2026-12-22',
+        totalDays: 1,
+        reason: 'Remote handover',
+        status: WorkModeRequestStatus.PENDING,
+        appliedAt: new Date(),
+        approvalHistory: [],
+        deletedAt: null,
+        deletedBy: null,
+      } as unknown as WorkModeRequestLean;
+
+      repo.findById.mockResolvedValue(doc);
+      employeeRepo.findByUserId.mockResolvedValue(mockManager);
+      employeeRepo.findById.mockResolvedValue(inactiveEmp);
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.approveRequest(requestId, managerUserId, {}, clientMeta),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      await expect(
+        service.getRequestById(managerUserId, requestId),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+    });
+
+    it('rejects non-pending work mode request decision with 409 CONFLICT', async () => {
+      const alreadyApprovedDoc = {
+        _id: requestId,
+        employeeId,
+        reportingManagerId: managerEmployeeId,
+        requestType: WorkModeRequestType.WFH,
+        startDate: '2026-12-24',
+        endDate: '2026-12-24',
+        totalDays: 1,
+        reason: 'Work from home',
+        status: WorkModeRequestStatus.APPROVED,
+        appliedAt: new Date(),
+        approvalHistory: [],
+        deletedAt: null,
+        deletedBy: null,
+      } as unknown as WorkModeRequestLean;
+
+      repo.findById.mockResolvedValue(alreadyApprovedDoc);
+      await expect(
+        service.rejectRequest(
+          requestId,
+          managerUserId,
+          { reason: 'Duplicate rejection' },
+          clientMeta,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.RESOURCE_ALREADY_EXISTS,
+        statusCode: HttpStatus.CONFLICT,
+      });
+    });
   });
 });

@@ -40,6 +40,7 @@ import { PermissionsModule } from '../permissions/permissions.module';
 import { AuthorizationModule } from '../authorization/authorization.module';
 import { StorageModule } from '../storage/storage.module';
 import { DashboardCoreModule } from '../dashboard/dashboard-core.module';
+import { PayrollPeriodsModule } from '../payroll-periods/payroll-periods.module';
 
 @Module({
   imports: [
@@ -55,16 +56,17 @@ import { DashboardCoreModule } from '../dashboard/dashboard-core.module';
     ]),
     AuditLogsModule,
     forwardRef(() => AuthModule),
-    DepartmentsModule,
-    DesignationsModule,
-    BranchesModule,
-    TeamsModule,
+    forwardRef(() => DepartmentsModule),
+    forwardRef(() => DesignationsModule),
+    forwardRef(() => BranchesModule),
+    forwardRef(() => TeamsModule),
     forwardRef(() => UsersModule),
     RolesModule,
     PermissionsModule,
     forwardRef(() => AuthorizationModule),
     StorageModule,
     DashboardCoreModule,
+    forwardRef(() => PayrollPeriodsModule),
   ],
   controllers: [EmployeesController],
   providers: [

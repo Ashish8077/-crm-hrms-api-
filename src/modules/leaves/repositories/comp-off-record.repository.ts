@@ -343,94 +343,15 @@ export class CompOffRepository implements OnModuleInit {
   async revertCompOffRedemption(
     leaveRequestId: Types.ObjectId | string,
     session?: ClientSession,
+    options?: { businessDate?: string },
   ): Promise<number> {
-    const lId =
-      typeof leaveRequestId === 'string'
-        ? new Types.ObjectId(leaveRequestId)
-        : leaveRequestId;
-
-    const docsQuery = this.compOffModel.find({
-      deletedAt: null,
-      $or: [
-        { 'redemptions.leaveRequestId': lId },
-        { redeemedLeaveRequestId: lId, status: CompOffStatus.REDEEMED },
-      ],
-    });
-    if (session) {
-      docsQuery.session(session);
-    }
-    const matchingDocs = await docsQuery.lean<CompOffRecordLean[]>().exec();
-
-    let modifiedCount = 0;
-    for (const doc of matchingDocs) {
-      const redemptions = doc.redemptions ?? [];
-      const matchingEntries = redemptions.filter(
-        (entry) => entry.leaveRequestId.toString() === lId.toString(),
-      );
-
-      let revertedUnits = 0;
-      if (matchingEntries.length > 0) {
-        revertedUnits = matchingEntries.reduce(
-          (sum, entry) => sum + toHalfDayUnits(entry.days),
-          0,
-        );
-      } else if (
-        doc.status === CompOffStatus.REDEEMED &&
-        doc.redeemedLeaveRequestId?.toString() === lId.toString()
-      ) {
-        revertedUnits = toHalfDayUnits(doc.redeemedDays ?? doc.earnedDays);
-      }
-
-      if (revertedUnits <= 0) {
-        continue;
-      }
-
-      const currentRedeemedUnits = toHalfDayUnits(
-        doc.redeemedDays ??
-          (doc.status === CompOffStatus.REDEEMED ? doc.earnedDays : 0),
-      );
-      const earnedUnits = toHalfDayUnits(doc.earnedDays);
-      const expiredUnits = toHalfDayUnits(doc.expiredDays ?? 0);
-      const nextRedeemedUnits = Math.max(
-        0,
-        currentRedeemedUnits - revertedUnits,
-      );
-      const nextRemainingUnits =
-        doc.status === CompOffStatus.EXPIRED
-          ? 0
-          : Math.max(0, earnedUnits - nextRedeemedUnits - expiredUnits);
-      const nextStatus =
-        doc.status === CompOffStatus.EXPIRED
-          ? CompOffStatus.EXPIRED
-          : nextRemainingUnits > 0
-            ? CompOffStatus.APPROVED
-            : CompOffStatus.REDEEMED;
-
-      const remainingEntries = redemptions.filter(
-        (entry) => entry.leaveRequestId.toString() !== lId.toString(),
-      );
-
-      const updateFields: Record<string, unknown> = {
-        redeemedDays: fromHalfDayUnits(nextRedeemedUnits),
-        remainingDays: fromHalfDayUnits(nextRemainingUnits),
-        status: nextStatus,
-        redemptions: remainingEntries,
-      };
-      if (doc.redeemedLeaveRequestId?.toString() === lId.toString()) {
-        updateFields.redeemedAt = null;
-        updateFields.redeemedLeaveRequestId = null;
-      }
-
-      const updateQuery = this.compOffModel.updateOne(
-        { _id: doc._id, deletedAt: null },
-        { $set: updateFields },
-        { session },
-      );
-      const updateResult = await updateQuery.exec();
-      modifiedCount += updateResult.modifiedCount ?? 0;
-    }
-
-    return modifiedCount;
+    const summary = await this.revertCompOffRedemptionDetailed(
+      leaveRequestId,
+      null,
+      session,
+      options,
+    );
+    return summary.modifiedCount;
   }
 
   /**
@@ -442,10 +363,49 @@ export class CompOffRepository implements OnModuleInit {
     leaveRequestId: Types.ObjectId | string,
     daysToRevert: number,
     session?: ClientSession,
+    options?: { businessDate?: string },
   ): Promise<number> {
-    let remainingUnitsToRevert = toHalfDayUnits(daysToRevert);
-    if (remainingUnitsToRevert <= 0) {
-      return 0;
+    const summary = await this.revertCompOffRedemptionDetailed(
+      leaveRequestId,
+      daysToRevert,
+      session,
+      options,
+    );
+    return summary.modifiedCount;
+  }
+
+  /**
+   * Reverts full (`maxDaysToRevert = null`) or partial comp-off redemptions linked to `leaveRequestId`,
+   * preserving original `expiryDate`, keeping already-expired or past-expiry lots in `EXPIRED` state,
+   * and reporting restored vs expired units per credit attendance year.
+   */
+  async revertCompOffRedemptionDetailed(
+    leaveRequestId: Types.ObjectId | string,
+    maxDaysToRevert: number | null,
+    session?: ClientSession,
+    options?: { businessDate?: string },
+  ): Promise<{
+    modifiedCount: number;
+    restoredUnits: number;
+    expiredUnits: number;
+    restoredByYear: Map<number, number>;
+    expiredByYear: Map<number, number>;
+  }> {
+    const restoredByYear = new Map<number, number>();
+    const expiredByYear = new Map<number, number>();
+    const isPartial = maxDaysToRevert !== null;
+    let remainingUnitsToRevert = isPartial
+      ? toHalfDayUnits(maxDaysToRevert)
+      : Number.POSITIVE_INFINITY;
+
+    if (isPartial && remainingUnitsToRevert <= 0) {
+      return {
+        modifiedCount: 0,
+        restoredUnits: 0,
+        expiredUnits: 0,
+        restoredByYear,
+        expiredByYear,
+      };
     }
 
     const lId =
@@ -461,15 +421,22 @@ export class CompOffRepository implements OnModuleInit {
           { redeemedLeaveRequestId: lId, status: CompOffStatus.REDEEMED },
         ],
       })
-      .sort({ expiryDate: -1, attendanceDate: -1, createdAt: -1 });
+      .sort(
+        isPartial
+          ? { expiryDate: -1, attendanceDate: -1, createdAt: -1 }
+          : { expiryDate: 1, attendanceDate: 1, _id: 1 },
+      );
     if (session) {
       docsQuery.session(session);
     }
     const matchingDocs = await docsQuery.lean<CompOffRecordLean[]>().exec();
 
     let modifiedCount = 0;
+    let restoredUnits = 0;
+    let expiredUnitsTotal = 0;
+
     for (const doc of matchingDocs) {
-      if (remainingUnitsToRevert <= 0) break;
+      if (isPartial && remainingUnitsToRevert <= 0) break;
 
       const redemptions = doc.redemptions ?? [];
       const matchingEntries = redemptions.filter(
@@ -489,34 +456,44 @@ export class CompOffRepository implements OnModuleInit {
         linkedUnits = toHalfDayUnits(doc.redeemedDays ?? doc.earnedDays);
       }
 
-      const takeUnits = Math.min(remainingUnitsToRevert, linkedUnits);
+      const takeUnits = isPartial
+        ? Math.min(remainingUnitsToRevert, linkedUnits)
+        : linkedUnits;
       if (takeUnits <= 0) {
         continue;
       }
 
-      let unitsLeftToDeductFromEntries = takeUnits;
       const updatedRedemptions: Array<{
         leaveRequestId: Types.ObjectId;
         days: number;
         redeemedAt: Date;
       }> = [];
-      for (const entry of redemptions) {
-        if (
-          entry.leaveRequestId.toString() !== lId.toString() ||
-          unitsLeftToDeductFromEntries <= 0
-        ) {
-          updatedRedemptions.push(entry);
-          continue;
+      if (isPartial && takeUnits < linkedUnits) {
+        let unitsLeftToDeductFromEntries = takeUnits;
+        for (const entry of redemptions) {
+          if (
+            entry.leaveRequestId.toString() !== lId.toString() ||
+            unitsLeftToDeductFromEntries <= 0
+          ) {
+            updatedRedemptions.push(entry);
+            continue;
+          }
+          const entryUnits = toHalfDayUnits(entry.days);
+          const deduct = Math.min(entryUnits, unitsLeftToDeductFromEntries);
+          unitsLeftToDeductFromEntries -= deduct;
+          const leftoverUnits = entryUnits - deduct;
+          if (leftoverUnits > 0) {
+            updatedRedemptions.push({
+              ...entry,
+              days: fromHalfDayUnits(leftoverUnits),
+            });
+          }
         }
-        const entryUnits = toHalfDayUnits(entry.days);
-        const deduct = Math.min(entryUnits, unitsLeftToDeductFromEntries);
-        unitsLeftToDeductFromEntries -= deduct;
-        const leftoverUnits = entryUnits - deduct;
-        if (leftoverUnits > 0) {
-          updatedRedemptions.push({
-            ...entry,
-            days: fromHalfDayUnits(leftoverUnits),
-          });
+      } else {
+        for (const entry of redemptions) {
+          if (entry.leaveRequestId.toString() !== lId.toString()) {
+            updatedRedemptions.push(entry);
+          }
         }
       }
 
@@ -525,25 +502,36 @@ export class CompOffRepository implements OnModuleInit {
           (doc.status === CompOffStatus.REDEEMED ? doc.earnedDays : 0),
       );
       const earnedUnits = toHalfDayUnits(doc.earnedDays);
-      const expiredUnits = toHalfDayUnits(doc.expiredDays ?? 0);
+      const currentExpiredUnits = toHalfDayUnits(doc.expiredDays ?? 0);
       const nextRedeemedUnits = Math.max(0, currentRedeemedUnits - takeUnits);
-      const nextRemainingUnits =
-        doc.status === CompOffStatus.EXPIRED
-          ? 0
-          : Math.max(0, earnedUnits - nextRedeemedUnits - expiredUnits);
-      const nextStatus =
-        doc.status === CompOffStatus.EXPIRED
-          ? CompOffStatus.EXPIRED
-          : nextRemainingUnits > 0
-            ? CompOffStatus.APPROVED
-            : CompOffStatus.REDEEMED;
+
+      const isAlreadyExpired = doc.status === CompOffStatus.EXPIRED;
+      const isPastExpiryWindow =
+        Boolean(options?.businessDate) &&
+        doc.expiryDate < options!.businessDate!;
+      const lotIsExpired = isAlreadyExpired || isPastExpiryWindow;
+
+      const addedExpiredUnits = lotIsExpired ? takeUnits : 0;
+      const nextExpiredUnits = currentExpiredUnits + addedExpiredUnits;
+      const nextRemainingUnits = lotIsExpired
+        ? 0
+        : Math.max(0, earnedUnits - nextRedeemedUnits - nextExpiredUnits);
+      const nextStatus = lotIsExpired
+        ? CompOffStatus.EXPIRED
+        : nextRemainingUnits > 0
+          ? CompOffStatus.APPROVED
+          : CompOffStatus.REDEEMED;
 
       const updateFields: Record<string, unknown> = {
         redeemedDays: fromHalfDayUnits(nextRedeemedUnits),
         remainingDays: fromHalfDayUnits(nextRemainingUnits),
+        expiredDays: fromHalfDayUnits(nextExpiredUnits),
         status: nextStatus,
         redemptions: updatedRedemptions,
       };
+      if (lotIsExpired && !doc.expiredAt) {
+        updateFields.expiredAt = new Date();
+      }
       if (
         doc.redeemedLeaveRequestId?.toString() === lId.toString() &&
         takeUnits >= linkedUnits
@@ -559,10 +547,34 @@ export class CompOffRepository implements OnModuleInit {
       );
       const updateResult = await updateQuery.exec();
       modifiedCount += updateResult.modifiedCount ?? 0;
-      remainingUnitsToRevert -= takeUnits;
+
+      const creditYear = parseInt(doc.attendanceDate.slice(0, 4), 10);
+      if (lotIsExpired) {
+        expiredUnitsTotal += takeUnits;
+        expiredByYear.set(
+          creditYear,
+          (expiredByYear.get(creditYear) ?? 0) + takeUnits,
+        );
+      } else {
+        restoredUnits += takeUnits;
+        restoredByYear.set(
+          creditYear,
+          (restoredByYear.get(creditYear) ?? 0) + takeUnits,
+        );
+      }
+
+      if (isPartial) {
+        remainingUnitsToRevert -= takeUnits;
+      }
     }
 
-    return modifiedCount;
+    return {
+      modifiedCount,
+      restoredUnits,
+      expiredUnits: expiredUnitsTotal,
+      restoredByYear,
+      expiredByYear,
+    };
   }
 
   async softDelete(

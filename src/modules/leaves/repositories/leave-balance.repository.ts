@@ -512,6 +512,55 @@ export class LeaveBalanceRepository implements OnModuleInit {
   }
 
   /**
+   * Moves usedDays into debitedDays without crediting availableBalance when a
+   * previously redeemed COMP_OFF credit has already expired prior to cancellation.
+   */
+  async forfeitCancelledUsedBalance(
+    employeeId: Types.ObjectId | string,
+    leaveTypeId: Types.ObjectId | string,
+    year: number,
+    days: number,
+    updatedBy?: Types.ObjectId | string | null | ClientSession,
+    session?: ClientSession,
+  ): Promise<LeaveBalanceLean | null> {
+    const { actualUpdatedBy, actualSession } = resolveUpdatedByAndSession(
+      updatedBy,
+      session,
+    );
+
+    const update: Record<string, unknown> = {
+      $inc: {
+        usedDays: -days,
+        debitedDays: days,
+      },
+    };
+
+    if (actualUpdatedBy) {
+      update.$set = { updatedBy: actualUpdatedBy };
+    }
+
+    const query = this.leaveBalanceModel.findOneAndUpdate(
+      {
+        employeeId:
+          typeof employeeId === 'string'
+            ? new Types.ObjectId(employeeId)
+            : employeeId,
+        leaveTypeId:
+          typeof leaveTypeId === 'string'
+            ? new Types.ObjectId(leaveTypeId)
+            : leaveTypeId,
+        year,
+        usedDays: { $gte: days },
+        deletedAt: null,
+      },
+      update,
+      { new: true, session: actualSession },
+    );
+
+    return query.lean<LeaveBalanceLean>().exec();
+  }
+
+  /**
    * Layer 5 Atomic Manual Adjustment:
    * Handles HR CREDIT or DEBIT operations with atomic boundary checks.
    */

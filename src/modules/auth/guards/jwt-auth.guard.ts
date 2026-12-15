@@ -19,6 +19,7 @@ import { AppError } from '../../../common/errors/app-error.js';
 import { ErrorCode } from '../../../common/errors/error-codes.js';
 import { UserStatus } from '../../users/constants/user-status.constant.js';
 import { AuthenticatedRequest } from '../types/auth-request.type.js';
+import { primeRequestUserRoleIds } from '../../authorization/authorization-request-context.js';
 
 interface JwtPayload {
   sub: string;
@@ -53,13 +54,10 @@ export class JwtAuthGuard implements CanActivate {
 
     await this.validateSession(sessionId, userId);
     const user = await this.validateUser(userId);
+    const roleIds = user.roleIds ?? [];
+    primeRequestUserRoleIds(userId, roleIds);
 
-    this.attachAuthenticatedUser(
-      request,
-      userId,
-      sessionId,
-      user.roleIds ?? [],
-    );
+    this.attachAuthenticatedUser(request, userId, sessionId, roleIds);
 
     return true;
   }

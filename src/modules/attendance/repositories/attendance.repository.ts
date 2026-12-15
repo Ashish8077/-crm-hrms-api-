@@ -5,6 +5,7 @@ import {
   Attendance,
   AttendanceDocument,
   BreakSession,
+  ShiftSnapshot,
 } from '../schemas/attendance.schema';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
@@ -258,6 +259,40 @@ export class AttendanceRepository implements OnModuleInit {
     return query.lean<AttendanceLean>().exec();
   }
 
+  /**
+   * Atomically transitions an expired open session (CHECKED_IN / ON_BREAK with null checkOutTime)
+   * to INCOMPLETE for HR review without fabricating a checkout timestamp.
+   */
+  async expireStaleSession(
+    id: Types.ObjectId | string,
+    reviewReason: string = 'Shift checkout window expired without checkout punch',
+    session?: ClientSession,
+  ): Promise<AttendanceLean | null> {
+    const query = this.attendanceModel.findOneAndUpdate(
+      {
+        _id: typeof id === 'string' ? new Types.ObjectId(id) : id,
+        status: {
+          $in: [AttendanceStatus.CHECKED_IN, AttendanceStatus.ON_BREAK],
+        },
+        checkOutTime: null,
+        deletedAt: null,
+      },
+      {
+        $set: {
+          status: AttendanceStatus.INCOMPLETE,
+          checkoutNeedsReview: true,
+          checkoutReviewReason: reviewReason,
+          overtimeMinutes: 0,
+        },
+      },
+      { new: true, runValidators: true },
+    );
+    if (session) {
+      query.session(session);
+    }
+    return query.lean<AttendanceLean>().exec();
+  }
+
   async startBreak(
     id: Types.ObjectId | string,
     breakSession: BreakSession,
@@ -429,7 +464,7 @@ export class AttendanceRepository implements OnModuleInit {
     attendanceDate: string,
     status: AttendanceStatus,
     shiftId: Types.ObjectId,
-    shiftSnapshot: Record<string, unknown>,
+    shiftSnapshot: ShiftSnapshot | Record<string, unknown>,
     leaveRequestId: Types.ObjectId,
     session?: ClientSession,
   ): Promise<AttendanceLean> {
@@ -562,6 +597,7 @@ export class AttendanceRepository implements OnModuleInit {
       overtimeMinutes: number;
       regularizationId: Types.ObjectId | null;
       leaveRequestId: Types.ObjectId | null;
+      checkInTime?: Date | null;
     }>
   > {
     if (employeeIds.length === 0) return [];
@@ -711,5 +747,49 @@ export class AttendanceRepository implements OnModuleInit {
         }>
       >()
       .exec();
+  }
+
+  /**
+   * Returns sorted distinct calendar dates within [startDate, endDate] that already
+   * have finalized/recorded historical attendance (excluding open CHECKED_IN/ON_BREAK sessions).
+   */
+  async findFinalizedDatesInRange(
+    startDate: string,
+    endDate: string,
+    employeeIds?: Types.ObjectId[],
+    session?: ClientSession,
+  ): Promise<string[]> {
+    if (employeeIds && employeeIds.length === 0) {
+      return [];
+    }
+
+    const filter: Record<string, unknown> = {
+      attendanceDate: { $gte: startDate, $lte: endDate },
+      status: {
+        $in: [
+          AttendanceStatus.PRESENT,
+          AttendanceStatus.LATE,
+          AttendanceStatus.HALF_DAY,
+          AttendanceStatus.ABSENT,
+          AttendanceStatus.ON_LEAVE,
+          AttendanceStatus.REGULARIZED,
+          AttendanceStatus.INCOMPLETE,
+          AttendanceStatus.WEEK_OFF,
+          AttendanceStatus.HOLIDAY,
+        ],
+      },
+      deletedAt: null,
+    };
+
+    if (employeeIds) {
+      filter.employeeId = { $in: employeeIds };
+    }
+
+    const query = this.attendanceModel.distinct('attendanceDate', filter);
+    if (session) {
+      query.session(session);
+    }
+    const dates = await query.exec();
+    return dates.sort();
   }
 }

@@ -1,9 +1,21 @@
-import { HttpStatus, Injectable, Logger } from '@nestjs/common';
+import {
+  HttpStatus,
+  Inject,
+  Injectable,
+  Logger,
+  Optional,
+  forwardRef,
+} from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
-import { Connection, Types } from 'mongoose';
+import { ClientSession, Connection, Types } from 'mongoose';
 import { WeeklyOffConfigRepository } from '../repositories/weekly-off-config.repository';
 import { BranchRepository } from '../../branches/repositories/branch.repository';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
+import { PayrollPeriodRepository } from '../../payroll-periods/repositories/payroll-period.repository';
+import { AttendanceRepository } from '../../attendance/repositories/attendance.repository';
+import { EmployeeRepository } from '../../employees/repositories/employee.repository';
+import { ATTENDANCE_CONSTANTS } from '../../attendance/constants/attendance.constant';
+import { AttendanceCalculationUtil } from '../../attendance/utils/attendance-calculation.util';
 import {
   AuditAction,
   AuditTargetModel,
@@ -40,6 +52,14 @@ export class WeeklyOffService {
     private readonly branchRepository: BranchRepository,
     private readonly auditLogsService: AuditLogsService,
     @InjectConnection() private readonly connection: Connection,
+    @Optional()
+    @Inject(forwardRef(() => PayrollPeriodRepository))
+    private readonly payrollPeriodRepo?: PayrollPeriodRepository,
+    @Optional()
+    @Inject(forwardRef(() => AttendanceRepository))
+    private readonly attendanceRepo?: AttendanceRepository,
+    @Optional()
+    private readonly employeeRepo?: EmployeeRepository,
   ) {}
 
   private validateDayRules(days: WeeklyOffDayDto[]): void {
@@ -106,6 +126,237 @@ export class WeeklyOffService {
     return objectId;
   }
 
+  private shiftCalendarDate(dateStr: string, deltaDays: number): string {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+    return dt.toISOString().slice(0, 10);
+  }
+
+  private areDayRulesEqual(
+    a?: Array<{ dayOfWeek: number; occurrences?: number[] }> | null,
+    b?: Array<{ dayOfWeek: number; occurrences?: number[] }> | null,
+  ): boolean {
+    const listA = a ?? [];
+    const listB = b ?? [];
+    if (listA.length !== listB.length) return false;
+    const norm = (
+      items: Array<{ dayOfWeek: number; occurrences?: number[] }>,
+    ) =>
+      [...items]
+        .sort((x, y) => x.dayOfWeek - y.dayOfWeek)
+        .map((item) => ({
+          dayOfWeek: item.dayOfWeek,
+          occurrences: [...(item.occurrences ?? [1, 2, 3, 4, 5])].sort(
+            (x, y) => x - y,
+          ),
+        }));
+    const na = norm(listA);
+    const nb = norm(listB);
+    return na.every(
+      (item, idx) =>
+        item.dayOfWeek === nb[idx].dayOfWeek &&
+        item.occurrences.length === nb[idx].occurrences.length &&
+        item.occurrences.every((v, i) => v === nb[idx].occurrences[i]),
+    );
+  }
+
+  /**
+   * Computes the minimal affected date ranges [startDate, endDate] where a weekly-off
+   * update actually alters effective behavior, avoiding false lock blocks on closed historical ranges.
+   */
+  private computeAffectedUpdateRanges(
+    existing: WeeklyOffConfigLean,
+    next: {
+      days: Array<{ dayOfWeek: number; occurrences: number[] }>;
+      effectiveFrom: string;
+      effectiveTo: string | null;
+      isActive: boolean;
+    },
+  ): Array<[string, string]> {
+    if (!existing.isActive && !next.isActive) {
+      return [];
+    }
+
+    const oldFrom = existing.effectiveFrom;
+    const oldEnd = existing.effectiveTo ?? '9999-12-31';
+    const newFrom = next.effectiveFrom;
+    const newEnd = next.effectiveTo ?? '9999-12-31';
+
+    if (
+      existing.isActive !== next.isActive ||
+      !this.areDayRulesEqual(existing.days, next.days)
+    ) {
+      return [
+        [oldFrom, oldEnd],
+        [newFrom, newEnd],
+      ];
+    }
+
+    const ranges: Array<[string, string]> = [];
+    if (newFrom > oldFrom) {
+      const removedEnd = this.shiftCalendarDate(newFrom, -1);
+      if (oldFrom <= removedEnd) {
+        ranges.push([oldFrom, removedEnd]);
+      }
+    } else if (newFrom < oldFrom) {
+      const addedEnd = this.shiftCalendarDate(oldFrom, -1);
+      if (newFrom <= addedEnd) {
+        ranges.push([newFrom, addedEnd]);
+      }
+    }
+
+    if (newEnd < oldEnd) {
+      const removedStart = this.shiftCalendarDate(newEnd, 1);
+      if (removedStart <= oldEnd) {
+        ranges.push([removedStart, oldEnd]);
+      }
+    } else if (newEnd > oldEnd) {
+      const addedStart = this.shiftCalendarDate(oldEnd, 1);
+      if (addedStart <= newEnd) {
+        ranges.push([addedStart, newEnd]);
+      }
+    }
+
+    return ranges;
+  }
+
+  private async assertNoLockedPayrollForRanges(
+    ranges: Array<[string, string]>,
+    actionDescription: string,
+    session?: ClientSession,
+  ): Promise<void> {
+    if (
+      ranges.length === 0 ||
+      !this.payrollPeriodRepo ||
+      typeof this.payrollPeriodRepo.findLockedOverlappingPeriod !== 'function'
+    ) {
+      return;
+    }
+
+    for (const [startDate, endDate] of ranges) {
+      const lockedPeriod =
+        await this.payrollPeriodRepo.findLockedOverlappingPeriod(
+          startDate,
+          endDate,
+          session,
+        );
+      if (lockedPeriod) {
+        throw new AppError(
+          ErrorCode.CONCURRENT_MODIFICATION,
+          `Cannot ${actionDescription}: affected effective dates (${startDate} to ${endDate === '9999-12-31' ? 'ongoing' : endDate}) overlap locked payroll period '${lockedPeriod.periodCode}' (${lockedPeriod.status}).`,
+          HttpStatus.CONFLICT,
+        );
+      }
+    }
+  }
+
+  private async resolvePriorEffectiveIsWeeklyOff(
+    date: string,
+    branchId: Types.ObjectId | null,
+    excludeId?: Types.ObjectId,
+  ): Promise<boolean> {
+    if (branchId) {
+      const branchCfg = await this.weeklyOffRepository.findEffectiveConfig(
+        date,
+        branchId,
+      );
+      if (
+        branchCfg &&
+        (!excludeId || branchCfg._id.toString() !== excludeId.toString())
+      ) {
+        return WeeklyOffCalculationUtil.isDateWeeklyOff(date, branchCfg.days);
+      }
+    }
+
+    const companyCfg = await this.weeklyOffRepository.findEffectiveConfig(
+      date,
+      null,
+    );
+    if (
+      companyCfg &&
+      (!excludeId || companyCfg._id.toString() !== excludeId.toString())
+    ) {
+      return WeeklyOffCalculationUtil.isDateWeeklyOff(date, companyCfg.days);
+    }
+
+    return WeeklyOffCalculationUtil.isDateWeeklyOff(
+      date,
+      WEEKLY_OFF_CONSTANTS.DEFAULT_WEEKLY_OFF_DAYS,
+    );
+  }
+
+  private async assertNoHistoricalAttendanceConflict(
+    ranges: Array<[string, string]>,
+    branchId: Types.ObjectId | null,
+    evaluateDateChanged: (date: string) => Promise<boolean>,
+    actionDescription: string,
+    session?: ClientSession,
+  ): Promise<void> {
+    if (
+      ranges.length === 0 ||
+      !this.attendanceRepo ||
+      typeof this.attendanceRepo.findFinalizedDatesInRange !== 'function'
+    ) {
+      return;
+    }
+
+    let timezone: string = ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE;
+    if (branchId) {
+      const branch = await this.branchRepository.findById(branchId, session);
+      if (branch?.timezone) {
+        timezone = branch.timezone;
+      }
+    }
+    const todayStr = AttendanceCalculationUtil.getAttendanceDateString(
+      new Date(),
+      timezone,
+    );
+
+    const historicalRanges = ranges
+      .map(([start, end]): [string, string] => [
+        start,
+        end < todayStr ? end : todayStr,
+      ])
+      .filter(([start, end]) => start <= end);
+
+    if (historicalRanges.length === 0) {
+      return;
+    }
+
+    let employeeIds: Types.ObjectId[] | undefined;
+    if (
+      branchId &&
+      this.employeeRepo &&
+      typeof this.employeeRepo.findIdsByFilter === 'function'
+    ) {
+      employeeIds = await this.employeeRepo.findIdsByFilter({
+        branchId: branchId.toString(),
+      });
+      if (employeeIds.length === 0) {
+        return;
+      }
+    }
+
+    for (const [startDate, endDate] of historicalRanges) {
+      const finalizedDates =
+        await this.attendanceRepo.findFinalizedDatesInRange(
+          startDate,
+          endDate,
+          employeeIds,
+          session,
+        );
+      for (const dateStr of finalizedDates) {
+        if (await evaluateDateChanged(dateStr)) {
+          throw new AppError(
+            ErrorCode.CONCURRENT_MODIFICATION,
+            `Cannot ${actionDescription}: finalized historical attendance already exists on ${dateStr} where the weekly off status would change. Reconcile affected attendance records instead of retroactively altering finalized dates.`,
+            HttpStatus.CONFLICT,
+          );
+        }
+      }
+    }
+  }
+
   async create(
     dto: CreateWeeklyOffConfigDto,
     actorId: Types.ObjectId,
@@ -154,6 +405,32 @@ export class WeeklyOffService {
     try {
       await session.withTransaction(async () => {
         if (isActive) {
+          const affectedRanges: Array<[string, string]> = [
+            [dto.effectiveFrom, dto.effectiveTo ?? '9999-12-31'],
+          ];
+          await this.assertNoLockedPayrollForRanges(
+            affectedRanges,
+            'create weekly off configuration',
+            session,
+          );
+          await this.assertNoHistoricalAttendanceConflict(
+            affectedRanges,
+            branchObjectId,
+            async (dStr) => {
+              const priorOff = await this.resolvePriorEffectiveIsWeeklyOff(
+                dStr,
+                branchObjectId,
+              );
+              const nextOff = WeeklyOffCalculationUtil.isDateWeeklyOff(
+                dStr,
+                normalizedDays,
+              );
+              return priorOff !== nextOff;
+            },
+            'create weekly off configuration',
+            session,
+          );
+
           const conflict = await this.weeklyOffRepository.findOverlappingConfig(
             {
               branchId: branchObjectId,
@@ -341,9 +618,54 @@ export class WeeklyOffService {
     }
 
     let updated: WeeklyOffConfigLean;
+    const nextDays = updatePayload.days ?? existing.days;
+    const affectedRanges = this.computeAffectedUpdateRanges(existing, {
+      days: nextDays,
+      effectiveFrom,
+      effectiveTo: effectiveTo ?? null,
+      isActive: targetIsActive,
+    });
+
     const session = await this.connection.startSession();
     try {
       await session.withTransaction(async () => {
+        await this.assertNoLockedPayrollForRanges(
+          affectedRanges,
+          'update weekly off configuration',
+          session,
+        );
+        await this.assertNoHistoricalAttendanceConflict(
+          affectedRanges,
+          existing.branchId,
+          async (dStr) => {
+            const oldInWindow =
+              existing.isActive &&
+              dStr >= existing.effectiveFrom &&
+              (existing.effectiveTo === null || dStr <= existing.effectiveTo);
+            const newInWindow =
+              targetIsActive &&
+              dStr >= effectiveFrom &&
+              (!effectiveTo || dStr <= effectiveTo);
+            const oldOff = oldInWindow
+              ? WeeklyOffCalculationUtil.isDateWeeklyOff(dStr, existing.days)
+              : await this.resolvePriorEffectiveIsWeeklyOff(
+                  dStr,
+                  existing.branchId,
+                  existing._id,
+                );
+            const newOff = newInWindow
+              ? WeeklyOffCalculationUtil.isDateWeeklyOff(dStr, nextDays)
+              : await this.resolvePriorEffectiveIsWeeklyOff(
+                  dStr,
+                  existing.branchId,
+                  existing._id,
+                );
+            return oldOff !== newOff;
+          },
+          'update weekly off configuration',
+          session,
+        );
+
         if (targetIsActive) {
           const conflict = await this.weeklyOffRepository.findOverlappingConfig(
             {
@@ -422,6 +744,10 @@ export class WeeklyOffService {
       return WeeklyOffConfigMapper.toResponse(existing);
     }
 
+    if (isActive && existing.branchId) {
+      await this.validateBranch(existing.branchId);
+    }
+
     if (isActive) {
       const conflict = await this.weeklyOffRepository.findOverlappingConfig({
         branchId: existing.branchId,
@@ -440,9 +766,36 @@ export class WeeklyOffService {
     }
 
     let updated: WeeklyOffConfigLean;
+    const affectedRanges: Array<[string, string]> = [
+      [existing.effectiveFrom, existing.effectiveTo ?? '9999-12-31'],
+    ];
     const session = await this.connection.startSession();
     try {
       await session.withTransaction(async () => {
+        await this.assertNoLockedPayrollForRanges(
+          affectedRanges,
+          `${isActive ? 'activate' : 'deactivate'} weekly off configuration`,
+          session,
+        );
+        await this.assertNoHistoricalAttendanceConflict(
+          affectedRanges,
+          existing.branchId,
+          async (dStr) => {
+            const fallbackOff = await this.resolvePriorEffectiveIsWeeklyOff(
+              dStr,
+              existing.branchId,
+              existing._id,
+            );
+            const activeOff = WeeklyOffCalculationUtil.isDateWeeklyOff(
+              dStr,
+              existing.days,
+            );
+            return fallbackOff !== activeOff;
+          },
+          `${isActive ? 'activate' : 'deactivate'} weekly off configuration`,
+          session,
+        );
+
         if (isActive) {
           const conflict = await this.weeklyOffRepository.findOverlappingConfig(
             {
@@ -507,9 +860,37 @@ export class WeeklyOffService {
       );
     }
 
+    const affectedRanges: Array<[string, string]> = existing.isActive
+      ? [[existing.effectiveFrom, existing.effectiveTo ?? '9999-12-31']]
+      : [];
+
     const session = await this.connection.startSession();
     try {
       await session.withTransaction(async () => {
+        await this.assertNoLockedPayrollForRanges(
+          affectedRanges,
+          'delete weekly off configuration',
+          session,
+        );
+        await this.assertNoHistoricalAttendanceConflict(
+          affectedRanges,
+          existing.branchId,
+          async (dStr) => {
+            const fallbackOff = await this.resolvePriorEffectiveIsWeeklyOff(
+              dStr,
+              existing.branchId,
+              existing._id,
+            );
+            const activeOff = WeeklyOffCalculationUtil.isDateWeeklyOff(
+              dStr,
+              existing.days,
+            );
+            return fallbackOff !== activeOff;
+          },
+          'delete weekly off configuration',
+          session,
+        );
+
         await this.weeklyOffRepository.softDelete(
           existing._id,
           actorId,
@@ -611,6 +992,7 @@ export class WeeklyOffService {
   /**
    * Evaluates all calendar dates in a date range [startDate, endDate] and returns
    * a Set of dates (YYYY-MM-DD) that are configured weekly offs for the specified branch.
+   * Uses a single batch repository query and resolves branch -> company -> system fallback in memory.
    */
   async getWeeklyOffDatesForRange(
     startDate: string,
@@ -629,9 +1011,48 @@ export class WeeklyOffService {
         typeof branchId === 'string' ? new Types.ObjectId(branchId) : branchId;
     }
 
+    const activeConfigs =
+      await this.weeklyOffRepository.findActiveEffectiveInRange(
+        startDate,
+        endDate,
+      );
+
+    const branchConfigs: WeeklyOffConfigLean[] = [];
+    const companyConfigs: WeeklyOffConfigLean[] = [];
+    const branchIdStr = branchObjectId?.toString() ?? null;
+
+    for (const cfg of activeConfigs) {
+      if (!cfg.branchId) {
+        companyConfigs.push(cfg);
+      } else if (branchIdStr && cfg.branchId.toString() === branchIdStr) {
+        branchConfigs.push(cfg);
+      }
+    }
+
     for (const dStr of dates) {
-      const isOff = await this.isWeeklyOff(dStr, branchObjectId);
-      if (isOff) {
+      const matchedBranchCfg = branchConfigs.find(
+        (cfg) =>
+          cfg.effectiveFrom <= dStr &&
+          (cfg.effectiveTo === null ||
+            cfg.effectiveTo === undefined ||
+            cfg.effectiveTo >= dStr),
+      );
+      const matchedCompanyCfg = matchedBranchCfg
+        ? undefined
+        : companyConfigs.find(
+            (cfg) =>
+              cfg.effectiveFrom <= dStr &&
+              (cfg.effectiveTo === null ||
+                cfg.effectiveTo === undefined ||
+                cfg.effectiveTo >= dStr),
+          );
+
+      const rules =
+        matchedBranchCfg?.days ??
+        matchedCompanyCfg?.days ??
+        WEEKLY_OFF_CONSTANTS.DEFAULT_WEEKLY_OFF_DAYS;
+
+      if (WeeklyOffCalculationUtil.isDateWeeklyOff(dStr, rules)) {
         weeklyOffDates.add(dStr);
       }
     }

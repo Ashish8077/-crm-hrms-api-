@@ -25,6 +25,7 @@ import { EmployeeSalaryLean } from '../schemas/employee-salary.schema';
 import { CreateEmployeeSalaryInput } from '../repositories/employee-salary.repository';
 import { PayrollPeriodRepository } from '../../payroll-periods/repositories/payroll-period.repository';
 import { PayrollSettingsRepository } from '../../payroll-configuration/repositories/payroll-settings.repository';
+import { AuthorizationService } from '../../authorization/authorization.service';
 import { PayrollFrequency } from '../../payroll-configuration/constants/payroll-configuration.constant';
 import { PayrollPeriodStatus } from '../../payroll-periods/constants/payroll-period.constant';
 
@@ -39,6 +40,10 @@ describe('EmployeeSalariesService', () => {
     findActive: jest.Mock;
   };
   let mockAuditLogsService: Partial<jest.Mocked<AuditLogsService>>;
+  let mockAuthorizationService: {
+    resolveUserModuleAccess: jest.Mock;
+    resolveUserModuleAccessByUserId: jest.Mock;
+  };
   let mockEmployeeModel: { findById: jest.Mock; findOne: jest.Mock };
   let mockSalaryStructureModel: { findById: jest.Mock };
   let mockSalaryComponentModel: { find: jest.Mock };
@@ -172,6 +177,18 @@ describe('EmployeeSalariesService', () => {
     mockAuditLogsService = {
       createAuditLog: jest.fn().mockResolvedValue(undefined),
     };
+    mockAuthorizationService = {
+      resolveUserModuleAccess: jest.fn().mockResolvedValue({
+        hasCrmAccess: false,
+        hasHrmsAccess: true,
+        defaultRoute: '/hrms',
+      }),
+      resolveUserModuleAccessByUserId: jest.fn().mockResolvedValue({
+        hasCrmAccess: false,
+        hasHrmsAccess: true,
+        defaultRoute: '/hrms',
+      }),
+    };
 
     mockEmployeeModel = {
       findById: jest.fn().mockReturnValue({
@@ -239,6 +256,10 @@ describe('EmployeeSalariesService', () => {
         {
           provide: PayrollSettingsRepository,
           useValue: mockPayrollSettingsRepo,
+        },
+        {
+          provide: AuthorizationService,
+          useValue: mockAuthorizationService,
         },
       ],
     }).compile();
@@ -1471,6 +1492,23 @@ describe('EmployeeSalariesService', () => {
 
       const resignedRes = await service.getMyCurrentSalary(userId);
       expect(resignedRes).toEqual(salaryDoc);
+    });
+
+    it('denies CRM-only users (!hasHrmsAccess) on getMyCurrentSalary with 403 FORBIDDEN (M2)', async () => {
+      const userId = new Types.ObjectId();
+      mockAuthorizationService.resolveUserModuleAccessByUserId.mockResolvedValueOnce(
+        {
+          hasCrmAccess: true,
+          hasHrmsAccess: false,
+          defaultRoute: '/crm',
+        },
+      );
+
+      await expect(service.getMyCurrentSalary(userId)).rejects.toMatchObject({
+        statusCode: HttpStatus.FORBIDDEN,
+        code: ErrorCode.FORBIDDEN,
+      });
+      expect(mockEmployeeModel.findOne).not.toHaveBeenCalled();
     });
   });
 

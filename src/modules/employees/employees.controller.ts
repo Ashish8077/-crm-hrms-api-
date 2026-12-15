@@ -60,6 +60,7 @@ import { ListEmployeeDocumentsQueryDto } from './dto/list-employee-documents-que
 import { EmployeeDocumentResponseDto } from './dto/employee-document-response.dto';
 import {
   RequireAnyPermission,
+  RequireHrmsSelfServiceAccess,
   RequirePermissions,
 } from '../../common/decorators/require-permissions.decorator';
 import {
@@ -162,6 +163,7 @@ export class EmployeesController {
   }
 
   @Get('me')
+  @RequireHrmsSelfServiceAccess()
   @ApiOperation({
     summary: 'Get own employee profile for the authenticated employee',
   })
@@ -177,6 +179,7 @@ export class EmployeesController {
   }
 
   @Get('me/documents')
+  @RequireHrmsSelfServiceAccess()
   @ApiOperation({
     summary: 'List own employee documents for the authenticated employee',
   })
@@ -196,6 +199,7 @@ export class EmployeesController {
   }
 
   @Get('me/documents/:documentId/download')
+  @RequireHrmsSelfServiceAccess()
   @ApiOperation({
     summary:
       'Get pre-signed download URL for an employee document belonging to the authenticated employee',

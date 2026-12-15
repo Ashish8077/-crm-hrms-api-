@@ -22,6 +22,7 @@ import { SalaryStructuresModule } from '../salary-structures/salary-structures.m
 import { EmployeesModule } from '../employees/employees.module';
 import { PayrollConfigurationModule } from '../payroll-configuration/payroll-configuration.module';
 import { PayrollPeriodsModule } from '../payroll-periods/payroll-periods.module';
+import { AuthorizationModule } from '../authorization/authorization.module';
 
 @Module({
   imports: [
@@ -33,9 +34,10 @@ import { PayrollPeriodsModule } from '../payroll-periods/payroll-periods.module'
     ]),
     AuditLogsModule,
     SalaryStructuresModule,
-    EmployeesModule,
+    forwardRef(() => EmployeesModule),
     PayrollConfigurationModule,
     forwardRef(() => PayrollPeriodsModule),
+    forwardRef(() => AuthorizationModule),
   ],
   controllers: [EmployeeSalariesController, EmployeeSalariesMeController],
   providers: [EmployeeSalaryRepository, EmployeeSalariesService],

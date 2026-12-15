@@ -6,6 +6,7 @@ import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { BranchesService } from './branches.service';
 import { BranchRepository } from './repositories/branch.repository';
+import { EmployeeRepository } from '../employees/repositories/employee.repository';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { Branch } from './schemas/branch.schema';
 import { CreateBranchDto } from './dto/create-branch.dto';
@@ -16,6 +17,7 @@ import { ClientMetadata } from '../../common/types/client-metadata.type';
 describe('BranchesService', () => {
   let service: BranchesService;
   let branchRepository: jest.Mocked<BranchRepository>;
+  let employeeRepository: { existsActiveReference: jest.Mock };
   let auditLogsService: jest.Mocked<AuditLogsService>;
 
   const mockSession = {
@@ -50,6 +52,13 @@ describe('BranchesService', () => {
             updateStatus: jest.fn(),
             findById: jest.fn(),
             findList: jest.fn(),
+            softDelete: jest.fn(),
+          },
+        },
+        {
+          provide: EmployeeRepository,
+          useValue: {
+            existsActiveReference: jest.fn().mockResolvedValue(false),
           },
         },
         {
@@ -67,9 +76,11 @@ describe('BranchesService', () => {
 
     service = module.get<BranchesService>(BranchesService);
     branchRepository = module.get(BranchRepository);
+    employeeRepository = module.get(EmployeeRepository);
     auditLogsService = module.get(AuditLogsService);
 
     jest.clearAllMocks();
+    employeeRepository.existsActiveReference.mockResolvedValue(false);
   });
 
   describe('create', () => {
@@ -500,6 +511,44 @@ describe('BranchesService', () => {
           'allowedIps',
         ]),
       );
+    });
+  });
+
+  describe('delete', () => {
+    const branchId = new Types.ObjectId();
+
+    it('blocks soft-delete with 409 when active employees reference the branch', async () => {
+      branchRepository.findById.mockResolvedValue({
+        _id: branchId,
+        name: 'HQ',
+        isActive: true,
+      } as unknown as Branch & { _id: Types.ObjectId });
+      employeeRepository.existsActiveReference.mockResolvedValue(true);
+
+      await expect(
+        service.delete(branchId, actorId, clientMetadata),
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: ErrorCode.VALIDATION_ERROR,
+      });
+      expect(branchRepository.softDelete).not.toHaveBeenCalled();
+    });
+
+    it('soft-deletes when no active employees reference the branch', async () => {
+      branchRepository.findById.mockResolvedValue({
+        _id: branchId,
+        name: 'Old Office',
+        isActive: false,
+      } as unknown as Branch & { _id: Types.ObjectId });
+
+      await service.delete(branchId, actorId, clientMetadata);
+
+      expect(branchRepository.softDelete).toHaveBeenCalledWith(
+        branchId,
+        actorId,
+        mockSession,
+      );
+      expect(auditLogsService.createAuditLog).toHaveBeenCalled();
     });
   });
 });

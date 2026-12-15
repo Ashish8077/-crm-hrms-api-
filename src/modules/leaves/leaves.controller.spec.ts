@@ -478,7 +478,7 @@ describe('LeavesController', () => {
     expect(leavesService.getEmployeeBalances).toHaveBeenCalledWith(
       userId,
       targetEmpId,
-      new Date().getUTCFullYear(),
+      undefined,
     );
   });
 

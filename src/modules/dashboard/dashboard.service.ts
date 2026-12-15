@@ -23,7 +23,11 @@ import {
   Employee,
   EmployeeDocument,
 } from '../employees/schemas/employee.schema';
-import { DataScope } from './types/data-scope.types';
+import {
+  DataScope,
+  buildOwnerIdScopeFilter,
+  isOwnerIdAllowedInScope,
+} from './types/data-scope.types';
 import { DashboardCacheService } from './services/dashboard-cache.service';
 import { LeadAnalyticsService } from './services/lead-analytics.service';
 import { DealAnalyticsService } from './services/deal-analytics.service';
@@ -92,7 +96,7 @@ export class DashboardService {
     @Optional()
     @InjectModel(User.name)
     private readonly userModel?: Model<UserDocument>,
-  ) {}
+  ) { }
 
   private async getCurrentDealsEpoch(): Promise<string> {
     if (typeof this.cacheService.getDealsEpoch === 'function') {
@@ -335,7 +339,7 @@ export class DashboardService {
         const requestedSortBy = query.sortBy || LeaderboardSortBy.DEALS_WON;
         const sortBy =
           !scope.canViewFinancial &&
-          requestedSortBy === LeaderboardSortBy.REVENUE
+            requestedSortBy === LeaderboardSortBy.REVENUE
             ? LeaderboardSortBy.DEALS_WON
             : requestedSortBy;
         rankings.sort((a, b) => {
@@ -382,7 +386,7 @@ export class DashboardService {
     const pipeline: PipelineStage[] = [
       {
         $match: {
-          ownerId: { $in: scope.ownerIds },
+          ...buildOwnerIdScopeFilter(scope, 'ownerId'),
           status: LeadStatus.WON,
           deletedAt: null,
           ...(startDate || endDate ? { createdAt: dateFilter } : {}),
@@ -411,8 +415,8 @@ export class DashboardService {
     }
     const targetUserId = new Types.ObjectId(targetUserIdStr);
 
-    // Data Scope Enforcement: Target must be in permitted ownerIds
-    const isPermitted = scope.ownerIds.some((id) => id.equals(targetUserId));
+    // Data Scope Enforcement: Target must be in permitted ownerIds or unrestricted ORG scope
+    const isPermitted = isOwnerIdAllowedInScope(targetUserId, scope);
     if (!isPermitted) {
       throw new ForbiddenException(
         'Target user is outside of your authorized data scope.',
@@ -484,6 +488,8 @@ export class DashboardService {
             this.dealAnalyticsService.getWonDealsByOwnerForRep(targetUserId),
             this.activityAnalyticsService.getActivityKpis({
               ...scope,
+              scopeLevel: 'SELF',
+              isOrganizationUnrestricted: false,
               ownerIds: [targetUserId],
             }),
             this.quotaService.getRepQuotaAttainment(targetUserId, year),
@@ -500,7 +506,7 @@ export class DashboardService {
 
         const repName = employee
           ? `${employee.firstName} ${employee.lastName}`.trim() ||
-            employee.workEmail
+          employee.workEmail
           : `User ${targetUserIdStr.slice(-6)}`;
 
         const wonRevenueByCurrency = (
@@ -779,9 +785,9 @@ export class DashboardService {
           $group: {
             _id: splitDealsByCurrency
               ? {
-                  groupKey: `$${dto.groupBy}`,
-                  currency: { $ifNull: ['$currency', DEFAULT_CURRENCY] },
-                }
+                groupKey: `$${dto.groupBy}`,
+                currency: { $ifNull: ['$currency', DEFAULT_CURRENCY] },
+              }
               : `$${dto.groupBy}`,
             count: { $sum: 1 },
             ...(selectedFields.includes('amount')
@@ -828,8 +834,8 @@ export class DashboardService {
     const sortDirection = dto.sortOrder === 'asc' ? 1 : -1;
     const projectionFields =
       entity === 'deals' &&
-      selectedFields.includes('amount') &&
-      !selectedFields.includes('currency')
+        selectedFields.includes('amount') &&
+        !selectedFields.includes('currency')
         ? [...selectedFields, 'currency']
         : selectedFields;
 

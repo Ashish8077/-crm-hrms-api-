@@ -11,7 +11,7 @@ import {
   TaskStatus,
   TERMINAL_TASK_STATUSES,
 } from '../../tasks/constants/task-status.constant';
-import { DataScope } from '../types/data-scope.types';
+import { DataScope, buildOwnerIdScopeFilter } from '../types/data-scope.types';
 
 @Injectable()
 export class ActivityAnalyticsService {
@@ -20,7 +20,7 @@ export class ActivityAnalyticsService {
     private readonly activityModel: Model<CrmActivityDocument>,
     @InjectModel(Task.name)
     private readonly taskModel: Model<TaskDocument>,
-  ) {}
+  ) { }
 
   private buildDateFilter(startDate?: string, endDate?: string) {
     if (!startDate && !endDate) return {};

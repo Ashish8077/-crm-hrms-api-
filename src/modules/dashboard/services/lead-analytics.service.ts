@@ -3,14 +3,14 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, PipelineStage } from 'mongoose';
 import { Lead, LeadDocumentType } from '../../leads/schemas/lead.schema';
 import { LeadStatus } from '../../leads/constants/lead-status.constant';
-import { DataScope } from '../types/data-scope.types';
+import { DataScope, buildOwnerIdScopeFilter } from '../types/data-scope.types';
 
 @Injectable()
 export class LeadAnalyticsService {
   constructor(
     @InjectModel(Lead.name)
     private readonly leadModel: Model<LeadDocumentType>,
-  ) {}
+  ) { }
 
   private buildDateFilter(startDate?: string, endDate?: string) {
     if (!startDate && !endDate) return {};

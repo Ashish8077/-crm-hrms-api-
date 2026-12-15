@@ -34,7 +34,8 @@ import { UserRepository } from '../../users/repositories/user.repository';
 import { UserStatus } from '../../users/constants/user-status.constant';
 import { SystemRole } from '../../roles/constants/role.constant';
 import { PermissionKeys } from '../../permissions/constants/permission.constant';
-import { AuthenticatedUser } from '../../auth/types/auth-request.type';
+import type { DataScope } from '../../dashboard/types/data-scope.types';
+import type { AuthenticatedUser } from '../../auth/types/auth-request.type';
 import { AppError } from '../../../common/errors/app-error';
 import type { CreateQuotationDto } from '../dto/create-quotation.dto';
 import type { UpdateQuotationStatusDto } from '../dto/update-quotation-status.dto';
@@ -68,8 +69,10 @@ describe('QuotationsService (P0 Security & Core Lifecycle)', () => {
   let pdfGeneratorService: jest.Mocked<PdfGeneratorService>;
 
   const companyId = new Types.ObjectId();
+  const otherCompanyId = new Types.ObjectId();
   const actorId = new Types.ObjectId();
   const ownerId = new Types.ObjectId();
+  const outsiderId = new Types.ObjectId();
   const quoteId = new Types.ObjectId();
   const productId = new Types.ObjectId();
   const contactId = new Types.ObjectId();
@@ -81,6 +84,14 @@ describe('QuotationsService (P0 Security & Core Lifecycle)', () => {
     roleIds: [managerRoleId],
     sessionId: new Types.ObjectId(),
   };
+
+  const selfScope = (uid: Types.ObjectId): DataScope => ({
+    scopeLevel: 'SELF',
+    isOrganizationUnrestricted: false,
+    ownerIds: [uid],
+    callerUserId: uid,
+    canViewFinancial: false,
+  });
 
   const mockProduct = {
     _id: productId,
@@ -193,6 +204,17 @@ describe('QuotationsService (P0 Security & Core Lifecycle)', () => {
                 limit: 20,
                 totalItems: 1,
                 totalPages: 1,
+                hasNextPage: false,
+                hasPreviousPage: false,
+              },
+            }),
+            findExpired: jest.fn().mockResolvedValue({
+              data: [],
+              meta: {
+                page: 1,
+                limit: 20,
+                totalItems: 0,
+                totalPages: 0,
                 hasNextPage: false,
                 hasPreviousPage: false,
               },
@@ -376,6 +398,19 @@ describe('QuotationsService (P0 Security & Core Lifecycle)', () => {
             }),
           },
         },
+        {
+          provide: DataScopeService,
+          useValue: {
+            resolveCallerDataScope: jest.fn().mockResolvedValue({
+              scopeLevel: 'TEAM',
+              isOrganizationUnrestricted: false,
+              ownerIds: [actorId, ownerId],
+              callerUserId: actorId,
+              canViewFinancial: true,
+              canAccessHRData: false,
+            }),
+          },
+        },
       ],
     }).compile();
 
@@ -401,6 +436,7 @@ describe('QuotationsService (P0 Security & Core Lifecycle)', () => {
     it('creates a quotation draft with global sequence and derived companyId', async () => {
       const dto: CreateQuotationDto = {
         title: 'Enterprise Proposal',
+        companyId: companyId.toString(),
         contactId: contactId.toString(),
         dealId: dealId.toString(),
         expiryDate: new Date(Date.now() + 86400000 * 30).toISOString(),
@@ -973,6 +1009,7 @@ describe('QuotationsService (P0 Security & Core Lifecycle)', () => {
       });
       quotationRepository.findById.mockResolvedValueOnce({
         ...mockQuoteLean,
+        ownerId: actorId,
       });
 
       await service.downloadPdf(quoteId, caller);
@@ -1024,7 +1061,7 @@ describe('QuotationsService (P0 Security & Core Lifecycle)', () => {
     it('advances Tier 1 -> Tier 2 -> Tier 3 sequentially and blocks skipped tiers', async () => {
       const multiTierStep1Quote = {
         ...mockQuoteLean,
-        ownerId: new Types.ObjectId(),
+        ownerId,
         status: QuotationStatus.PENDING_APPROVAL,
         approvalStatus: QuotationApprovalStatus.PENDING_APPROVAL,
         requiredApprovalTiers: [
@@ -1118,6 +1155,156 @@ describe('QuotationsService (P0 Security & Core Lifecycle)', () => {
       );
       expect(step3Result.status).toBe(QuotationStatus.APPROVED);
       expect(step3Result.approvalStatus).toBe(QuotationApprovalStatus.APPROVED);
+    });
+  });
+
+  describe('DataScope & Cross-Company Authorization Hardening (H1)', () => {
+    it('denies cross-company and out-of-scope quotation reads (findById, findRevisions, getEmailHistory, getActivityHistory, downloadPdf)', async () => {
+      dataScopeService.resolveCallerDataScope.mockResolvedValue(
+        selfScope(outsiderId),
+      );
+      quotationRepository.findById.mockResolvedValue({
+        ...mockQuoteLean,
+        companyId: otherCompanyId,
+        ownerId,
+      });
+
+      const outsiderCaller: AuthenticatedUser = {
+        userId: outsiderId,
+        sessionId: new Types.ObjectId(),
+        roleIds: [],
+      };
+
+      await expect(
+        service.findById(quoteId, outsiderCaller),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      await expect(
+        service.findRevisions(quoteId, outsiderCaller),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      await expect(
+        service.getEmailHistory(quoteId, outsiderCaller),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      await expect(
+        service.getActivityHistory(quoteId, outsiderCaller),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      await expect(
+        service.downloadPdf(quoteId, outsiderCaller),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+    });
+
+    it('denies unauthorized quotation mutations across companies/owners (update, updateStatus, spawnRevision, extendValidity, submitApproval, reviewApproval, convertToOrder, softDelete)', async () => {
+      dataScopeService.resolveCallerDataScope.mockResolvedValue(
+        selfScope(outsiderId),
+      );
+      quotationRepository.findById.mockResolvedValue({
+        ...mockQuoteLean,
+        companyId: otherCompanyId,
+        ownerId,
+        status: QuotationStatus.ACCEPTED,
+      });
+
+      const outsiderCaller: AuthenticatedUser = {
+        userId: outsiderId,
+        sessionId: new Types.ObjectId(),
+        roleIds: [],
+      };
+
+      await expect(
+        service.update(quoteId, { notes: 'tamper' }, outsiderCaller),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      await expect(
+        service.updateStatus(
+          quoteId,
+          { status: QuotationStatus.CANCELLED },
+          outsiderCaller,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      await expect(
+        service.spawnRevision(quoteId, {}, outsiderCaller),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      await expect(
+        service.extendValidity(
+          quoteId,
+          {
+            newExpiryDate: new Date(Date.now() + 86400000).toISOString(),
+            reason: 'unauthorized test',
+          },
+          outsiderCaller,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      await expect(
+        service.submitApproval(quoteId, {}, outsiderCaller),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      await expect(
+        service.reviewApproval(
+          quoteId,
+          { action: ApprovalReviewAction.APPROVE },
+          outsiderCaller,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      await expect(
+        service.convertToOrder(quoteId, {}, outsiderCaller),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      await expect(
+        service.softDelete(quoteId, outsiderCaller),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      expect(quotationRepository.updateById).not.toHaveBeenCalled();
+      expect(quotationRepository.softDelete).not.toHaveBeenCalled();
+      expect(quotationRepository.markConvertedToOrder).not.toHaveBeenCalled();
+    });
+
+    it('rejects assigning quotation to an out-of-scope ownerId or linking an out-of-scope dealId on create', async () => {
+      dataScopeService.resolveCallerDataScope.mockResolvedValue(
+        selfScope(actorId),
+      );
+
+      await expect(
+        service.create(
+          {
+            contactId: contactId.toString(),
+            ownerId: ownerId.toString(),
+            buyerState: 'DL',
+            expiryDate: new Date(Date.now() + 86400000).toISOString(),
+            items: [{ productId: productId.toString(), quantity: 1 }],
+          },
+          caller,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      (dealRepository.findById as jest.Mock).mockResolvedValueOnce({
+        _id: dealId,
+        ownerId: outsiderId,
+      });
+
+      await expect(
+        service.create(
+          {
+            contactId: contactId.toString(),
+            dealId: dealId.toString(),
+            buyerState: 'DL',
+            expiryDate: new Date(Date.now() + 86400000).toISOString(),
+            items: [{ productId: productId.toString(), quantity: 1 }],
+          },
+          caller,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+    });
+
+    it('passes resolved DataScope to repository for findAll, findExpired, and findSummary', async () => {
+      const scoped = selfScope(actorId);
+      dataScopeService.resolveCallerDataScope.mockResolvedValue(scoped);
+
+      await service.findAll({ companyId: otherCompanyId.toString() }, caller);
+      await service.findExpired({}, caller);
+      await service.findSummary(caller);
+
+      expect(quotationRepository.findAllWithPagination).toHaveBeenCalledWith(
+        scoped,
+        { companyId: otherCompanyId.toString() },
+      );
+      expect(quotationRepository.findExpired).toHaveBeenCalledWith(scoped, {});
+      expect(quotationRepository.getSummary).toHaveBeenCalledWith(scoped);
     });
   });
 });

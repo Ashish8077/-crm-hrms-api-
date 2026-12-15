@@ -947,15 +947,6 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
         sessionId: new Types.ObjectId(),
         roleIds: [],
       };
-      const dataScopeMock = {
-        resolveCallerDataScope: jest.fn().mockResolvedValue({
-          scopeLevel: 'ORGANIZATION',
-          ownerIds: [actorId],
-          isGlobal: true,
-          canViewFinancial: true,
-          isHrRestricted: false,
-        }),
-      };
       const authMock = {
         hasPermissions: jest.fn().mockResolvedValue(true),
       };
@@ -963,6 +954,17 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
         findActiveByIds: jest.fn().mockResolvedValue([]),
       };
       const mockSession = createMockSession();
+
+      const dataScopeMock = {
+        resolveCallerDataScope: jest.fn().mockResolvedValue({
+          scopeLevel: 'ORGANIZATION',
+          isOrganizationUnrestricted: true,
+          ownerIds: [],
+          callerUserId: actorId,
+          canViewFinancial: true,
+          isHrRestricted: false,
+        }),
+      };
 
       const quotationsService = new QuotationsService(
         {
@@ -991,6 +993,7 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
         {} as never,
         {} as never,
         cacheMock as never,
+        dataScopeMock as never,
       );
 
       await quotationsService.updateStatus(

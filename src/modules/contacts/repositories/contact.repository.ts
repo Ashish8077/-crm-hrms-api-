@@ -8,7 +8,10 @@ import { ContactNote } from '../schemas/contact-note.schema';
 import { ContactDocument } from '../schemas/contact-document.schema';
 import { ListContactsQueryDto } from '../dto/list-contacts-query.dto';
 import { ExportContactsQueryDto } from '../dto/export-contacts-query.dto';
-import { DataScope } from '../../dashboard/types/data-scope.types';
+import {
+  DataScope,
+  buildCrmRecordScopeCondition,
+} from '../../dashboard/types/data-scope.types';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import { escapeRegExp } from '../../../common/utils/regex.util';
 import {
@@ -22,7 +25,7 @@ export class ContactRepository {
   constructor(
     @InjectModel(Contact.name)
     private readonly contactModel: Model<ContactDocumentType>,
-  ) {}
+  ) { }
 
   async create(
     data: Partial<Contact>,

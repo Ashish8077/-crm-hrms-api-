@@ -35,6 +35,10 @@ import {
 } from './constants/onboarding.constant';
 import { InvitationTokenRepository } from './repositories/invitation-token.repository';
 import { InvitationEmailService } from './services/invitation-email.service';
+import { AuthorizationService } from '../authorization/authorization.service';
+import { PayrollPeriodRepository } from '../payroll-periods/repositories/payroll-period.repository';
+import { PayrollPeriodStatus } from '../payroll-periods/constants/payroll-period.constant';
+import { PayrollPeriodLean } from '../payroll-periods/schemas/payroll-period.schema';
 
 interface MockInvitationTokenRepository {
   create: jest.Mock;
@@ -68,6 +72,8 @@ interface MockEmployeeRepository {
   updateStatus: jest.Mock;
   softDelete: jest.Mock;
   findByUserId: jest.Mock;
+  findSoftDeletedByUserId?: jest.Mock;
+  hasActiveDirectReports: jest.Mock;
   clearReportingManagerForDirectReports: jest.Mock;
   updateOnboardingStatusIfEligible: jest.Mock;
   getNextEmployeeCode?: jest.Mock;
@@ -80,18 +86,22 @@ interface MockEmployeeStatusHistoryRepository {
 
 interface MockDepartmentRepository {
   findById: jest.Mock;
+  lockActiveById?: jest.Mock;
 }
 
 interface MockDesignationRepository {
   findById: jest.Mock;
+  lockActiveById?: jest.Mock;
 }
 
 interface MockBranchRepository {
   findById: jest.Mock;
+  lockActiveById?: jest.Mock;
 }
 
 interface MockTeamRepository {
   findById: jest.Mock;
+  lockActiveById?: jest.Mock;
 }
 
 interface MockUserRepository {
@@ -118,6 +128,12 @@ describe('EmployeesService', () => {
   let auditLogsService: MockAuditLogsService;
   let invitationTokenRepo: MockInvitationTokenRepository;
   let invitationEmailService: MockInvitationEmailService;
+  let payrollPeriodRepo: {
+    findLockedPeriodsForEmployeeMutation: jest.Mock;
+    findCompletedPeriods: jest.Mock;
+    lockCompletedPeriodById: jest.Mock;
+    findLockedOverlappingPeriod: jest.Mock;
+  };
 
   const mockSession = {
     withTransaction: jest
@@ -195,6 +211,8 @@ describe('EmployeesService', () => {
       }),
       updateById: jest.fn(),
       findByUserId: jest.fn(),
+      findSoftDeletedByUserId: jest.fn().mockResolvedValue(null),
+      hasActiveDirectReports: jest.fn().mockResolvedValue(false),
       updateStatus: jest.fn(),
       softDelete: jest.fn(),
       clearReportingManagerForDirectReports: jest.fn().mockResolvedValue(0),
@@ -253,6 +271,13 @@ describe('EmployeesService', () => {
       sendInvitationEmail: jest.fn().mockResolvedValue(true),
     };
 
+    payrollPeriodRepo = {
+      findLockedPeriodsForEmployeeMutation: jest.fn().mockResolvedValue([]),
+      findCompletedPeriods: jest.fn().mockResolvedValue([]),
+      lockCompletedPeriodById: jest.fn().mockResolvedValue({}),
+      findLockedOverlappingPeriod: jest.fn().mockResolvedValue(null),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         EmployeesService,
@@ -271,6 +296,95 @@ describe('EmployeesService', () => {
         { provide: AuditLogsService, useValue: auditLogsService },
         { provide: InvitationTokenRepository, useValue: invitationTokenRepo },
         { provide: InvitationEmailService, useValue: invitationEmailService },
+        { provide: PayrollPeriodRepository, useValue: payrollPeriodRepo },
+        {
+          provide: AuthorizationService,
+          useValue: {
+            resolveUserAuthContext: jest
+              .fn()
+              .mockImplementation(
+                async (effectiveRoleIds: Types.ObjectId[]) => {
+                  type MockRoleDoc = {
+                    _id: Types.ObjectId;
+                    key: string;
+                    name?: string;
+                    permissionIds?: Types.ObjectId[];
+                  };
+                  type MockPermDoc = { _id: Types.ObjectId; key: string };
+
+                  if (!effectiveRoleIds || effectiveRoleIds.length === 0) {
+                    return {
+                      roles: [],
+                      permissions: [],
+                      access: {
+                        hasCrmAccess: false,
+                        hasHrmsAccess: false,
+                        defaultRoute: null,
+                      },
+                    };
+                  }
+                  const typedRoleRepo = roleRepo as unknown as {
+                    findActiveByIds?: (
+                      ids: Types.ObjectId[],
+                    ) => Promise<MockRoleDoc[]>;
+                  };
+                  const typedPermRepo = permissionRepo as unknown as {
+                    findActiveByIds?: (
+                      ids: Types.ObjectId[],
+                    ) => Promise<MockPermDoc[]>;
+                  };
+                  const roles: MockRoleDoc[] =
+                    (await typedRoleRepo.findActiveByIds?.(effectiveRoleIds)) ??
+                    [];
+                  const isSuperAdmin = roles.some(
+                    (r) => r.key === (SystemRole.SUPER_ADMIN as string),
+                  );
+                  if (isSuperAdmin) {
+                    return {
+                      roles: roles.map((r) => ({
+                        id: r._id.toString(),
+                        key: r.key,
+                        name: r.name ?? r.key,
+                      })),
+                      permissions: ['*'],
+                      access: {
+                        hasCrmAccess: true,
+                        hasHrmsAccess: true,
+                        defaultRoute: null,
+                      },
+                    };
+                  }
+                  const permIds = roles.flatMap((r) => r.permissionIds ?? []);
+                  const perms: MockPermDoc[] = permIds.length
+                    ? ((await typedPermRepo.findActiveByIds?.(permIds)) ?? [])
+                    : [];
+                  return {
+                    roles: roles.map((r) => ({
+                      id: r._id.toString(),
+                      key: r.key,
+                      name: r.name ?? r.key,
+                    })),
+                    permissions: perms.map((p) => p.key),
+                    access: {
+                      hasCrmAccess: false,
+                      hasHrmsAccess: true,
+                      defaultRoute: '/hrms',
+                    },
+                  };
+                },
+              ),
+            resolveUserModuleAccess: jest.fn().mockResolvedValue({
+              hasCrmAccess: false,
+              hasHrmsAccess: true,
+              defaultRoute: '/hrms',
+            }),
+            resolveUserModuleAccessByUserId: jest.fn().mockResolvedValue({
+              hasCrmAccess: false,
+              hasHrmsAccess: true,
+              defaultRoute: '/hrms',
+            }),
+          },
+        },
         { provide: getConnectionToken(), useValue: mockConnection },
       ],
     }).compile();
@@ -2072,6 +2186,7 @@ describe('EmployeesService', () => {
           employmentType: EmploymentType.FULL_TIME,
           employmentStatus: EmploymentStatus.ACTIVE,
           isRemoteAllowed: false,
+          hasDirectReports: false,
           onboardingStatus: OnboardingStatus.COMPLETED,
           emergencyContact: {
             name: 'Jane Doe',
@@ -2085,6 +2200,33 @@ describe('EmployeesService', () => {
         expect(record.bankDetails).toBeUndefined();
         expect(record.salary).toBeUndefined();
         expect(record.deletedAt).toBeUndefined();
+      });
+
+      it('returns hasDirectReports=true when active employee manages direct reports and false when offboarded', async () => {
+        employeeRepo.findByUserId.mockResolvedValueOnce(baseEmployee);
+        departmentRepo.findById.mockResolvedValueOnce(null);
+        designationRepo.findById.mockResolvedValueOnce(null);
+        branchRepo.findById.mockResolvedValueOnce(null);
+        employeeRepo.findById.mockResolvedValueOnce(null);
+        employeeRepo.hasActiveDirectReports.mockResolvedValueOnce(true);
+
+        const activeProfile = await service.getOwnProfile(actorUserId);
+        expect(activeProfile.hasDirectReports).toBe(true);
+        expect(employeeRepo.hasActiveDirectReports).toHaveBeenCalledWith(empId);
+
+        employeeRepo.hasActiveDirectReports.mockClear();
+        employeeRepo.findByUserId.mockResolvedValueOnce({
+          ...baseEmployee,
+          employmentStatus: EmploymentStatus.RESIGNED,
+        });
+        departmentRepo.findById.mockResolvedValueOnce(null);
+        designationRepo.findById.mockResolvedValueOnce(null);
+        branchRepo.findById.mockResolvedValueOnce(null);
+        employeeRepo.findById.mockResolvedValueOnce(null);
+
+        const resignedProfile = await service.getOwnProfile(actorUserId);
+        expect(resignedProfile.hasDirectReports).toBe(false);
+        expect(employeeRepo.hasActiveDirectReports).not.toHaveBeenCalled();
       });
 
       it('throws 404 RESOURCE_NOT_FOUND when user has no linked employee profile', async () => {
@@ -2182,6 +2324,45 @@ describe('EmployeesService', () => {
           expect(profile.id).toBe(empId.toString());
         },
       );
+
+      it('denies CRM-only user (!hasHrmsAccess) with 403 FORBIDDEN on getOwnProfile', async () => {
+        const authSvc = service['authorizationService'] as unknown as {
+          resolveUserModuleAccessByUserId: jest.Mock;
+        };
+        authSvc.resolveUserModuleAccessByUserId.mockResolvedValueOnce({
+          hasCrmAccess: true,
+          hasHrmsAccess: false,
+          defaultRoute: '/crm',
+        });
+        employeeRepo.findByUserId.mockResolvedValue(baseEmployee);
+
+        await expect(service.getOwnProfile(actorUserId)).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+        });
+      });
+
+      it('denies soft-deleted and INACTIVE/unsupported employment status on getOwnProfile with 403 FORBIDDEN', async () => {
+        employeeRepo.findByUserId.mockResolvedValueOnce(null);
+        employeeRepo.findSoftDeletedByUserId = jest
+          .fn()
+          .mockResolvedValueOnce({ ...baseEmployee, deletedAt: new Date() });
+
+        await expect(service.getOwnProfile(actorUserId)).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+        });
+
+        employeeRepo.findByUserId.mockResolvedValueOnce({
+          ...baseEmployee,
+          employmentStatus: 'inactive' as EmploymentStatus,
+        });
+
+        await expect(service.getOwnProfile(actorUserId)).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+        });
+      });
     });
 
     describe('getEmploymentStatusSummary (HR Dashboard)', () => {
@@ -2766,6 +2947,30 @@ describe('EmployeesService', () => {
           reportingManagerId: managerEmpId,
         }),
       );
+
+      // H2: leave_balances.view_team and view_team_transactions must also be strictly team-scoped
+      mockActorPerms([
+        'leave_balances.view_team',
+        'leave_balances.view_team_transactions',
+      ]);
+      employeeRepo.findByUserId.mockResolvedValueOnce({
+        _id: managerEmpId,
+      });
+      employeeRepo.findLookup!.mockResolvedValueOnce({
+        data: [{ ...sampleDoc, workEmail: undefined }],
+        meta: { page: 1, limit: 25, total: 1, totalPages: 1 },
+      });
+
+      await service.lookupForActor(actorId, [roleId], {
+        purpose: 'leaves' as never,
+      });
+      expect(employeeRepo.findLookup).toHaveBeenLastCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          includeWorkEmail: false,
+          reportingManagerId: managerEmpId,
+        }),
+      );
     });
 
     it('allows employee.salaries.assign for payroll lookup without workEmail', async () => {
@@ -3029,6 +3234,540 @@ describe('EmployeesService', () => {
 
       const ownAllowed = await service.getOwnProfile(userId);
       expect(ownAllowed.isRemoteAllowed).toBe(true);
+    });
+
+    it('update validates only changed relationships when unchanged department or designation is inactive', async () => {
+      const empId = new Types.ObjectId();
+      const inactiveDesigId = new Types.ObjectId();
+      const newBranchId = new Types.ObjectId();
+      const inactiveDeptTeam = {
+        _id: new Types.ObjectId(),
+        name: 'Legacy Subteam',
+        departmentId: inactiveDepartment._id,
+        isActive: true,
+      };
+
+      const existingEmployee = {
+        _id: empId,
+        userId: null,
+        employeeCode: 'EMP-910',
+        firstName: 'Anita',
+        lastName: 'Rao',
+        workEmail: 'anita.rao@company.com',
+        dateOfJoining: new Date('2026-01-01'),
+        departmentId: inactiveDepartment._id,
+        designationId: inactiveDesigId,
+        branchId: activeBranch._id,
+        teamId: inactiveDeptTeam._id,
+        reportingManagerId: activeManager._id,
+        employmentType: EmploymentType.FULL_TIME,
+        employmentStatus: EmploymentStatus.ACTIVE,
+        onboardingStatus: OnboardingStatus.COMPLETED,
+        skills: [],
+        certifications: [],
+      };
+
+      // 1. Transfer branch while unchanged department, designation, and team belong to inactive units
+      employeeRepo.findById.mockResolvedValueOnce(existingEmployee);
+      branchRepo.findById.mockResolvedValueOnce({
+        _id: newBranchId,
+        name: 'Branch B',
+        isActive: true,
+      });
+      employeeRepo.updateById.mockResolvedValueOnce({
+        ...existingEmployee,
+        branchId: newBranchId,
+      });
+
+      const branchUpdated = await service.update(
+        empId,
+        { branchId: newBranchId.toString() },
+        actorId,
+        metadata,
+      );
+
+      expect(branchUpdated.branchId).toBe(newBranchId.toString());
+      expect(departmentRepo.findById).not.toHaveBeenCalled();
+      expect(designationRepo.findById).not.toHaveBeenCalled();
+      expect(teamRepo.findById).not.toHaveBeenCalled();
+      expect(branchRepo.findById).toHaveBeenCalledWith(
+        newBranchId,
+        mockSession,
+      );
+
+      // 2. Assign a new active team in the employee's unchanged inactive department
+      const newTeamId = new Types.ObjectId();
+      employeeRepo.findById.mockResolvedValueOnce(existingEmployee);
+      teamRepo.findById.mockResolvedValueOnce({
+        _id: newTeamId,
+        name: 'Team 2',
+        departmentId: inactiveDepartment._id,
+        isActive: true,
+      });
+      employeeRepo.updateById.mockResolvedValueOnce({
+        ...existingEmployee,
+        teamId: newTeamId,
+      });
+
+      const teamUpdated = await service.update(
+        empId,
+        { teamId: newTeamId.toString() },
+        actorId,
+        metadata,
+      );
+
+      expect(teamUpdated.teamId).toBe(newTeamId.toString());
+      expect(departmentRepo.findById).not.toHaveBeenCalled();
+
+      // 3. Changing departmentId without clearing/changing an incompatible teamId still rejects
+      employeeRepo.findById.mockResolvedValueOnce(existingEmployee);
+      departmentRepo.findById.mockResolvedValueOnce(activeDepartment);
+      teamRepo.findById.mockResolvedValueOnce(inactiveDeptTeam);
+
+      await expect(
+        service.update(
+          empId,
+          { departmentId: activeDepartment._id.toString() },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toThrow('Team does not belong to the selected department');
+    });
+
+    it('acquires transactional parent locks via lockActiveById when creating or updating relationships', async () => {
+      departmentRepo.lockActiveById = jest
+        .fn()
+        .mockResolvedValue(activeDepartment);
+      designationRepo.lockActiveById = jest
+        .fn()
+        .mockResolvedValue(activeDesignation);
+      branchRepo.lockActiveById = jest.fn().mockResolvedValue(activeBranch);
+      teamRepo.lockActiveById = jest.fn().mockResolvedValue(activeTeam);
+      employeeRepo.findByWorkEmail.mockResolvedValue(null);
+      employeeRepo.getNextEmployeeCode = jest
+        .fn()
+        .mockResolvedValue('EMP-9991');
+      employeeRepo.create.mockResolvedValue({
+        _id: new Types.ObjectId(),
+        employeeCode: 'EMP-9991',
+        firstName: 'Lock',
+        lastName: 'Test',
+        workEmail: 'lock@test.com',
+        dateOfJoining: new Date('2026-01-01'),
+        departmentId: activeDepartment._id,
+        designationId: activeDesignation._id,
+        branchId: activeBranch._id,
+        teamId: activeTeam._id,
+        reportingManagerId: null,
+        employmentType: EmploymentType.FULL_TIME,
+        employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+        onboardingStatus: OnboardingStatus.PENDING_INVITE,
+        userId: null,
+        skills: [],
+        certifications: [],
+      });
+
+      await service.create(
+        {
+          firstName: 'Lock',
+          lastName: 'Test',
+          workEmail: 'lock@test.com',
+          dateOfJoining: new Date('2026-01-01'),
+          departmentId: activeDepartment._id.toString(),
+          designationId: activeDesignation._id.toString(),
+          branchId: activeBranch._id.toString(),
+          teamId: activeTeam._id.toString(),
+          employmentType: EmploymentType.FULL_TIME,
+        },
+        actorId,
+        metadata,
+      );
+
+      expect(departmentRepo.lockActiveById).toHaveBeenCalledWith(
+        activeDepartment._id,
+        mockSession,
+      );
+      expect(designationRepo.lockActiveById).toHaveBeenCalledWith(
+        activeDesignation._id,
+        mockSession,
+      );
+      expect(branchRepo.lockActiveById).toHaveBeenCalledWith(
+        activeBranch._id,
+        mockSession,
+      );
+      expect(teamRepo.lockActiveById).toHaveBeenCalledWith(
+        activeTeam._id,
+        mockSession,
+      );
+    });
+  });
+
+  describe('P1-02: branch transfer payroll-period integrity', () => {
+    const empId = new Types.ObjectId();
+    const actorId = new Types.ObjectId();
+    const metadata = { ipAddress: '127.0.0.1', userAgent: 'test-agent' };
+    const branchB1Id = new Types.ObjectId();
+    const branchB2Id = new Types.ObjectId();
+    const deptId = new Types.ObjectId();
+    const desigId = new Types.ObjectId();
+
+    const makeEmployee = (overrides: Record<string, unknown> = {}) => ({
+      _id: empId,
+      userId: null,
+      employeeCode: 'EMP-TR-001',
+      firstName: 'Ravi',
+      lastName: 'Patel',
+      workEmail: 'ravi@company.com',
+      dateOfJoining: new Date('2026-01-01T00:00:00.000Z'),
+      lastWorkingDate: null,
+      terminationDate: null,
+      departmentId: deptId,
+      designationId: desigId,
+      branchId: branchB1Id,
+      teamId: null,
+      reportingManagerId: null,
+      employmentType: EmploymentType.FULL_TIME,
+      employmentStatus: EmploymentStatus.ACTIVE,
+      deletedAt: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      ...overrides,
+    });
+
+    const branchB1 = {
+      _id: branchB1Id,
+      name: 'Mumbai HQ',
+      timezone: 'Asia/Kolkata',
+      isActive: true,
+    };
+    const branchB2 = {
+      _id: branchB2Id,
+      name: 'London Office',
+      timezone: 'Europe/London',
+      isActive: true,
+    };
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      jest.setSystemTime(new Date('2026-06-15T10:00:00.000Z'));
+      branchRepo.findById.mockImplementation((id: Types.ObjectId) => {
+        if (id.equals(branchB1Id)) return Promise.resolve(branchB1);
+        if (id.equals(branchB2Id)) return Promise.resolve(branchB2);
+        return Promise.resolve(null);
+      });
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    const makePeriodDoc = (
+      status: PayrollPeriodStatus,
+      startDateStr: string,
+      endDateStr: string,
+      id: Types.ObjectId = new Types.ObjectId(),
+    ) =>
+      ({
+        _id: id,
+        periodCode: `PR-${startDateStr.slice(0, 7)}`,
+        status,
+        startDate: new Date(`${startDateStr}T00:00:00.000Z`),
+        endDate: new Date(`${endDateStr}T00:00:00.000Z`),
+      }) as PayrollPeriodLean;
+
+    it('allows branch transfer when no locked payroll period affects the employee', async () => {
+      const emp = makeEmployee();
+      employeeRepo.findById.mockResolvedValue(emp);
+      payrollPeriodRepo.findLockedPeriodsForEmployeeMutation.mockResolvedValue(
+        [],
+      );
+      employeeRepo.updateById.mockResolvedValue({
+        ...emp,
+        branchId: branchB2Id,
+      });
+
+      const updated = await service.update(
+        empId,
+        { branchId: branchB2Id.toString() },
+        actorId,
+        metadata,
+      );
+
+      expect(updated.branchId).toBe(branchB2Id.toString());
+      expect(employeeRepo.updateById).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects branch transfer overlapping an APPROVED payroll period with 409 CONFLICT', async () => {
+      const emp = makeEmployee();
+      employeeRepo.findById.mockResolvedValue(emp);
+      payrollPeriodRepo.findLockedPeriodsForEmployeeMutation.mockResolvedValue([
+        makePeriodDoc(PayrollPeriodStatus.APPROVED, '2026-06-01', '2026-06-30'),
+      ]);
+
+      await expect(
+        service.update(
+          empId,
+          { branchId: branchB2Id.toString() },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.CONCURRENT_MODIFICATION,
+        statusCode: HttpStatus.CONFLICT,
+      });
+
+      expect(employeeRepo.updateById).not.toHaveBeenCalled();
+    });
+
+    it('rejects branch transfer overlapping a FINALIZED payroll period with 409 CONFLICT', async () => {
+      const emp = makeEmployee();
+      employeeRepo.findById.mockResolvedValue(emp);
+      payrollPeriodRepo.findLockedPeriodsForEmployeeMutation.mockResolvedValue([
+        makePeriodDoc(
+          PayrollPeriodStatus.FINALIZED,
+          '2026-06-01',
+          '2026-06-30',
+        ),
+      ]);
+
+      await expect(
+        service.update(
+          empId,
+          { branchId: branchB2Id.toString() },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.CONCURRENT_MODIFICATION,
+        statusCode: HttpStatus.CONFLICT,
+      });
+
+      expect(employeeRepo.updateById).not.toHaveBeenCalled();
+    });
+
+    it('allows branch transfer outside locked payroll period (both prior finalized month and post-period joiner)', async () => {
+      const emp = makeEmployee();
+      employeeRepo.findById.mockResolvedValue(emp);
+      payrollPeriodRepo.findLockedPeriodsForEmployeeMutation.mockResolvedValue([
+        makePeriodDoc(
+          PayrollPeriodStatus.FINALIZED,
+          '2026-05-01',
+          '2026-05-31',
+        ),
+      ]);
+      employeeRepo.updateById.mockResolvedValue({
+        ...emp,
+        branchId: branchB2Id,
+      });
+
+      const resPastFinalized = await service.update(
+        empId,
+        { branchId: branchB2Id.toString() },
+        actorId,
+        metadata,
+      );
+      expect(resPastFinalized.branchId).toBe(branchB2Id.toString());
+
+      const futureEmp = makeEmployee({
+        dateOfJoining: new Date('2026-07-01T00:00:00.000Z'),
+      });
+      employeeRepo.findById.mockResolvedValue(futureEmp);
+      payrollPeriodRepo.findLockedPeriodsForEmployeeMutation.mockResolvedValue([
+        makePeriodDoc(PayrollPeriodStatus.APPROVED, '2026-06-01', '2026-06-30'),
+      ]);
+      employeeRepo.updateById.mockResolvedValue({
+        ...futureEmp,
+        branchId: branchB2Id,
+      });
+
+      const updated = await service.update(
+        empId,
+        { branchId: branchB2Id.toString() },
+        actorId,
+        metadata,
+      );
+
+      expect(updated.branchId).toBe(branchB2Id.toString());
+      expect(employeeRepo.updateById).toHaveBeenCalledTimes(2);
+    });
+
+    it('acquires transactional lock on affected COMPLETED period and aborts with 409 if payroll period status changed concurrently', async () => {
+      const emp = makeEmployee();
+      const completedPeriodId = new Types.ObjectId();
+      employeeRepo.findById.mockResolvedValue(emp);
+      payrollPeriodRepo.findLockedPeriodsForEmployeeMutation.mockResolvedValue(
+        [],
+      );
+      payrollPeriodRepo.findCompletedPeriods.mockResolvedValue([
+        makePeriodDoc(
+          PayrollPeriodStatus.COMPLETED,
+          '2026-06-01',
+          '2026-06-30',
+          completedPeriodId,
+        ),
+      ]);
+      payrollPeriodRepo.lockCompletedPeriodById.mockResolvedValue(null);
+
+      await expect(
+        service.update(
+          empId,
+          { branchId: branchB2Id.toString() },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.CONCURRENT_MODIFICATION,
+        statusCode: HttpStatus.CONFLICT,
+      });
+
+      expect(payrollPeriodRepo.lockCompletedPeriodById).toHaveBeenCalledWith(
+        completedPeriodId,
+        mockSession,
+      );
+      expect(employeeRepo.updateById).not.toHaveBeenCalled();
+    });
+
+    it('allows non-branch employee updates even when an APPROVED payroll period overlaps', async () => {
+      const emp = makeEmployee();
+      employeeRepo.findById.mockResolvedValue(emp);
+      employeeRepo.updateById.mockResolvedValue({
+        ...emp,
+        firstName: 'UpdatedName',
+      });
+
+      const updated = await service.update(
+        empId,
+        { firstName: 'UpdatedName' },
+        actorId,
+        metadata,
+      );
+
+      expect(updated.firstName).toBe('UpdatedName');
+      expect(
+        payrollPeriodRepo.findLockedPeriodsForEmployeeMutation,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('F-03 Test 1: blocks branch transfer for RESIGNED or TERMINATED employee overlapping an APPROVED payroll period', async () => {
+      const resignedMidPeriodEmp = makeEmployee({
+        employmentStatus: EmploymentStatus.RESIGNED,
+        lastWorkingDate: new Date('2026-06-18T00:00:00.000Z'),
+      });
+      employeeRepo.findById.mockResolvedValue(resignedMidPeriodEmp);
+      payrollPeriodRepo.findLockedPeriodsForEmployeeMutation.mockResolvedValue([
+        makePeriodDoc(PayrollPeriodStatus.APPROVED, '2026-06-01', '2026-06-30'),
+      ]);
+
+      await expect(
+        service.update(
+          empId,
+          { branchId: branchB2Id.toString() },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.CONCURRENT_MODIFICATION,
+        statusCode: HttpStatus.CONFLICT,
+      });
+
+      const terminatedMidPeriodEmp = makeEmployee({
+        employmentStatus: EmploymentStatus.TERMINATED,
+        terminationDate: new Date('2026-06-20T00:00:00.000Z'),
+      });
+      employeeRepo.findById.mockResolvedValue(terminatedMidPeriodEmp);
+
+      await expect(
+        service.update(
+          empId,
+          { branchId: branchB2Id.toString() },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.CONCURRENT_MODIFICATION,
+        statusCode: HttpStatus.CONFLICT,
+      });
+      expect(employeeRepo.updateById).not.toHaveBeenCalled();
+    });
+
+    it('F-03 Test 2: enforces FINALIZED period boundary in non-IST branch timezone (America/New_York) when UTC and branch dates differ', async () => {
+      const nyBranchId = new Types.ObjectId();
+      const nyBranch = {
+        _id: nyBranchId,
+        name: 'New York Office',
+        timezone: 'America/New_York',
+        isActive: true,
+      };
+      branchRepo.findById.mockImplementation((id: Types.ObjectId) => {
+        if (id.equals(nyBranchId)) return Promise.resolve(nyBranch);
+        if (id.equals(branchB2Id)) return Promise.resolve(branchB2);
+        return Promise.resolve(null);
+      });
+
+      const nyEmp = makeEmployee({ branchId: nyBranchId });
+      employeeRepo.findById.mockResolvedValue(nyEmp);
+      payrollPeriodRepo.findLockedPeriodsForEmployeeMutation.mockResolvedValue([
+        makePeriodDoc(
+          PayrollPeriodStatus.FINALIZED,
+          '2026-05-01',
+          '2026-05-31',
+        ),
+      ]);
+
+      // 2026-06-01T02:00:00.000Z is already 2026-06-01 in UTC, but still 2026-05-31 22:00 EDT in America/New_York -> BLOCKED
+      jest.setSystemTime(new Date('2026-06-01T02:00:00.000Z'));
+      await expect(
+        service.update(
+          empId,
+          { branchId: branchB2Id.toString() },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.CONCURRENT_MODIFICATION,
+        statusCode: HttpStatus.CONFLICT,
+      });
+      expect(employeeRepo.updateById).not.toHaveBeenCalled();
+
+      // 2026-06-01T04:05:00.000Z is 2026-06-01 00:05 EDT in America/New_York (> 2026-05-31 endDate) -> ALLOWED
+      jest.setSystemTime(new Date('2026-06-01T04:05:00.000Z'));
+      employeeRepo.updateById.mockResolvedValue({
+        ...nyEmp,
+        branchId: branchB2Id,
+      });
+
+      const transferred = await service.update(
+        empId,
+        { branchId: branchB2Id.toString() },
+        actorId,
+        metadata,
+      );
+      expect(transferred.branchId).toBe(branchB2Id.toString());
+    });
+
+    it('F-03 Test 3: allows post-exit branch transfer for RESIGNED employee who left before a locked APPROVED period', async () => {
+      const exitedEmp = makeEmployee({
+        employmentStatus: EmploymentStatus.RESIGNED,
+        lastWorkingDate: new Date('2026-05-20T00:00:00.000Z'),
+      });
+      employeeRepo.findById.mockResolvedValue(exitedEmp);
+      payrollPeriodRepo.findLockedPeriodsForEmployeeMutation.mockResolvedValue([
+        makePeriodDoc(PayrollPeriodStatus.APPROVED, '2026-06-01', '2026-06-30'),
+      ]);
+      employeeRepo.updateById.mockResolvedValue({
+        ...exitedEmp,
+        branchId: branchB2Id,
+      });
+
+      const updated = await service.update(
+        empId,
+        { branchId: branchB2Id.toString() },
+        actorId,
+        metadata,
+      );
+
+      expect(updated.branchId).toBe(branchB2Id.toString());
+      expect(employeeRepo.updateById).toHaveBeenCalledTimes(1);
     });
   });
 });

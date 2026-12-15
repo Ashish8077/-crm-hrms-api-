@@ -56,6 +56,25 @@ export class ShiftService {
     }
   }
 
+  private async assertActorHasAnyPermission(
+    actorId: Types.ObjectId,
+    permissionKeys: string[],
+    errorMessage: string,
+  ): Promise<void> {
+    const checks = await Promise.all(
+      permissionKeys.map((key) =>
+        this.authorizationService.hasPermission(actorId, key),
+      ),
+    );
+    if (!checks.some(Boolean)) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        errorMessage,
+        HttpStatus.FORBIDDEN,
+      );
+    }
+  }
+
   private isMongoDuplicateKeyError(error: unknown): boolean {
     if (typeof error !== 'object' || error === null) {
       return false;
@@ -271,9 +290,9 @@ export class ShiftService {
     actorId?: Types.ObjectId,
   ): Promise<ShiftResponse[]> {
     if (actorId) {
-      await this.assertActorHasPermission(
+      await this.assertActorHasAnyPermission(
         actorId,
-        PermissionKeys.ATTENDANCE_VIEW,
+        [PermissionKeys.ATTENDANCE_VIEW, PermissionKeys.ATTENDANCE_EDIT],
         'Insufficient permissions to view shift configurations',
       );
     }
@@ -286,9 +305,9 @@ export class ShiftService {
     actorId?: Types.ObjectId,
   ): Promise<ShiftResponse> {
     if (actorId) {
-      await this.assertActorHasPermission(
+      await this.assertActorHasAnyPermission(
         actorId,
-        PermissionKeys.ATTENDANCE_VIEW,
+        [PermissionKeys.ATTENDANCE_VIEW, PermissionKeys.ATTENDANCE_EDIT],
         'Insufficient permissions to view shift configurations',
       );
     }
@@ -398,6 +417,29 @@ export class ShiftService {
 
     try {
       await session.withTransaction(async (s: ClientSession) => {
+        const currentShift = await this.shiftRepository.findById(id, s);
+        if (!currentShift) {
+          throw new AppError(
+            ErrorCode.RESOURCE_NOT_FOUND,
+            'Shift not found',
+            HttpStatus.NOT_FOUND,
+          );
+        }
+
+        if (dto.isActive === false && currentShift.isActive) {
+          const assignedCount = await this.employeeRepository.countByShiftId(
+            id,
+            s,
+          );
+          if (assignedCount > 0) {
+            throw new AppError(
+              ErrorCode.VALIDATION_ERROR,
+              `Cannot deactivate shift '${currentShift.name}' because ${assignedCount} active employee(s) are currently assigned to it. Please reassign them to another shift first.`,
+              HttpStatus.BAD_REQUEST,
+            );
+          }
+        }
+
         if (replacementShiftId) {
           await this.shiftRepository.clearDefault(replacementShiftId, s);
           await this.shiftRepository.updateById(
@@ -485,6 +527,35 @@ export class ShiftService {
     const session = await this.connection.startSession();
     try {
       await session.withTransaction(async (session: ClientSession) => {
+        const currentShift = await this.shiftRepository.findById(id, session);
+        if (!currentShift) {
+          throw new AppError(
+            ErrorCode.RESOURCE_NOT_FOUND,
+            'Shift not found',
+            HttpStatus.NOT_FOUND,
+          );
+        }
+
+        if (currentShift.isDefault) {
+          throw new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            'Cannot delete the default organization shift. Please designate another shift as default first.',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+
+        const assignedCount = await this.employeeRepository.countByShiftId(
+          id,
+          session,
+        );
+        if (assignedCount > 0) {
+          throw new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            `Cannot delete shift '${currentShift.name}' because ${assignedCount} active employee(s) are currently assigned to it. Please reassign them to another shift first.`,
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+
         await this.shiftRepository.softDelete(id, actorId, session);
 
         await this.auditLogsService.createAuditLog(
@@ -519,42 +590,49 @@ export class ShiftService {
     const employeeId = new Types.ObjectId(dto.employeeId);
     const shiftId = dto.shiftId ? new Types.ObjectId(dto.shiftId) : null;
 
-    const [employee, shift] = await Promise.all([
-      this.employeeRepository.findById(employeeId),
-      shiftId ? this.shiftRepository.findById(shiftId) : Promise.resolve(null),
-    ]);
-
-    if (!employee) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Employee not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
-
-    if (
-      shiftId &&
-      employee.employmentStatus &&
-      !ActiveEmploymentStatuses.includes(employee.employmentStatus)
-    ) {
-      throw new AppError(
-        ErrorCode.VALIDATION_ERROR,
-        `Cannot assign shift to employee with employment status '${employee.employmentStatus}'. Only active, probation, or notice-period employees can be assigned a shift.`,
-        HttpStatus.BAD_REQUEST,
-      );
-    }
-
-    if (shiftId && (!shift || !shift.isActive)) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Shift not found or inactive',
-        HttpStatus.NOT_FOUND,
-      );
-    }
-
     const session = await this.connection.startSession();
     try {
       await session.withTransaction(async (session: ClientSession) => {
+        const employee = await this.employeeRepository.findById(
+          employeeId,
+          session,
+        );
+
+        if (!employee) {
+          throw new AppError(
+            ErrorCode.RESOURCE_NOT_FOUND,
+            'Employee not found',
+            HttpStatus.NOT_FOUND,
+          );
+        }
+
+        if (
+          shiftId &&
+          employee.employmentStatus &&
+          !ActiveEmploymentStatuses.includes(employee.employmentStatus)
+        ) {
+          throw new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            `Cannot assign shift to employee with employment status '${employee.employmentStatus}'. Only active, probation, or notice-period employees can be assigned a shift.`,
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+
+        let shift: ShiftLean | null = null;
+        if (shiftId) {
+          shift =
+            typeof this.shiftRepository.lockActiveById === 'function'
+              ? await this.shiftRepository.lockActiveById(shiftId, session)
+              : await this.shiftRepository.findById(shiftId, session);
+          if (!shift || !shift.isActive) {
+            throw new AppError(
+              ErrorCode.RESOURCE_NOT_FOUND,
+              'Shift not found or inactive',
+              HttpStatus.NOT_FOUND,
+            );
+          }
+        }
+
         const updatedEmployee = await this.employeeRepository.updateById(
           employeeId,
           { shiftId, updatedBy: actorId },

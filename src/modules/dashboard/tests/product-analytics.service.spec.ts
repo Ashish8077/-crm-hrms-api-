@@ -377,4 +377,49 @@ describe('ProductAnalyticsService - Role Dashboards, DataScope & Sensitive Field
     ).toBeUndefined();
     expect(hiddenRes.tables.pricingExceptions).toEqual([]);
   });
+
+  it('5. ORGANIZATION requires isOrganizationUnrestricted: true to allow arbitrary ownerId filters', async () => {
+    const unrestrictedOrg: DataScope = {
+      scopeLevel: 'ORGANIZATION',
+      ownerIds: [],
+      isOrganizationUnrestricted: true,
+      callerUserId: mgrA,
+      canViewFinancial: true,
+      canAccessHRData: true,
+    };
+
+    const allowedRes = await service.getProductsDashboard(
+      unrestrictedOrg,
+      { period: 'month', ownerId: outsiderB.toString() },
+      {
+        canViewCost: false,
+        canViewMargin: false,
+        canViewFloorPrice: false,
+        canApproveDiscount: false,
+      },
+    );
+    expect(allowedRes.roleView).toBe('ORGANIZATION');
+
+    const restrictedOrg: DataScope = {
+      scopeLevel: 'ORGANIZATION',
+      ownerIds: [execA],
+      isOrganizationUnrestricted: false,
+      callerUserId: mgrA,
+      canViewFinancial: true,
+      canAccessHRData: false,
+    };
+
+    await expect(
+      service.getProductsDashboard(
+        restrictedOrg,
+        { period: 'month', ownerId: outsiderB.toString() },
+        {
+          canViewCost: false,
+          canViewMargin: false,
+          canViewFloorPrice: false,
+          canApproveDiscount: false,
+        },
+      ),
+    ).rejects.toThrow(ForbiddenException);
+  });
 });

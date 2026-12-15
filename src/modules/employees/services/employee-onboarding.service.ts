@@ -125,7 +125,8 @@ export class EmployeeOnboardingService {
   }
 
   /**
-   * Calculates which required onboarding milestones remain incomplete.
+   * Calculates which mandatory onboarding milestones remain incomplete.
+   * Bank details are optional and can be submitted during or after onboarding.
    */
   private computeIncompleteSections(
     checklist?: EmployeeOnboardingChecklist,
@@ -133,9 +134,6 @@ export class EmployeeOnboardingService {
     const incomplete: string[] = [];
     if (!checklist?.profileCompleted) {
       incomplete.push('profile');
-    }
-    if (!checklist?.bankDetailsSubmitted) {
-      incomplete.push('bank_details');
     }
     if (!checklist?.documentsSubmitted) {
       incomplete.push('documents');
@@ -222,7 +220,8 @@ export class EmployeeOnboardingService {
   }
 
   /**
-   * Evaluates if all required onboarding milestones are fulfilled and returns the appropriate OnboardingStatus.
+   * Evaluates if all mandatory onboarding milestones are fulfilled and returns the appropriate OnboardingStatus.
+   * Bank details are optional and do not block onboarding completion.
    */
   evaluateOnboardingStatus(
     checklist: {
@@ -236,7 +235,6 @@ export class EmployeeOnboardingService {
     const isComplete =
       Boolean(checklist.accountActivated) &&
       Boolean(checklist.profileCompleted) &&
-      Boolean(checklist.bankDetailsSubmitted) &&
       Boolean(checklist.documentsSubmitted);
 
     if (isComplete) {
@@ -881,12 +879,11 @@ export class EmployeeOnboardingService {
     if (
       !checklist.accountActivated ||
       !checklist.profileCompleted ||
-      !checklist.bankDetailsSubmitted ||
       !checklist.documentsSubmitted
     ) {
       throw new AppError(
         ErrorCode.VALIDATION_ERROR,
-        'Cannot approve onboarding: all mandatory onboarding milestones (accountActivated, profileCompleted, bankDetailsSubmitted, documentsSubmitted) must be completed.',
+        'Cannot approve onboarding: all mandatory onboarding milestones (accountActivated, profileCompleted, documentsSubmitted) must be completed.',
         HttpStatus.BAD_REQUEST,
       );
     }

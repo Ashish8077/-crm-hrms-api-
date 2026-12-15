@@ -36,6 +36,24 @@ export class DepartmentRepository {
     return query.lean().exec();
   }
 
+  /**
+   * Acquires a document-level write lock on an active, non-deleted department within a transaction
+   * without modifying business fields or timestamps.
+   */
+  async lockActiveById(
+    id: Types.ObjectId | string,
+    session: ClientSession,
+  ): Promise<DepartmentLean | null> {
+    return this.departmentModel
+      .findOneAndUpdate(
+        { _id: id, deletedAt: null, isActive: true },
+        { $inc: { _txLock: 1 } },
+        { new: true, timestamps: false, strict: false, session },
+      )
+      .lean<DepartmentLean>()
+      .exec();
+  }
+
   async findByName(
     name: string,
     excludeId?: Types.ObjectId,

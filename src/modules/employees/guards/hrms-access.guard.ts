@@ -3,22 +3,26 @@ import {
   CanActivate,
   ExecutionContext,
   HttpStatus,
+  Optional,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { EmployeeRepository } from '../repositories/employee.repository';
 import {
   REQUIRE_ANY_PERMISSION_KEY,
+  REQUIRE_HRMS_SELF_SERVICE_KEY,
   REQUIRE_PERMISSIONS_KEY,
 } from '../../../common/decorators/require-permissions.decorator';
 import { AuthenticatedRequest } from '../../auth/types/auth-request.type';
 import {
   ActiveEmploymentStatuses,
   EmploymentStatus,
+  EssSelfServiceAllowedStatuses,
 } from '../constants/employee.constant';
 import {
   HRMS_MODULES,
   PermissionKeys,
 } from '../../permissions/constants/permission.constant';
+import { AuthorizationService } from '../../authorization/authorization.service';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
 
@@ -27,6 +31,7 @@ export class HrmsAccessGuard implements CanActivate {
   constructor(
     private readonly reflector: Reflector,
     private readonly employeeRepository: EmployeeRepository,
+    @Optional() private readonly authorizationService?: AuthorizationService,
   ) {}
 
   private extractValidatedPermissions(rawMetadata: unknown): string[] {
@@ -64,12 +69,21 @@ export class HrmsAccessGuard implements CanActivate {
 
     const requiredPermissions = this.extractValidatedPermissions(rawRequired);
     const anyPermissions = this.extractValidatedPermissions(rawAny);
+    const isSelfServiceHrms =
+      this.reflector.getAllAndOverride<boolean>(REQUIRE_HRMS_SELF_SERVICE_KEY, [
+        context.getHandler(),
+        context.getClass(),
+      ]) === true;
 
     const effectivePermissions = Array.from(
       new Set([...requiredPermissions, ...anyPermissions]),
     );
 
-    // If route requires no permissions (e.g. public routes, onboarding self-service), allow immediately without DB lookup
+    if (isSelfServiceHrms && !effectivePermissions.length) {
+      return this.validateSelfServiceHrmsAccess(context);
+    }
+
+    // If route requires no permissions and is not marked for self-service HRMS checks, allow immediately
     if (!effectivePermissions.length) {
       return true;
     }
@@ -139,6 +153,64 @@ export class HrmsAccessGuard implements CanActivate {
       throw new AppError(
         ErrorCode.FORBIDDEN,
         `Operational HRMS access is not permitted for employees with employment status '${employee.employmentStatus}'. Only active employees can access HRMS operations.`,
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    return true;
+  }
+
+  private async validateSelfServiceHrmsAccess(
+    context: ExecutionContext,
+  ): Promise<boolean> {
+    const request = context.switchToHttp().getRequest<AuthenticatedRequest>();
+    const user = request.user;
+    if (!user?.userId) {
+      return true;
+    }
+
+    if (!this.authorizationService) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'HRMS authorization service unavailable.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const access = await this.authorizationService.resolveUserModuleAccess(
+      user.roleIds ?? [],
+    );
+    if (!access?.hasHrmsAccess) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'HRMS module access is required for employee self-service.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const employee = await this.employeeRepository.findByUserId(user.userId);
+    if (!employee) {
+      const deletedEmployee =
+        typeof this.employeeRepository.findSoftDeletedByUserId === 'function'
+          ? await this.employeeRepository.findSoftDeletedByUserId(user.userId)
+          : null;
+
+      if (deletedEmployee) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Employee self-service access is not permitted because your linked employee record has been deleted.',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      // Allow service handler to throw 404 RESOURCE_NOT_FOUND for genuinely unlinked HRMS users
+      return true;
+    }
+
+    if (!EssSelfServiceAllowedStatuses.includes(employee.employmentStatus)) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        `Employee self-service access is not permitted for employees with employment status '${String(employee.employmentStatus)}'.`,
         HttpStatus.FORBIDDEN,
       );
     }

@@ -151,6 +151,92 @@ export class PayrollPeriodRepository {
   }
 
   /**
+   * Returns all locked (APPROVED, or FINALIZED ending on/after dateStr) periods
+   * that could still be affected by an employee branch transfer effective on dateStr.
+   */
+  async findLockedPeriodsForEmployeeMutation(
+    dateStr: string,
+    session?: ClientSession,
+  ): Promise<PayrollPeriodLean[]> {
+    const rangeStart = new Date(`${dateStr}T00:00:00.000Z`);
+    const query = this.periodModel
+      .find({
+        deletedAt: null,
+        $or: [
+          { status: PayrollPeriodStatus.APPROVED },
+          {
+            status: PayrollPeriodStatus.FINALIZED,
+            endDate: { $gte: rangeStart },
+          },
+        ],
+      })
+      .sort({ status: -1, startDate: 1 });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean<PayrollPeriodLean[]>().exec();
+  }
+
+  async findCompletedPeriods(
+    session?: ClientSession,
+  ): Promise<PayrollPeriodLean[]> {
+    const query = this.periodModel
+      .find({
+        deletedAt: null,
+        status: PayrollPeriodStatus.COMPLETED,
+      })
+      .sort({ startDate: 1 });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean<PayrollPeriodLean[]>().exec();
+  }
+
+  /**
+   * Acquires a transactional write lock on a COMPLETED payroll period without changing business fields or timestamps.
+   * Serializes concurrent employee branch transfers or attendance mutations with payroll period approval.
+   */
+  async lockCompletedPeriodById(
+    periodId: Types.ObjectId,
+    session: ClientSession,
+  ): Promise<PayrollPeriodLean | null> {
+    return this.periodModel
+      .findOneAndUpdate(
+        {
+          _id: periodId,
+          deletedAt: null,
+          status: PayrollPeriodStatus.COMPLETED,
+        },
+        { $inc: { _txLock: 1 } },
+        { returnDocument: 'after', timestamps: false, strict: false, session },
+      )
+      .lean<PayrollPeriodLean>()
+      .exec();
+  }
+
+  async lockCompletedOverlappingPeriod(
+    startDateStr: string,
+    endDateStr: string,
+    session: ClientSession,
+  ): Promise<PayrollPeriodLean | null> {
+    const rangeStart = new Date(`${startDateStr}T00:00:00.000Z`);
+    const rangeEnd = new Date(`${endDateStr}T23:59:59.999Z`);
+    return this.periodModel
+      .findOneAndUpdate(
+        {
+          deletedAt: null,
+          status: PayrollPeriodStatus.COMPLETED,
+          startDate: { $lte: rangeEnd },
+          endDate: { $gte: rangeStart },
+        },
+        { $inc: { _txLock: 1 } },
+        { returnDocument: 'after', timestamps: false, strict: false, session },
+      )
+      .lean<PayrollPeriodLean>()
+      .exec();
+  }
+
+  /**
    * Returns a non-deleted payroll period covering the specified UTC calendar date.
    */
   async findCoveringDate(
@@ -482,6 +568,7 @@ export class PayrollPeriodRepository {
     params: {
       periodId: Types.ObjectId;
       expectedPeriodVersion: number;
+      expectedTxLock?: number;
       actorId: Types.ObjectId;
       approvalState: {
         approvedBy: Types.ObjectId;
@@ -501,16 +588,31 @@ export class PayrollPeriodRepository {
     },
     session?: ClientSession,
   ): Promise<PayrollPeriodLean | null> {
+    const andConditions: Record<string, unknown>[] = [
+      {
+        $or: [
+          { 'processing.activeRunId': null },
+          { 'processing.activeRunId': { $exists: false } },
+        ],
+      },
+    ];
+    if (params.expectedTxLock !== undefined) {
+      andConditions.push(
+        params.expectedTxLock === 0
+          ? {
+              $or: [{ _txLock: 0 }, { _txLock: { $exists: false } }],
+            }
+          : { _txLock: params.expectedTxLock },
+      );
+    }
+
     const query = this.periodModel.findOneAndUpdate(
       {
         _id: params.periodId,
         deletedAt: null,
         status: PayrollPeriodStatus.COMPLETED,
         __v: params.expectedPeriodVersion,
-        $or: [
-          { 'processing.activeRunId': null },
-          { 'processing.activeRunId': { $exists: false } },
-        ],
+        $and: andConditions,
       },
       {
         $set: {

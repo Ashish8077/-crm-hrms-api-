@@ -325,7 +325,7 @@ export class LeavesController {
     @Req() request: AuthenticatedRequest,
     @Query('year') year?: number,
   ) {
-    const targetYear = year ? Number(year) : new Date().getUTCFullYear();
+    const targetYear = year ? Number(year) : undefined;
     const result = await this.leavesService.getMyBalances(
       request.user.userId,
       targetYear,
@@ -347,13 +347,20 @@ export class LeavesController {
     example: '6650b2f8a123456789abcdef',
   })
   @ApiOkResponse({ description: 'Target employee leave balances.' })
-  @RequirePermissions(PermissionKeys.LEAVE_BALANCES_VIEW_TEAM)
+  @RequireAnyPermission(
+    PermissionKeys.LEAVE_BALANCES_VIEW_TEAM,
+    PermissionKeys.LEAVES_VIEW,
+    PermissionKeys.LEAVE_BALANCES_ALLOCATE,
+    PermissionKeys.LEAVE_BALANCES_ADJUST,
+    PermissionKeys.LEAVE_BALANCES_CARRY_FORWARD,
+    PermissionKeys.LEAVE_REQUESTS_VIEW,
+  )
   async getEmployeeBalances(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Req() request: AuthenticatedRequest,
     @Query('year') year?: number,
   ) {
-    const targetYear = year ? Number(year) : new Date().getUTCFullYear();
+    const targetYear = year ? Number(year) : undefined;
     const result = await this.leavesService.getEmployeeBalances(
       request.user.userId,
       id,
@@ -470,7 +477,15 @@ export class LeavesController {
     example: '6650b2f8a123456789abcdef',
   })
   @ApiOkResponse({ description: 'Paginated leave transactions.' })
-  @RequirePermissions(PermissionKeys.LEAVE_BALANCES_VIEW_TEAM_TRANSACTIONS)
+  @RequireAnyPermission(
+    PermissionKeys.LEAVE_BALANCES_VIEW_TEAM_TRANSACTIONS,
+    PermissionKeys.LEAVE_BALANCES_VIEW_TEAM,
+    PermissionKeys.LEAVES_VIEW,
+    PermissionKeys.LEAVE_BALANCES_ALLOCATE,
+    PermissionKeys.LEAVE_BALANCES_ADJUST,
+    PermissionKeys.LEAVE_BALANCES_CARRY_FORWARD,
+    PermissionKeys.LEAVE_REQUESTS_VIEW,
+  )
   async getEmployeeTransactions(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Query() query: ListLeaveTransactionsQueryDto,

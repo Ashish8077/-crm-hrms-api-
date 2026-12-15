@@ -36,6 +36,7 @@ import {
 import { BranchRepository } from '../../branches/repositories/branch.repository';
 import { Branch } from '../../branches/schemas/branch.schema';
 import { AttendanceRepository } from '../../attendance/repositories/attendance.repository';
+import { AttendanceStatus } from '../../attendance/constants/attendance.constant';
 import { ShiftService } from '../../attendance/services/shift.service';
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { AuditAction } from '../../audit-logs/constants/audit-log.constant';
@@ -323,6 +324,7 @@ describe('LeavesService', () => {
             findByUserId: jest.fn(),
             findById: jest.fn(),
             findList: jest.fn().mockResolvedValue({ data: [], meta: {} }),
+            findIdsByFilter: jest.fn().mockResolvedValue([]),
             findByReportingManager: jest.fn().mockResolvedValue([]),
             updateById: jest.fn().mockResolvedValue({}),
           },
@@ -338,6 +340,9 @@ describe('LeavesService', () => {
           useValue: {
             syncLeaveAttendance: jest.fn().mockResolvedValue({}),
             removeFutureLeaveAttendance: jest.fn().mockResolvedValue({}),
+            findByEmployeeAndDate: jest.fn().mockResolvedValue(null),
+            updateById: jest.fn().mockResolvedValue({}),
+            findFinalizedDatesInRange: jest.fn().mockResolvedValue([]),
           },
         },
         {
@@ -4376,23 +4381,15 @@ describe('LeavesService', () => {
     });
 
     it('should retrieve organization calendar scoped by branch and department', async () => {
-      employeeRepo.findList.mockResolvedValue({
-        data: [mockEmployee],
-        meta: {
-          total: 1,
-          page: 1,
-          limit: 1000,
-          totalPages: 1,
-          hasNextPage: false,
-          hasPreviousPage: false,
-        },
-      });
+      (employeeRepo.findIdsByFilter as jest.Mock).mockResolvedValue([
+        mockEmployee._id,
+      ]);
       leaveRequestRepo.findList.mockResolvedValue({
         data: [],
         meta: {
           total: 0,
           page: 1,
-          limit: 1000,
+          limit: 5000,
           totalPages: 0,
           hasNextPage: false,
           hasPreviousPage: false,
@@ -4408,11 +4405,10 @@ describe('LeavesService', () => {
 
       expect(orgCalendar.startDate).toBe('2026-06-01');
       expect(orgCalendar.endDate).toBe('2026-06-30');
-      expect(employeeRepo.findList).toHaveBeenCalledWith(
-        expect.objectContaining({
-          branchId: branchId.toString(),
-        }),
-      );
+      expect(employeeRepo.findIdsByFilter).toHaveBeenCalledWith({
+        branchId: branchId.toString(),
+        departmentId: undefined,
+      });
     });
   });
 
@@ -7285,6 +7281,64 @@ describe('LeavesService', () => {
         );
       });
 
+      it('8f. Auth - Team-Only Permission (H2): allows direct report and denies non-report employee for leave_balances.view_team / view_team_transactions', async () => {
+        const teamManagerUserId = new Types.ObjectId();
+        const teamManagerEmployeeId = new Types.ObjectId();
+        const otherManagerId = new Types.ObjectId();
+        const teamManagerEmployee: EmployeeLean = {
+          ...mockEmployee,
+          _id: teamManagerEmployeeId,
+          userId: teamManagerUserId,
+        };
+        const directReportEmployee: EmployeeLean = {
+          ...mockEmployee,
+          _id: new Types.ObjectId(),
+          reportingManagerId: teamManagerEmployeeId,
+        };
+        const nonReportEmployee: EmployeeLean = {
+          ...mockEmployee,
+          _id: new Types.ObjectId(),
+          reportingManagerId: otherManagerId,
+        };
+
+        authorizationService.hasPermission.mockImplementation((_actor, perm) =>
+          Promise.resolve(
+            perm === PermissionKeys.LEAVE_BALANCES_VIEW_TEAM ||
+              perm === PermissionKeys.LEAVE_BALANCES_VIEW_TEAM_TRANSACTIONS,
+          ),
+        );
+
+        employeeRepo.findById.mockResolvedValueOnce(directReportEmployee);
+        employeeRepo.findByUserId.mockResolvedValueOnce(teamManagerEmployee);
+        leaveTransactionRepo.findList.mockResolvedValueOnce({
+          data: [],
+          meta: {
+            total: 0,
+            page: 1,
+            limit: 20,
+            totalPages: 0,
+            hasNextPage: false,
+            hasPreviousPage: false,
+          },
+        });
+
+        await expect(
+          service.getTransactions(
+            teamManagerUserId,
+            directReportEmployee._id,
+            {},
+          ),
+        ).resolves.toMatchObject({ data: [] });
+
+        employeeRepo.findById.mockResolvedValueOnce(nonReportEmployee);
+        employeeRepo.findByUserId.mockResolvedValueOnce(teamManagerEmployee);
+
+        await expect(
+          service.getTransactions(teamManagerUserId, nonReportEmployee._id, {}),
+        ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+        expect(leaveTransactionRepo.findList).toHaveBeenCalledTimes(1);
+      });
+
       // -------------------------------------------------------------------------
       // 9. Employee Not Found / Invalid ID
       // -------------------------------------------------------------------------
@@ -7547,6 +7601,84 @@ describe('LeavesService', () => {
         );
 
         expect(balances).toEqual([]);
+      });
+
+      it('H2: restricts leave_balances.view_team strictly to direct reports while preserving HR org-wide balance access', async () => {
+        const teamManagerEmpId = new Types.ObjectId();
+        const teamManagerUserId = new Types.ObjectId();
+        const directReportEmp: EmployeeLean = {
+          ...mockEmployee,
+          _id: new Types.ObjectId(),
+          reportingManagerId: teamManagerEmpId,
+        };
+        const nonReportEmp: EmployeeLean = {
+          ...mockEmployee,
+          _id: new Types.ObjectId(),
+          reportingManagerId: new Types.ObjectId(),
+        };
+
+        // 1. Manager with only leave_balances.view_team -> direct report allowed
+        authorizationService.hasPermission.mockImplementation((_a, perm) =>
+          Promise.resolve(perm === PermissionKeys.LEAVE_BALANCES_VIEW_TEAM),
+        );
+        employeeRepo.findById.mockResolvedValueOnce(directReportEmp);
+        employeeRepo.findByUserId.mockResolvedValueOnce({
+          ...mockEmployee,
+          _id: teamManagerEmpId,
+          userId: teamManagerUserId,
+        });
+        leaveBalanceRepo.findAllByEmployeeAndYear.mockResolvedValueOnce([
+          mockBalance,
+        ]);
+
+        await expect(
+          service.getEmployeeBalances(
+            teamManagerUserId,
+            directReportEmp._id,
+            2026,
+          ),
+        ).resolves.toHaveLength(1);
+
+        // 2. Manager with only leave_balances.view_team -> non-report denied (403)
+        employeeRepo.findById.mockResolvedValueOnce(nonReportEmp);
+        employeeRepo.findByUserId.mockResolvedValueOnce({
+          ...mockEmployee,
+          _id: teamManagerEmpId,
+          userId: teamManagerUserId,
+        });
+
+        await expect(
+          service.getEmployeeBalances(
+            teamManagerUserId,
+            nonReportEmp._id,
+            2026,
+          ),
+        ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+        // 3. Manager with leave_balances.view_team but no linked employee profile -> denied (403)
+        employeeRepo.findById.mockResolvedValueOnce(nonReportEmp);
+        employeeRepo.findByUserId.mockResolvedValueOnce(null);
+
+        await expect(
+          service.getEmployeeBalances(
+            teamManagerUserId,
+            nonReportEmp._id,
+            2026,
+          ),
+        ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+        // 4. HR with explicit org-wide permission (leave_balances.allocate / leaves.view) -> allowed org-wide
+        authorizationService.hasPermission.mockImplementation((_a, perm) =>
+          Promise.resolve(perm === PermissionKeys.LEAVE_BALANCES_ALLOCATE),
+        );
+        employeeRepo.findById.mockResolvedValueOnce(nonReportEmp);
+        leaveBalanceRepo.findAllByEmployeeAndYear.mockResolvedValueOnce([
+          mockBalance,
+        ]);
+
+        await expect(
+          service.getEmployeeBalances(actorUserId, nonReportEmp._id, 2026),
+        ).resolves.toHaveLength(1);
       });
     });
   });
@@ -8765,6 +8897,13 @@ describe('LeavesService', () => {
       ).toBe('EMP-102');
 
       findSummariesMock.mockClear();
+      employeeRepo.findByReportingManager.mockResolvedValueOnce([
+        {
+          _id: empId2,
+          employmentStatus: EmploymentStatus.ACTIVE,
+          deletedAt: null,
+        } as never,
+      ]);
       leaveRequestRepo.findPendingApprovalsByManager.mockResolvedValueOnce({
         data: [makeReq(empId2)] as never,
         meta: {
@@ -8789,17 +8928,10 @@ describe('LeavesService', () => {
 
       // Organization Calendar with 250 leaves executes 1 summary hydration query total
       findSummariesMock.mockClear();
-      employeeRepo.findList.mockResolvedValueOnce({
-        data: [{ _id: empId1 }, { _id: empId2 }] as never,
-        meta: {
-          total: 2,
-          page: 1,
-          limit: 1000,
-          totalPages: 1,
-          hasNextPage: false,
-          hasPreviousPage: false,
-        },
-      });
+      (employeeRepo.findIdsByFilter as jest.Mock).mockResolvedValueOnce([
+        empId1,
+        empId2,
+      ]);
       const manyLeaves = Array.from({ length: 250 }, (_, idx) =>
         makeReq(idx % 2 === 0 ? empId1 : empId2),
       );
@@ -9283,6 +9415,898 @@ describe('LeavesService', () => {
         expect(result).toEqual([]);
       }
       expect(leaveTypeRepo.findAllActive).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('getOrganizationCalendar', () => {
+    it('queries all matching employee IDs without 1,000-employee truncation', async () => {
+      const empIds = Array.from({ length: 1500 }, () => new Types.ObjectId());
+      (employeeRepo.findIdsByFilter as jest.Mock).mockResolvedValue(empIds);
+      leaveRequestRepo.findList.mockResolvedValue({
+        data: [],
+        meta: {
+          total: 0,
+          page: 1,
+          limit: 5000,
+          totalPages: 0,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+      holidayRepo.findApplicableHolidays.mockResolvedValue([]);
+
+      const branchFilter = new Types.ObjectId().toString();
+      const deptFilter = new Types.ObjectId().toString();
+
+      const res = await service.getOrganizationCalendar({
+        startDate: '2026-08-01',
+        endDate: '2026-08-31',
+        branchId: branchFilter,
+        departmentId: deptFilter,
+      });
+
+      expect(employeeRepo.findList).not.toHaveBeenCalled();
+      expect(employeeRepo.findIdsByFilter).toHaveBeenCalledWith({
+        branchId: branchFilter,
+        departmentId: deptFilter,
+      });
+      expect(leaveRequestRepo.findList).toHaveBeenCalledWith(
+        expect.objectContaining({
+          employeeId: { $in: empIds },
+        }),
+        1,
+        5000,
+      );
+      expect(res.leaves).toEqual([]);
+      expect(res.holidays).toEqual([]);
+    });
+  });
+
+  describe('Holiday Filters, Payroll Lock, Historical Attendance, OPTIONAL & excludedDates Regression Tests', () => {
+    it('supports organization-wide ("company"/"null") and branch-inclusive holiday filters in listHolidays (Batch 6)', async () => {
+      holidayRepo.findList.mockResolvedValue({
+        data: [],
+        meta: {
+          total: 0,
+          page: 1,
+          limit: 20,
+          totalPages: 0,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      await service.listHolidays({ branchId: 'company', year: 2026 });
+      expect(holidayRepo.findList).toHaveBeenLastCalledWith(
+        { year: 2026, branchId: null },
+        1,
+        20,
+      );
+
+      await service.listHolidays({ branchId: 'null' });
+      expect(holidayRepo.findList).toHaveBeenLastCalledWith(
+        { branchId: null },
+        1,
+        20,
+      );
+
+      await service.listHolidays({ branchId: branchId.toString() });
+      expect(holidayRepo.findList).toHaveBeenLastCalledWith(
+        { branchId: { $in: [null, branchId] } },
+        1,
+        20,
+      );
+    });
+
+    it('blocks createHoliday, updateHoliday, and deleteHoliday overlapping a locked payroll period with 409 Conflict (Batch 4)', async () => {
+      payrollPeriodRepo.findLockedOverlappingPeriod.mockResolvedValue({
+        _id: new Types.ObjectId(),
+        periodCode: 'PR-2026-04',
+        status: PayrollPeriodStatus.FINALIZED,
+      } as never);
+      holidayRepo.findByDateAndBranch.mockResolvedValue(null);
+      holidayRepo.findById.mockResolvedValue({
+        _id: new Types.ObjectId(),
+        name: 'Locked Day',
+        date: '2026-04-14',
+        year: 2026,
+        type: HolidayType.PUBLIC,
+        branchId: null,
+        isActive: true,
+        deletedAt: null,
+      } as never);
+
+      await expect(
+        service.createHoliday(actorUserId, {
+          name: 'Ambedkar Jayanti',
+          date: '2026-04-14',
+          type: HolidayType.PUBLIC,
+          branchId: null,
+        }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.CONFLICT });
+
+      await expect(
+        service.updateHoliday(actorUserId, new Types.ObjectId(), {
+          name: 'Updated Name',
+        }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.CONFLICT });
+
+      await expect(
+        service.deleteHoliday(actorUserId, new Types.ObjectId()),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.CONFLICT });
+    });
+
+    it('blocks createHoliday on finalized historical attendance dates in unlocked period with 409 Conflict (Batch 4)', async () => {
+      payrollPeriodRepo.findLockedOverlappingPeriod.mockResolvedValue(null);
+      holidayRepo.findByDateAndBranch.mockResolvedValue(null);
+      (attendanceRepo.findFinalizedDatesInRange as jest.Mock).mockResolvedValue(
+        ['2026-04-14'],
+      );
+
+      await expect(
+        service.createHoliday(actorUserId, {
+          name: 'Retroactive Holiday',
+          date: '2026-04-14',
+          type: HolidayType.PUBLIC,
+          branchId: null,
+        }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.CONFLICT });
+
+      expect(holidayRepo.create).not.toHaveBeenCalled();
+    });
+
+    it('does not exclude OPTIONAL holidays from leave duration calculation in applyLeave (Batch 5)', async () => {
+      employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+      leaveTypeRepo.findById.mockResolvedValue({
+        ...mockLeaveType,
+        deductHolidays: false,
+        deductWeekends: false,
+      });
+      holidayRepo.findApplicableHolidays.mockResolvedValue([
+        {
+          _id: new Types.ObjectId(),
+          name: 'Optional Festival',
+          date: '2026-06-09',
+          year: 2026,
+          type: HolidayType.OPTIONAL,
+          branchId: null,
+          isActive: true,
+          deletedAt: null,
+        } as never,
+      ]);
+      leaveRequestRepo.findOverlappingRequests.mockResolvedValue([]);
+      leaveBalanceRepo.findByEmployeeTypeYear.mockResolvedValue({
+        availableBalance: 10,
+      } as never);
+      leaveBalanceRepo.reserveBalance.mockResolvedValue({} as never);
+      leaveRequestRepo.create.mockImplementation((data) =>
+        Promise.resolve(data as never),
+      );
+
+      // Mon Jun 08 .. Wed Jun 10 with OPTIONAL holiday on Tue Jun 09 -> still 3 days deducted
+      const res = await service.applyLeave(actorUserId, {
+        leaveTypeId: leaveTypeId.toString(),
+        startDate: '2026-06-08',
+        endDate: '2026-06-10',
+        isHalfDay: false,
+        reason: 'June leave across optional holiday',
+      });
+
+      expect(res.totalDays).toBe(3);
+      expect(res.excludedDates).toEqual([]);
+    });
+
+    it('preserves explicit excludedDates: [] snapshot on approveLeave even after a subsequent Tuesday holiday is declared (Batch 2)', async () => {
+      const requestId = new Types.ObjectId();
+      const pendingMonWed = {
+        _id: requestId,
+        employeeId: mockEmployee._id,
+        leaveTypeId,
+        leaveTypeSnapshot: {
+          name: 'Earned Leave',
+          code: 'EL',
+          isPaid: true,
+          allowHalfDay: true,
+          deductWeekends: false,
+          deductHolidays: false,
+        },
+        startDate: '2026-06-08',
+        endDate: '2026-06-10',
+        totalDays: 3,
+        isHalfDay: false,
+        halfDaySession: null,
+        yearBreakdown: [{ year: 2026, days: 3 }],
+        excludedDates: [], // Saved empty snapshot from working-days-only apply
+        reportingManagerId: mockManager._id,
+        status: LeaveRequestStatus.PENDING,
+      };
+
+      leaveRequestRepo.findById.mockResolvedValue(pendingMonWed as never);
+      employeeRepo.findByUserId.mockResolvedValue(mockManager);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      leaveRequestRepo.updateStatus.mockResolvedValue({
+        ...pendingMonWed,
+        status: LeaveRequestStatus.APPROVED,
+      } as never);
+      leaveBalanceRepo.debitApprovedBalance.mockResolvedValue({} as never);
+      // Even if Tuesday Jun 09 was subsequently declared a holiday, explicit excludedDates: [] must be honored
+      holidayRepo.findApplicableHolidays.mockResolvedValue([
+        {
+          _id: new Types.ObjectId(),
+          name: 'Late Tuesday Holiday',
+          date: '2026-06-09',
+          type: HolidayType.PUBLIC,
+          isActive: true,
+          deletedAt: null,
+        } as never,
+      ]);
+
+      const approved = await service.approveLeave(managerUserId, requestId, {
+        remarks: 'Approved',
+      });
+
+      expect(approved.totalDays).toBe(3);
+      expect(attendanceRepo.syncLeaveAttendance).toHaveBeenCalledTimes(3);
+      expect(attendanceRepo.syncLeaveAttendance).toHaveBeenCalledWith(
+        mockEmployee._id,
+        '2026-06-09',
+        AttendanceStatus.ON_LEAVE,
+        expect.anything(),
+        expect.anything(),
+        requestId,
+        expect.anything(),
+      );
+    });
+
+    it('preserves remaining 2 days on partial cancellation reconciliation of Mon-Wed leave (excludedDates: []) when Tuesday had a worked punch (Batch 2)', async () => {
+      jest.useFakeTimers();
+      try {
+        jest.setSystemTime(new Date('2026-06-12T10:00:00.000Z'));
+
+        const requestId = new Types.ObjectId();
+        const cancelReq = {
+          _id: requestId,
+          employeeId: mockEmployee._id,
+          leaveTypeId,
+          leaveTypeSnapshot: {
+            name: 'Earned Leave',
+            code: 'EL',
+            isPaid: true,
+            allowHalfDay: true,
+            deductWeekends: false,
+            deductHolidays: false,
+          },
+          startDate: '2026-06-08',
+          endDate: '2026-06-10',
+          totalDays: 3,
+          isHalfDay: false,
+          halfDaySession: null,
+          yearBreakdown: [{ year: 2026, days: 3 }],
+          excludedDates: [],
+          reportingManagerId: mockManager._id,
+          status: LeaveRequestStatus.CANCELLATION_REQUESTED,
+        };
+
+        leaveRequestRepo.findById.mockResolvedValue(cancelReq as never);
+        employeeRepo.findByUserId.mockResolvedValue(mockManager);
+        employeeRepo.findById.mockResolvedValue(mockEmployee);
+        holidayRepo.findApplicableHolidays.mockResolvedValue([
+          {
+            _id: new Types.ObjectId(),
+            name: 'Late Tuesday Holiday',
+            date: '2026-06-09',
+            type: HolidayType.PUBLIC,
+            isActive: true,
+            deletedAt: null,
+          } as never,
+        ]);
+        attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+          _id: new Types.ObjectId(),
+          employeeId: mockEmployee._id,
+          attendanceDate: '2026-06-09',
+          status: AttendanceStatus.PRESENT,
+          checkInTime: new Date('2026-06-09T04:00:00.000Z'),
+          checkOutTime: new Date('2026-06-09T13:00:00.000Z'),
+        } as never);
+        leaveBalanceRepo.creditCancelledBalance.mockResolvedValue({} as never);
+        leaveRequestRepo.updateStatus.mockImplementation(
+          (_id, _from, toStatus, _tl, extra) =>
+            Promise.resolve({
+              ...cancelReq,
+              status: toStatus,
+              ...extra,
+            } as never),
+        );
+
+        const reconciled = await service.reconcileLeaveCancellation(
+          managerUserId,
+          requestId,
+          {
+            action: ReconcileCancellationAction.APPROVE,
+            remarks: 'Employee worked Tuesday',
+            actualAttendanceDetails: 'PRESENT 9h on 2026-06-09',
+            datesWorked: ['2026-06-09'],
+          },
+        );
+
+        expect(reconciled.totalDays).toBe(2);
+        expect(reconciled.status).toBe(LeaveRequestStatus.APPROVED);
+        expect(leaveBalanceRepo.creditCancelledBalance).toHaveBeenCalledWith(
+          mockEmployee._id,
+          leaveTypeId,
+          2026,
+          1,
+          managerUserId,
+          expect.anything(),
+        );
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  });
+
+  // ===========================================================================
+  // BATCH 2 — P1-09: COMP-OFF CROSS-YEAR BALANCE & RECONCILIATION
+  // ===========================================================================
+
+  describe('Batch 2 — P1-09 Cross-Year Comp-Off Balance & Reconciliation', () => {
+    const compOffTypeId = new Types.ObjectId();
+    const mockCompOffType: LeaveTypeLean = {
+      ...mockLeaveType,
+      _id: compOffTypeId,
+      name: 'Compensatory Off',
+      code: 'COMP_OFF',
+      description: 'Comp Off',
+      deductWeekends: false,
+      deductHolidays: false,
+      maxConsecutiveDays: 10,
+      isCarryForwardEnabled: false,
+      maxCarryForwardDays: 0,
+    };
+
+    it('surfaces unexpired prior-year Comp-Off lots consistently in 2027 across getMyBalances, getEmployeeBalances, and getLeaveDashboardSummary, sums multi-year lots, deducts pending reservations, and preserves historical 2026 queries', async () => {
+      jest.useFakeTimers();
+      try {
+        jest.setSystemTime(new Date('2027-01-15T06:00:00.000Z'));
+
+        employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+        employeeRepo.findById.mockResolvedValue(mockEmployee);
+        branchRepo.findById.mockResolvedValue({
+          _id: branchId,
+          timezone: 'Asia/Kolkata',
+        } as never);
+        leaveTypeRepo.findByCode.mockResolvedValue(mockCompOffType);
+        leaveTypeRepo.findAllActive.mockResolvedValue([mockCompOffType]);
+        leaveRequestRepo.findList.mockResolvedValue({
+          data: [],
+          meta: {
+            page: 1,
+            limit: 1,
+            total: 1,
+            totalPages: 1,
+            hasNextPage: false,
+            hasPreviousPage: false,
+          },
+        });
+
+        const lot2026 = {
+          _id: new Types.ObjectId(),
+          employeeId,
+          attendanceDate: '2026-12-20',
+          expiryDate: '2027-03-20',
+          earnedDays: 1,
+          remainingDays: 1,
+          status: 'APPROVED',
+        };
+        const lot2027 = {
+          _id: new Types.ObjectId(),
+          employeeId,
+          attendanceDate: '2027-01-10',
+          expiryDate: '2027-04-10',
+          earnedDays: 1,
+          remainingDays: 0.5,
+          status: 'APPROVED',
+        };
+
+        const row2026: LeaveBalanceLean = {
+          _id: new Types.ObjectId(),
+          employeeId,
+          leaveTypeId: compOffTypeId,
+          year: 2026,
+          allocatedDays: 0,
+          carriedForwardDays: 0,
+          creditedDays: 1,
+          debitedDays: 0,
+          pendingDays: 0.5,
+          usedDays: 0,
+          availableBalance: 0.5,
+          deletedAt: null,
+          updatedBy: null,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        };
+        const row2027: LeaveBalanceLean = {
+          _id: new Types.ObjectId(),
+          employeeId,
+          leaveTypeId: compOffTypeId,
+          year: 2027,
+          allocatedDays: 0,
+          carriedForwardDays: 0,
+          creditedDays: 1,
+          debitedDays: 0,
+          pendingDays: 0,
+          usedDays: 0.5,
+          availableBalance: 0.5,
+          deletedAt: null,
+          updatedBy: null,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        };
+
+        compOffRepo.findAvailableCompOffs.mockResolvedValue([
+          lot2026,
+          lot2027,
+        ] as never);
+        leaveBalanceRepo.findAllByEmployeeAndYear.mockImplementation(
+          (_empId, yr) =>
+            Promise.resolve(
+              yr === 2026 ? [row2026] : yr === 2027 ? [row2027] : [],
+            ),
+        );
+        leaveBalanceRepo.findByEmployeeAndLeaveTypeAllYears.mockResolvedValue([
+          row2026,
+          row2027,
+        ]);
+
+        const my2027 = await service.getMyBalances(actorUserId);
+        const emp2027 = await service.getEmployeeBalances(
+          actorUserId,
+          employeeId,
+        );
+        const dash2027 = await service.getLeaveDashboardSummary(employeeId);
+
+        // 1.0 (2026 lot) + 0.5 (2027 lot) = 1.5 active - 0.5 pending = 1.0 available
+        expect(my2027).toHaveLength(1);
+        expect(my2027[0].availableBalance).toBe(1);
+        expect(my2027[0].pendingDays).toBe(0.5);
+        expect(emp2027[0].availableBalance).toBe(1);
+        expect(dash2027.totalAvailableDays).toBe(1);
+        expect(dash2027.totalPendingDays).toBe(0.5);
+        expect(dash2027.balances[0].available).toBe(1);
+
+        // Historical year query must preserve exact 2026 ledger row without injecting 2027
+        const my2026 = await service.getMyBalances(actorUserId, 2026);
+        expect(my2026[0].year).toBe(2026);
+        expect(my2026[0].availableBalance).toBe(0.5);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('allocates applyLeave balanceYearSplits strictly by FIFO CompOffRecord order so un-swept expired prior-year LeaveBalance rows cannot steal capacity', async () => {
+      jest.useFakeTimers();
+      try {
+        jest.setSystemTime(new Date('2027-01-15T06:00:00.000Z'));
+
+        employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+        branchRepo.findById.mockResolvedValue({
+          _id: branchId,
+          timezone: 'Asia/Kolkata',
+        } as never);
+        leaveTypeRepo.findById.mockResolvedValue(mockCompOffType);
+        leaveRequestRepo.findOverlappingRequests.mockResolvedValue([]);
+        leaveRequestRepo.create.mockImplementation((data) =>
+          Promise.resolve({ _id: requestId, ...data } as never),
+        );
+        leaveBalanceRepo.reserveBalance.mockResolvedValue({
+          availableBalance: 0,
+        } as never);
+
+        const active2026Lot = {
+          _id: new Types.ObjectId(),
+          employeeId,
+          attendanceDate: '2026-12-20',
+          expiryDate: '2027-02-01',
+          remainingDays: 1,
+        };
+        const active2027Lot = {
+          _id: new Types.ObjectId(),
+          employeeId,
+          attendanceDate: '2027-01-05',
+          expiryDate: '2027-04-05',
+          remainingDays: 1,
+        };
+
+        compOffRepo.findAvailableCompOffs.mockResolvedValue([
+          active2026Lot,
+          active2027Lot,
+        ] as never);
+        leaveBalanceRepo.findByEmployeeAndLeaveTypeAllYears.mockResolvedValue([
+          // Un-swept expired 2025 balance with zero backing CompOffRecords!
+          {
+            _id: new Types.ObjectId(),
+            employeeId,
+            leaveTypeId: compOffTypeId,
+            year: 2025,
+            availableBalance: 2,
+            pendingDays: 0,
+          },
+          {
+            _id: new Types.ObjectId(),
+            employeeId,
+            leaveTypeId: compOffTypeId,
+            year: 2026,
+            availableBalance: 1,
+            pendingDays: 0,
+          },
+          {
+            _id: new Types.ObjectId(),
+            employeeId,
+            leaveTypeId: compOffTypeId,
+            year: 2027,
+            availableBalance: 1,
+            pendingDays: 0,
+          },
+        ] as never);
+
+        const created = await service.applyLeave(actorUserId, {
+          leaveTypeId: compOffTypeId.toString(),
+          startDate: '2027-01-20',
+          endDate: '2027-01-21',
+          isHalfDay: false,
+          reason: 'Cross-year FIFO test',
+        });
+
+        expect(created.balanceYearBreakdown).toEqual([
+          { year: 2026, days: 1 },
+          { year: 2027, days: 1 },
+        ]);
+        expect(leaveBalanceRepo.reserveBalance).toHaveBeenCalledTimes(2);
+        expect(leaveBalanceRepo.reserveBalance).toHaveBeenNthCalledWith(
+          1,
+          employeeId,
+          compOffTypeId,
+          2026,
+          1,
+          false,
+          actorUserId,
+          expect.anything(),
+        );
+        expect(leaveBalanceRepo.reserveBalance).toHaveBeenNthCalledWith(
+          2,
+          employeeId,
+          compOffTypeId,
+          2027,
+          1,
+          false,
+          actorUserId,
+          expect.anything(),
+        );
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('forfeits expired redeemed Comp-Off credits on approved leave cancellation and HR reconciliation without restoring phantom availableBalance', async () => {
+      jest.useFakeTimers();
+      try {
+        jest.setSystemTime(new Date('2027-02-01T06:00:00.000Z'));
+
+        const approvedCompOffReqId = new Types.ObjectId();
+        const approvedCompOffReq = {
+          _id: approvedCompOffReqId,
+          employeeId,
+          leaveTypeId: compOffTypeId,
+          leaveTypeSnapshot: {
+            name: 'Compensatory Off',
+            code: 'COMP_OFF',
+            isPaid: true,
+            allowHalfDay: true,
+            deductWeekends: false,
+            deductHolidays: false,
+          },
+          startDate: '2027-02-10',
+          endDate: '2027-02-10',
+          totalDays: 1,
+          isHalfDay: false,
+          halfDaySession: null,
+          yearBreakdown: [{ year: 2027, days: 1 }],
+          balanceYearBreakdown: [{ year: 2026, days: 1 }],
+          excludedDates: [],
+          reportingManagerId: managerEmployeeId,
+          status: LeaveRequestStatus.APPROVED,
+        };
+
+        employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+        branchRepo.findById.mockResolvedValue({
+          _id: branchId,
+          timezone: 'Asia/Kolkata',
+        } as never);
+        leaveRequestRepo.findById.mockResolvedValue(
+          approvedCompOffReq as never,
+        );
+        leaveRequestRepo.updateStatus.mockResolvedValue({
+          ...approvedCompOffReq,
+          status: LeaveRequestStatus.CANCELLED,
+        } as never);
+
+        const revertDetailedMock = jest.fn().mockResolvedValue({
+          modifiedCount: 1,
+          restoredUnits: 0,
+          expiredUnits: 2,
+          restoredByYear: new Map(),
+          expiredByYear: new Map([[2026, 2]]),
+        });
+        const forfeitCancelledMock = jest.fn().mockResolvedValue({
+          _id: new Types.ObjectId(),
+          employeeId,
+          leaveTypeId: compOffTypeId,
+          year: 2026,
+          usedDays: 0,
+          debitedDays: 1,
+          availableBalance: 0,
+        });
+
+        (
+          compOffRepo as unknown as {
+            revertCompOffRedemptionDetailed: typeof revertDetailedMock;
+          }
+        ).revertCompOffRedemptionDetailed = revertDetailedMock;
+        (
+          leaveBalanceRepo as unknown as {
+            forfeitCancelledUsedBalance: typeof forfeitCancelledMock;
+          }
+        ).forfeitCancelledUsedBalance = forfeitCancelledMock;
+
+        // 1. Cancel future approved COMP_OFF whose lot expired on 2027-01-31
+        await service.cancelLeave(actorUserId, approvedCompOffReqId, {
+          reason: 'Plans changed after lot expiry',
+        });
+
+        expect(revertDetailedMock).toHaveBeenCalledWith(
+          approvedCompOffReqId,
+          null,
+          expect.anything(),
+          { businessDate: '2027-02-01' },
+        );
+        expect(forfeitCancelledMock).toHaveBeenCalledWith(
+          employeeId,
+          compOffTypeId,
+          2026,
+          1,
+          actorUserId,
+          expect.anything(),
+        );
+        expect(leaveBalanceRepo.creditCancelledBalance).not.toHaveBeenCalled();
+        expect(leaveTransactionRepo.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            year: 2026,
+            transactionType: LeaveTransactionType.EXPIRY,
+            days: -1,
+            previousAvailable: 0,
+            newAvailable: 0,
+          }),
+          expect.anything(),
+        );
+
+        // 2. Reconcile CANCELLATION_REQUESTED past leave with America/New_York branch timezone
+        jest.clearAllMocks();
+        jest.setSystemTime(new Date('2027-01-01T02:00:00.000Z')); // NY = 2026-12-31
+        const reconReq = {
+          ...approvedCompOffReq,
+          startDate: '2026-12-28',
+          endDate: '2026-12-28',
+          yearBreakdown: [{ year: 2026, days: 1 }],
+          status: LeaveRequestStatus.CANCELLATION_REQUESTED,
+        };
+        employeeRepo.findByUserId.mockResolvedValue(mockManager);
+        employeeRepo.findById.mockResolvedValue(mockEmployee);
+        branchRepo.findById.mockResolvedValue({
+          _id: branchId,
+          timezone: 'America/New_York',
+        } as never);
+        leaveRequestRepo.findById.mockResolvedValue(reconReq as never);
+        leaveRequestRepo.updateStatus.mockResolvedValue({
+          ...reconReq,
+          status: LeaveRequestStatus.CANCELLED,
+        } as never);
+        attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+          _id: new Types.ObjectId(),
+          employeeId,
+          attendanceDate: '2026-12-28',
+          status: AttendanceStatus.PRESENT,
+          checkInTime: new Date('2026-12-28T14:00:00.000Z'),
+          checkOutTime: new Date('2026-12-28T23:00:00.000Z'),
+        } as never);
+        revertDetailedMock.mockResolvedValueOnce({
+          modifiedCount: 1,
+          restoredUnits: 2,
+          expiredUnits: 0,
+          restoredByYear: new Map([[2026, 2]]),
+          expiredByYear: new Map(),
+        });
+        leaveBalanceRepo.creditCancelledBalance.mockResolvedValueOnce({
+          availableBalance: 1,
+        } as never);
+
+        await service.reconcileLeaveCancellation(
+          managerUserId,
+          approvedCompOffReqId,
+          {
+            action: ReconcileCancellationAction.APPROVE,
+            remarks: 'Worked Dec 28 in NY timezone',
+            actualAttendanceDetails: 'PRESENT on 2026-12-28',
+            datesWorked: ['2026-12-28'],
+          },
+        );
+
+        expect(revertDetailedMock).toHaveBeenCalledWith(
+          approvedCompOffReqId,
+          null,
+          expect.anything(),
+          { businessDate: '2026-12-31' },
+        );
+        expect(leaveBalanceRepo.creditCancelledBalance).toHaveBeenCalledWith(
+          employeeId,
+          compOffTypeId,
+          2026,
+          1,
+          managerUserId,
+          expect.anything(),
+        );
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  });
+
+  describe('Manager direct report eligibility & reassignment consistency', () => {
+    it('getTeamCalendar excludes RESIGNED/TERMINATED employees and self while keeping active direct reports', async () => {
+      const activeReportId = new Types.ObjectId();
+      const resignedReportId = new Types.ObjectId();
+      const terminatedReportId = new Types.ObjectId();
+
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      employeeRepo.findByReportingManager.mockResolvedValueOnce([
+        mockManager,
+        {
+          _id: activeReportId,
+          employeeCode: 'EMP-0039',
+          firstName: 'Disha',
+          lastName: 'Tiwari',
+          employmentStatus: EmploymentStatus.ACTIVE,
+          deletedAt: null,
+        } as never,
+        {
+          _id: resignedReportId,
+          employeeCode: 'EMP-0041',
+          firstName: 'Old',
+          lastName: 'Resigned',
+          employmentStatus: EmploymentStatus.RESIGNED,
+          deletedAt: null,
+        } as never,
+        {
+          _id: terminatedReportId,
+          employeeCode: 'EMP-0042',
+          firstName: 'Old',
+          lastName: 'Terminated',
+          employmentStatus: EmploymentStatus.TERMINATED,
+          deletedAt: null,
+        } as never,
+      ]);
+      leaveRequestRepo.findList.mockResolvedValueOnce({
+        data: [],
+        meta: {
+          total: 0,
+          page: 1,
+          limit: 500,
+          totalPages: 0,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+      holidayRepo.findApplicableHolidays.mockResolvedValueOnce([]);
+
+      const teamCalendar = await service.getTeamCalendar(managerUserId, {
+        startDate: '2026-12-01',
+        endDate: '2026-12-31',
+      });
+
+      expect(teamCalendar.teamMembers).toEqual([
+        {
+          _id: activeReportId,
+          employeeCode: 'EMP-0039',
+          firstName: 'Disha',
+          lastName: 'Tiwari',
+        },
+      ]);
+      expect(leaveRequestRepo.findList).toHaveBeenCalledWith(
+        expect.objectContaining({
+          employeeId: { $in: [activeReportId] },
+        }),
+        1,
+        500,
+      );
+    });
+
+    it('getPendingApprovals scopes by live active direct reports (handles pre-assignment requests and prevents cross-manager leakage)', async () => {
+      const dishaId = new Types.ObjectId();
+      const resignedId = new Types.ObjectId();
+      const unrelatedId = new Types.ObjectId();
+
+      employeeRepo.findByUserId.mockResolvedValue(mockManager);
+      employeeRepo.findByReportingManager.mockResolvedValue([
+        {
+          _id: dishaId,
+          reportingManagerId: mockManager._id,
+          employmentStatus: EmploymentStatus.ACTIVE,
+          deletedAt: null,
+        } as never,
+        {
+          _id: resignedId,
+          reportingManagerId: mockManager._id,
+          employmentStatus: EmploymentStatus.RESIGNED,
+          deletedAt: null,
+        } as never,
+      ]);
+      leaveRequestRepo.findPendingApprovalsByManager.mockResolvedValueOnce({
+        data: [
+          {
+            _id: new Types.ObjectId(),
+            employeeId: dishaId,
+            leaveTypeId: new Types.ObjectId(),
+            leaveTypeSnapshot: {
+              name: 'Casual Leave',
+              code: 'CL',
+              isPaid: true,
+              allowHalfDay: true,
+              deductWeekends: false,
+              deductHolidays: false,
+            },
+            startDate: '2026-12-21',
+            endDate: '2026-12-21',
+            totalDays: 1,
+            isHalfDay: false,
+            halfDaySession: null,
+            yearBreakdown: [{ year: 2026, days: 1 }],
+            reason: 'Pre-assignment leave',
+            reportingManagerId: null,
+            status: LeaveRequestStatus.PENDING,
+            approvalTimeline: [],
+            appliedAt: new Date('2026-12-10T00:00:00.000Z'),
+          } as never,
+        ],
+        meta: {
+          total: 1,
+          page: 1,
+          limit: 10,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const res = await service.getPendingApprovals(managerUserId, {
+        page: 1,
+        limit: 10,
+      });
+
+      expect(res.data).toHaveLength(1);
+      expect(
+        leaveRequestRepo.findPendingApprovalsByManager,
+      ).toHaveBeenCalledWith(mockManager._id, 1, 10, {}, [dishaId]);
+
+      leaveRequestRepo.findPendingApprovalsByManager.mockClear();
+      const leakedRes = await service.getPendingApprovals(managerUserId, {
+        employeeId: unrelatedId.toString(),
+        page: 1,
+        limit: 10,
+      });
+      expect(leakedRes.data).toEqual([]);
+      expect(leakedRes.meta.total).toBe(0);
+      expect(
+        leaveRequestRepo.findPendingApprovalsByManager,
+      ).not.toHaveBeenCalled();
     });
   });
 });

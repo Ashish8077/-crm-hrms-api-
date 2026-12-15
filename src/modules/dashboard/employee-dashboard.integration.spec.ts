@@ -13,7 +13,10 @@ import { LeavesService } from '../leaves/services/leaves.service';
 import { ExpensesService } from '../expenses/services/expenses.service';
 import { PayslipsService } from '../payslips/services/payslips.service';
 import { AuthorizationService } from '../authorization/authorization.service';
-import { REQUIRE_PERMISSIONS_KEY } from '../../common/decorators/require-permissions.decorator';
+import {
+  REQUIRE_HRMS_SELF_SERVICE_KEY,
+  REQUIRE_PERMISSIONS_KEY,
+} from '../../common/decorators/require-permissions.decorator';
 import { ErrorCode } from '../../common/errors/error-codes';
 import {
   EmploymentStatus,
@@ -87,6 +90,7 @@ describe('Employee Dashboard Integration Tests (GET /api/v1/dashboard/employee)'
     reportingManagerName: null,
     employmentType: EmploymentType.FULL_TIME,
     employmentStatus: EmploymentStatus.ACTIVE,
+    hasDirectReports: false,
     onboardingStatus: OnboardingStatus.COMPLETED,
   };
 
@@ -253,13 +257,18 @@ describe('Employee Dashboard Integration Tests (GET /api/v1/dashboard/employee)'
   });
 
   describe('Route Security & Permission Metadata', () => {
-    it('has no administrative @RequirePermissions decorator, allowing all authenticated employees', () => {
+    it('has no administrative @RequirePermissions decorator, while enforcing @RequireHrmsSelfServiceAccess', () => {
       const handler = controller.getEmployeeDashboard;
       const permissions = reflector.get<string[]>(
         REQUIRE_PERMISSIONS_KEY,
         handler,
       );
+      const selfServiceHrms = reflector.get<boolean>(
+        REQUIRE_HRMS_SELF_SERVICE_KEY,
+        handler,
+      );
       expect(permissions).toBeUndefined();
+      expect(selfServiceHrms).toBe(true);
     });
   });
 
@@ -309,33 +318,24 @@ describe('Employee Dashboard Integration Tests (GET /api/v1/dashboard/employee)'
     });
   });
 
-  describe('Universal Employee Identity & CRM-Only Users', () => {
-    it('returns employee and salary, but sets all HRMS sections to null for CRM-only users (!hasHrmsAccess)', async () => {
+  describe('CRM-Only Users (!hasHrmsAccess) Enforcement (M2)', () => {
+    it('rejects CRM-only users (!hasHrmsAccess) with 403 FORBIDDEN without exposing profile or salary', async () => {
       mockEmployeeRepo.findByUserId.mockResolvedValue(createMockEmployeeLean());
       mockAuthorizationService.resolveUserModuleAccess.mockResolvedValue({
         hasCrmAccess: true,
         hasHrmsAccess: false,
       });
-      mockEmployeesService.getOwnProfile.mockResolvedValue(mockProfile);
-      mockEmployeeSalariesService.getCurrentSalary.mockResolvedValue(
-        mockSalaryAssignment,
-      );
 
       const req = createMockRequest();
-      const result = await controller.getEmployeeDashboard(req);
+      await expect(controller.getEmployeeDashboard(req)).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
 
-      expect(result.data.employee).toBeDefined();
-      expect(result.data.salary).toBeDefined();
-      expect(result.data.salary?.monthlyGrossSalary).toBe(69000);
-
-      // Operational HRMS sections must be null
-      expect(result.data.attendance).toBeNull();
-      expect(result.data.leave).toBeNull();
-      expect(result.data.expenses).toBeNull();
-      expect(result.data.payroll).toBeNull();
-      expect(result.data.onboarding).toBeNull();
-
-      // Operational domain services must not be queried
+      expect(mockEmployeesService.getOwnProfile).not.toHaveBeenCalled();
+      expect(
+        mockEmployeeSalariesService.getCurrentSalary,
+      ).not.toHaveBeenCalled();
       expect(mockAttendanceService.getTodayStatus).not.toHaveBeenCalled();
       expect(mockLeavesService.getLeaveDashboardSummary).not.toHaveBeenCalled();
       expect(

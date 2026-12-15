@@ -37,6 +37,7 @@ import {
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { AuthorizationService } from '../../authorization/authorization.service';
 import { WeeklyOffService } from '../../work-schedules/services/weekly-off.service';
+import { BranchRepository } from '../../branches/repositories/branch.repository';
 import { PermissionKeys } from '../../permissions/constants/permission.constant';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
@@ -68,6 +69,7 @@ describe('CompOffService', () => {
   let auditLogsService: jest.Mocked<AuditLogsService>;
   let authorizationService: jest.Mocked<AuthorizationService>;
   let weeklyOffService: jest.Mocked<WeeklyOffService>;
+  let branchRepo: jest.Mocked<BranchRepository>;
 
   const mockSession = {
     withTransaction: jest
@@ -231,6 +233,7 @@ describe('CompOffService', () => {
             findByUserId: jest.fn(),
             findById: jest.fn(),
             findByReportingManager: jest.fn(),
+            findBranchIdsByEmployeeIds: jest.fn().mockResolvedValue(new Map()),
           },
         },
         {
@@ -256,6 +259,13 @@ describe('CompOffService', () => {
           provide: AuthorizationService,
           useValue: {
             hasPermission: jest.fn().mockResolvedValue(false),
+          },
+        },
+        {
+          provide: BranchRepository,
+          useValue: {
+            findById: jest.fn(),
+            findByIds: jest.fn().mockResolvedValue([]),
           },
         },
         {
@@ -295,6 +305,7 @@ describe('CompOffService', () => {
     auditLogsService = module.get(AuditLogsService);
     authorizationService = module.get(AuthorizationService);
     weeklyOffService = module.get(WeeklyOffService);
+    branchRepo = module.get(BranchRepository);
   });
 
   afterEach(() => {
@@ -1004,6 +1015,20 @@ describe('CompOffService', () => {
         service.claimCompOff(actorUserId, {
           attendanceDate: '2026-01-26',
           reason: 'Inactive holiday claim attempt',
+        }),
+      ).rejects.toThrow(AppError);
+
+      // 4. OPTIONAL holiday does NOT grant non-OT holiday comp-off when employee selection is not supported
+      holidayRepo.findApplicableHolidays.mockResolvedValue([
+        {
+          ...orgHoliday,
+          type: HolidayType.OPTIONAL,
+        },
+      ]);
+      await expect(
+        service.claimCompOff(actorUserId, {
+          attendanceDate: '2026-01-26',
+          reason: 'Optional holiday claim without overtime',
         }),
       ).rejects.toThrow(AppError);
     });
@@ -1839,6 +1864,369 @@ describe('CompOffService', () => {
       expect((res.data[1] as { employee?: typeof summary }).employee).toEqual(
         summary,
       );
+    });
+
+    it('scope=team returns direct reports only and excludes manager own employeeId', async () => {
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.COMP_OFF_VIEW_TEAM),
+      );
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      // Even if self appeared in a corrupt lookup, self must be excluded from directReportIds
+      employeeRepo.findByReportingManager.mockResolvedValueOnce([
+        mockEmployee,
+        mockManager,
+      ]);
+      compOffRepo.findList.mockResolvedValueOnce({
+        data: [mockCompOffRecord],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 1,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const res = await service.listCompOff(managerUserId, {
+        page: 1,
+        limit: 20,
+        scope: 'team',
+      });
+
+      expect(compOffRepo.findList).toHaveBeenCalledWith(
+        expect.objectContaining({
+          employeeId: { $in: [employeeId] },
+        }),
+        1,
+        20,
+        { createdAt: -1 },
+      );
+      expect(res.data).toHaveLength(1);
+    });
+
+    it('scope=team returns empty list cleanly when manager has zero direct reports without querying org claims', async () => {
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.COMP_OFF_VIEW_TEAM),
+      );
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      employeeRepo.findByReportingManager.mockResolvedValueOnce([]);
+
+      const res = await service.listCompOff(managerUserId, {
+        page: 1,
+        limit: 20,
+        scope: 'team',
+      });
+
+      expect(compOffRepo.findList).not.toHaveBeenCalled();
+      expect(res.data).toEqual([]);
+      expect(res.meta.total).toBe(0);
+    });
+
+    it('scope=team remains restricted to direct reports even when caller also holds org COMP_OFF_VIEW and LEAVES_VIEW', async () => {
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(
+          perm === PermissionKeys.COMP_OFF_VIEW_TEAM ||
+            perm === PermissionKeys.COMP_OFF_VIEW ||
+            perm === PermissionKeys.LEAVES_VIEW,
+        ),
+      );
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      employeeRepo.findByReportingManager.mockResolvedValueOnce([mockEmployee]);
+      compOffRepo.findList.mockResolvedValueOnce({
+        data: [mockCompOffRecord],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 1,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      await service.listCompOff(managerUserId, {
+        page: 1,
+        limit: 20,
+        scope: 'team',
+      });
+
+      expect(compOffRepo.findList).toHaveBeenCalledWith(
+        expect.objectContaining({
+          employeeId: { $in: [employeeId] },
+        }),
+        1,
+        20,
+        { createdAt: -1 },
+      );
+
+      // Even with org perms, scope=team rejects querying own ID or unrelated employeeId
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      employeeRepo.findById.mockResolvedValueOnce(mockManager);
+      await expect(
+        service.listCompOff(managerUserId, {
+          scope: 'team',
+          employeeId: managerEmployeeId.toString(),
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permissions to view comp-off records for this employee',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      employeeRepo.findById.mockResolvedValueOnce({
+        ...mockEmployee,
+        _id: unrelatedEmpId,
+        reportingManagerId: unrelatedManagerId,
+      });
+      await expect(
+        service.listCompOff(managerUserId, {
+          scope: 'team',
+          employeeId: unrelatedEmpId.toString(),
+        }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permissions to view comp-off records for this employee',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+    });
+
+    it('scope=team rejects caller without COMP_OFF_VIEW_TEAM and scope=org rejects team-only manager', async () => {
+      // Caller has org COMP_OFF_VIEW only (lacks COMP_OFF_VIEW_TEAM) -> denied on scope=team
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.COMP_OFF_VIEW),
+      );
+      await expect(
+        service.listCompOff(managerUserId, { scope: 'team' }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permissions to view team comp-off records',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+
+      // Team-only manager (COMP_OFF_VIEW_TEAM without COMP_OFF_VIEW/LEAVES_VIEW) -> denied on scope=org
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.COMP_OFF_VIEW_TEAM),
+      );
+      await expect(
+        service.listCompOff(managerUserId, { scope: 'org' }),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permissions to view organization comp-off records',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+
+      // Authorized HR with COMP_OFF_VIEW succeeds on scope=org
+      const hrUserId = new Types.ObjectId();
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.COMP_OFF_VIEW),
+      );
+      compOffRepo.findList.mockResolvedValueOnce({
+        data: [mockCompOffRecord],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 1,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+      const orgRes = await service.listCompOff(hrUserId, {
+        scope: 'org',
+        page: 1,
+        limit: 20,
+      });
+      expect(compOffRepo.findList).toHaveBeenLastCalledWith({}, 1, 20, {
+        createdAt: -1,
+      });
+      expect(orgRes.data).toHaveLength(1);
+    });
+  });
+
+  // ===========================================================================
+  // P1-09: BRANCH-LOCAL TIMEZONE EXPIRY & IDEMPOTENCY
+  // ===========================================================================
+
+  describe('expireApprovedCompOffs — Branch-local timezone evaluation', () => {
+    it('expires Asia/Kolkata lot while skipping America/New_York lot when NY is still on expiryDate', async () => {
+      jest.useFakeTimers();
+      try {
+        // 2027-01-01T02:00:00Z -> Asia/Kolkata = 2027-01-01 07:30 (past 2026-12-31),
+        // America/New_York = 2026-12-31 21:00 (still on expiryDate 2026-12-31)
+        jest.setSystemTime(new Date('2027-01-01T02:00:00.000Z'));
+
+        const kolkataEmpId = new Types.ObjectId();
+        const nyEmpId = new Types.ObjectId();
+        const kolkataBranchId = new Types.ObjectId();
+        const nyBranchId = new Types.ObjectId();
+        const kolkataCoId = new Types.ObjectId();
+        const nyCoId = new Types.ObjectId();
+
+        const kolkataCo: CompOffRecordLean = {
+          _id: kolkataCoId,
+          employeeId: kolkataEmpId,
+          attendanceId: new Types.ObjectId(),
+          attendanceDate: '2026-10-02',
+          workedMinutes: 480,
+          earnedDays: 1,
+          remainingDays: 1,
+          redeemedDays: 0,
+          status: CompOffStatus.APPROVED,
+          expiryDate: '2026-12-31',
+          redemptions: [],
+          deletedAt: null,
+        } as unknown as CompOffRecordLean;
+
+        const nyCo: CompOffRecordLean = {
+          _id: nyCoId,
+          employeeId: nyEmpId,
+          attendanceId: new Types.ObjectId(),
+          attendanceDate: '2026-10-02',
+          workedMinutes: 480,
+          earnedDays: 1,
+          remainingDays: 1,
+          redeemedDays: 0,
+          status: CompOffStatus.APPROVED,
+          expiryDate: '2026-12-31',
+          redemptions: [],
+          deletedAt: null,
+        } as unknown as CompOffRecordLean;
+
+        compOffRepo.findExpiredApprovedCompOffs.mockResolvedValueOnce([
+          kolkataCo,
+          nyCo,
+        ]);
+        (
+          employeeRepo.findBranchIdsByEmployeeIds as jest.Mock
+        ).mockResolvedValueOnce(
+          new Map<string, Types.ObjectId | null>([
+            [kolkataEmpId.toString(), kolkataBranchId],
+            [nyEmpId.toString(), nyBranchId],
+          ]),
+        );
+        (branchRepo.findByIds as jest.Mock).mockResolvedValueOnce([
+          { _id: kolkataBranchId, timezone: 'Asia/Kolkata' },
+          { _id: nyBranchId, timezone: 'America/New_York' },
+        ]);
+        compOffRepo.findById.mockResolvedValueOnce(kolkataCo);
+        compOffRepo.updateStatus.mockResolvedValueOnce({
+          ...kolkataCo,
+          status: CompOffStatus.EXPIRED,
+        });
+        leaveTypeRepo.findByCode.mockResolvedValueOnce({
+          _id: compOffLeaveTypeId,
+          code: 'COMP_OFF',
+        } as LeaveTypeLean);
+        leaveBalanceRepo.manualAdjust.mockResolvedValueOnce({
+          _id: new Types.ObjectId(),
+          availableBalance: 0,
+        } as LeaveBalanceLean);
+        leaveTransactionRepo.create.mockResolvedValueOnce(
+          {} as LeaveTransactionLean,
+        );
+
+        const summary = await service.expireApprovedCompOffs();
+
+        // Candidate cutoff upper-bound uses Pacific/Kiritimati (2027-01-01 16:00 -> '2027-01-01')
+        expect(compOffRepo.findExpiredApprovedCompOffs).toHaveBeenCalledWith(
+          '2027-01-01',
+          500,
+        );
+        expect(summary.expiredCount).toBe(1);
+        expect(summary.skippedCount).toBe(1);
+        expect(summary.errorCount).toBe(0);
+        expect(compOffRepo.updateStatus).toHaveBeenCalledTimes(1);
+        expect(compOffRepo.updateStatus).toHaveBeenCalledWith(
+          kolkataCoId,
+          CompOffStatus.APPROVED,
+          CompOffStatus.EXPIRED,
+          expect.anything(),
+          mockSession,
+        );
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('falls back to DEFAULT_TIMEZONE (Asia/Kolkata) when branch is missing/deleted and stays idempotent on repeat', async () => {
+      jest.useFakeTimers();
+      try {
+        jest.setSystemTime(new Date('2027-01-01T02:00:00.000Z'));
+
+        const empId = new Types.ObjectId();
+        const coId = new Types.ObjectId();
+        const missingBranchCo: CompOffRecordLean = {
+          _id: coId,
+          employeeId: empId,
+          attendanceId: new Types.ObjectId(),
+          attendanceDate: '2026-10-02',
+          workedMinutes: 480,
+          earnedDays: 1,
+          remainingDays: 1,
+          redeemedDays: 0,
+          status: CompOffStatus.APPROVED,
+          expiryDate: '2026-12-31',
+          redemptions: [],
+          deletedAt: null,
+        } as unknown as CompOffRecordLean;
+
+        compOffRepo.findExpiredApprovedCompOffs
+          .mockResolvedValueOnce([missingBranchCo])
+          .mockResolvedValueOnce([]);
+        (
+          employeeRepo.findBranchIdsByEmployeeIds as jest.Mock
+        ).mockResolvedValueOnce(
+          new Map<string, Types.ObjectId | null>([[empId.toString(), null]]),
+        );
+        compOffRepo.findById.mockResolvedValueOnce(missingBranchCo);
+        compOffRepo.updateStatus.mockResolvedValueOnce({
+          ...missingBranchCo,
+          status: CompOffStatus.EXPIRED,
+        });
+        leaveTypeRepo.findByCode.mockResolvedValueOnce({
+          _id: compOffLeaveTypeId,
+          code: 'COMP_OFF',
+        } as LeaveTypeLean);
+        leaveBalanceRepo.manualAdjust.mockResolvedValueOnce({
+          _id: new Types.ObjectId(),
+          availableBalance: 0,
+        } as LeaveBalanceLean);
+        leaveTransactionRepo.create.mockResolvedValueOnce(
+          {} as LeaveTransactionLean,
+        );
+
+        const first = await service.expireApprovedCompOffs();
+        const second = await service.expireApprovedCompOffs();
+
+        expect(first).toEqual(
+          expect.objectContaining({
+            evaluatedCount: 1,
+            expiredCount: 1,
+            skippedCount: 0,
+            errorCount: 0,
+          }),
+        );
+        expect(second).toEqual(
+          expect.objectContaining({
+            evaluatedCount: 0,
+            expiredCount: 0,
+            skippedCount: 0,
+            errorCount: 0,
+          }),
+        );
+      } finally {
+        jest.useRealTimers();
+      }
     });
   });
 });

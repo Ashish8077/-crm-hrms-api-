@@ -2,6 +2,11 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { Types } from 'mongoose';
 import { AuthorizationService } from './authorization.service';
+import {
+  invalidateRequestAuthStore,
+  primeRequestUserRoleIds,
+  runWithRequestAuthContext,
+} from './authorization-request-context';
 import { UserRepository } from '../users/repositories/user.repository';
 import { RoleRepository } from '../roles/repositories/role.repository';
 import { PermissionRepository } from '../permissions/repositories/permission.repository';
@@ -599,14 +604,14 @@ describe('AuthorizationService', () => {
       });
     });
 
-    it('should grant CRM access and defaultRoute /crm for users possessing reports.view permission', async () => {
+    it('should NOT grant CRM access for generic reports.view permission alone', async () => {
       const roleId = new Types.ObjectId();
       const permId = new Types.ObjectId();
 
       roleRepository.findActiveByIds.mockResolvedValue([
         {
           _id: roleId,
-          key: 'sales_analyst',
+          key: 'hr_reporter',
           permissionIds: [permId],
         } as any,
       ]);
@@ -623,20 +628,20 @@ describe('AuthorizationService', () => {
       const result = await service.resolveUserModuleAccess([roleId]);
 
       expect(result).toEqual({
-        hasCrmAccess: true,
+        hasCrmAccess: false,
         hasHrmsAccess: false,
-        defaultRoute: '/crm',
+        defaultRoute: null,
       });
     });
 
-    it('should grant CRM access and defaultRoute /crm for users possessing reports.export permission', async () => {
+    it('should NOT grant CRM access for generic reports.export permission alone', async () => {
       const roleId = new Types.ObjectId();
       const permId = new Types.ObjectId();
 
       roleRepository.findActiveByIds.mockResolvedValue([
         {
           _id: roleId,
-          key: 'sales_auditor',
+          key: 'hr_auditor',
           permissionIds: [permId],
         } as any,
       ]);
@@ -646,6 +651,43 @@ describe('AuthorizationService', () => {
           _id: permId,
           module: 'reports',
           key: 'reports.export',
+          isActive: true,
+        } as any,
+      ]);
+
+      const result = await service.resolveUserModuleAccess([roleId]);
+
+      expect(result).toEqual({
+        hasCrmAccess: false,
+        hasHrmsAccess: false,
+        defaultRoute: null,
+      });
+    });
+
+    it('should grant CRM access for tasks, activities, and explicit CRM sales.reports permissions', async () => {
+      const roleId = new Types.ObjectId();
+      const tasksPermId = new Types.ObjectId();
+      const activitiesPermId = new Types.ObjectId();
+
+      roleRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: roleId,
+          key: 'sales_ops',
+          permissionIds: [tasksPermId, activitiesPermId],
+        } as any,
+      ]);
+
+      permissionRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: tasksPermId,
+          module: 'tasks',
+          key: 'tasks.view',
+          isActive: true,
+        } as any,
+        {
+          _id: activitiesPermId,
+          module: 'activities',
+          key: 'activities.view',
           isActive: true,
         } as any,
       ]);
@@ -795,6 +837,157 @@ describe('AuthorizationService', () => {
           defaultRoute: '/hrms',
         },
       });
+    });
+  });
+
+  describe('Per-request authorization caching and live revocation', () => {
+    it('deduplicates resolveUserAuthContext, hasPermissions, hasAnyPermission, and hasPermission within one HTTP request context', async () => {
+      const userId = new Types.ObjectId();
+      const role1Id = new Types.ObjectId();
+      const role2Id = new Types.ObjectId();
+      const permLeadViewId = new Types.ObjectId();
+      const permLeaveApproveId = new Types.ObjectId();
+
+      roleRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: role1Id,
+          key: 'sales-executive',
+          name: 'Sales Executive',
+          permissionIds: [permLeadViewId],
+        } as any,
+        {
+          _id: role2Id,
+          key: 'hr-manager',
+          name: 'HR Manager',
+          permissionIds: [permLeaveApproveId],
+        } as any,
+      ]);
+
+      permissionRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: permLeadViewId,
+          module: 'leads',
+          key: 'leads.view',
+          isActive: true,
+        } as any,
+        {
+          _id: permLeaveApproveId,
+          module: 'leaves',
+          key: 'leaves.approve',
+          isActive: true,
+        } as any,
+      ]);
+
+      await runWithRequestAuthContext(async () => {
+        primeRequestUserRoleIds(userId, [role1Id, role2Id]);
+
+        const ctx1 = await service.resolveUserAuthContext([role1Id, role2Id]);
+        const guardCheck1 = await service.hasPermissions(
+          [role1Id, role2Id],
+          ['leads.view'],
+        );
+        const anyCheck = await service.hasAnyPermission(
+          [role1Id, role2Id],
+          ['deals.view', 'leaves.approve'],
+        );
+        const actorCheck1 = await service.hasPermission(userId, 'leads.view');
+        const actorCheck2 = await service.hasPermission(
+          userId,
+          'leaves.approve',
+        );
+        const deniedCheck = await service.hasPermission(
+          userId,
+          'payroll.manage',
+        );
+        const ctx2 = await service.resolveUserAuthContext([role2Id, role1Id]);
+
+        expect(guardCheck1).toBe(true);
+        expect(anyCheck).toBe(true);
+        expect(actorCheck1).toBe(true);
+        expect(actorCheck2).toBe(true);
+        expect(deniedCheck).toBe(false);
+        expect(ctx1).toEqual(ctx2);
+      });
+
+      // Exactly 2 DB queries total (1x roleRepository.findActiveByIds + 1x permissionRepository.findActiveByIds)
+      // across 7 authorization calls, with 0 calls to userRepository or findActiveByKeys/Key
+      expect(roleRepository.findActiveByIds).toHaveBeenCalledTimes(1);
+      expect(permissionRepository.findActiveByIds).toHaveBeenCalledTimes(1);
+      expect(userRepository.findById).not.toHaveBeenCalled();
+      expect(permissionRepository.findActiveByKeys).not.toHaveBeenCalled();
+      expect(permissionRepository.findActiveByKey).not.toHaveBeenCalled();
+    });
+
+    it('reflects live role and permission revocation on the very next request with zero cross-request caching', async () => {
+      const roleId = new Types.ObjectId();
+      const permId = new Types.ObjectId();
+
+      roleRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: roleId,
+          key: 'sales-executive',
+          name: 'Sales Executive',
+          permissionIds: [permId],
+        } as any,
+      ]);
+      permissionRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: permId,
+          module: 'deals',
+          key: 'deals.view',
+          isActive: true,
+        } as any,
+      ]);
+
+      const firstAllowed = await runWithRequestAuthContext(() =>
+        service.hasPermissions([roleId], ['deals.view']),
+      );
+      expect(firstAllowed).toBe(true);
+
+      // Simulate role/permission revocation in DB before next HTTP request
+      roleRepository.findActiveByIds.mockResolvedValue([]);
+      permissionRepository.findActiveByIds.mockResolvedValue([]);
+
+      const secondAllowed = await runWithRequestAuthContext(() =>
+        service.hasPermissions([roleId], ['deals.view']),
+      );
+      expect(secondAllowed).toBe(false);
+      expect(roleRepository.findActiveByIds).toHaveBeenCalledTimes(2);
+    });
+
+    it('invalidateRequestAuthStore clears cached request state within the same request', async () => {
+      const roleId = new Types.ObjectId();
+      const permId = new Types.ObjectId();
+
+      roleRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: roleId,
+          key: 'sales-executive',
+          name: 'Sales Executive',
+          permissionIds: [permId],
+        } as any,
+      ]);
+      permissionRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: permId,
+          module: 'leads',
+          key: 'leads.view',
+          isActive: true,
+        } as any,
+      ]);
+
+      await runWithRequestAuthContext(async () => {
+        expect(await service.hasPermissions([roleId], ['leads.view'])).toBe(
+          true,
+        );
+        invalidateRequestAuthStore();
+        roleRepository.findActiveByIds.mockResolvedValue([]);
+        expect(await service.hasPermissions([roleId], ['leads.view'])).toBe(
+          false,
+        );
+      });
+
+      expect(roleRepository.findActiveByIds).toHaveBeenCalledTimes(2);
     });
   });
 });
