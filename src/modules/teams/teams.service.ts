@@ -31,7 +31,7 @@ export class TeamsService {
     @InjectConnection() private readonly connection: Connection,
     @Optional() private readonly employeeRepository?: EmployeeRepository,
     @Optional() private readonly departmentRepository?: DepartmentRepository,
-  ) { }
+  ) {}
 
   private async lockActiveDepartment(
     departmentId: Types.ObjectId,
@@ -276,14 +276,9 @@ export class TeamsService {
           // Atomically verify & lock department is active before activating team
           await this.lockActiveDepartment(
             team.departmentId,
+            'Cannot activate team while its department is inactive',
+            ts,
           );
-          if (!department.isActive) {
-            throw new AppError(
-              ErrorCode.VALIDATION_ERROR,
-              'Cannot activate team while its department is inactive',
-              HttpStatus.BAD_REQUEST,
-            );
-          }
         } else {
           await assertNoActiveEmployeesInOrgUnit(
             this.connection,
@@ -338,6 +333,22 @@ export class TeamsService {
             'Team not found',
             HttpStatus.NOT_FOUND,
           );
+        }
+
+        if (this.employeeRepository) {
+          const hasActiveEmployees =
+            await this.employeeRepository.existsActiveReference(
+              'teamId',
+              id,
+              ts,
+            );
+          if (hasActiveEmployees) {
+            throw new AppError(
+              ErrorCode.VALIDATION_ERROR,
+              'Cannot delete team while active employees are assigned',
+              HttpStatus.CONFLICT,
+            );
+          }
         }
 
         await assertNoActiveEmployeesInOrgUnit(

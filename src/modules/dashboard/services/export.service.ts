@@ -29,7 +29,7 @@ export class ExportService {
     private readonly activityModel: Model<CrmActivityDocument>,
     @InjectModel(Task.name)
     private readonly taskModel: Model<TaskDocument>,
-  ) { }
+  ) {}
 
   /**
    * Sanitizes string values to prevent formula injection in CSV/Excel.
@@ -93,18 +93,16 @@ export class ExportService {
     }
 
     // Build query filter
-    const filter: Record<string, unknown> = { deletedAt: null };
-    if (scope.ownerIds.length === 0) {
-      filter.ownerId = { $in: [] };
-    } else if (scope.scopeLevel !== 'ORGANIZATION') {
-      if (entity === 'leads' || entity === 'deals') {
-        filter.ownerId = { $in: scope.ownerIds };
-      } else if (entity === 'activities') {
-        filter.performedBy = { $in: scope.ownerIds };
-      } else if (entity === 'tasks') {
-        filter.assignedTo = { $in: scope.ownerIds };
-      }
-    }
+    const ownerField =
+      entity === 'activities'
+        ? 'performedBy'
+        : entity === 'tasks'
+          ? 'assignedTo'
+          : 'ownerId';
+    const filter: Record<string, unknown> = {
+      deletedAt: null,
+      ...buildOwnerIdScopeFilter(scope, ownerField),
+    };
 
     if (dto.startDate || dto.endDate) {
       const dateField = entity === 'activities' ? 'activityDate' : 'createdAt';
@@ -181,7 +179,7 @@ export class ExportService {
       res.write('\uFEFF');
       res.write(
         selectedFields.map((f: string) => this.escapeCsvCell(f)).join(',') +
-        '\r\n',
+          '\r\n',
       );
 
       for await (const row of cursor) {

@@ -13,7 +13,7 @@ export class DealAnalyticsService {
   constructor(
     @InjectModel(Deal.name)
     private readonly dealModel: Model<DealDocumentType>,
-  ) { }
+  ) {}
 
   private buildDateFilter(startDate?: string, endDate?: string) {
     if (!startDate && !endDate) return {};
@@ -28,13 +28,7 @@ export class DealAnalyticsService {
   }
 
   private buildScopeOwnerMatch(scope: DataScope): Record<string, unknown> {
-    if (scope.ownerIds.length === 0) {
-      return { ownerId: { $in: [] } };
-    }
-    if (scope.scopeLevel === 'ORGANIZATION') {
-      return {};
-    }
-    return { ownerId: { $in: scope.ownerIds } };
+    return buildOwnerIdScopeFilter(scope, 'ownerId');
   }
 
   async getDealKpiSummary(
@@ -158,10 +152,10 @@ export class DealAnalyticsService {
       },
       financialMetrics: scope.canViewFinancial
         ? {
-          totalRevenue,
-          avgDealSize,
-          pipelineValue,
-        }
+            totalRevenue,
+            avgDealSize,
+            pipelineValue,
+          }
         : null,
       financialDataHidden: !scope.canViewFinancial,
     };

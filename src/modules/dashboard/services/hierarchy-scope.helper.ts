@@ -1,5 +1,9 @@
-import { Types } from 'mongoose';
-import { DataScope } from '../types/data-scope.types';
+import {
+  DataScope,
+  ScopeRefValue,
+  extractScopeRefIdString,
+  isUnrestrictedOrgScope,
+} from '../types/data-scope.types';
 
 export interface OwnerScopeFilterOptions {
   ownerField?: string;
@@ -28,6 +32,10 @@ export function buildOwnerScopeFilter(
   const baseFilter: Record<string, unknown> = includeDeletedFilter
     ? { deletedAt: null }
     : {};
+
+  if (isUnrestrictedOrgScope(scope)) {
+    return baseFilter;
+  }
 
   if (scope.ownerIds.length === 0) {
     return { ...baseFilter, [ownerField]: { $in: [] } };
@@ -69,10 +77,10 @@ export function buildOwnerScopeFilter(
  */
 export function isEntityWithinDataScope(
   entity: {
-    ownerId?: Types.ObjectId | string | null;
-    assignedTo?: Types.ObjectId | string | null;
-    createdBy?: Types.ObjectId | string | null;
-    performedBy?: Types.ObjectId | string | null;
+    ownerId?: ScopeRefValue;
+    assignedTo?: ScopeRefValue;
+    createdBy?: ScopeRefValue;
+    performedBy?: ScopeRefValue;
   } | null,
   scope: DataScope,
   options: {
@@ -80,11 +88,19 @@ export function isEntityWithinDataScope(
     fallbackToCreator?: boolean;
   } = {},
 ): boolean {
-  if (!entity || scope.ownerIds.length === 0) {
+  if (!entity) {
     return false;
   }
 
   const { allowUnassignedForOrg = true, fallbackToCreator = true } = options;
+
+  if (isUnrestrictedOrgScope(scope) && allowUnassignedForOrg) {
+    return true;
+  }
+
+  if (scope.ownerIds.length === 0) {
+    return false;
+  }
 
   if (scope.scopeLevel === 'ORGANIZATION' && allowUnassignedForOrg) {
     return true;
@@ -92,14 +108,18 @@ export function isEntityWithinDataScope(
 
   const ownerSet = new Set(scope.ownerIds.map((id) => id.toString()));
 
-  const primaryOwner =
-    entity.ownerId ?? entity.assignedTo ?? entity.performedBy ?? null;
+  const primaryOwner = extractScopeRefIdString(
+    entity.ownerId ?? entity.assignedTo ?? entity.performedBy ?? null,
+  );
   if (primaryOwner) {
-    return ownerSet.has(primaryOwner.toString());
+    return ownerSet.has(primaryOwner);
   }
 
-  if (fallbackToCreator && entity.createdBy) {
-    return ownerSet.has(entity.createdBy.toString());
+  const creatorId = fallbackToCreator
+    ? extractScopeRefIdString(entity.createdBy)
+    : null;
+  if (creatorId) {
+    return ownerSet.has(creatorId);
   }
 
   return false;

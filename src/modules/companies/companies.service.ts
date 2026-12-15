@@ -37,7 +37,13 @@ import {
   StorageOperationType,
 } from '../storage/schemas/failed-storage-operation.schema';
 import { DataScopeService } from '../dashboard/services/data-scope.service';
-import { DataScope } from '../dashboard/types/data-scope.types';
+import {
+  DataScope,
+  buildCrmRecordScopeCondition,
+  isCrmRecordInScope,
+  isOwnerIdAllowedInScope,
+  isUnrestrictedOrgScope,
+} from '../dashboard/types/data-scope.types';
 import { DASHBOARD_DEALS_EPOCH_KEY } from '../dashboard/constants/dashboard-cache.constant';
 import { AuthorizationService } from '../authorization/authorization.service';
 import { PermissionKeys } from '../permissions/constants/permission.constant';
@@ -169,7 +175,7 @@ export class CompaniesService {
     @InjectModel(Quotation.name)
     private readonly quotationModel: Model<QuotationDocument>,
     @InjectConnection() private readonly connection: Connection,
-  ) { }
+  ) {}
 
   private async normalizeCaller(
     actorOrCaller: AuthenticatedUser | Types.ObjectId,
@@ -230,25 +236,7 @@ export class CompaniesService {
     },
     scope: DataScope,
   ): boolean {
-    if (scope.ownerIds.length === 0) {
-      return false;
-    }
-
-    const ownerStr = record.ownerId ? record.ownerId.toString() : null;
-    const createdByStr = record.createdBy ? record.createdBy.toString() : null;
-
-    if (scope.scopeLevel === 'ORGANIZATION') {
-      return true;
-    }
-
-    if (ownerStr) {
-      return scope.ownerIds.some((id) => id.toString() === ownerStr);
-    }
-
-    return Boolean(
-      createdByStr &&
-      scope.ownerIds.some((id) => id.toString() === createdByStr),
-    );
+    return isCrmRecordInScope(record, scope);
   }
 
   private assertCompanyAccess(
@@ -491,9 +479,9 @@ export class CompaniesService {
     const normalizedDto: CreateCompanyDto =
       resolvedOwnerId !== undefined
         ? {
-          ...dto,
-          ownerId: resolvedOwnerId ? resolvedOwnerId.toString() : undefined,
-        }
+            ...dto,
+            ownerId: resolvedOwnerId ? resolvedOwnerId.toString() : undefined,
+          }
         : dto;
 
     if (normalizedDto.parentCompanyId) {
@@ -586,11 +574,11 @@ export class CompaniesService {
 
           const allowedParent =
             parsed.parentCompany &&
-              this.isRecordWithinScope(parsed.parentCompany, scope)
+            this.isRecordWithinScope(parsed.parentCompany, scope)
               ? {
-                _id: new Types.ObjectId(parsed.parentCompany.id),
-                name: parsed.parentCompany.name,
-              }
+                  _id: new Types.ObjectId(parsed.parentCompany.id),
+                  name: parsed.parentCompany.name,
+                }
               : null;
 
           response = CompanyMapper.toResponse(
@@ -653,13 +641,13 @@ export class CompaniesService {
         owner: ownerRef,
         parentCompany: parentDoc
           ? {
-            id: parentDoc._id.toString(),
-            name: parentDoc.name,
-            ownerId: parentDoc.ownerId ? parentDoc.ownerId.toString() : null,
-            createdBy: parentDoc.createdBy
-              ? parentDoc.createdBy.toString()
-              : null,
-          }
+              id: parentDoc._id.toString(),
+              name: parentDoc.name,
+              ownerId: parentDoc.ownerId ? parentDoc.ownerId.toString() : null,
+              createdBy: parentDoc.createdBy
+                ? parentDoc.createdBy.toString()
+                : null,
+            }
           : null,
       };
 
@@ -762,17 +750,7 @@ export class CompaniesService {
     );
     const primary = scopedContacts.find((c) => c.isPrimaryContact) ?? null;
 
-    const ownerScopeMatch =
-      scope.ownerIds.length === 0
-        ? { ownerId: { $in: [] } }
-        : scope.scopeLevel === 'ORGANIZATION'
-          ? {}
-          : {
-            $or: [
-              { ownerId: { $in: scope.ownerIds } },
-              { ownerId: null, createdBy: { $in: scope.ownerIds } },
-            ],
-          };
+    const ownerScopeMatch = buildCrmRecordScopeCondition(scope);
 
     const contactLeadIds = scopedContacts
       .map((c) => c.leadId)
@@ -791,46 +769,46 @@ export class CompaniesService {
     const [leads, deals, quotations] = await Promise.all([
       canLeads && leadOrConditions.length > 0
         ? this.leadModel
-          .find({
-            $and: [
-              { deletedAt: null },
-              ownerScopeMatch,
-              { $or: leadOrConditions },
-            ],
-          })
-          .select(
-            '_id firstName lastName email phone status source priority companyName estimatedValue ownerId createdAt',
-          )
-          .sort({ createdAt: -1 })
-          .limit(50)
-          .lean()
-          .exec()
+            .find({
+              $and: [
+                { deletedAt: null },
+                ownerScopeMatch,
+                { $or: leadOrConditions },
+              ],
+            })
+            .select(
+              '_id firstName lastName email phone status source priority companyName estimatedValue ownerId createdAt',
+            )
+            .sort({ createdAt: -1 })
+            .limit(50)
+            .lean()
+            .exec()
         : Promise.resolve([]),
       canDeals
         ? this.dealModel
-          .find({
-            $and: [{ deletedAt: null }, ownerScopeMatch, { companyId }],
-          })
-          .select(
-            '_id title stage status amount currency probability expectedCloseDate ownerId createdAt',
-          )
-          .sort({ createdAt: -1 })
-          .limit(50)
-          .lean()
-          .exec()
+            .find({
+              $and: [{ deletedAt: null }, ownerScopeMatch, { companyId }],
+            })
+            .select(
+              '_id title stage status amount currency probability expectedCloseDate ownerId createdAt',
+            )
+            .sort({ createdAt: -1 })
+            .limit(50)
+            .lean()
+            .exec()
         : Promise.resolve([]),
       canQuotes
         ? this.quotationModel
-          .find({
-            $and: [{ deletedAt: null }, ownerScopeMatch, { companyId }],
-          })
-          .select(
-            '_id quoteNumber title status approvalStatus grandTotalMinor currency expiryDate ownerId createdAt',
-          )
-          .sort({ createdAt: -1 })
-          .limit(50)
-          .lean()
-          .exec()
+            .find({
+              $and: [{ deletedAt: null }, ownerScopeMatch, { companyId }],
+            })
+            .select(
+              '_id quoteNumber title status approvalStatus grandTotalMinor currency expiryDate ownerId createdAt',
+            )
+            .sort({ createdAt: -1 })
+            .limit(50)
+            .lean()
+            .exec()
         : Promise.resolve([]),
     ]);
 
@@ -838,13 +816,13 @@ export class CompaniesService {
       contacts: scopedContacts.map((c) => ContactMapper.toResponse(c)),
       primaryContact: primary
         ? {
-          id: primary._id.toString(),
-          firstName: primary.firstName,
-          lastName: primary.lastName,
-          email: primary.email,
-          phone: primary.phone,
-          jobTitle: primary.jobTitle ?? null,
-        }
+            id: primary._id.toString(),
+            firstName: primary.firstName,
+            lastName: primary.lastName,
+            email: primary.email,
+            phone: primary.phone,
+            jobTitle: primary.jobTitle ?? null,
+          }
         : null,
       leads: leads.map((l) => ({
         id: l._id.toString(),
@@ -1041,8 +1019,8 @@ export class CompaniesService {
       await this.contactRepository.findIdsByCompanyId(id);
     const childCompanyIds =
       dto.name !== undefined &&
-        dto.name !== existing.name &&
-        typeof this.companyRepository.findIdsByParentCompanyId === 'function'
+      dto.name !== existing.name &&
+      typeof this.companyRepository.findIdsByParentCompanyId === 'function'
         ? await this.companyRepository.findIdsByParentCompanyId(id)
         : [];
     await this.invalidateCompanyCaches(id, linkedContactIds);
@@ -1262,9 +1240,9 @@ export class CompaniesService {
       { key: 'employeeCountRange', label: 'Employee Range' },
       ...(scope.canViewFinancial
         ? [
-          { key: 'annualRevenue', label: 'Annual Revenue' },
-          { key: 'currency', label: 'Currency' },
-        ]
+            { key: 'annualRevenue', label: 'Annual Revenue' },
+            { key: 'currency', label: 'Currency' },
+          ]
         : []),
       { key: 'city', label: 'City' },
       { key: 'state', label: 'State' },

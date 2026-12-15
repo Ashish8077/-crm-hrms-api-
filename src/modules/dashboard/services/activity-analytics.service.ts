@@ -20,7 +20,7 @@ export class ActivityAnalyticsService {
     private readonly activityModel: Model<CrmActivityDocument>,
     @InjectModel(Task.name)
     private readonly taskModel: Model<TaskDocument>,
-  ) { }
+  ) {}
 
   private buildDateFilter(startDate?: string, endDate?: string) {
     if (!startDate && !endDate) return {};
@@ -35,23 +35,11 @@ export class ActivityAnalyticsService {
   }
 
   private buildPerformedByMatch(scope: DataScope): Record<string, unknown> {
-    if (scope.ownerIds.length === 0) {
-      return { performedBy: { $in: [] } };
-    }
-    if (scope.scopeLevel === 'ORGANIZATION') {
-      return {};
-    }
-    return { performedBy: { $in: scope.ownerIds } };
+    return buildOwnerIdScopeFilter(scope, 'performedBy');
   }
 
   private buildAssignedToMatch(scope: DataScope): Record<string, unknown> {
-    if (scope.ownerIds.length === 0) {
-      return { assignedTo: { $in: [] } };
-    }
-    if (scope.scopeLevel === 'ORGANIZATION') {
-      return {};
-    }
-    return { assignedTo: { $in: scope.ownerIds } };
+    return buildOwnerIdScopeFilter(scope, 'assignedTo');
   }
 
   async getActivityKpis(

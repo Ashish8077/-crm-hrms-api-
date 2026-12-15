@@ -15,6 +15,9 @@ interface WebhookRequest extends Request {
   rawBody?: Buffer;
 }
 
+export const VERIFIED_WEBHOOK_REQUESTS = new WeakSet<object>();
+export const VERIFIED_WEBHOOK_PAYLOADS = new WeakSet<object>();
+
 const MAX_WEBHOOK_TIMESTAMP_SKEW_MS = 5 * 60 * 1000;
 const HEX_SHA256_REGEX = /^[a-f0-9]{64}$/i;
 
@@ -94,6 +97,11 @@ export class QuotationWebhookGuard implements CanActivate {
       );
     }
 
+    const parsedBody: unknown = request.body;
+    if (parsedBody !== null && typeof parsedBody === 'object') {
+      VERIFIED_WEBHOOK_PAYLOADS.add(parsedBody);
+    }
+    VERIFIED_WEBHOOK_REQUESTS.add(request);
     return true;
   }
 

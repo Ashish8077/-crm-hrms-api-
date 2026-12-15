@@ -1196,6 +1196,7 @@ describe('LeadsService', () => {
     it('F-10: masks estimatedValue in findById when canViewFinancial is false', async () => {
       dataScopeService.resolveCallerDataScope.mockResolvedValueOnce({
         scopeLevel: 'ORGANIZATION',
+        isOrganizationUnrestricted: true,
         ownerIds: [actorId],
         callerUserId: actorId,
         canViewFinancial: false,

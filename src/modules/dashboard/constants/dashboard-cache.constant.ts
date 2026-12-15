@@ -27,16 +27,18 @@ export function buildDashboardCacheKey(
 ): string {
   // 1. Sort ownerIds before hashing and fold in authorization/visibility dimensions
   //    so users with identical ownerIds (e.g. HR vs Super Admin/Finance) NEVER collide.
-  const sortedIds = scope.ownerIds
-    .map((id) => id.toString())
-    .sort()
-    .join(',');
+  const scopeSubject = isUnrestrictedOrgScope(scope)
+    ? 'ORG_UNRESTRICTED'
+    : scope.ownerIds
+        .map((id) => id.toString())
+        .sort()
+        .join(',') || 'EMPTY_SCOPE';
 
   const visibilitySignature = [
     `fin=${scope.canViewFinancial ? '1' : '0'}`,
     `hr=${scope.canAccessHRData ? '1' : '0'}`,
     `scope=${scope.scopeLevel}`,
-    sortedIds || 'EMPTY_SCOPE',
+    scopeSubject,
   ].join('|');
 
   const scopeHash = crypto
@@ -48,9 +50,9 @@ export function buildDashboardCacheKey(
   // 2. Query hash
   const queryStr = queryParams
     ? Object.keys(queryParams)
-      .sort()
-      .map((k) => `${k}=${String(queryParams[k])}`)
-      .join('&')
+        .sort()
+        .map((k) => `${k}=${String(queryParams[k])}`)
+        .join('&')
     : '';
 
   const queryHash = crypto

@@ -101,10 +101,29 @@ export function buildOwnerIdScopeFilter(
   return { [field]: { $in: scope.ownerIds } };
 }
 
+export function extractScopeRefIdString(value: unknown): string | null {
+  if (!value) {
+    return null;
+  }
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (value instanceof Types.ObjectId) {
+    return value.toHexString();
+  }
+  if (typeof value === 'object' && '_id' in value) {
+    return extractScopeRefIdString((value as { _id?: unknown })._id);
+  }
+  return null;
+}
+
+export type ScopeRefValue =
+  Types.ObjectId | string | { _id?: Types.ObjectId | string | null } | null;
+
 export function isCrmRecordInScope(
   record: {
-    ownerId?: Types.ObjectId | string | null;
-    createdBy?: Types.ObjectId | string | null;
+    ownerId?: ScopeRefValue;
+    createdBy?: ScopeRefValue;
   },
   scope: DataScope,
 ): boolean {
@@ -116,8 +135,8 @@ export function isCrmRecordInScope(
     return false;
   }
 
-  const ownerStr = record.ownerId ? record.ownerId.toString() : null;
-  const createdByStr = record.createdBy ? record.createdBy.toString() : null;
+  const ownerStr = extractScopeRefIdString(record.ownerId);
+  const createdByStr = extractScopeRefIdString(record.createdBy);
 
   if (scope.scopeLevel === 'ORGANIZATION') {
     if (!ownerStr) return true;

@@ -10,7 +10,7 @@ export class LeadAnalyticsService {
   constructor(
     @InjectModel(Lead.name)
     private readonly leadModel: Model<LeadDocumentType>,
-  ) { }
+  ) {}
 
   private buildDateFilter(startDate?: string, endDate?: string) {
     if (!startDate && !endDate) return {};
@@ -25,13 +25,7 @@ export class LeadAnalyticsService {
   }
 
   private buildScopeOwnerMatch(scope: DataScope): Record<string, unknown> {
-    if (scope.ownerIds.length === 0) {
-      return { ownerId: { $in: [] } };
-    }
-    if (scope.scopeLevel === 'ORGANIZATION') {
-      return {};
-    }
-    return { ownerId: { $in: scope.ownerIds } };
+    return buildOwnerIdScopeFilter(scope, 'ownerId');
   }
 
   async getLeadKpiSummary(

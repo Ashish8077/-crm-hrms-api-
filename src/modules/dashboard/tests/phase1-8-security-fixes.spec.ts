@@ -29,6 +29,7 @@ describe('Phase 1.8 — Analytics, Quota, Export, Custom Reports & Rep API Secur
 
   const privilegedScope: DataScope = {
     scopeLevel: 'ORGANIZATION',
+    isOrganizationUnrestricted: true,
     ownerIds: [userA, userB],
     callerUserId: userA,
     canViewFinancial: true,
@@ -620,6 +621,7 @@ describe('Phase 1.8 — Analytics, Quota, Export, Custom Reports & Rep API Secur
 
     await activityAnalytics.getOverdueTasksCount({
       ...privilegedScope,
+      isOrganizationUnrestricted: false,
       ownerIds: [],
     });
     expect(taskModel.countDocuments).toHaveBeenLastCalledWith(
@@ -730,7 +732,11 @@ describe('Phase 1.8 — Analytics, Quota, Export, Custom Reports & Rep API Secur
     expect(customDealFind).toHaveBeenCalledWith({ deletedAt: null });
 
     await dash.runCustomReport(
-      { ...privilegedScope, ownerIds: [] },
+      {
+        ...privilegedScope,
+        isOrganizationUnrestricted: false,
+        ownerIds: [],
+      },
       { entity: 'deals', fields: ['stage', 'amount'], limit: 50 },
     );
     expect(customDealFind).toHaveBeenLastCalledWith({

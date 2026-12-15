@@ -96,7 +96,7 @@ export class DashboardService {
     @Optional()
     @InjectModel(User.name)
     private readonly userModel?: Model<UserDocument>,
-  ) { }
+  ) {}
 
   private async getCurrentDealsEpoch(): Promise<string> {
     if (typeof this.cacheService.getDealsEpoch === 'function') {
@@ -339,7 +339,7 @@ export class DashboardService {
         const requestedSortBy = query.sortBy || LeaderboardSortBy.DEALS_WON;
         const sortBy =
           !scope.canViewFinancial &&
-            requestedSortBy === LeaderboardSortBy.REVENUE
+          requestedSortBy === LeaderboardSortBy.REVENUE
             ? LeaderboardSortBy.DEALS_WON
             : requestedSortBy;
         rankings.sort((a, b) => {
@@ -506,7 +506,7 @@ export class DashboardService {
 
         const repName = employee
           ? `${employee.firstName} ${employee.lastName}`.trim() ||
-          employee.workEmail
+            employee.workEmail
           : `User ${targetUserIdStr.slice(-6)}`;
 
         const wonRevenueByCurrency = (
@@ -740,24 +740,16 @@ export class DashboardService {
     }
 
     // Base query filter (preserve offboarded owners for ORGANIZATION historical analytics, fail closed on empty ownerIds)
-    const filter: Record<string, unknown> = { deletedAt: null };
-    if (scope.ownerIds.length === 0) {
-      if (entity === 'leads' || entity === 'deals') {
-        filter.ownerId = { $in: [] };
-      } else if (entity === 'activities') {
-        filter.performedBy = { $in: [] };
-      } else if (entity === 'tasks') {
-        filter.assignedTo = { $in: [] };
-      }
-    } else if (scope.scopeLevel !== 'ORGANIZATION') {
-      if (entity === 'leads' || entity === 'deals') {
-        filter.ownerId = { $in: scope.ownerIds };
-      } else if (entity === 'activities') {
-        filter.performedBy = { $in: scope.ownerIds };
-      } else if (entity === 'tasks') {
-        filter.assignedTo = { $in: scope.ownerIds };
-      }
-    }
+    const ownerField =
+      entity === 'activities'
+        ? 'performedBy'
+        : entity === 'tasks'
+          ? 'assignedTo'
+          : 'ownerId';
+    const filter: Record<string, unknown> = {
+      deletedAt: null,
+      ...buildOwnerIdScopeFilter(scope, ownerField),
+    };
 
     if (dto.startDate || dto.endDate) {
       const dateField = entity === 'activities' ? 'activityDate' : 'createdAt';
@@ -785,9 +777,9 @@ export class DashboardService {
           $group: {
             _id: splitDealsByCurrency
               ? {
-                groupKey: `$${dto.groupBy}`,
-                currency: { $ifNull: ['$currency', DEFAULT_CURRENCY] },
-              }
+                  groupKey: `$${dto.groupBy}`,
+                  currency: { $ifNull: ['$currency', DEFAULT_CURRENCY] },
+                }
               : `$${dto.groupBy}`,
             count: { $sum: 1 },
             ...(selectedFields.includes('amount')
@@ -834,8 +826,8 @@ export class DashboardService {
     const sortDirection = dto.sortOrder === 'asc' ? 1 : -1;
     const projectionFields =
       entity === 'deals' &&
-        selectedFields.includes('amount') &&
-        !selectedFields.includes('currency')
+      selectedFields.includes('amount') &&
+      !selectedFields.includes('currency')
         ? [...selectedFields, 'currency']
         : selectedFields;
 

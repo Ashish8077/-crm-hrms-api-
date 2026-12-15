@@ -25,7 +25,7 @@ export class CompanyRepository {
   constructor(
     @InjectModel(Company.name)
     private readonly companyModel: Model<CompanyDocumentType>,
-  ) { }
+  ) {}
 
   async create(
     data: Partial<Company>,
@@ -79,27 +79,7 @@ export class CompanyRepository {
   }
 
   private buildScopeCondition(scope?: DataScope): Record<string, unknown> {
-    if (!scope) {
-      return {};
-    }
-
-    // CRITICAL GUARANTEE: an empty ownerIds list NEVER yields unrestricted access.
-    if (scope.ownerIds.length === 0) {
-      return { ownerId: { $in: [] } };
-    }
-
-    if (scope.scopeLevel === 'ORGANIZATION') {
-      return {};
-    }
-
-    // SALES_DEPARTMENT, TEAM, and SELF: access own/team/department records plus
-    // unassigned records created within the same scope.
-    return {
-      $or: [
-        { ownerId: { $in: scope.ownerIds } },
-        { ownerId: null, createdBy: { $in: scope.ownerIds } },
-      ],
-    };
+    return buildCrmRecordScopeCondition(scope);
   }
 
   private buildFilterQuery(

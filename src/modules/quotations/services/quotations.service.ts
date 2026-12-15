@@ -38,8 +38,13 @@ import { UserStatus } from '../../users/constants/user-status.constant';
 import { AuthorizationService } from '../../authorization/authorization.service';
 import { PermissionKeys } from '../../permissions/constants/permission.constant';
 import { DataScopeService } from '../../dashboard/services/data-scope.service';
-import { DataScope } from '../../dashboard/types/data-scope.types';
+import {
+  DataScope,
+  isCrmRecordInScope,
+  isOwnerIdAllowedInScope,
+} from '../../dashboard/types/data-scope.types';
 import { isEntityWithinDataScope } from '../../dashboard/services/hierarchy-scope.helper';
+import { VERIFIED_WEBHOOK_PAYLOADS } from '../guards/quotation-webhook.guard';
 import { DashboardCacheService } from '../../dashboard/services/dashboard-cache.service';
 import { CrmNotificationsService } from '../../dashboard/services/crm-notifications.service';
 import { NotificationCategory } from '../../tasks/schemas/activity-notification.schema';
@@ -220,6 +225,30 @@ export class QuotationsService {
     };
   }
 
+  private async findScopedQuotationOrFail(
+    id: Types.ObjectId,
+    scope: DataScope,
+    session?: ClientSession,
+    notFoundMessage = 'Quotation not found',
+  ): Promise<QuotationLean> {
+    const quote = await this.quotationRepository.findById(id, scope, session);
+    if (!quote) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        notFoundMessage,
+        HttpStatus.NOT_FOUND,
+      );
+    }
+    if (!isCrmRecordInScope(quote, scope)) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'You do not have permission to access this quotation outside your authorized scope.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+    return quote;
+  }
+
   private async validateOwnerAssignment(
     requestedOwnerId: string | undefined,
     fallbackOwnerId: Types.ObjectId,
@@ -245,10 +274,7 @@ export class QuotationsService {
       );
     }
 
-    if (
-      ctx.scope.scopeLevel !== 'ORGANIZATION' &&
-      !ctx.scope.ownerIds.some((id) => id.equals(targetOwnerId))
-    ) {
+    if (!isOwnerIdAllowedInScope(targetOwnerId, ctx.scope)) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
         'Cannot assign quotation to an owner outside your reporting scope.',
@@ -891,8 +917,7 @@ export class QuotationsService {
 
     if (
       query.ownerId &&
-      ctx.scope.scopeLevel !== 'ORGANIZATION' &&
-      !ctx.scope.ownerIds.some((id) => id.toString() === query.ownerId)
+      !isOwnerIdAllowedInScope(new Types.ObjectId(query.ownerId), ctx.scope)
     ) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
@@ -966,14 +991,7 @@ export class QuotationsService {
     actor: AuthenticatedUser,
   ): Promise<QuotationResponse> {
     const ctx = await this.resolveCallerContext(actor);
-    const quote = await this.quotationRepository.findById(id, ctx.scope);
-    if (!quote) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Quotation not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
+    const quote = await this.findScopedQuotationOrFail(id, ctx.scope);
     return QuotationMapper.toResponse(
       quote,
       ctx.canViewCost,
@@ -991,14 +1009,7 @@ export class QuotationsService {
     metadata?: ClientMetadata,
   ): Promise<QuotationResponse> {
     const ctx = await this.resolveCallerContext(actor);
-    const quote = await this.quotationRepository.findById(id, ctx.scope);
-    if (!quote) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Quotation not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
+    const quote = await this.findScopedQuotationOrFail(id, ctx.scope);
 
     if (
       quote.status !== QuotationStatus.DRAFT &&
@@ -1186,14 +1197,7 @@ export class QuotationsService {
     metadata?: ClientMetadata,
   ): Promise<QuotationResponse> {
     const ctx = await this.resolveCallerContext(actor);
-    const quote = await this.quotationRepository.findById(id, ctx.scope);
-    if (!quote) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Quotation not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
+    const quote = await this.findScopedQuotationOrFail(id, ctx.scope);
 
     const currentStatus = quote.status;
     const targetStatus = dto.status;
@@ -1405,14 +1409,7 @@ export class QuotationsService {
     actor: AuthenticatedUser,
   ): Promise<Buffer> {
     const ctx = await this.resolveCallerContext(actor);
-    const quote = await this.quotationRepository.findById(id, ctx.scope);
-    if (!quote) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Quotation not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
+    const quote = await this.findScopedQuotationOrFail(id, ctx.scope);
 
     const pdfBuffer = await this.pdfGeneratorService.generatePdfBuffer(
       quote,
@@ -1466,14 +1463,7 @@ export class QuotationsService {
     actor: AuthenticatedUser,
   ): Promise<{ buffer: Buffer; filename: string }> {
     const ctx = await this.resolveCallerContext(actor);
-    const quote = await this.quotationRepository.findById(id, ctx.scope);
-    if (!quote) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Quotation not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
+    const quote = await this.findScopedQuotationOrFail(id, ctx.scope);
 
     const buffer = await this.pdfGeneratorService.generatePdfBuffer(
       quote,
@@ -1496,14 +1486,7 @@ export class QuotationsService {
     metadata?: ClientMetadata,
   ): Promise<{ message: string; outboxId: string }> {
     const ctx = await this.resolveCallerContext(actor);
-    const quote = await this.quotationRepository.findById(id, ctx.scope);
-    if (!quote) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Quotation not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
+    const quote = await this.findScopedQuotationOrFail(id, ctx.scope);
 
     if (
       quote.status === QuotationStatus.EXPIRED ||
@@ -1665,14 +1648,12 @@ export class QuotationsService {
     actor: AuthenticatedUser,
   ): Promise<QuotationResponse> {
     const ctx = await this.resolveCallerContext(actor);
-    const original = await this.quotationRepository.findById(id, ctx.scope);
-    if (!original) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Original quotation not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
+    const original = await this.findScopedQuotationOrFail(
+      id,
+      ctx.scope,
+      undefined,
+      'Original quotation not found',
+    );
 
     const quoteNumber =
       await this.quotationSequenceRepository.getNextSequence();
@@ -1767,14 +1748,7 @@ export class QuotationsService {
     actor: AuthenticatedUser,
   ): Promise<QuotationResponse[]> {
     const ctx = await this.resolveCallerContext(actor);
-    const quote = await this.quotationRepository.findById(id, ctx.scope);
-    if (!quote) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Quotation not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
+    const quote = await this.findScopedQuotationOrFail(id, ctx.scope);
 
     const revisions = await this.quotationRepository.findRevisionsByRootId(
       quote.rootQuoteId,
@@ -1802,18 +1776,7 @@ export class QuotationsService {
 
     try {
       await session.withTransaction(async (s: ClientSession) => {
-        const current = await this.quotationRepository.findById(
-          id,
-          ctx.scope,
-          s,
-        );
-        if (!current) {
-          throw new AppError(
-            ErrorCode.RESOURCE_NOT_FOUND,
-            'Quotation not found',
-            HttpStatus.NOT_FOUND,
-          );
-        }
+        const current = await this.findScopedQuotationOrFail(id, ctx.scope, s);
 
         if (current.status === QuotationStatus.SUPERSEDED) {
           throw new AppError(
@@ -1995,14 +1958,7 @@ export class QuotationsService {
     actor: AuthenticatedUser,
   ): Promise<QuotationResponse> {
     const ctx = await this.resolveCallerContext(actor);
-    const quote = await this.quotationRepository.findById(id, ctx.scope);
-    if (!quote) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Quotation not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
+    const quote = await this.findScopedQuotationOrFail(id, ctx.scope);
 
     if (
       quote.status === QuotationStatus.SUPERSEDED ||
@@ -2067,14 +2023,7 @@ export class QuotationsService {
     actor: AuthenticatedUser,
   ): Promise<QuotationResponse> {
     const ctx = await this.resolveCallerContext(actor);
-    const quote = await this.quotationRepository.findById(id, ctx.scope);
-    if (!quote) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Quotation not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
+    const quote = await this.findScopedQuotationOrFail(id, ctx.scope);
 
     if (
       quote.approvalStatus === QuotationApprovalStatus.APPROVED ||
@@ -2124,14 +2073,7 @@ export class QuotationsService {
     metadata?: ClientMetadata,
   ): Promise<QuotationResponse> {
     const ctx = await this.resolveCallerContext(actor);
-    const quote = await this.quotationRepository.findById(id, ctx.scope);
-    if (!quote) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Quotation not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
+    const quote = await this.findScopedQuotationOrFail(id, ctx.scope);
 
     if (quote.ownerId && quote.ownerId.toString() === ctx.actorId.toString()) {
       throw new AppError(
@@ -2552,14 +2494,7 @@ export class QuotationsService {
 
     try {
       await session.withTransaction(async (s: ClientSession) => {
-        const quote = await this.quotationRepository.findById(id, ctx.scope, s);
-        if (!quote) {
-          throw new AppError(
-            ErrorCode.RESOURCE_NOT_FOUND,
-            'Quotation not found',
-            HttpStatus.NOT_FOUND,
-          );
-        }
+        const quote = await this.findScopedQuotationOrFail(id, ctx.scope, s);
 
         if (quote.status !== QuotationStatus.ACCEPTED) {
           throw new AppError(
@@ -2697,27 +2632,13 @@ export class QuotationsService {
   // ─────────────────────────────────────────────────────────────────────────────
   async getEmailHistory(id: Types.ObjectId, actor: AuthenticatedUser) {
     const ctx = await this.resolveCallerContext(actor);
-    const quote = await this.quotationRepository.findById(id, ctx.scope);
-    if (!quote) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Quotation not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
+    await this.findScopedQuotationOrFail(id, ctx.scope);
     return this.emailOutboxRepository.findByQuotationId(id);
   }
 
   async getActivityHistory(id: Types.ObjectId, actor: AuthenticatedUser) {
     const ctx = await this.resolveCallerContext(actor);
-    const quote = await this.quotationRepository.findById(id, ctx.scope);
-    if (!quote) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Quotation not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
+    await this.findScopedQuotationOrFail(id, ctx.scope);
     return this.activityLogRepository.findByQuotationId(id);
   }
 
@@ -2730,14 +2651,7 @@ export class QuotationsService {
     metadata?: ClientMetadata,
   ): Promise<{ message: string }> {
     const ctx = await this.resolveCallerContext(actor);
-    const quote = await this.quotationRepository.findById(id, ctx.scope);
-    if (!quote) {
-      throw new AppError(
-        ErrorCode.RESOURCE_NOT_FOUND,
-        'Quotation not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
+    const quote = await this.findScopedQuotationOrFail(id, ctx.scope);
 
     if (quote.status === QuotationStatus.ACCEPTED || quote.convertedToOrder) {
       throw new AppError(
@@ -2777,55 +2691,58 @@ export class QuotationsService {
     signature?: string,
     timestamp?: string,
   ): Promise<{ success: boolean }> {
-    const secret = process.env.EMAIL_WEBHOOK_SECRET;
-    if (!secret || secret.trim().length < 16) {
-      this.logger.warn(
-        'Email webhook rejected: EMAIL_WEBHOOK_SECRET is not configured.',
-      );
-      throw new AppError(
-        ErrorCode.UNAUTHORIZED,
-        'Webhook verification unavailable.',
-        HttpStatus.UNAUTHORIZED,
-      );
-    }
+    const verifiedByGuard = VERIFIED_WEBHOOK_PAYLOADS.delete(payload);
+    if (!verifiedByGuard) {
+      const secret = process.env.EMAIL_WEBHOOK_SECRET;
+      if (!secret || secret.trim().length < 16) {
+        this.logger.warn(
+          'Email webhook rejected: EMAIL_WEBHOOK_SECRET is not configured.',
+        );
+        throw new AppError(
+          ErrorCode.UNAUTHORIZED,
+          'Webhook verification unavailable.',
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
 
-    if (!signature || !timestamp) {
-      throw new AppError(
-        ErrorCode.UNAUTHORIZED,
-        'Missing required webhook authentication headers.',
-        HttpStatus.UNAUTHORIZED,
-      );
-    }
+      if (!signature || !timestamp) {
+        throw new AppError(
+          ErrorCode.UNAUTHORIZED,
+          'Missing required webhook authentication headers.',
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
 
-    const tsNum = Number(timestamp);
-    const tsMs = tsNum < 1e12 ? tsNum * 1000 : tsNum;
-    if (
-      !Number.isFinite(tsMs) ||
-      Math.abs(Date.now() - tsMs) > WEBHOOK_MAX_AGE_SECONDS * 1000
-    ) {
-      throw new AppError(
-        ErrorCode.UNAUTHORIZED,
-        'Webhook timestamp expired or invalid.',
-        HttpStatus.UNAUTHORIZED,
-      );
-    }
+      const tsNum = Number(timestamp);
+      const tsMs = tsNum < 1e12 ? tsNum * 1000 : tsNum;
+      if (
+        !Number.isFinite(tsMs) ||
+        Math.abs(Date.now() - tsMs) > WEBHOOK_MAX_AGE_SECONDS * 1000
+      ) {
+        throw new AppError(
+          ErrorCode.UNAUTHORIZED,
+          'Webhook timestamp expired or invalid.',
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
 
-    const expectedHex = createHmac('sha256', secret)
-      .update(`${timestamp}.${JSON.stringify(payload)}`)
-      .digest('hex');
+      const expectedHex = createHmac('sha256', secret)
+        .update(`${timestamp}.${JSON.stringify(payload)}`)
+        .digest('hex');
 
-    const normalizedSig = signature.startsWith('sha256=')
-      ? signature.slice('sha256='.length)
-      : signature;
+      const normalizedSig = signature.startsWith('sha256=')
+        ? signature.slice('sha256='.length)
+        : signature;
 
-    const sigBuf = Buffer.from(normalizedSig, 'utf8');
-    const expBuf = Buffer.from(expectedHex, 'utf8');
-    if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) {
-      throw new AppError(
-        ErrorCode.UNAUTHORIZED,
-        'Invalid webhook signature.',
-        HttpStatus.UNAUTHORIZED,
-      );
+      const sigBuf = Buffer.from(normalizedSig, 'utf8');
+      const expBuf = Buffer.from(expectedHex, 'utf8');
+      if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) {
+        throw new AppError(
+          ErrorCode.UNAUTHORIZED,
+          'Invalid webhook signature.',
+          HttpStatus.UNAUTHORIZED,
+        );
+      }
     }
 
     const { messageId, event } = payload;
@@ -3018,7 +2935,7 @@ export class QuotationsService {
       );
     }
     const requested = new Types.ObjectId(ownerIdStr);
-    const allowed = scope.ownerIds.some((id) => id.equals(requested));
+    const allowed = isOwnerIdAllowedInScope(requested, scope);
     if (!allowed) {
       throw new AppError(
         ErrorCode.FORBIDDEN,

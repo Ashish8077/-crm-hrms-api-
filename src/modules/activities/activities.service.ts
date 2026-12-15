@@ -7,7 +7,11 @@ import { ErrorCode } from '../../common/errors/error-codes';
 import { PaginatedResult } from '../../common/pagination/types/pagination.types';
 import { buildCsvDocument } from '../../common/utils/csv-export.util';
 import { DataScopeService } from '../dashboard/services/data-scope.service';
-import { DataScope } from '../dashboard/types/data-scope.types';
+import {
+  DataScope,
+  isOwnerIdAllowedInScope,
+  isUnrestrictedOrgScope,
+} from '../dashboard/types/data-scope.types';
 import { DASHBOARD_DEALS_EPOCH_KEY } from '../dashboard/constants/dashboard-cache.constant';
 import { RedisService } from '../../common/redis/redis.service';
 import { isEntityWithinDataScope } from '../dashboard/services/hierarchy-scope.helper';
@@ -71,7 +75,7 @@ export class ActivitiesService {
     @Optional() private readonly dataScopeService?: DataScopeService,
     @Optional() private readonly authorizationService?: AuthorizationService,
     @Optional() private readonly redisService?: RedisService,
-  ) { }
+  ) {}
 
   private async bumpAnalyticsEpoch(): Promise<void> {
     if (typeof this.redisService?.incr !== 'function') return;
@@ -371,12 +375,12 @@ export class ActivitiesService {
 
     const resolvedOrganizerId = dto.organizerId
       ? (
-        await this.validateActiveScopedUserIds(
-          [dto.organizerId],
-          scopeCtx?.scope,
-          'organizerId',
-        )
-      )[0]
+          await this.validateActiveScopedUserIds(
+            [dto.organizerId],
+            scopeCtx?.scope,
+            'organizerId',
+          )
+        )[0]
       : actorId;
 
     const resolvedAttendeeIds = await this.validateActiveScopedUserIds(
@@ -1095,12 +1099,12 @@ export class ActivitiesService {
       (item) =>
         inspectingOtherUser
           ? {
-            ...item,
-            subject: 'Busy',
-            description: null,
-            meetingNotes: null,
-            agenda: null,
-          }
+              ...item,
+              subject: 'Busy',
+              description: null,
+              meetingNotes: null,
+              agenda: null,
+            }
           : item,
     );
 

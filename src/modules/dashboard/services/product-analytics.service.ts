@@ -1,5 +1,4 @@
 import { ForbiddenException, Injectable, Optional } from '@nestjs/common';
-import { ForbiddenException, Injectable, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import type { Response } from 'express';
 import { Model, Types } from 'mongoose';
@@ -296,7 +295,9 @@ export class ProductAnalyticsService {
     private readonly permissionModel: Model<PermissionDocument>,
     @Optional()
     private readonly dataScopeService?: DataScopeService,
-  ) { }
+    @Optional()
+    private readonly authorizationService?: AuthorizationService,
+  ) {}
 
   async resolveFieldPermissions(
     caller?: AuthenticatedUser,
@@ -424,7 +425,7 @@ export class ProductAnalyticsService {
     if (query.ownerId) {
       const targetOwnerId = new Types.ObjectId(query.ownerId);
       requestedOwner = targetOwnerId;
-      if (!scope.ownerIds.some((id) => id.equals(targetOwnerId))) {
+      if (!isOwnerIdAllowedInScope(targetOwnerId, scope)) {
         throw new ForbiddenException(
           'Requested ownerId filter is outside your authorized DataScope.',
         );
@@ -506,11 +507,11 @@ export class ProductAnalyticsService {
       isUnrestrictedOrgScope(scope) && !query.ownerId
         ? {}
         : {
-          $or: [
-            { ownerId: { $in: effectiveOwnerIds } },
-            { ownerId: null, createdBy: { $in: effectiveOwnerIds } },
-          ],
-        };
+            $or: [
+              { ownerId: { $in: effectiveOwnerIds } },
+              { ownerId: null, createdBy: { $in: effectiveOwnerIds } },
+            ],
+          };
 
     const ownerScopeFilter: Record<string, unknown> =
       isUnrestrictedOrgScope(scope) && !query.ownerId
@@ -520,11 +521,11 @@ export class ProductAnalyticsService {
     const dateFilter =
       startDate || endDate
         ? {
-          createdAt: {
-            ...(startDate ? { $gte: startDate } : {}),
-            ...(endDate ? { $lte: endDate } : {}),
-          },
-        }
+            createdAt: {
+              ...(startDate ? { $gte: startDate } : {}),
+              ...(endDate ? { $lte: endDate } : {}),
+            },
+          }
         : {};
 
     const currencyUpper = query.currency?.trim().toUpperCase();
@@ -558,14 +559,14 @@ export class ProductAnalyticsService {
           ...(isUnrestrictedOrgScope(scope) && !query.ownerId
             ? {}
             : {
-              $or: [
-                { ownerId: { $in: effectiveOwnerIds } },
-                { requestedBy: { $in: effectiveOwnerIds } },
-                ...(!query.ownerId && fieldPermissions.canApproveDiscount
-                  ? [{ assignedApproverId: scope.callerUserId }]
-                  : []),
-              ],
-            }),
+                $or: [
+                  { ownerId: { $in: effectiveOwnerIds } },
+                  { requestedBy: { $in: effectiveOwnerIds } },
+                  ...(!query.ownerId && fieldPermissions.canApproveDiscount
+                    ? [{ assignedApproverId: scope.callerUserId }]
+                    : []),
+                ],
+              }),
           ...dateFilter,
           ...(query.productId
             ? { productId: new Types.ObjectId(query.productId) }
@@ -1261,26 +1262,26 @@ export class ProductAnalyticsService {
 
     const underperformingProducts =
       scope.scopeLevel === 'SALES_DEPARTMENT' ||
-        scope.scopeLevel === 'SALES_ORGANIZATION' ||
-        scope.scopeLevel === 'ORGANIZATION'
+      scope.scopeLevel === 'SALES_ORGANIZATION' ||
+      scope.scopeLevel === 'ORGANIZATION'
         ? Array.from(productMap.values())
-          .filter((p) => p.isActive)
-          .map((p) => {
-            const st = statsByProduct.get(p._id.toString());
-            return {
-              productId: p._id.toString(),
-              name: p.name,
-              sku: p.sku,
-              type: p.type,
-              categoryName: p.categoryName,
-              selectionCount: st?.selectionCount ?? 0,
-              wonDealValue: hideFinancial
-                ? null
-                : round2(st?.wonDealValue ?? 0),
-            };
-          })
-          .sort((a, b) => a.selectionCount - b.selectionCount)
-          .slice(0, 10)
+            .filter((p) => p.isActive)
+            .map((p) => {
+              const st = statsByProduct.get(p._id.toString());
+              return {
+                productId: p._id.toString(),
+                name: p.name,
+                sku: p.sku,
+                type: p.type,
+                categoryName: p.categoryName,
+                selectionCount: st?.selectionCount ?? 0,
+                wonDealValue: hideFinancial
+                  ? null
+                  : round2(st?.wonDealValue ?? 0),
+              };
+            })
+            .sort((a, b) => a.selectionCount - b.selectionCount)
+            .slice(0, 10)
         : undefined;
 
     const pendingDiscountApprovals = discountApprovals
@@ -1304,24 +1305,24 @@ export class ProductAnalyticsService {
 
     const pricingExceptions =
       !hideFinancial &&
-        (fieldPermissions.canViewFloorPrice ||
-          fieldPermissions.canApproveDiscount)
+      (fieldPermissions.canViewFloorPrice ||
+        fieldPermissions.canApproveDiscount)
         ? discountApprovals
-          .filter(
-            (d) =>
-              d.requestedDiscountPercent > d.repMaxDiscountSnapshot ||
-              (d.floorPriceSnapshot > 0 &&
-                d.requestedUnitPrice < d.floorPriceSnapshot),
-          )
-          .slice(0, 10)
-          .map((d) => ({
-            requestNumber: d.requestNumber,
-            productName: d.productName,
-            requestedDiscountPercent: d.requestedDiscountPercent,
-            commercialImpact: hideFinancial ? null : d.commercialImpact,
-            requiredTier: d.requiredTier,
-            status: d.status,
-          }))
+            .filter(
+              (d) =>
+                d.requestedDiscountPercent > d.repMaxDiscountSnapshot ||
+                (d.floorPriceSnapshot > 0 &&
+                  d.requestedUnitPrice < d.floorPriceSnapshot),
+            )
+            .slice(0, 10)
+            .map((d) => ({
+              requestNumber: d.requestNumber,
+              productName: d.productName,
+              requestedDiscountPercent: d.requestedDiscountPercent,
+              commercialImpact: hideFinancial ? null : d.commercialImpact,
+              requiredTier: d.requiredTier,
+              status: d.status,
+            }))
         : [];
 
     return {
@@ -1340,16 +1341,16 @@ export class ProductAnalyticsService {
       },
       ...(requestedOwner
         ? {
-          drillDownContext: {
-            targetUserId: requestedOwner.toString(),
-            targetName:
-              userMap.get(requestedOwner.toString())?.name ||
-              `User ${requestedOwner.toString().slice(-6)}`,
-            targetEmail: userMap.get(requestedOwner.toString())?.email || '',
-            scopeMode,
-            effectiveOwnerIdsCount: effectiveOwnerIds.length,
-          },
-        }
+            drillDownContext: {
+              targetUserId: requestedOwner.toString(),
+              targetName:
+                userMap.get(requestedOwner.toString())?.name ||
+                `User ${requestedOwner.toString().slice(-6)}`,
+              targetEmail: userMap.get(requestedOwner.toString())?.email || '',
+              scopeMode,
+              effectiveOwnerIdsCount: effectiveOwnerIds.length,
+            },
+          }
         : {}),
       kpis: {
         availableActiveProducts,
@@ -1500,11 +1501,11 @@ export class ProductAnalyticsService {
       avgDiscountPercent: p.avgDiscountPercent,
       ...(!hideFin
         ? {
-          currency: p.currency,
-          pipelineValue: p.pipelineValue ?? 0,
-          wonDealValue: p.wonDealValue ?? 0,
-          quotationValue: p.quotationValue ?? 0,
-        }
+            currency: p.currency,
+            pipelineValue: p.pipelineValue ?? 0,
+            wonDealValue: p.wonDealValue ?? 0,
+            quotationValue: p.quotationValue ?? 0,
+          }
         : {}),
     }));
 

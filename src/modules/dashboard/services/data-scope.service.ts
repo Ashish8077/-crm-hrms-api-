@@ -20,7 +20,20 @@ import {
   CRM_PERMISSION_KEYS,
   PermissionKeys,
 } from '../../permissions/constants/permission.constant';
-import { DataScope } from '../types/data-scope.types';
+import { AuthorizationService } from '../../authorization/authorization.service';
+import {
+  DataScope,
+  isOwnerIdAllowedInScope,
+  isUnrestrictedOrgScope,
+} from '../types/data-scope.types';
+
+export interface ResolveCallerDataScopeOptions {
+  /**
+   * When true, ORGANIZATION callers populate `ownerIds` with all active user IDs.
+   * Keep false/omitted for read/analytics queries that do not enumerate reps.
+   */
+  includeOrgOwnerIds?: boolean;
+}
 
 const BUSINESS_HEAD_KEY = 'business-head';
 
@@ -48,18 +61,31 @@ export class DataScopeService {
     @Optional()
     @InjectModel(Permission.name)
     private readonly permissionModel?: Model<PermissionDocument>,
-  ) { }
+    @Optional()
+    private readonly authorizationService?: AuthorizationService,
+  ) {}
 
-  /**
-   * Resolves the caller's RBAC scope and allowed user/owner IDs.
-   * CRITICAL GUARANTEE:
-   * - An empty ownerIds list will NEVER result in unrestricted access.
-   * - Sales Heads are strictly isolated to their own reporting subtree (no peer leakage).
-   * - Resigned, Terminated, Pending Approval, Deleted, and Inactive users are excluded.
-   * - Mixed HR + Sales callers never inherit HR's ORGANIZATION ownerIds into CRM scope.
-   */
-  async resolveCallerDataScope(caller: AuthenticatedUser): Promise<DataScope> {
-    const callerUserId = new Types.ObjectId(caller.userId);
+  private async resolveActiveRolesAndPermissions(
+    roleIds: Types.ObjectId[],
+  ): Promise<{
+    roles: Array<{ key: string; permissionIds?: Types.ObjectId[] }>;
+    authPermissions?: string[];
+  }> {
+    if (!roleIds || roleIds.length === 0) {
+      return { roles: [] };
+    }
+
+    if (
+      this.authorizationService &&
+      typeof this.authorizationService.resolveUserAuthContext === 'function'
+    ) {
+      const ctx =
+        await this.authorizationService.resolveUserAuthContext(roleIds);
+      return {
+        roles: ctx.roles.map((r) => ({ key: r.key })),
+        authPermissions: ctx.permissions,
+      };
+    }
 
     const activeRoles = await this.roleModel
       .find({
@@ -68,6 +94,54 @@ export class DataScopeService {
       })
       .lean()
       .exec();
+
+    return { roles: activeRoles };
+  }
+
+  private async buildOrganizationScope(
+    callerUserId: Types.ObjectId,
+    canViewFinancial: boolean,
+    canAccessHRData: boolean,
+    options?: ResolveCallerDataScopeOptions,
+  ): Promise<DataScope> {
+    if (!options?.includeOrgOwnerIds) {
+      return {
+        scopeLevel: 'ORGANIZATION',
+        ownerIds: [],
+        isOrganizationUnrestricted: true,
+        callerUserId,
+        canViewFinancial,
+        canAccessHRData,
+      };
+    }
+
+    const allUserIds = await this.findAllActiveUserIds();
+    return {
+      scopeLevel: 'ORGANIZATION',
+      ownerIds: allUserIds,
+      isOrganizationUnrestricted: allUserIds.length > 0,
+      callerUserId,
+      canViewFinancial,
+      canAccessHRData,
+    };
+  }
+
+  /**
+   * Resolves the caller's RBAC scope and allowed user/owner IDs.
+   * CRITICAL GUARANTEE:
+   * - An empty ownerIds list without `isOrganizationUnrestricted: true` NEVER yields unrestricted access.
+   * - Sales Heads are strictly isolated to their own reporting subtree (no peer leakage).
+   * - Resigned, Terminated, Pending Approval, Deleted, and Inactive users are excluded.
+   * - Mixed HR + Sales callers never inherit HR's ORGANIZATION ownerIds into CRM scope.
+   */
+  async resolveCallerDataScope(
+    caller: AuthenticatedUser,
+    options?: ResolveCallerDataScopeOptions,
+  ): Promise<DataScope> {
+    const callerUserId = new Types.ObjectId(caller.userId);
+
+    const { roles: activeRoles, authPermissions } =
+      await this.resolveActiveRolesAndPermissions(caller.roleIds);
 
     const roleKeys = new Set<string>(activeRoles.map((r) => r.key));
 
@@ -83,44 +157,20 @@ export class DataScopeService {
 
     // 1. Unrestricted Organization Scope (Super Admin, Admin, Finance)
     if (isSuperAdmin || isAdmin || isFinance) {
-      const allActiveUsers = await this.findAllActiveUserIds();
-      return {
-        scopeLevel: 'ORGANIZATION',
-        ownerIds: allActiveUsers,
-        callerUserId,
-        canViewFinancial: true,
-        canAccessHRData: true,
-      };
+      return this.buildOrganizationScope(callerUserId, true, true, options);
     }
 
     // Resolve explicit CRM managerial / CRM access permissions from custom or non-system roles
-    const permContext = await this.resolveRoleCrmCapabilities(activeRoles);
-
-    const hasSalesLeadershipOrRepRole =
-      isBusinessHead ||
-      isSalesHead ||
-      isSalesManager ||
-      isSalesExecutive ||
-      permContext.hasCrmAccess;
-
-    // 2. Pure HR / HR Manager (no CRM / Sales roles or permissions):
-    // Grants ORGANIZATION visibility ONLY with financial metrics strictly redacted.
-    if (isHr && !hasSalesLeadershipOrRepRole) {
-      const allActiveUsers = await this.findAllActiveUserIds();
-      return {
-        scopeLevel: 'ORGANIZATION',
-        ownerIds: allActiveUsers,
-        callerUserId,
-        canViewFinancial: false,
-        canAccessHRData: true,
-      };
-    }
+    const permContext = await this.resolveRoleCrmCapabilities(
+      activeRoles,
+      authPermissions,
+    );
 
     // Verify caller itself is an active, non-deleted User account
     const callerIsActive = await this.isUserActive(callerUserId);
     const baseCallerIds = callerIsActive ? [callerUserId] : [];
 
-    // 3. Business Head: SALES_ORGANIZATION (complete Sales reporting organization)
+    // 2. Business Head: SALES_ORGANIZATION (complete Sales reporting organization)
     if (isBusinessHead) {
       const salesOrgUserIds = await this.resolveSubtreeIncludingSelf(
         callerUserId,
@@ -138,7 +188,7 @@ export class DataScopeService {
       };
     }
 
-    // 4. Sales Head: SALES_DEPARTMENT (strict reporting subtree only — zero peer Sales Head leakage)
+    // 3. Sales Head: SALES_DEPARTMENT (strict reporting subtree only — zero peer Sales Head leakage)
     if (isSalesHead) {
       const salesDeptUserIds = await this.resolveSubtreeIncludingSelf(
         callerUserId,
@@ -156,7 +206,7 @@ export class DataScopeService {
       };
     }
 
-    // 5. Sales Manager or explicit managerial CRM capability: TEAM scope (strict reporting subtree)
+    // 4. Sales Manager or explicit managerial CRM capability: TEAM scope (strict reporting subtree)
     // Pure executives or custom roles without managerial permissions CANNOT escalate to TEAM scope
     // even if another employee's reportingManagerId points to them.
     if (isSalesManager || permContext.hasManagerialCrmCapability) {
@@ -176,16 +226,33 @@ export class DataScopeService {
       };
     }
 
-    // 6. Self Scope: Sales Executive / Custom CRM rep / General Employee
-    // Zero insecure `!isHr` fallback: financial visibility requires explicit CRM financial permissions or Sales Executive baseline role.
+    // 5. Explicit Sales Executive / CRM permission holder (evaluated BEFORE pure HR fallback
+    // so mixed HR + Sales Executive retains SELF CRM scope with financial visibility).
+    if (isSalesExecutive || permContext.hasCrmAccess) {
+      return {
+        scopeLevel: 'SELF',
+        ownerIds: baseCallerIds,
+        callerUserId,
+        canViewFinancial: permContext.permissionsLoaded
+          ? permContext.hasCrmFinancialAccess
+          : isSalesExecutive,
+        canAccessHRData: isHr,
+      };
+    }
+
+    // 6. Pure HR / HR Manager (no CRM / Sales roles or permissions):
+    // Grants ORGANIZATION visibility ONLY with financial metrics strictly redacted.
+    if (isHr) {
+      return this.buildOrganizationScope(callerUserId, false, true, options);
+    }
+
+    // 7. General Employee fallback: SELF scope, non-financial
     return {
       scopeLevel: 'SELF',
       ownerIds: baseCallerIds,
       callerUserId,
-      canViewFinancial: permContext.permissionsLoaded
-        ? permContext.hasCrmFinancialAccess
-        : isSalesExecutive,
-      canAccessHRData: isHr,
+      canViewFinancial: false,
+      canAccessHRData: false,
     };
   }
 
@@ -202,14 +269,75 @@ export class DataScopeService {
     return allActiveUsers.map((u) => new Types.ObjectId(u._id));
   }
 
+  private classifyCrmPermissions(
+    perms: Array<{ key?: string; module?: string }>,
+  ): {
+    hasCrmAccess: boolean;
+    hasManagerialCrmCapability: boolean;
+    hasCrmFinancialAccess: boolean;
+    permissionsLoaded: boolean;
+  } {
+    let hasCrmAccess = false;
+    let hasManagerialCrmCapability = false;
+    let hasCrmFinancialAccess = false;
+
+    for (const perm of perms) {
+      const mod = perm.module?.toLowerCase() ?? '';
+      const key = perm.key?.toLowerCase() ?? '';
+      if (CRM_MODULES.has(mod) || CRM_PERMISSION_KEYS.has(key)) {
+        hasCrmAccess = true;
+      }
+      if (MANAGERIAL_CRM_PERMISSION_KEYS.has(key)) {
+        hasManagerialCrmCapability = true;
+      }
+      if (
+        mod === 'deals' ||
+        mod === 'quotations' ||
+        mod === 'sales_orders' ||
+        mod === 'sales.reports' ||
+        mod === 'sales.targets' ||
+        mod === 'sales.performance'
+      ) {
+        hasCrmFinancialAccess = true;
+      }
+    }
+
+    return {
+      hasCrmAccess,
+      hasManagerialCrmCapability,
+      hasCrmFinancialAccess,
+      permissionsLoaded: perms.length > 0,
+    };
+  }
+
   private async resolveRoleCrmCapabilities(
     activeRoles: Array<{ key: string; permissionIds?: Types.ObjectId[] }>,
+    authPermissions?: string[],
   ): Promise<{
     hasCrmAccess: boolean;
     hasManagerialCrmCapability: boolean;
     hasCrmFinancialAccess: boolean;
     permissionsLoaded: boolean;
   }> {
+    if (Array.isArray(authPermissions)) {
+      if (authPermissions.length === 0) {
+        return {
+          hasCrmAccess: false,
+          hasManagerialCrmCapability: false,
+          hasCrmFinancialAccess: false,
+          permissionsLoaded: false,
+        };
+      }
+      const derived = authPermissions.map((k) => {
+        const idx = k.lastIndexOf('.');
+        return {
+          key: k,
+          module: idx > 0 ? k.slice(0, idx) : '',
+        };
+      });
+      return this.classifyCrmPermissions(derived);
+    }
+
     if (!this.permissionModel) {
       return {
         hasCrmAccess: false,
@@ -249,37 +377,7 @@ export class DataScopeService {
     }
 
     const perms = await queryResult.select('key module').lean().exec();
-    let hasCrmAccess = false;
-    let hasManagerialCrmCapability = false;
-    let hasCrmFinancialAccess = false;
-
-    for (const perm of perms) {
-      const mod = perm.module?.toLowerCase() ?? '';
-      const key = perm.key?.toLowerCase() ?? '';
-      if (CRM_MODULES.has(mod) || CRM_PERMISSION_KEYS.has(key)) {
-        hasCrmAccess = true;
-      }
-      if (MANAGERIAL_CRM_PERMISSION_KEYS.has(key)) {
-        hasManagerialCrmCapability = true;
-      }
-      if (
-        mod === 'deals' ||
-        mod === 'quotations' ||
-        mod === 'sales_orders' ||
-        mod === 'sales.reports' ||
-        mod === 'sales.targets' ||
-        mod === 'sales.performance'
-      ) {
-        hasCrmFinancialAccess = true;
-      }
-    }
-
-    return {
-      hasCrmAccess,
-      hasManagerialCrmCapability,
-      hasCrmFinancialAccess,
-      permissionsLoaded: perms.length > 0,
-    };
+    return this.classifyCrmPermissions(perms);
   }
 
   private async isUserActive(userId: Types.ObjectId): Promise<boolean> {
@@ -422,11 +520,11 @@ export class DataScopeService {
     scope: DataScope,
     targetUserId: Types.ObjectId,
   ): Promise<Types.ObjectId[]> {
-    const scopeSet = new Set(scope.ownerIds.map((id) => id.toString()));
-    if (!scopeSet.has(targetUserId.toString())) {
+    if (!isOwnerIdAllowedInScope(targetUserId, scope)) {
       return [];
     }
 
+    const scopeSet = new Set(scope.ownerIds.map((id) => id.toString()));
     const subIds = await this.resolveSubordinates(
       targetUserId,
       Number.POSITIVE_INFINITY,
@@ -435,7 +533,11 @@ export class DataScopeService {
     result.set(targetUserId.toString(), targetUserId);
     for (const subId of subIds) {
       const subStr = subId.toString();
-      if (scope.scopeLevel === 'ORGANIZATION' || scopeSet.has(subStr)) {
+      if (
+        isUnrestrictedOrgScope(scope) ||
+        scope.scopeLevel === 'ORGANIZATION' ||
+        scopeSet.has(subStr)
+      ) {
         result.set(subStr, subId);
       }
     }

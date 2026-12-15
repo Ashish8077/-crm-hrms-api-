@@ -37,7 +37,7 @@ export class BranchesService {
     private readonly auditLogsService: AuditLogsService,
     @InjectConnection() private readonly connection: Connection,
     @Optional() private readonly employeeRepository?: EmployeeRepository,
-  ) { }
+  ) {}
 
   async create(
     dto: CreateBranchDto,

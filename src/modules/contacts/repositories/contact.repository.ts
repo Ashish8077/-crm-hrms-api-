@@ -25,7 +25,7 @@ export class ContactRepository {
   constructor(
     @InjectModel(Contact.name)
     private readonly contactModel: Model<ContactDocumentType>,
-  ) { }
+  ) {}
 
   async create(
     data: Partial<Contact>,
@@ -58,25 +58,7 @@ export class ContactRepository {
   }
 
   private buildScopeCondition(scope?: DataScope): Record<string, unknown> {
-    if (!scope) {
-      return {};
-    }
-
-    // CRITICAL GUARANTEE: an empty ownerIds list NEVER yields unrestricted access.
-    if (scope.ownerIds.length === 0) {
-      return { ownerId: { $in: [] } };
-    }
-
-    if (scope.scopeLevel === 'ORGANIZATION') {
-      return {};
-    }
-
-    return {
-      $or: [
-        { ownerId: { $in: scope.ownerIds } },
-        { ownerId: null, createdBy: { $in: scope.ownerIds } },
-      ],
-    };
+    return buildCrmRecordScopeCondition(scope);
   }
 
   async findByCompanyId(

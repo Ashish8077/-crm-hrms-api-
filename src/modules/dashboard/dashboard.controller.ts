@@ -31,6 +31,7 @@ import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 import { DataScopeService } from './services/data-scope.service';
+import { isOwnerIdAllowedInScope } from './types/data-scope.types';
 import { DEFAULT_CURRENCY } from '../deals/constants/deal.constant';
 import { DashboardService } from './dashboard.service';
 import { ProductAnalyticsService } from './services/product-analytics.service';
@@ -66,7 +67,7 @@ export class DashboardController {
     private readonly productAnalyticsService?: ProductAnalyticsService,
     @Optional()
     private readonly auditLogsService?: AuditLogsService,
-  ) { }
+  ) {}
 
   private async recordAuditSafe(
     actorId: Types.ObjectId | string,
@@ -415,7 +416,9 @@ export class DashboardController {
     @Req() req: AuthenticatedRequest,
     @Query() query: ContactsCompaniesDashboardQueryDto = {},
   ) {
-    const scope = await this.dataScopeService.resolveCallerDataScope(req.user);
+    const scope = await this.dataScopeService.resolveCallerDataScope(req.user, {
+      includeOrgOwnerIds: true,
+    });
     const hasFilter = Boolean(query?.ownerId || query?.scopeMode);
     const data = hasFilter
       ? await this.dashboardService.getContactsCompaniesDashboard(scope, query)
@@ -497,11 +500,11 @@ export class DashboardController {
     const fieldPerms = this.productAnalyticsService
       ? await this.productAnalyticsService.resolveFieldPermissions(req.user)
       : {
-        canViewCost: false,
-        canViewMargin: false,
-        canViewFloorPrice: false,
-        canApproveDiscount: false,
-      };
+          canViewCost: false,
+          canViewMargin: false,
+          canViewFloorPrice: false,
+          canApproveDiscount: false,
+        };
     const data = await this.dashboardService.getProductsDashboard(
       scope,
       query,
@@ -544,11 +547,11 @@ export class DashboardController {
     const fieldPerms = this.productAnalyticsService
       ? await this.productAnalyticsService.resolveFieldPermissions(req.user)
       : {
-        canViewCost: false,
-        canViewMargin: false,
-        canViewFloorPrice: false,
-        canApproveDiscount: false,
-      };
+          canViewCost: false,
+          canViewMargin: false,
+          canViewFloorPrice: false,
+          canApproveDiscount: false,
+        };
     await this.recordAuditSafe(
       req.user.userId,
       AuditAction.DASHBOARD_REPORT_EXPORTED,

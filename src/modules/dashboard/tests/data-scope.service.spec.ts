@@ -2,11 +2,6 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getModelToken } from '@nestjs/mongoose';
 import { Types } from 'mongoose';
 import { DataScopeService } from '../services/data-scope.service';
-import {
-  buildCrmRecordScopeCondition,
-  buildOwnerIdScopeFilter,
-  isOwnerIdAllowedInScope,
-} from '../types/data-scope.types';
 import { Role } from '../../roles/schemas/role.schema';
 import { SystemRole } from '../../roles/constants/role.constant';
 import { User } from '../../users/schemas/user.schema';
@@ -324,14 +319,18 @@ describe('DataScopeService', () => {
     );
     mockUserModel.find.mockReturnValue(makeFindExec([]));
 
-    const scope = await service.resolveCallerDataScope({
-      userId: callerId,
-      roleIds: [roleId],
-      sessionId: new Types.ObjectId(),
-    });
+    const scope = await service.resolveCallerDataScope(
+      {
+        userId: callerId,
+        roleIds: [roleId],
+        sessionId: new Types.ObjectId(),
+      },
+      { includeOrgOwnerIds: true },
+    );
 
     expect(scope.ownerIds).toEqual([]);
     expect(scope.ownerIds).toHaveLength(0);
+    expect(scope.isOrganizationUnrestricted).toBe(false);
   });
 
   it('P0-Security: non-HR custom role without financial permissions NEVER receives canViewFinancial=true in SELF or TEAM scope', async () => {
@@ -397,5 +396,98 @@ describe('DataScopeService', () => {
     });
     expect(teamScope.scopeLevel).toBe('TEAM');
     expect(teamScope.canViewFinancial).toBe(false);
+  });
+
+  it('ADMIN + SALES_HEAD and SUPER_ADMIN + HR retain ORGANIZATION unrestricted scope', async () => {
+    const callerId = new Types.ObjectId();
+    const adminRoleId = new Types.ObjectId();
+    const salesHeadRoleId = new Types.ObjectId();
+    const superAdminRoleId = new Types.ObjectId();
+    const hrRoleId = new Types.ObjectId();
+
+    mockRoleModel.find
+      .mockReturnValueOnce(
+        makeFindExec([
+          { _id: adminRoleId, key: SystemRole.ADMIN },
+          { _id: salesHeadRoleId, key: SystemRole.SALES_HEAD },
+        ]),
+      )
+      .mockReturnValueOnce(
+        makeFindExec([
+          { _id: superAdminRoleId, key: SystemRole.SUPER_ADMIN },
+          { _id: hrRoleId, key: SystemRole.HR },
+        ]),
+      );
+
+    const adminCombo = await service.resolveCallerDataScope({
+      userId: callerId,
+      roleIds: [adminRoleId, salesHeadRoleId],
+      sessionId: new Types.ObjectId(),
+    });
+    expect(adminCombo.scopeLevel).toBe('ORGANIZATION');
+    expect(adminCombo.isOrganizationUnrestricted).toBe(true);
+    expect(adminCombo.canViewFinancial).toBe(true);
+    expect(adminCombo.canAccessHRData).toBe(true);
+
+    const superCombo = await service.resolveCallerDataScope({
+      userId: callerId,
+      roleIds: [superAdminRoleId, hrRoleId],
+      sessionId: new Types.ObjectId(),
+    });
+    expect(superCombo.scopeLevel).toBe('ORGANIZATION');
+    expect(superCombo.isOrganizationUnrestricted).toBe(true);
+    expect(superCombo.canViewFinancial).toBe(true);
+    expect(superCombo.canAccessHRData).toBe(true);
+  });
+
+  it('reuses AuthorizationService.resolveUserAuthContext when available without querying roleModel', async () => {
+    const callerId = new Types.ObjectId();
+    const hrRoleId = new Types.ObjectId();
+    const mockAuthService = {
+      resolveUserAuthContext: jest.fn().mockResolvedValue({
+        roles: [
+          {
+            id: hrRoleId.toString(),
+            key: SystemRole.HR,
+            name: 'HR',
+          },
+        ],
+        permissions: [],
+        access: {
+          hasCrmAccess: false,
+          hasHrmsAccess: true,
+          defaultRoute: '/hrms',
+        },
+      }),
+    };
+
+    const moduleWithAuth: TestingModule = await Test.createTestingModule({
+      providers: [
+        DataScopeService,
+        { provide: getModelToken(Role.name), useValue: mockRoleModel },
+        { provide: getModelToken(User.name), useValue: mockUserModel },
+        {
+          provide: getModelToken(Employee.name),
+          useValue: mockEmployeeModel,
+        },
+        { provide: AuthorizationService, useValue: mockAuthService },
+      ],
+    }).compile();
+
+    const scopedService =
+      moduleWithAuth.get<DataScopeService>(DataScopeService);
+    const scope = await scopedService.resolveCallerDataScope({
+      userId: callerId,
+      roleIds: [hrRoleId],
+      sessionId: new Types.ObjectId(),
+    });
+
+    expect(mockAuthService.resolveUserAuthContext).toHaveBeenCalledWith([
+      hrRoleId,
+    ]);
+    expect(mockRoleModel.find).not.toHaveBeenCalled();
+    expect(scope.scopeLevel).toBe('ORGANIZATION');
+    expect(scope.canViewFinancial).toBe(false);
+    expect(scope.canAccessHRData).toBe(true);
   });
 });
