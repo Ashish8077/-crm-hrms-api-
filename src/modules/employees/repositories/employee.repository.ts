@@ -108,6 +108,9 @@ export class EmployeeRepository {
       typeof shiftId === 'string' ? new Types.ObjectId(shiftId) : shiftId;
     const query = this.employeeModel.countDocuments({
       shiftId: targetId,
+      employmentStatus: {
+        $in: [...ActiveEmploymentStatuses, EmploymentStatus.PENDING_APPROVAL],
+      },
       deletedAt: null,
     });
     if (session) {
@@ -428,6 +431,41 @@ export class EmployeeRepository {
     return summaryMap;
   }
 
+  async findBranchIdsByEmployeeIds(
+    employeeIds: ReadonlyArray<Types.ObjectId | string>,
+  ): Promise<Map<string, Types.ObjectId>> {
+    const seen = new Set<string>();
+    const objectIds: Types.ObjectId[] = [];
+    for (const rawId of employeeIds) {
+      const idStr = rawId?.toString().trim();
+      if (idStr && !seen.has(idStr) && Types.ObjectId.isValid(idStr)) {
+        seen.add(idStr);
+        objectIds.push(new Types.ObjectId(idStr));
+      }
+    }
+
+    const branchMap = new Map<string, Types.ObjectId>();
+    if (objectIds.length === 0) {
+      return branchMap;
+    }
+
+    const docs = await this.employeeModel
+      .find({
+        _id: { $in: objectIds },
+        deletedAt: null,
+      })
+      .select('_id branchId')
+      .lean<Array<{ _id: Types.ObjectId; branchId?: Types.ObjectId | null }>>()
+      .exec();
+
+    for (const doc of docs) {
+      if (doc.branchId) {
+        branchMap.set(doc._id.toString(), doc.branchId);
+      }
+    }
+    return branchMap;
+  }
+
   /**
    * Batch resolves lightweight active employee summaries keyed by user ID
    * for HR Users, HR Roles, and SuperAdmin Governance views.
@@ -535,6 +573,76 @@ export class EmployeeRepository {
     return result.modifiedCount;
   }
 
+  async countActiveDirectReports(
+    managerId: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<number> {
+    const resolvedId =
+      typeof managerId === 'string' ? new Types.ObjectId(managerId) : managerId;
+    const query = this.employeeModel.countDocuments({
+      reportingManagerId: resolvedId,
+      deletedAt: null,
+      employmentStatus: {
+        $in: [...ActiveEmploymentStatuses, EmploymentStatus.PENDING_APPROVAL],
+      },
+    });
+    if (session) {
+      query.session(session);
+    }
+    return query.exec();
+  }
+
+  async findActiveDirectReports(
+    managerId: Types.ObjectId | string,
+    employeeIds?: Types.ObjectId[],
+    session?: ClientSession,
+  ): Promise<EmployeeLean[]> {
+    const resolvedId =
+      typeof managerId === 'string' ? new Types.ObjectId(managerId) : managerId;
+    const filter: Record<string, unknown> = {
+      reportingManagerId: resolvedId,
+      deletedAt: null,
+      employmentStatus: { $in: ActiveEmploymentStatuses },
+    };
+    if (employeeIds && employeeIds.length > 0) {
+      filter._id = { $in: employeeIds };
+    }
+    const query = this.employeeModel.find(filter);
+    if (session) {
+      query.session(session);
+    }
+    return query.lean<EmployeeLean[]>().exec();
+  }
+
+  async reassignReportingManagerForDirectReports(
+    fromManagerId: Types.ObjectId,
+    toManagerId: Types.ObjectId | null,
+    updatedBy: Types.ObjectId,
+    employeeIds?: Types.ObjectId[],
+    session?: ClientSession,
+  ): Promise<number> {
+    const filter: Record<string, unknown> = {
+      reportingManagerId: fromManagerId,
+      deletedAt: null,
+      employmentStatus: { $in: ActiveEmploymentStatuses },
+    };
+    if (employeeIds && employeeIds.length > 0) {
+      filter._id = { $in: employeeIds };
+    }
+    const query = this.employeeModel.updateMany(filter, {
+      $set: {
+        reportingManagerId: toManagerId,
+        updatedBy,
+        updatedAt: new Date(),
+      },
+    });
+    if (session) {
+      query.session(session);
+    }
+    const result = await query.exec();
+    return result.modifiedCount;
+  }
+
   async getNextEmployeeCode(): Promise<string> {
     const collection = this.employeeModel.db.collection<{
       _id: string;
@@ -635,6 +743,28 @@ export class EmployeeRepository {
   }
 
   /**
+   * Finds all active, non-deleted direct reports assigned to the given manager
+   * via `ix_employees_manager_status_deleted`, excluding self-references.
+   */
+  async findActiveByReportingManager(
+    managerId: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<EmployeeLean[]> {
+    const targetManagerId =
+      typeof managerId === 'string' ? new Types.ObjectId(managerId) : managerId;
+    const query = this.employeeModel.find({
+      reportingManagerId: targetManagerId,
+      _id: { $ne: targetManagerId },
+      employmentStatus: { $in: ActiveEmploymentStatuses },
+      deletedAt: null,
+    });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean().exec();
+  }
+
+  /**
    * Checks via the `ix_employees_manager_status_deleted` compound index whether
    * the given manager employee currently has at least one active direct report.
    */
@@ -654,6 +784,55 @@ export class EmployeeRepository {
     }
     const found = await query.exec();
     return Boolean(found);
+  }
+
+  /**
+   * Checks via the matching compound `ix_employees_<field>_status_deleted` index
+   * whether any active or onboarding (non-deleted, non-offboarded) employee references the target org record.
+   */
+  async existsActiveReference(
+    field: 'departmentId' | 'designationId' | 'branchId' | 'teamId',
+    targetId: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<boolean> {
+    const normalizedId =
+      typeof targetId === 'string' ? new Types.ObjectId(targetId) : targetId;
+    const query = this.employeeModel.exists({
+      [field]: normalizedId,
+      employmentStatus: {
+        $in: [...ActiveEmploymentStatuses, EmploymentStatus.PENDING_APPROVAL],
+      },
+      deletedAt: null,
+    });
+    if (session) {
+      query.session(session);
+    }
+    const found = await query.exec();
+    return Boolean(found);
+  }
+
+  /**
+   * Returns all non-deleted employee IDs matching optional branch/department filters without pagination caps.
+   */
+  async findIdsByFilter(filter: {
+    branchId?: string;
+    departmentId?: string;
+  }): Promise<Types.ObjectId[]> {
+    const query: Record<string, unknown> = {
+      deletedAt: null,
+    };
+    if (filter.branchId) {
+      query.branchId = new Types.ObjectId(filter.branchId);
+    }
+    if (filter.departmentId) {
+      query.departmentId = new Types.ObjectId(filter.departmentId);
+    }
+    const rows = await this.employeeModel
+      .find(query)
+      .select('_id')
+      .lean<Array<{ _id: Types.ObjectId }>>()
+      .exec();
+    return rows.map((row) => row._id);
   }
 
   /**

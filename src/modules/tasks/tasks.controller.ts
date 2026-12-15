@@ -12,6 +12,7 @@ import {
   Query,
   Req,
   Res,
+  VERSION_NEUTRAL,
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
@@ -24,7 +25,10 @@ import {
 import type { Response } from 'express';
 import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
-import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
+import {
+  RequireAnyPermission,
+  RequirePermissions,
+} from '../../common/decorators/require-permissions.decorator';
 import { PaginationQueryDto } from '../../common/pagination/dto/pagination-query.dto';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
 import { PermissionKeys } from '../permissions/constants/permission.constant';
@@ -57,7 +61,7 @@ import { TaskAutomationService } from './services/task-automation.service';
 
 @ApiTags('CRM - Tasks')
 @ApiBearerAuth('access-token')
-@Controller('tasks')
+@Controller({ path: 'tasks', version: [VERSION_NEUTRAL, '1'] })
 export class TasksController {
   constructor(
     private readonly tasksService: TasksService,
@@ -76,7 +80,7 @@ export class TasksController {
   @ApiOperation({ summary: 'Create a new CRM task' })
   @ApiCreatedResponse({ description: 'Task created successfully' })
   async create(@Body() dto: CreateTaskDto, @Req() req: AuthenticatedRequest) {
-    return this.tasksService.create(dto, req.user.userId);
+    return this.tasksService.create(dto, req.user);
   }
 
   @Get()
@@ -200,7 +204,11 @@ export class TasksController {
   }
 
   @Get('analytics/productivity')
-  @RequirePermissions(PermissionKeys.TASKS_VIEW)
+  @RequirePermissions(
+    PermissionKeys.TASKS_VIEW,
+    PermissionKeys.DEALS_VIEW,
+    PermissionKeys.ACTIVITIES_VIEW,
+  )
   @ApiOperation({
     summary:
       'Get role-scoped team & department task/activity productivity metrics',
@@ -297,7 +305,14 @@ export class TasksController {
   // ── Notifications & Preferences ───────────────────────────────────────────
 
   @Get('notifications')
-  @RequirePermissions(PermissionKeys.TASKS_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.TASKS_VIEW,
+    PermissionKeys.LEADS_VIEW,
+    PermissionKeys.DEALS_VIEW,
+    PermissionKeys.QUOTES_VIEW,
+    PermissionKeys.PRODUCTS_VIEW,
+    PermissionKeys.SALES_ORDERS_VIEW,
+  )
   @ApiOperation({
     summary: 'Get current user activity & reminder notifications',
   })
@@ -316,7 +331,14 @@ export class TasksController {
   }
 
   @Patch('notifications/read-all')
-  @RequirePermissions(PermissionKeys.TASKS_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.TASKS_VIEW,
+    PermissionKeys.LEADS_VIEW,
+    PermissionKeys.DEALS_VIEW,
+    PermissionKeys.QUOTES_VIEW,
+    PermissionKeys.PRODUCTS_VIEW,
+    PermissionKeys.SALES_ORDERS_VIEW,
+  )
   @ApiOperation({ summary: 'Mark all notifications as read' })
   async markAllNotificationsRead(@Req() req: AuthenticatedRequest) {
     if (!this.taskAutomationService) return { updatedCount: 0 };
@@ -324,7 +346,14 @@ export class TasksController {
   }
 
   @Patch('notifications/:id/read')
-  @RequirePermissions(PermissionKeys.TASKS_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.TASKS_VIEW,
+    PermissionKeys.LEADS_VIEW,
+    PermissionKeys.DEALS_VIEW,
+    PermissionKeys.QUOTES_VIEW,
+    PermissionKeys.PRODUCTS_VIEW,
+    PermissionKeys.SALES_ORDERS_VIEW,
+  )
   @ApiOperation({ summary: 'Mark single notification read' })
   async markNotificationRead(
     @Param('id') id: string,
@@ -341,7 +370,14 @@ export class TasksController {
   }
 
   @Patch('notifications/:id/dismiss')
-  @RequirePermissions(PermissionKeys.TASKS_VIEW)
+  @RequireAnyPermission(
+    PermissionKeys.TASKS_VIEW,
+    PermissionKeys.LEADS_VIEW,
+    PermissionKeys.DEALS_VIEW,
+    PermissionKeys.QUOTES_VIEW,
+    PermissionKeys.PRODUCTS_VIEW,
+    PermissionKeys.SALES_ORDERS_VIEW,
+  )
   @ApiOperation({ summary: 'Dismiss notification' })
   async dismissNotification(
     @Param('id') id: string,

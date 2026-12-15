@@ -89,6 +89,14 @@ export const ATTENDANCE_CONSTANTS = {
   // Multi-punch cooldown guard (anti-double-tap)
   PUNCH_COOLDOWN_SECONDS: 60,
 
+  // Maximum post-shift-end window (in minutes) during which an overnight check-in
+  // may still anchor to the previous calendar shift date (never exceeding midpoint to next shift).
+  OVERNIGHT_POST_SHIFT_ANCHOR_BUFFER_MINUTES: 120,
+
+  // Maximum post-shift-end window (in minutes) an open CHECKED_IN / ON_BREAK session remains
+  // eligible for normal checkout before expiring into INCOMPLETE (never exceeding midpoint to next shift).
+  MAX_POST_SHIFT_CHECKOUT_WINDOW_MINUTES: 360,
+
   // Attendance Regularization Guards (SLA / Payroll Lockout Window)
   REGULARIZATION_MAX_PAST_DAYS: 7,
 } as const;

@@ -6,10 +6,7 @@ import { LeadNote } from '../schemas/lead-note.schema';
 import { LeadFollowUp } from '../schemas/lead-follow-up.schema';
 import { LeadDocument } from '../schemas/lead-document.schema';
 import { ListLeadsQueryDto } from '../dto/list-leads-query.dto';
-import {
-  DataScope,
-  buildCrmRecordScopeCondition,
-} from '../../dashboard/types/data-scope.types';
+import { DataScope } from '../../dashboard/types/data-scope.types';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import { escapeRegExp } from '../../../common/utils/regex.util';
 import {
@@ -75,14 +72,36 @@ export class LeadRepository {
   }
 
   private buildScopeCondition(scope?: DataScope): Record<string, unknown> {
-    return buildCrmRecordScopeCondition(scope);
+    if (!scope) {
+      return {};
+    }
+
+    // CRITICAL GUARANTEE: an empty ownerIds list NEVER yields unrestricted access.
+    if (scope.ownerIds.length === 0) {
+      return { ownerId: { $in: [] } };
+    }
+
+    if (scope.scopeLevel === 'ORGANIZATION') {
+      return {};
+    }
+
+    // SALES_DEPARTMENT, TEAM, and SELF: access own/team/department leads plus
+    // unassigned leads created within the same scope.
+    return {
+      $or: [
+        { ownerId: { $in: scope.ownerIds } },
+        { ownerId: null, createdBy: { $in: scope.ownerIds } },
+      ],
+    };
   }
 
   private buildFilterQuery(
     queryDto: ListLeadsQueryDto,
     scope?: DataScope,
   ): Record<string, unknown> {
-    const andConditions: Record<string, unknown>[] = [{ deletedAt: null }];
+    const andConditions: Record<string, unknown>[] = [
+      queryDto.deletedOnly ? { deletedAt: { $ne: null } } : { deletedAt: null },
+    ];
 
     const scopeCondition = this.buildScopeCondition(scope);
     if (Object.keys(scopeCondition).length > 0) {
@@ -186,10 +205,25 @@ export class LeadRepository {
       sortOrder = 'desc',
     } = queryDto;
 
+    const ALLOWED_SORT_FIELDS = new Set([
+      'createdAt',
+      'updatedAt',
+      'firstName',
+      'lastName',
+      'companyName',
+      'status',
+      'source',
+      'priority',
+      'score',
+      'estimatedValue',
+      'nextFollowUpDate',
+    ]);
+    const safeSortBy = ALLOWED_SORT_FIELDS.has(sortBy) ? sortBy : 'createdAt';
+
     const query = this.buildFilterQuery(queryDto, scope);
     const skip = calculateSkip(page, limit);
     const sortDirection = sortOrder === 'asc' ? 1 : -1;
-    const sortOptions: Record<string, 1 | -1> = { [sortBy]: sortDirection };
+    const sortOptions: Record<string, 1 | -1> = { [safeSortBy]: sortDirection };
 
     const [data, total] = await Promise.all([
       this.leadModel
@@ -212,13 +246,27 @@ export class LeadRepository {
     queryDto: ListLeadsQueryDto,
     scope?: DataScope,
   ): Promise<LeadLean[]> {
+    const ALLOWED_SORT_FIELDS = new Set([
+      'createdAt',
+      'updatedAt',
+      'firstName',
+      'lastName',
+      'companyName',
+      'status',
+      'source',
+      'priority',
+      'score',
+      'estimatedValue',
+      'nextFollowUpDate',
+    ]);
     const query = this.buildFilterQuery(queryDto, scope);
     const { sortBy = 'createdAt', sortOrder = 'desc' } = queryDto;
+    const safeSortBy = ALLOWED_SORT_FIELDS.has(sortBy) ? sortBy : 'createdAt';
     const sortDirection = sortOrder === 'asc' ? 1 : -1;
 
     return this.leadModel
       .find(query)
-      .sort({ [sortBy]: sortDirection })
+      .sort({ [safeSortBy]: sortDirection })
       .lean<LeadLean[]>()
       .exec();
   }

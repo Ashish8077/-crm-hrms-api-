@@ -272,11 +272,12 @@ describe('AttendanceService Development IP Simulation', () => {
     );
 
     // Check-out preserves separation too
+    const todayDateStr = new Date().toISOString().slice(0, 10);
     const activeAttendance: AttendanceLean = {
       _id: attendanceId,
       employeeId,
-      attendanceDate: '2026-12-08',
-      date: new Date('2026-12-08T00:00:00.000Z'),
+      attendanceDate: todayDateStr,
+      date: new Date(`${todayDateStr}T00:00:00.000Z`),
       shiftId,
       shiftSnapshot: {
         name: mockShift.name,

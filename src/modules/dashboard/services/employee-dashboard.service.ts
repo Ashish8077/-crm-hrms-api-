@@ -102,8 +102,6 @@ export class EmployeeDashboardService {
       status === EmploymentStatus.RESIGNED ||
       status === EmploymentStatus.TERMINATED;
 
-    const currentYear = new Date().getFullYear();
-
     // 3. Concurrently fetch all permitted independent sections
     const [
       profile,
@@ -124,7 +122,7 @@ export class EmployeeDashboardService {
 
       // Leave: Operational only
       isOperationalEligible
-        ? this.leavesService.getLeaveDashboardSummary(employee._id, currentYear)
+        ? this.leavesService.getLeaveDashboardSummary(employee._id)
         : Promise.resolve(null),
 
       // Expenses: Operational + Separated employees (historical read-only)
@@ -170,6 +168,7 @@ export class EmployeeDashboardService {
         attendanceDate: att?.attendanceDate ?? null,
         officeVerificationMode: todayAttendance.officeVerificationMode ?? null,
         workMode: att?.workMode ?? null,
+        isRemoteAllowed: Boolean(employee.isRemoteAllowed),
         ...(todayAttendance.approvedWorkMode !== undefined
           ? { approvedWorkMode: todayAttendance.approvedWorkMode }
           : {}),

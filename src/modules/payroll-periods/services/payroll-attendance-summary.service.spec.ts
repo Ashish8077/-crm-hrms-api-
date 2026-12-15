@@ -702,7 +702,7 @@ describe('PayrollAttendanceSummaryService', () => {
     );
   });
 
-  it('falls back to deductWeekends and deductHolidays when Mongoose hydrates excludedDates as empty array []', async () => {
+  it('falls back to deductWeekends and deductHolidays only for legacy records where excludedDates is absent/null', async () => {
     payrollPeriodRepository.findById.mockResolvedValue(
       makePeriod({
         startDate: new Date('2026-06-01T00:00:00.000Z'),
@@ -710,7 +710,7 @@ describe('PayrollAttendanceSummaryService', () => {
       }),
     );
 
-    const emp = makeEmployee({ employeeCode: 'EMP_EMPTY_EXCL' });
+    const emp = makeEmployee({ employeeCode: 'EMP_LEGACY_EXCL' });
     employeeRepository.findForPayrollAttendanceSummary.mockResolvedValue([emp]);
 
     // 2026-06-06 (Sat), 2026-06-07 (Sun weekly off), 2026-06-08 (Mon global holiday)
@@ -729,7 +729,7 @@ describe('PayrollAttendanceSummaryService', () => {
 
     leaveRequestRepository.findOverlappingForEmployees.mockResolvedValue([
       makeLeave(emp._id, '2026-06-06', '2026-06-08', {
-        excludedDates: [], // Mongoose schema default [] on legacy/unpopulated leave doc
+        excludedDates: undefined, // legacy doc without excludedDates field
         totalDays: 1,
         leaveTypeSnapshot: {
           name: 'Loss Of Pay',
@@ -754,9 +754,205 @@ describe('PayrollAttendanceSummaryService', () => {
     const res = await service.getPeriodAttendanceSummary(periodId);
     const e = res.employees[0];
 
-    // Only Jun 06 (Sat) counts; Jun 07 (Sun weekly off) & Jun 08 (Holiday) are skipped via fallback
+    // Only Jun 06 (Sat) counts; Jun 07 (Sun weekly off) & Jun 08 (Holiday) are skipped via legacy fallback
     expect(e.leaveSummary.unpaidLeaveDays).toBe(1);
     expect(e.missingDays).toBe(0);
     expect(e.anomalies.hasAnomalies).toBe(false);
+  });
+
+  it('honors explicit excludedDates: [] snapshot even after a subsequent holiday is added on Tuesday (no false mismatch)', async () => {
+    payrollPeriodRepository.findById.mockResolvedValue(
+      makePeriod({
+        startDate: new Date('2026-06-08T00:00:00.000Z'),
+        endDate: new Date('2026-06-10T00:00:00.000Z'),
+      }),
+    );
+
+    const emp = makeEmployee({ employeeCode: 'EMP_EMPTY_SNAPSHOT' });
+    employeeRepository.findForPayrollAttendanceSummary.mockResolvedValue([emp]);
+
+    // Mon Jun 08 .. Wed Jun 10 leave was applied with excludedDates: [] (all working days at apply time),
+    // then Tue Jun 09 was later declared a PUBLIC holiday.
+    holidayRepository.findActiveInRange.mockResolvedValue([
+      {
+        _id: new Types.ObjectId(),
+        name: 'Late Declared Tuesday Holiday',
+        date: '2026-06-09',
+        year: 2026,
+        type: HolidayType.PUBLIC,
+        branchId: null,
+        isActive: true,
+        deletedAt: null,
+      } as HolidayLean,
+    ]);
+
+    leaveRequestRepository.findOverlappingForEmployees.mockResolvedValue([
+      makeLeave(emp._id, '2026-06-08', '2026-06-10', {
+        excludedDates: [],
+        totalDays: 3,
+        leaveTypeSnapshot: {
+          name: 'Privilege Leave',
+          code: 'PL',
+          isPaid: true,
+          allowHalfDay: true,
+          deductWeekends: false,
+          deductHolidays: false,
+        },
+      }),
+    ]);
+
+    attendanceRepository.aggregateForPayrollPeriod.mockResolvedValue([
+      makeAttDay(emp._id, '2026-06-08', AttendanceStatus.ON_LEAVE),
+      makeAttDay(emp._id, '2026-06-09', AttendanceStatus.ON_LEAVE),
+      makeAttDay(emp._id, '2026-06-10', AttendanceStatus.ON_LEAVE),
+    ]);
+
+    const res = await service.getPeriodAttendanceSummary(periodId);
+    const e = res.employees[0];
+
+    expect(e.leaveSummary.paidLeaveDays).toBe(3);
+    expect(e.anomalies.leaveAttendanceMismatchDates).toEqual([]);
+    expect(e.anomalies.hasAnomalies).toBe(false);
+  });
+
+  it('ignores OPTIONAL holidays in payroll holiday count and working-day calculations', async () => {
+    payrollPeriodRepository.findById.mockResolvedValue(
+      makePeriod({
+        startDate: new Date('2026-06-08T00:00:00.000Z'),
+        endDate: new Date('2026-06-10T00:00:00.000Z'),
+      }),
+    );
+
+    const emp = makeEmployee({ employeeCode: 'EMP_OPT_HOL' });
+    employeeRepository.findForPayrollAttendanceSummary.mockResolvedValue([emp]);
+
+    holidayRepository.findActiveInRange.mockResolvedValue([
+      {
+        _id: new Types.ObjectId(),
+        name: 'Optional Festival',
+        date: '2026-06-09',
+        year: 2026,
+        type: HolidayType.OPTIONAL,
+        branchId: null,
+        isActive: true,
+        deletedAt: null,
+      } as HolidayLean,
+    ]);
+
+    attendanceRepository.aggregateForPayrollPeriod.mockResolvedValue([
+      makeAttDay(emp._id, '2026-06-08', AttendanceStatus.PRESENT),
+      makeAttDay(emp._id, '2026-06-09', AttendanceStatus.ABSENT),
+      makeAttDay(emp._id, '2026-06-10', AttendanceStatus.PRESENT),
+    ]);
+
+    const res = await service.getPeriodAttendanceSummary(periodId);
+    const e = res.employees[0];
+
+    expect(e.holidayDays).toBe(0);
+    expect(e.scheduledWorkingDays).toBe(3);
+    expect(e.absentDays).toBe(1);
+  });
+
+  it('caps overlapping leave requests per day, detects conflicting leave classifications, and matches PayrollLeaveAttendanceResolverService without double-counting', async () => {
+    payrollPeriodRepository.findById.mockResolvedValue(
+      makePeriod({
+        startDate: new Date('2026-06-01T00:00:00.000Z'),
+        endDate: new Date('2026-06-03T00:00:00.000Z'),
+      }),
+    );
+
+    const emp = makeEmployee({ employeeCode: 'EMP_OVERLAP' });
+    employeeRepository.findForPayrollAttendanceSummary.mockResolvedValue([emp]);
+
+    attendanceRepository.aggregateForPayrollPeriod.mockResolvedValue([
+      makeAttDay(emp._id, '2026-06-01', AttendanceStatus.ON_LEAVE),
+      makeAttDay(emp._id, '2026-06-02', AttendanceStatus.PRESENT),
+      makeAttDay(emp._id, '2026-06-03', AttendanceStatus.PRESENT),
+    ]);
+
+    // Conflicting overlapping leaves on 2026-06-01: Unpaid full-day + Paid full-day
+    // Deterministic resolver prioritizes Unpaid over Paid and caps daily weight at 1.0
+    leaveRequestRepository.findOverlappingForEmployees.mockResolvedValue([
+      makeLeave(emp._id, '2026-06-01', '2026-06-01', {
+        excludedDates: [],
+        totalDays: 1,
+        leaveTypeSnapshot: {
+          name: 'Casual Leave',
+          code: 'CL',
+          isPaid: true,
+          allowHalfDay: true,
+          deductWeekends: false,
+          deductHolidays: false,
+        },
+      }),
+      makeLeave(emp._id, '2026-06-01', '2026-06-01', {
+        excludedDates: [],
+        totalDays: 1,
+        leaveTypeSnapshot: {
+          name: 'Loss Of Pay',
+          code: 'LWP',
+          isPaid: false,
+          allowHalfDay: true,
+          deductWeekends: false,
+          deductHolidays: false,
+        },
+      }),
+    ]);
+
+    const res = await service.getPeriodAttendanceSummary(periodId);
+    const e = res.employees[0];
+
+    expect(e.leaveSummary.unpaidLeaveDays).toBe(1);
+    expect(e.leaveSummary.paidLeaveDays).toBe(0);
+    expect(e.leaveSummary.totalLeaveDays).toBe(1);
+    expect(e.anomalies.leaveAttendanceMismatchDates).toEqual(['2026-06-01']);
+    expect(e.anomalies.warnings).toEqual(
+      expect.arrayContaining([
+        'LEAVE_ATTENDANCE_MISMATCH',
+        'OVERLAPPING_LEAVE_REQUESTS',
+        'CONFLICTING_LEAVE_CLASSIFICATION',
+      ]),
+    );
+  });
+
+  it('does not count unworked pre-created HALF_DAY leave placeholders as worked halfDays', async () => {
+    payrollPeriodRepository.findById.mockResolvedValue(
+      makePeriod({
+        startDate: new Date('2026-06-01T00:00:00.000Z'),
+        endDate: new Date('2026-06-02T00:00:00.000Z'),
+      }),
+    );
+
+    const emp = makeEmployee({ employeeCode: 'EMP_HALF_PLACEHOLDER' });
+    employeeRepository.findForPayrollAttendanceSummary.mockResolvedValue([emp]);
+    const halfDayLeaveId = new Types.ObjectId();
+
+    attendanceRepository.aggregateForPayrollPeriod.mockResolvedValue([
+      {
+        ...makeAttDay(emp._id, '2026-06-01', AttendanceStatus.HALF_DAY, {
+          leaveRequestId: halfDayLeaveId,
+          regularizationId: null,
+          totalWorkMinutes: 0,
+        }),
+        checkInTime: null,
+      },
+      makeAttDay(emp._id, '2026-06-02', AttendanceStatus.PRESENT),
+    ]);
+
+    leaveRequestRepository.findOverlappingForEmployees.mockResolvedValue([
+      makeLeave(emp._id, '2026-06-01', '2026-06-01', {
+        _id: halfDayLeaveId,
+        isHalfDay: true,
+        totalDays: 0.5,
+      }),
+    ]);
+
+    const res = await service.getPeriodAttendanceSummary(periodId);
+    const e = res.employees[0];
+
+    expect(e.statusBreakdown.halfDay).toBe(1);
+    expect(e.halfDays).toBe(0);
+    expect(e.presentDays).toBe(1);
+    expect(e.leaveSummary.paidLeaveDays).toBe(0.5);
   });
 });

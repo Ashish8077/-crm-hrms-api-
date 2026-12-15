@@ -38,6 +38,7 @@ import {
 } from '../../payroll-configuration/constants/payroll-configuration.constant';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
+import { ATTENDANCE_CONSTANTS } from '../../attendance/constants/attendance.constant';
 import {
   ALLOWED_CALCULATION_PERIOD_STATUSES,
   calculateCalendarDaysInclusive,
@@ -156,11 +157,27 @@ export class PayrollInputResolver {
       );
     }
 
+    let branchTimezone: string = ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE;
+    if (
+      typeof this.payrollLeaveAttendanceResolver.resolveBranchTimezoneMap ===
+        'function' &&
+      employeeRaw.branchId
+    ) {
+      const tzMap =
+        await this.payrollLeaveAttendanceResolver.resolveBranchTimezoneMap([
+          employeeRaw.branchId,
+        ]);
+      branchTimezone =
+        tzMap.get(employeeRaw.branchId.toHexString()) ??
+        ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE;
+    }
+
     const decision = this.resolveEligibleTenureDecision(
       employeeRaw,
       validPeriod,
       periodStartStr,
       periodEndStr,
+      branchTimezone,
     );
 
     const salaryAssignment = this.resolveEligibleSalaryAssignment(
@@ -269,25 +286,53 @@ export class PayrollInputResolver {
     const isPayrollProcessingEnabled =
       settingsDoc?.isPayrollProcessingEnabled !== false;
 
+    const branchIdMap = new Map<string, Types.ObjectId>();
+    for (const emp of employees) {
+      if (emp.branchId) {
+        branchIdMap.set(emp.branchId.toHexString(), emp.branchId);
+      }
+    }
+
+    const calendarContext =
+      typeof this.payrollLeaveAttendanceResolver.preloadCalendarContext ===
+      'function'
+        ? await this.payrollLeaveAttendanceResolver.preloadCalendarContext({
+            periodStartStr,
+            periodEndStr,
+            branchIds: Array.from(branchIdMap.values()),
+          })
+        : {
+            periodDates: [],
+            branchTimezoneMap: new Map<string, string>(),
+            calendarLookup: {
+              weeklyOffConfigsByBranch: new Map(),
+              companyWeeklyOffConfigs: [],
+              holidaysByBranch: new Map(),
+              globalHolidays: new Set<string>(),
+            },
+            branchDayCache: new Map(),
+          };
+
     const eligibleTargets: EligiblePeriodTarget[] = [];
     const ineligibleEmployees: Array<{
       employeeId: string;
       employeeCode: string;
       reason: string;
     }> = [];
-    const branchIdMap = new Map<string, Types.ObjectId>();
 
     for (const emp of employees) {
+      const empBranchTimezone =
+        (emp.branchId
+          ? calendarContext.branchTimezoneMap.get(emp.branchId.toHexString())
+          : undefined) ?? ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE;
       const decision = evaluateEmployeePayrollPeriodEligibility(
         emp,
         periodStartStr,
         periodEndStr,
+        empBranchTimezone,
       );
       if (decision.eligible) {
         eligibleTargets.push({ employee: emp, tenure: decision });
-        if (emp.branchId) {
-          branchIdMap.set(emp.branchId.toHexString(), emp.branchId);
-        }
       } else {
         ineligibleEmployees.push({
           employeeId: emp._id.toHexString(),
@@ -296,13 +341,6 @@ export class PayrollInputResolver {
         });
       }
     }
-
-    const calendarContext =
-      await this.payrollLeaveAttendanceResolver.preloadCalendarContext({
-        periodStartStr,
-        periodEndStr,
-        branchIds: Array.from(branchIdMap.values()),
-      });
 
     return {
       period: validPeriod,
@@ -834,11 +872,13 @@ export class PayrollInputResolver {
     period: PayrollPeriodLean,
     periodStartStr: string,
     periodEndStr: string,
+    branchTimezone?: string,
   ): Extract<PayrollPeriodEligibilityResult, { eligible: true }> {
     const decision = evaluateEmployeePayrollPeriodEligibility(
       employee,
       periodStartStr,
       periodEndStr,
+      branchTimezone,
     );
 
     if (!decision.eligible) {

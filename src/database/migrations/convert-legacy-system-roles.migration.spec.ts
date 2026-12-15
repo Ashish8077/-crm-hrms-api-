@@ -1,4 +1,8 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/unbound-method */
+jest.mock('../../app.module', () => ({
+  AppModule: class MockAppModule {},
+}));
+
 import { Model } from 'mongoose';
 import { ConvertLegacySystemRolesMigration } from './convert-legacy-system-roles.migration';
 import { Role } from '../../modules/roles/schemas/role.schema';

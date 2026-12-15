@@ -32,7 +32,7 @@ describe('QuotationsController', () => {
 
   const mockQuoteResponse = {
     id: quoteId.toString(),
-    quoteNumber: 'QT-2026-0001',
+    quoteNumber: 'QT-ORG-2026-0001',
     status: QuotationStatus.DRAFT,
     grandTotal: 1000,
     items: [],
@@ -73,7 +73,7 @@ describe('QuotationsController', () => {
             reviewApproval: jest.fn().mockResolvedValue(mockQuoteResponse),
             getPortalView: jest
               .fn()
-              .mockResolvedValue({ quoteNumber: 'QT-2026-0001' }),
+              .mockResolvedValue({ quoteNumber: 'QT-ORG-2026-0001' }),
             respondPortal: jest
               .fn()
               .mockResolvedValue({ success: true, message: 'Accepted' }),
@@ -85,7 +85,6 @@ describe('QuotationsController', () => {
             getActivityHistory: jest.fn().mockResolvedValue([]),
             softDelete: jest.fn().mockResolvedValue({ message: 'Deleted' }),
             handleEmailWebhook: jest.fn().mockResolvedValue({ success: true }),
-            isUserAdminOrManager: jest.fn().mockResolvedValue(true),
           },
         },
       ],
@@ -103,7 +102,7 @@ describe('QuotationsController', () => {
     it('getPortalView should call service.getPortalView without auth context', async () => {
       const result = await controller.getPortalView('valid-token');
       expect(service.getPortalView).toHaveBeenCalledWith('valid-token');
-      expect(result.quoteNumber).toBe('QT-2026-0001');
+      expect(result.quoteNumber).toBe('QT-ORG-2026-0001');
     });
 
     it('respondPortal should call service.respondPortal', async () => {
@@ -125,8 +124,8 @@ describe('QuotationsController', () => {
     });
   });
 
-  describe('CRUD Endpoints', () => {
-    it('create should pass authenticated caller to service without trusting x-company-id', async () => {
+  describe('CRUD & Security Endpoints', () => {
+    it('create should pass req.user without trusting x-company-id header', async () => {
       const dto: CreateQuotationDto = {
         contactId: new Types.ObjectId().toString(),
         buyerState: 'DL',
@@ -137,7 +136,7 @@ describe('QuotationsController', () => {
       expect(service.create).toHaveBeenCalledWith(
         dto,
         mockAuthenticatedReq.user,
-        true,
+        { ipAddress: null, userAgent: null },
       );
       expect(result.id).toBe(quoteId.toString());
     });
@@ -150,7 +149,6 @@ describe('QuotationsController', () => {
       expect(service.findAll).toHaveBeenCalledWith(
         { companyId: spoofedOtherCompanyId.toString() },
         mockAuthenticatedReq.user,
-        true,
       );
 
       await controller.findSummary(mockAuthenticatedReq);
@@ -164,7 +162,6 @@ describe('QuotationsController', () => {
       expect(service.findById).toHaveBeenCalledWith(
         quoteId,
         mockAuthenticatedReq.user,
-        true,
       );
       expect(result.id).toBe(quoteId.toString());
     });
@@ -179,7 +176,7 @@ describe('QuotationsController', () => {
         quoteId,
         {},
         mockAuthenticatedReq.user,
-        true,
+        { ipAddress: null, userAgent: null },
       );
       expect(result.quotation).toBeDefined();
     });
@@ -189,8 +186,19 @@ describe('QuotationsController', () => {
       expect(service.softDelete).toHaveBeenCalledWith(
         quoteId,
         mockAuthenticatedReq.user,
+        { ipAddress: null, userAgent: null },
       );
       expect(result.message).toBe('Deleted');
+    });
+
+    it('handleEmailWebhook should forward signature and timestamp headers', async () => {
+      const payload = { messageId: 'm1', event: 'delivered' };
+      await controller.handleEmailWebhook(payload, 'sig-abc', '1700000000');
+      expect(service.handleEmailWebhook).toHaveBeenCalledWith(
+        payload,
+        'sig-abc',
+        '1700000000',
+      );
     });
   });
 });

@@ -905,6 +905,56 @@ describe('POST /api/v1/attendance/check-in (Production Edge Cases)', () => {
       expect(okRes.body.data.workMode).toBe('ON_DUTY');
       expect(okRes.body.data.workModeRequestId).toBe(activeOd._id.toString());
     });
+
+    it('exposes isRemoteAllowed on /attendance/today and keeps pending/rejected/cancelled requests ineligible', async () => {
+      const today = getTodayKolkata();
+
+      await employeeModel.updateOne(
+        { _id: activeEmployee._id },
+        { $set: { isRemoteAllowed: false } },
+      );
+      const disabledRes = await request(app.getHttpServer())
+        .get('/api/v1/attendance/today')
+        .expect(HttpStatus.OK);
+      expect(disabledRes.body.data.isRemoteAllowed).toBe(false);
+      expect(disabledRes.body.data.approvedWorkMode).toBeNull();
+
+      await employeeModel.updateOne(
+        { _id: activeEmployee._id },
+        { $set: { isRemoteAllowed: true } },
+      );
+
+      for (const status of [
+        WorkModeRequestStatus.PENDING,
+        WorkModeRequestStatus.REJECTED,
+        WorkModeRequestStatus.CANCELLED,
+      ]) {
+        await workModeRequestModel.deleteMany({
+          employeeId: activeEmployee._id,
+        });
+        await workModeRequestModel.create({
+          employeeId: activeEmployee._id,
+          requestType: WorkModeRequestType.WFH,
+          startDate: today,
+          endDate: today,
+          totalDays: 1,
+          reason: `Status ${status} test`,
+          status,
+        });
+
+        const statusRes = await request(app.getHttpServer())
+          .get('/api/v1/attendance/today')
+          .expect(HttpStatus.OK);
+        expect(statusRes.body.data.isRemoteAllowed).toBe(true);
+        expect(statusRes.body.data.approvedWorkMode).toBeNull();
+
+        await request(app.getHttpServer())
+          .post('/api/v1/attendance/check-in')
+          .set('X-Forwarded-For', '203.0.113.88')
+          .send({ workMode: 'WORK_FROM_HOME' })
+          .expect(HttpStatus.FORBIDDEN);
+      }
+    });
   });
 
   // ───────────────────────────────────────────────────────────────────────────

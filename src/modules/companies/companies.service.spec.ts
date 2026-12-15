@@ -750,5 +750,57 @@ describe('CompaniesService', () => {
       expect(updated.employeeCountRange).toBe('201-500');
       expect(updated.size).toBe('201-500');
     });
+
+    it('Phase 1.6: update persists validated ownerId and blocks unauthorized empty/null owner clear', async () => {
+      const targetExecId = new Types.ObjectId();
+      dataScopeService.resolveCallerDataScope.mockResolvedValue({
+        scopeLevel: 'SELF',
+        ownerIds: [actorId],
+        callerUserId: actorId,
+        canViewFinancial: true,
+        canAccessHRData: false,
+      });
+      companyRepository.findById.mockResolvedValue({
+        ...mockCompanyLean,
+        ownerId: actorId,
+        createdBy: actorId,
+      });
+
+      await expect(
+        service.update(companyId, { ownerId: '' }, execUser, clientMetadata),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+      });
+
+      dataScopeService.resolveCallerDataScope.mockResolvedValue({
+        scopeLevel: 'ORGANIZATION',
+        ownerIds: [actorId, targetExecId],
+        callerUserId: actorId,
+        canViewFinancial: true,
+        canAccessHRData: false,
+      });
+      userRepository.findById.mockResolvedValue({
+        _id: targetExecId,
+        status: UserStatus.ACTIVE,
+      } as unknown as UserLean);
+      companyRepository.checkDuplicate.mockResolvedValue(null);
+      companyRepository.updateById.mockResolvedValue({
+        ...mockCompanyLean,
+        ownerId: targetExecId,
+      });
+
+      const reassigned = await service.update(
+        companyId,
+        { ownerId: targetExecId.toString() },
+        execUser,
+        clientMetadata,
+      );
+      expect(companyRepository.updateById).toHaveBeenCalledWith(
+        companyId,
+        expect.objectContaining({ ownerId: targetExecId }),
+        mockSession,
+      );
+      expect(reassigned.ownerId).toBe(targetExecId.toString());
+    });
   });
 });

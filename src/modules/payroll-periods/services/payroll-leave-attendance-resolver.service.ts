@@ -21,7 +21,10 @@ import {
 } from '../../leaves/repositories/leave-request.repository';
 import { LeaveCalculationUtil } from '../../leaves/utils/leave-calculation.util';
 import { WeeklyOffConfigRepository } from '../../work-schedules/repositories/weekly-off-config.repository';
-import { PayrollLeaveTypeBreakdownItemDto } from '../dto/payroll-attendance-summary-response.dto';
+import {
+  PayrollAttendanceStatusBreakdownDto,
+  PayrollLeaveTypeBreakdownItemDto,
+} from '../dto/payroll-attendance-summary-response.dto';
 import {
   BranchCalendarLookup,
   PAYROLL_INCLUDED_LEAVE_STATUSES,
@@ -54,13 +57,18 @@ export interface PayrollLeaveAttendanceResolution {
   branchId: string;
   branchTimezone: string;
   tenureCalendarDays: number;
+  evaluatableCalendarDays?: number;
   eligibleWorkingDays: number;
+  evaluatableWorkingDays?: number;
+  futureScheduledWorkingDays?: number;
   weeklyOffDays: number;
   holidayDays: number;
   presentDays: number;
   halfDays: number;
+  absentDays?: number;
   paidLeaveDays: number;
   unpaidLeaveDays: number;
+  halfDayLeaveCount?: number;
   unpaidLeaveLopDays: number;
   attendanceAbsenceDays: number;
   attendanceAbsenceLopDays: number;
@@ -68,6 +76,14 @@ export interface PayrollLeaveAttendanceResolution {
   totalLopDays: number;
   incompleteDays: number;
   pendingCancellationLeaveDays: number;
+  statusBreakdown?: PayrollAttendanceStatusBreakdownDto;
+  totalWorkMinutes?: number;
+  totalBreakMinutes?: number;
+  totalOvertimeMinutes?: number;
+  totalLateMinutes?: number;
+  totalEarlyDepartureMinutes?: number;
+  lateInstanceCount?: number;
+  earlyDepartureCount?: number;
   leaveTypeBreakdown: PayrollLeaveTypeBreakdownItemDto[];
   warnings: PayrollLeaveAttendanceWarningCode[];
   missingDates: string[];
@@ -111,6 +127,24 @@ export class PayrollLeaveAttendanceResolverService {
     private readonly weeklyOffConfigRepository: WeeklyOffConfigRepository,
   ) {}
 
+  async resolveBranchTimezoneMap(
+    branchIds: Types.ObjectId[],
+  ): Promise<Map<string, string>> {
+    const branchTimezoneMap = new Map<string, string>();
+    if (branchIds.length === 0) {
+      return branchTimezoneMap;
+    }
+
+    const branches = await this.branchRepository.findByIds(branchIds);
+    for (const branch of branches) {
+      branchTimezoneMap.set(
+        branch._id.toHexString(),
+        branch.timezone?.trim() || ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
+      );
+    }
+    return branchTimezoneMap;
+  }
+
   async preloadCalendarContext(params: {
     periodStartStr: string;
     periodEndStr: string;
@@ -122,23 +156,15 @@ export class PayrollLeaveAttendanceResolverService {
       periodEndStr,
     );
 
-    const [branches, activeHolidays, activeWeeklyOffConfigs] =
+    const [branchTimezoneMap, activeHolidays, activeWeeklyOffConfigs] =
       await Promise.all([
-        this.branchRepository.findByIds(branchIds),
+        this.resolveBranchTimezoneMap(branchIds),
         this.holidayRepository.findActiveInRange(periodStartStr, periodEndStr),
         this.weeklyOffConfigRepository.findActiveEffectiveInRange(
           periodStartStr,
           periodEndStr,
         ),
       ]);
-
-    const branchTimezoneMap = new Map<string, string>();
-    for (const branch of branches) {
-      branchTimezoneMap.set(
-        branch._id.toHexString(),
-        branch.timezone?.trim() || ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
-      );
-    }
 
     return {
       periodDates,
@@ -311,10 +337,14 @@ export class PayrollLeaveAttendanceResolverService {
 
     let weeklyOffDays = 0;
     let holidayDays = 0;
+    let evaluatableCalendarDays = 0;
     const scheduledWorkingDateSet = new Set<string>();
     const evaluatableWorkingDates: string[] = [];
 
     for (const dStr of tenureDates) {
+      if (dStr <= branchTodayStr) {
+        evaluatableCalendarDays++;
+      }
       const { isWeeklyOff, isHoliday } = resolveBranchDayStatus(
         branchIdStr,
         dStr,
@@ -335,6 +365,9 @@ export class PayrollLeaveAttendanceResolverService {
     }
 
     const eligibleWorkingDays = scheduledWorkingDateSet.size;
+    const evaluatableWorkingDays = evaluatableWorkingDates.length;
+    const futureScheduledWorkingDays =
+      eligibleWorkingDays - evaluatableWorkingDays;
 
     const duplicateAttendanceDates = new Set<string>();
     const unapprovedRegularizedDates = new Set<string>();
@@ -349,6 +382,27 @@ export class PayrollLeaveAttendanceResolverService {
     // Index verified attendance buckets inside active tenure
     const validAttendanceByDate = new Map<string, PayrollAttendanceBucket>();
     const verifiedStatusByDate = new Map<string, AttendanceStatus>();
+    const statusBreakdown: PayrollAttendanceStatusBreakdownDto = {
+      present: 0,
+      late: 0,
+      regularized: 0,
+      halfDay: 0,
+      absent: 0,
+      onLeave: 0,
+      incomplete: 0,
+      checkedIn: 0,
+      onBreak: 0,
+      weekOffRecordCount: 0,
+      holidayRecordCount: 0,
+    };
+    let absentDays = 0;
+    let totalWorkMinutes = 0;
+    let totalBreakMinutes = 0;
+    let totalOvertimeMinutes = 0;
+    let totalLateMinutes = 0;
+    let totalEarlyDepartureMinutes = 0;
+    let lateInstanceCount = 0;
+    let earlyDepartureCount = 0;
 
     for (const bucket of attendanceBuckets) {
       if (
@@ -383,6 +437,56 @@ export class PayrollLeaveAttendanceResolverService {
       }
 
       verifiedStatusByDate.set(bucket.attendanceDate, bucket.status);
+
+      switch (bucket.status) {
+        case AttendanceStatus.PRESENT:
+          statusBreakdown.present++;
+          break;
+        case AttendanceStatus.LATE:
+          statusBreakdown.late++;
+          break;
+        case AttendanceStatus.REGULARIZED:
+          statusBreakdown.regularized++;
+          break;
+        case AttendanceStatus.HALF_DAY:
+          statusBreakdown.halfDay++;
+          break;
+        case AttendanceStatus.ABSENT:
+          absentDays++;
+          statusBreakdown.absent++;
+          break;
+        case AttendanceStatus.ON_LEAVE:
+          statusBreakdown.onLeave++;
+          break;
+        case AttendanceStatus.INCOMPLETE:
+          statusBreakdown.incomplete++;
+          break;
+        case AttendanceStatus.CHECKED_IN:
+          statusBreakdown.checkedIn++;
+          break;
+        case AttendanceStatus.ON_BREAK:
+          statusBreakdown.onBreak++;
+          break;
+        case AttendanceStatus.WEEK_OFF:
+          statusBreakdown.weekOffRecordCount++;
+          break;
+        case AttendanceStatus.HOLIDAY:
+          statusBreakdown.holidayRecordCount++;
+          break;
+      }
+
+      totalWorkMinutes += bucket.totalWorkMinutes;
+      totalBreakMinutes += bucket.totalBreakMinutes;
+      totalOvertimeMinutes += bucket.overtimeMinutes;
+      totalLateMinutes += bucket.lateMinutes;
+      totalEarlyDepartureMinutes += bucket.earlyDepartureMinutes;
+
+      if (bucket.isLate || bucket.status === AttendanceStatus.LATE) {
+        lateInstanceCount++;
+      }
+      if (bucket.isEarlyDeparture) {
+        earlyDepartureCount++;
+      }
     }
 
     // Step 1: Gather all candidate leave entries per date within active tenure
@@ -414,8 +518,7 @@ export class PayrollLeaveAttendanceResolverService {
         clipStart,
         clipEnd,
       );
-      const hasExplicitExcludedDates =
-        Array.isArray(leave.excludedDates) && leave.excludedDates.length > 0;
+      const hasExplicitExcludedDates = Array.isArray(leave.excludedDates);
       const excludedSet = hasExplicitExcludedDates
         ? new Set(leave.excludedDates)
         : null;
@@ -460,6 +563,7 @@ export class PayrollLeaveAttendanceResolverService {
     const leaveCoverageByDate = new Map<string, DailyLeaveCoverage>();
     const leaveTypeMap = new Map<string, PayrollLeaveTypeBreakdownItemDto>();
     let pendingCancellationLeaveDays = 0;
+    let halfDayLeaveCount = 0;
 
     for (const [dStr, entries] of candidatesByDate.entries()) {
       if (entries.length > 1) {
@@ -568,6 +672,7 @@ export class PayrollLeaveAttendanceResolverService {
 
         if (entry.isHalfDay) {
           current.hasHalfDayLeave = true;
+          halfDayLeaveCount++;
         } else {
           current.hasFullDayLeave = true;
         }
@@ -796,13 +901,18 @@ export class PayrollLeaveAttendanceResolverService {
       branchId: branchIdStr,
       branchTimezone,
       tenureCalendarDays,
+      evaluatableCalendarDays,
       eligibleWorkingDays,
+      evaluatableWorkingDays,
+      futureScheduledWorkingDays,
       weeklyOffDays,
       holidayDays,
       presentDays,
       halfDays,
+      absentDays,
       paidLeaveDays,
       unpaidLeaveDays,
+      halfDayLeaveCount,
       unpaidLeaveLopDays,
       attendanceAbsenceDays,
       attendanceAbsenceLopDays,
@@ -810,6 +920,14 @@ export class PayrollLeaveAttendanceResolverService {
       totalLopDays,
       incompleteDays,
       pendingCancellationLeaveDays,
+      statusBreakdown,
+      totalWorkMinutes,
+      totalBreakMinutes,
+      totalOvertimeMinutes,
+      totalLateMinutes,
+      totalEarlyDepartureMinutes,
+      lateInstanceCount,
+      earlyDepartureCount,
       leaveTypeBreakdown,
       warnings,
       missingDates: sortedMissing,

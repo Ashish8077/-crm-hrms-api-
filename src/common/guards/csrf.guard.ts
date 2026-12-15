@@ -8,6 +8,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { Reflector } from '@nestjs/core';
 import { Request } from 'express';
+import { SKIP_CSRF_KEY } from '../decorators/skip-csrf.decorator';
 import {
   parseExactHttpOrigin,
   parseExactOriginList,
@@ -25,6 +26,14 @@ export class CsrfGuard implements CanActivate {
   ) {}
 
   canActivate(context: ExecutionContext): boolean {
+    const skipCsrf = this.reflector?.getAllAndOverride<boolean>(SKIP_CSRF_KEY, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    if (skipCsrf) {
+      return true;
+    }
+
     const request = context.switchToHttp().getRequest<Request>();
     const method = request.method.toUpperCase();
 

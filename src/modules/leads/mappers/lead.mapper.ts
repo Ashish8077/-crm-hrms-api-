@@ -74,6 +74,8 @@ export interface LeadResponse {
   convertedCompanyId?: string | null;
   convertedContactId?: string | null;
   convertedDealId?: string | null;
+  deletedAt?: Date | null;
+  deletedBy?: string | null;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -94,7 +96,11 @@ function normalizeAddress(
 }
 
 export class LeadMapper {
-  static toResponse(lead: LeadMapperInput): LeadResponse {
+  static toResponse(
+    lead: LeadMapperInput,
+    options?: { canViewFinancial?: boolean },
+  ): LeadResponse {
+    const canViewFinancial = options?.canViewFinancial ?? true;
     const activeNotes = (lead.notes || []).filter((n) => !n.deletedAt);
     const activeDocuments = (lead.documents || []).filter((d) => !d.deletedAt);
     const followUps = lead.followUps || [];
@@ -112,7 +118,7 @@ export class LeadMapper {
       source: lead.source,
       status: lead.status,
       priority: lead.priority ?? LeadPriority.MEDIUM,
-      estimatedValue: lead.estimatedValue ?? null,
+      estimatedValue: canViewFinancial ? (lead.estimatedValue ?? null) : null,
       address: lead.address
         ? {
             street: lead.address.street ?? null,
@@ -163,6 +169,8 @@ export class LeadMapper {
       convertedDealId: lead.convertedDealId
         ? lead.convertedDealId.toString()
         : null,
+      deletedAt: lead.deletedAt ?? null,
+      deletedBy: lead.deletedBy ? lead.deletedBy.toString() : null,
       createdAt: lead.createdAt,
       updatedAt: lead.updatedAt,
     };

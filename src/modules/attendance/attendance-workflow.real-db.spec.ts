@@ -228,13 +228,14 @@ describe('AttendanceService Workflow (Real MongoDB + Controlled Clocks)', () => 
     expect(checkInRes.status).toBe(AttendanceStatus.CHECKED_IN);
     expect(checkInRes.isLate).toBe(false);
 
-    // 2026-11-10 18:10 IST = 2026-11-10T12:40:00.000Z (545 mins worked >= 480)
+    // 2026-11-10 18:10 IST = 2026-11-10T12:40:00.000Z (545 gross - 60 shift break baseline = 485 >= 480)
     jest.setSystemTime(new Date('2026-11-10T12:40:00.000Z'));
 
     const checkOutRes = await attendanceService.checkOut(userId, {}, metadata);
     expect(checkOutRes.attendanceDate).toBe('2026-11-10');
     expect(checkOutRes.status).toBe(AttendanceStatus.PRESENT);
-    expect(checkOutRes.totalWorkMinutes).toBe(545);
+    expect(checkOutRes.totalBreakMinutes).toBe(60);
+    expect(checkOutRes.totalWorkMinutes).toBe(485);
 
     const docs = await models.attendanceModel
       .find({ employeeId: emp._id, deletedAt: null })
@@ -276,13 +277,14 @@ describe('AttendanceService Workflow (Real MongoDB + Controlled Clocks)', () => 
     expect(checkInRes.attendanceDate).toBe('2026-11-10');
     expect(checkInRes.status).toBe(AttendanceStatus.CHECKED_IN);
 
-    // Check-out: Nov 11, 2026 07:00 IST = 2026-11-11T01:30:00.000Z (9 hours = 540 mins)
+    // Check-out: Nov 11, 2026 07:00 IST = 2026-11-11T01:30:00.000Z (540 gross - 60 break = 480 net, 0m OT)
     jest.setSystemTime(new Date('2026-11-11T01:30:00.000Z'));
     const checkOutRes = await attendanceService.checkOut(userId, {}, metadata);
     expect(checkOutRes.attendanceDate).toBe('2026-11-10');
     expect(checkOutRes.status).toBe(AttendanceStatus.PRESENT);
-    expect(checkOutRes.totalWorkMinutes).toBe(540);
-    expect(checkOutRes.overtimeMinutes).toBe(60);
+    expect(checkOutRes.totalBreakMinutes).toBe(60);
+    expect(checkOutRes.totalWorkMinutes).toBe(480);
+    expect(checkOutRes.overtimeMinutes).toBe(0);
 
     const docs = await models.attendanceModel
       .find({ employeeId: emp._id, deletedAt: null })
@@ -336,6 +338,7 @@ describe('AttendanceService Workflow (Real MongoDB + Controlled Clocks)', () => 
       endTime: '07:00',
       isOvernight: true,
       gracePeriodMinutes: 15,
+      breakDurationMinutes: 30,
       minWorkMinutesForFullDay: 360,
       minWorkMinutesForHalfDay: 180,
     });
@@ -372,7 +375,7 @@ describe('AttendanceService Workflow (Real MongoDB + Controlled Clocks)', () => 
     expect(count).toBe(1);
   });
 
-  it('prevents duplicate check-in while an overnight session remains open (CHECKED_IN)', async () => {
+  it('blocks duplicate check-in while overnight session is still active and expires stale session after cutoff so next-night check-in succeeds without 24h OT', async () => {
     const branch = await factory.createBranch({ timezone: 'Asia/Kolkata' });
     const nightShift = await factory.createShift({
       startTime: '22:00',
@@ -380,7 +383,7 @@ describe('AttendanceService Workflow (Real MongoDB + Controlled Clocks)', () => 
       isOvernight: true,
     });
     const userId = new Types.ObjectId();
-    await factory.createEmployee({
+    const emp = await factory.createEmployee({
       branchId: branch._id,
       shiftId: nightShift._id,
       userId,
@@ -395,8 +398,8 @@ describe('AttendanceService Workflow (Real MongoDB + Controlled Clocks)', () => 
       metadata,
     );
 
-    // Attempt second check-in next night without checking out first
-    jest.setSystemTime(new Date('2026-11-11T16:30:00.000Z')); // Nov 11 22:00 IST
+    // 1. Within active overnight/OT window (Nov 11 08:00 IST < 13:00 expiry): duplicate check-in is blocked
+    jest.setSystemTime(new Date('2026-11-11T02:30:00.000Z'));
     await expect(
       attendanceService.checkIn(
         userId,
@@ -407,6 +410,25 @@ describe('AttendanceService Workflow (Real MongoDB + Controlled Clocks)', () => 
       code: ErrorCode.RESOURCE_ALREADY_EXISTS,
       statusCode: HttpStatus.CONFLICT,
     });
+
+    // 2. Past expiry at next shift (Nov 11 22:00 IST >= 13:00 expiry):
+    // Nov 10 expires to INCOMPLETE (checkoutNeedsReview=true, checkOutTime=null, overtime=0) and Nov 11 check-in succeeds
+    jest.setSystemTime(new Date('2026-11-11T16:30:00.000Z')); // Nov 11 22:00 IST
+    const nextNightIn = await attendanceService.checkIn(
+      userId,
+      { source: AttendanceSource.WEB, workMode: WorkMode.OFFICE },
+      metadata,
+    );
+    expect(nextNightIn.attendanceDate).toBe('2026-11-11');
+
+    const expiredNov10 = await models.attendanceModel
+      .findOne({ employeeId: emp._id, attendanceDate: '2026-11-10' })
+      .lean()
+      .exec();
+    expect(expiredNov10?.status).toBe(AttendanceStatus.INCOMPLETE);
+    expect(expiredNov10?.checkoutNeedsReview).toBe(true);
+    expect(expiredNov10?.checkOutTime).toBeNull();
+    expect(expiredNov10?.overtimeMinutes).toBe(0);
   });
 
   it('attributes attendanceDate according to each employee branch timezone at UTC midnight crossover', async () => {

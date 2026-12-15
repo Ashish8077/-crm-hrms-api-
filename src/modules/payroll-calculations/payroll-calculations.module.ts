@@ -51,7 +51,7 @@ import { PayrollPeriodReviewController } from './controllers/payroll-period-revi
     SalaryStructuresModule,
     PayrollConfigurationModule,
     AuditLogsModule,
-    AuthorizationModule,
+    forwardRef(() => AuthorizationModule),
   ],
   controllers: [
     PayrollCalculationsController,

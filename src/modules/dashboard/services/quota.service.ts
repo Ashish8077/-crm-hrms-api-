@@ -130,7 +130,7 @@ export class QuotaService {
       const hasQuota = quotaAmount !== undefined && quotaAmount !== null;
 
       let attainmentPercent: number | null = null;
-      if (hasQuota) {
+      if (scope.canViewFinancial && hasQuota) {
         attainmentPercent =
           quotaAmount > 0
             ? Number(((actualRevenue / quotaAmount) * 100).toFixed(2))
@@ -174,6 +174,7 @@ export class QuotaService {
     return {
       quotaAmount: quota ? quota.quotaAmount : null,
       quotaExists: !!quota,
+      currency: quota ? quota.currency : targetCurrency,
     };
   }
 }

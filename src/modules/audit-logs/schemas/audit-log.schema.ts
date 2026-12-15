@@ -43,7 +43,7 @@ export class AuditLog {
   targetModel!: AuditTargetModel | null;
 
   @Prop({ type: Object })
-  details?: Record<string, any>;
+  details?: Record<string, unknown>;
 
   @Prop({ type: String, default: null })
   ipAddress?: string | null;

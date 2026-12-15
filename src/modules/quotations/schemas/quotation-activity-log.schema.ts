@@ -26,8 +26,14 @@ export class QuotationActivityLog {
   @Prop({ type: Types.ObjectId, ref: 'Quotation', required: true, index: true })
   quotationId!: Types.ObjectId;
 
-  @Prop({ type: Types.ObjectId, ref: 'Company', required: true, index: true })
-  companyId!: Types.ObjectId;
+  @Prop({
+    type: Types.ObjectId,
+    ref: 'Company',
+    required: false,
+    default: null,
+    index: true,
+  })
+  companyId?: Types.ObjectId | null;
 
   @Prop({
     type: String,

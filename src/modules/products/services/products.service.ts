@@ -475,7 +475,7 @@ export class ProductsService {
 
     return {
       data: mapped,
-      meta: buildPaginationMeta(page, limit, total),
+      meta: buildPaginationMeta(total, page, limit),
     };
   }
 

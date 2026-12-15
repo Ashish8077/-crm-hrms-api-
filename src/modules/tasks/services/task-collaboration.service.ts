@@ -131,13 +131,26 @@ export class TaskCollaborationService {
 
     const targetScope = dto.scope ?? TaskTemplateScope.PERSONAL;
     if (
-      targetScope === TaskTemplateScope.ORGANIZATION &&
-      scope.scopeLevel !== 'ORGANIZATION' &&
-      scope.scopeLevel !== 'SALES_DEPARTMENT'
+      targetScope === TaskTemplateScope.TEAM &&
+      (!scope.canViewFinancial || scope.scopeLevel === 'SELF')
     ) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
-        'Only Sales Head or Admin roles can publish organization-wide task templates',
+        'Only CRM management roles can publish team-wide task templates',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    if (
+      targetScope === TaskTemplateScope.ORGANIZATION &&
+      (!scope.canViewFinancial ||
+        (scope.scopeLevel !== 'ORGANIZATION' &&
+          scope.scopeLevel !== 'SALES_ORGANIZATION' &&
+          scope.scopeLevel !== 'SALES_DEPARTMENT'))
+    ) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Only Sales Head, Business Head, or Admin roles can publish organization-wide task templates',
         HttpStatus.FORBIDDEN,
       );
     }
@@ -208,11 +221,16 @@ export class TaskCollaborationService {
 
     const scope = await this.dataScopeService.resolveCallerDataScope(user);
     const isOwner = existing.createdBy.toString() === user.userId.toString();
-    if (
-      !isOwner &&
-      scope.scopeLevel !== 'ORGANIZATION' &&
-      scope.scopeLevel !== 'SALES_DEPARTMENT'
-    ) {
+    const canManageOrg =
+      scope.canViewFinancial &&
+      (scope.scopeLevel === 'ORGANIZATION' ||
+        scope.scopeLevel === 'SALES_ORGANIZATION');
+    const canManageSubtree =
+      scope.canViewFinancial &&
+      (scope.scopeLevel === 'SALES_DEPARTMENT' ||
+        scope.scopeLevel === 'TEAM') &&
+      scope.ownerIds.some((id) => id.equals(existing.createdBy));
+    if (!isOwner && !canManageOrg && !canManageSubtree) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
         'You do not have permission to update this task template',
@@ -292,11 +310,16 @@ export class TaskCollaborationService {
 
     const scope = await this.dataScopeService.resolveCallerDataScope(user);
     const isOwner = existing.createdBy.toString() === user.userId.toString();
-    if (
-      !isOwner &&
-      scope.scopeLevel !== 'ORGANIZATION' &&
-      scope.scopeLevel !== 'SALES_DEPARTMENT'
-    ) {
+    const canManageOrg =
+      scope.canViewFinancial &&
+      (scope.scopeLevel === 'ORGANIZATION' ||
+        scope.scopeLevel === 'SALES_ORGANIZATION');
+    const canManageSubtree =
+      scope.canViewFinancial &&
+      (scope.scopeLevel === 'SALES_DEPARTMENT' ||
+        scope.scopeLevel === 'TEAM') &&
+      scope.ownerIds.some((id) => id.equals(existing.createdBy));
+    if (!isOwner && !canManageOrg && !canManageSubtree) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
         'You do not have permission to delete this task template',

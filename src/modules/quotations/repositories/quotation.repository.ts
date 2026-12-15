@@ -9,11 +9,21 @@ import {
   buildPaginationMeta,
 } from '../../../common/pagination/pagination.util';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
+import { escapeRegExp } from '../../../common/utils/regex.util';
 import {
   DataScope,
   buildCrmRecordScopeCondition,
   isOwnerIdAllowedInScope,
 } from '../../dashboard/types/data-scope.types';
+
+function isDataScope(value: unknown): value is DataScope {
+  return (
+    Boolean(value) &&
+    typeof value === 'object' &&
+    'scopeLevel' in (value as Record<string, unknown>) &&
+    'ownerIds' in (value as Record<string, unknown>)
+  );
+}
 
 export type QuotationLean = Quotation & { _id: Types.ObjectId };
 
@@ -27,6 +37,16 @@ export interface QuotationSummaryResult {
     averageDiscountMinor: number | null;
   }>;
 }
+
+const QUOTE_ALLOWED_SORT_FIELDS = new Set<string>([
+  'createdAt',
+  'updatedAt',
+  'quoteDate',
+  'expiryDate',
+  'grandTotalMinor',
+  'quoteNumber',
+  'status',
+]);
 
 @Injectable()
 export class QuotationRepository {
@@ -66,10 +86,11 @@ export class QuotationRepository {
     const scopeFilter = scope ? buildCrmRecordScopeCondition(scope) : {};
     const query = this.quotationModel
       .findOne({ _id: id, deletedAt: null, ...scopeFilter })
+      .populate('companyId', 'name')
       .populate('contactId', 'firstName lastName email phone')
       .populate('dealId', 'title stage status amount')
       .populate('leadId', 'firstName lastName company')
-      .populate('ownerId', 'email')
+      .populate('ownerId', 'email firstName lastName')
       .populate('approvalRequestedBy', 'email')
       .populate('convertedBy', 'email');
     if (session) query.session(session);
@@ -78,9 +99,26 @@ export class QuotationRepository {
 
   async findById(
     id: Types.ObjectId,
+    scope?: DataScope,
     session?: ClientSession,
   ): Promise<QuotationLean | null> {
-    return this.findScopedByIdPopulated(id, undefined, session);
+    return this.findScopedByIdPopulated(id, scope, session);
+  }
+
+  /**
+   * Background worker lookup (email outbox PDF rendering, cron lifecycle).
+   * Do NOT call from authenticated HTTP request handlers.
+   */
+  async findByIdForBackgroundJob(
+    id: Types.ObjectId,
+  ): Promise<QuotationLean | null> {
+    return this.quotationModel
+      .findOne({ _id: id, deletedAt: null })
+      .populate('companyId', 'name')
+      .populate('contactId', 'firstName lastName email phone')
+      .populate('ownerId', 'email firstName lastName')
+      .lean<QuotationLean>()
+      .exec();
   }
 
   async findByPortalTokenHash(
@@ -94,10 +132,52 @@ export class QuotationRepository {
       .exec();
   }
 
+  async updatePortalByIdAndTokenHash(
+    id: Types.ObjectId,
+    portalTokenHash: string,
+    updateData: Record<string, unknown>,
+    options: {
+      requireUnusedAndUnrevoked?: boolean;
+      allowedStatuses?: string[];
+    } = {},
+    session?: ClientSession,
+  ): Promise<QuotationLean | null> {
+    const filter: Record<string, unknown> = {
+      _id: id,
+      portalTokenHash,
+      deletedAt: null,
+    };
+    if (options.requireUnusedAndUnrevoked) {
+      filter.portalTokenUsed = false;
+      filter.portalTokenRevoked = false;
+    }
+    if (options.allowedStatuses?.length) {
+      filter.status = { $in: options.allowedStatuses };
+    }
+
+    const query = this.quotationModel.findOneAndUpdate(
+      filter,
+      { $set: updateData },
+      { returnDocument: 'after', runValidators: true },
+    );
+    if (session) query.session(session);
+    return query.lean<QuotationLean>().exec();
+  }
+
+  async findList(
+    scope: DataScope,
+    query: ListQuotationsQueryDto,
+  ): Promise<PaginatedResult<QuotationLean>>;
   async findList(
     query: ListQuotationsQueryDto,
     scope?: DataScope,
+  ): Promise<PaginatedResult<QuotationLean>>;
+  async findList(
+    arg1: DataScope | ListQuotationsQueryDto,
+    arg2?: DataScope | ListQuotationsQueryDto,
   ): Promise<PaginatedResult<QuotationLean>> {
+    const scope = isDataScope(arg1) ? arg1 : (arg2 as DataScope | undefined);
+    const query = isDataScope(arg1) ? (arg2 as ListQuotationsQueryDto) : arg1;
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
     const skip = calculateSkip(page, limit);
@@ -154,7 +234,7 @@ export class QuotationRepository {
     }
 
     if (query.search) {
-      const escaped = query.search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const escaped = escapeRegExp(query.search.trim());
       userFilter.$or = [
         { quoteNumber: { $regex: escaped, $options: 'i' } },
         { title: { $regex: escaped, $options: 'i' } },
@@ -170,7 +250,10 @@ export class QuotationRepository {
     const filter =
       andConditions.length === 1 ? andConditions[0] : { $and: andConditions };
 
-    const sortField = query.sortBy || 'createdAt';
+    const requestedSort = query.sortBy || 'createdAt';
+    const sortField = QUOTE_ALLOWED_SORT_FIELDS.has(requestedSort)
+      ? requestedSort
+      : 'createdAt';
     const sortOrder = query.sortOrder === 'asc' ? 1 : -1;
 
     const [data, totalItems] = await Promise.all([
@@ -179,9 +262,10 @@ export class QuotationRepository {
         .sort({ [sortField]: sortOrder })
         .skip(skip)
         .limit(limit)
+        .populate('companyId', 'name')
         .populate('contactId', 'firstName lastName email phone')
         .populate('dealId', 'title stage status amount')
-        .populate('ownerId', 'email')
+        .populate('ownerId', 'email firstName lastName')
         .lean<QuotationLean[]>()
         .exec(),
       this.quotationModel.countDocuments(filter),
@@ -194,16 +278,36 @@ export class QuotationRepository {
   }
 
   async findAllWithPagination(
+    scope: DataScope,
+    query: ListQuotationsQueryDto,
+  ): Promise<PaginatedResult<QuotationLean>>;
+  async findAllWithPagination(
     query: ListQuotationsQueryDto,
     scope?: DataScope,
+  ): Promise<PaginatedResult<QuotationLean>>;
+  async findAllWithPagination(
+    arg1: DataScope | ListQuotationsQueryDto,
+    arg2?: DataScope | ListQuotationsQueryDto,
   ): Promise<PaginatedResult<QuotationLean>> {
+    const scope = isDataScope(arg1) ? arg1 : (arg2 as DataScope | undefined);
+    const query = isDataScope(arg1) ? (arg2 as ListQuotationsQueryDto) : arg1;
     return this.findList(query, scope);
   }
 
   async findExpired(
+    scope: DataScope,
+    query: ListQuotationsQueryDto,
+  ): Promise<PaginatedResult<QuotationLean>>;
+  async findExpired(
     query: ListQuotationsQueryDto,
     scope?: DataScope,
+  ): Promise<PaginatedResult<QuotationLean>>;
+  async findExpired(
+    arg1: DataScope | ListQuotationsQueryDto,
+    arg2?: DataScope | ListQuotationsQueryDto,
   ): Promise<PaginatedResult<QuotationLean>> {
+    const scope = isDataScope(arg1) ? arg1 : (arg2 as DataScope | undefined);
+    const query = isDataScope(arg1) ? (arg2 as ListQuotationsQueryDto) : arg1;
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
     const skip = calculateSkip(page, limit);
@@ -232,7 +336,10 @@ export class QuotationRepository {
     ];
 
     if (scope) {
-      andConditions.push(buildCrmRecordScopeCondition(scope));
+      const scopeCondition = buildCrmRecordScopeCondition(scope);
+      if (Object.keys(scopeCondition).length > 0) {
+        andConditions.push(scopeCondition);
+      }
     }
     if (query.companyId) {
       andConditions.push({ companyId: new Types.ObjectId(query.companyId) });
@@ -249,8 +356,9 @@ export class QuotationRepository {
         .sort({ expiryDate: -1 })
         .skip(skip)
         .limit(limit)
+        .populate('companyId', 'name')
         .populate('contactId', 'firstName lastName email')
-        .populate('ownerId', 'email')
+        .populate('ownerId', 'email firstName lastName')
         .lean<QuotationLean[]>()
         .exec(),
       this.quotationModel.countDocuments(filter),
@@ -274,8 +382,9 @@ export class QuotationRepository {
         ...scopeFilter,
       })
       .sort({ revisionNumber: 1 })
+      .populate('companyId', 'name')
       .populate('contactId', 'firstName lastName email')
-      .populate('ownerId', 'email')
+      .populate('ownerId', 'email firstName lastName')
       .lean<QuotationLean[]>()
       .exec();
   }
@@ -379,13 +488,15 @@ export class QuotationRepository {
 
   async updateById(
     id: Types.ObjectId,
-    updateData: Record<string, any>,
+    scope: DataScope | undefined,
+    updateData: Record<string, unknown>,
     session?: ClientSession,
   ): Promise<QuotationLean | null> {
+    const scopeFilter = scope ? buildCrmRecordScopeCondition(scope) : {};
     const query = this.quotationModel.findOneAndUpdate(
-      { _id: id, deletedAt: null },
+      { _id: id, deletedAt: null, ...scopeFilter },
       { $set: updateData },
-      { new: true, runValidators: true },
+      { returnDocument: 'after', runValidators: true },
     );
     if (session) query.session(session);
     return query.lean<QuotationLean>().exec();
@@ -393,12 +504,14 @@ export class QuotationRepository {
 
   async markConvertedToOrder(
     id: Types.ObjectId,
+    scope: DataScope | undefined,
     salesOrderId: Types.ObjectId,
     actorId: Types.ObjectId,
     session?: ClientSession,
   ): Promise<QuotationLean | null> {
+    const scopeFilter = scope ? buildCrmRecordScopeCondition(scope) : {};
     const query = this.quotationModel.findOneAndUpdate(
-      { _id: id, convertedToOrder: false, deletedAt: null },
+      { _id: id, convertedToOrder: false, deletedAt: null, ...scopeFilter },
       {
         $set: {
           convertedToOrder: true,
@@ -408,7 +521,7 @@ export class QuotationRepository {
           updatedBy: actorId,
         },
       },
-      { new: true },
+      { returnDocument: 'after' },
     );
     if (session) query.session(session);
     return query.lean<QuotationLean>().exec();
@@ -416,23 +529,27 @@ export class QuotationRepository {
 
   async softDelete(
     id: Types.ObjectId,
+    scope: DataScope | undefined,
     deletedBy: Types.ObjectId,
     session?: ClientSession,
   ): Promise<QuotationLean | null> {
+    const scopeFilter = scope ? buildCrmRecordScopeCondition(scope) : {};
     const query = this.quotationModel.findOneAndUpdate(
       {
         _id: id,
+        deletedAt: null,
+        ...scopeFilter,
         status: { $nin: [QuotationStatus.ACCEPTED] },
         convertedToOrder: false,
-        deletedAt: null,
       },
       {
         $set: {
           deletedAt: new Date(),
           deletedBy,
+          portalTokenRevoked: true,
         },
       },
-      { new: true },
+      { returnDocument: 'after' },
     );
     if (session) query.session(session);
     return query.lean<QuotationLean>().exec();

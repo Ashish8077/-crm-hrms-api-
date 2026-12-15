@@ -901,4 +901,68 @@ describe('EmployeeRepository - updateOnboardingStatusIfEligible', () => {
       expect(hasReports).toBe(false);
     });
   });
+
+  describe('findActiveByReportingManager', () => {
+    it('queries active non-deleted direct reports excluding self using index-aligned filter', async () => {
+      const managerId = new Types.ObjectId();
+      const mockRows = [
+        {
+          _id: new Types.ObjectId(),
+          reportingManagerId: managerId,
+          employmentStatus: EmploymentStatus.ACTIVE,
+        },
+      ];
+      const mockQuery = {
+        session: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue(mockRows),
+      };
+      (mockEmployeeModel as unknown as { find: jest.Mock }).find = jest
+        .fn()
+        .mockReturnValue(mockQuery);
+
+      const reports = await repository.findActiveByReportingManager(
+        managerId.toString(),
+      );
+
+      expect(reports).toEqual(mockRows);
+      expect(
+        (mockEmployeeModel as unknown as { find: jest.Mock }).find,
+      ).toHaveBeenCalledWith({
+        reportingManagerId: managerId,
+        _id: { $ne: managerId },
+        employmentStatus: { $in: ActiveEmploymentStatuses },
+        deletedAt: null,
+      });
+    });
+  });
+
+  describe('countByShiftId', () => {
+    it('excludes RESIGNED and TERMINATED employees while counting active and pending-approval staff', async () => {
+      const shiftId = new Types.ObjectId();
+      const mockQuery = {
+        session: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue(4),
+      };
+      (
+        mockEmployeeModel as unknown as { countDocuments: jest.Mock }
+      ).countDocuments = jest.fn().mockReturnValue(mockQuery);
+
+      const mockSession = {} as ClientSession;
+      const count = await repository.countByShiftId(shiftId, mockSession);
+
+      expect(count).toBe(4);
+      expect(
+        (mockEmployeeModel as unknown as { countDocuments: jest.Mock })
+          .countDocuments,
+      ).toHaveBeenCalledWith({
+        shiftId,
+        deletedAt: null,
+        employmentStatus: {
+          $in: [...ActiveEmploymentStatuses, EmploymentStatus.PENDING_APPROVAL],
+        },
+      });
+      expect(mockQuery.session).toHaveBeenCalledWith(mockSession);
+    });
+  });
 });

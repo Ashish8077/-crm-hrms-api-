@@ -1152,5 +1152,128 @@ describe('LeadsService', () => {
       expect(PermissionKeys.SALES_TARGETS_VIEW).toBe('sales.targets.view');
       expect(PermissionKeys.SALES_TARGETS_MANAGE).toBe('sales.targets.manage');
     });
+
+    it('Phase 1.6: create() redacts out-of-scope duplicate lead ID and PII from conflict details', async () => {
+      dataScopeService.resolveCallerDataScope.mockResolvedValueOnce({
+        scopeLevel: 'SELF',
+        ownerIds: [actorId],
+        callerUserId: actorId,
+        canViewFinancial: true,
+        canAccessHRData: false,
+      });
+      leadRepository.checkDuplicate.mockResolvedValueOnce({
+        ...mockLeadLean,
+        ownerId: otherUserId,
+        createdBy: otherUserId,
+        email: 'secret@other-rep.com',
+      });
+
+      let caught: unknown;
+      try {
+        await service.create(
+          {
+            firstName: 'Secret',
+            lastName: 'Prospect',
+            email: 'secret@other-rep.com',
+            phone: '+1234567890',
+          },
+          caller,
+          clientMetadata,
+        );
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toMatchObject({
+        code: ErrorCode.RESOURCE_ALREADY_EXISTS,
+      });
+      const details = (caught as { details?: Record<string, unknown> }).details;
+      expect(details?.duplicateId).toBeUndefined();
+      expect(details?.email).toBeUndefined();
+      expect(details?.phone).toBeUndefined();
+    });
+
+    it('F-10: masks estimatedValue in findById when canViewFinancial is false', async () => {
+      dataScopeService.resolveCallerDataScope.mockResolvedValueOnce({
+        scopeLevel: 'ORGANIZATION',
+        isOrganizationUnrestricted: true,
+        ownerIds: [actorId],
+        callerUserId: actorId,
+        canViewFinancial: false,
+        canAccessHRData: true,
+      });
+      leadRepository.findById.mockResolvedValueOnce({
+        ...mockLeadLean,
+        estimatedValue: 250000,
+      });
+
+      const res = await service.findById(leadId, caller);
+      expect(res.estimatedValue).toBeNull();
+    });
+
+    it('P3.11: rejects deletedOnly listing when caller lacks leads.restore permission', async () => {
+      authorizationService.hasPermission.mockResolvedValueOnce(false);
+
+      await expect(
+        service.list({ page: 1, limit: 20, deletedOnly: true }, caller),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+      });
+      expect(leadRepository.findList).not.toHaveBeenCalled();
+    });
+
+    it('P3.11: forwards deletedOnly=true and maps deletedAt when caller holds leads.restore', async () => {
+      const deletedTimestamp = new Date('2026-12-01T10:00:00.000Z');
+      authorizationService.hasPermission.mockResolvedValueOnce(true);
+      leadRepository.findList.mockResolvedValueOnce({
+        data: [
+          {
+            ...mockLeadLean,
+            deletedAt: deletedTimestamp,
+            deletedBy: actorId,
+          },
+        ],
+        meta: {
+          total: 1,
+          page: 1,
+          limit: 20,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const res = await service.list(
+        { page: 1, limit: 20, deletedOnly: true },
+        caller,
+      );
+
+      expect(leadRepository.findList).toHaveBeenCalledWith(
+        expect.objectContaining({ deletedOnly: true }),
+        orgScope,
+      );
+      expect(res.data[0].deletedAt).toEqual(deletedTimestamp);
+      expect(res.data[0].deletedBy).toBe(actorId.toHexString());
+    });
+
+    it('rejects lead restore with 409 CONFLICT when another active lead holds the same email or phone', async () => {
+      leadRepository.findDeletedById.mockResolvedValueOnce({
+        ...mockLeadLean,
+        deletedAt: new Date(),
+        deletedBy: actorId,
+      });
+      leadRepository.checkDuplicate.mockResolvedValueOnce({
+        ...mockLeadLean,
+        _id: new Types.ObjectId(),
+      });
+
+      await expect(
+        service.restore(leadId, caller, clientMetadata),
+      ).rejects.toMatchObject({
+        code: ErrorCode.RESOURCE_ALREADY_EXISTS,
+        statusCode: HttpStatus.CONFLICT,
+      });
+      expect(leadRepository.restore).not.toHaveBeenCalled();
+    });
   });
 });

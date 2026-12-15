@@ -66,6 +66,7 @@ export enum PermissionModule {
   PRODUCTS_ANALYTICS = 'products.analytics',
   PRODUCTS_PRICE = 'products.price',
   QUOTATIONS = 'quotations',
+  SALES_ORDERS = 'sales_orders',
   SALES_REPORTS = 'sales.reports',
   SALES_PERFORMANCE = 'sales.performance',
   SALES_TARGETS = 'sales.targets',
@@ -134,6 +135,7 @@ export const CRM_MODULES: ReadonlySet<string> = new Set<string>([
   PermissionModule.PRODUCTS_ANALYTICS,
   PermissionModule.PRODUCTS_PRICE,
   PermissionModule.QUOTATIONS,
+  PermissionModule.SALES_ORDERS,
   PermissionModule.SALES_REPORTS,
   PermissionModule.SALES_PERFORMANCE,
   PermissionModule.SALES_TARGETS,
@@ -463,6 +465,10 @@ export const PermissionKeys = {
     PermissionModule.EMPLOYEES,
     PermissionAction.ASSIGN,
   ),
+  EMPLOYEES_TRANSFER: PermissionKey.of(
+    PermissionModule.EMPLOYEES,
+    PermissionAction.TRANSFER,
+  ),
 
   // Leads
   LEADS_VIEW: PermissionKey.of(PermissionModule.LEADS, PermissionAction.VIEW),
@@ -723,6 +729,20 @@ export const PermissionKeys = {
   ),
   QUOTES_EXPORT: PermissionKey.of(
     PermissionModule.QUOTATIONS,
+    PermissionAction.EXPORT,
+  ),
+
+  // Sales Orders
+  SALES_ORDERS_VIEW: PermissionKey.of(
+    PermissionModule.SALES_ORDERS,
+    PermissionAction.VIEW,
+  ),
+  SALES_ORDERS_EDIT: PermissionKey.of(
+    PermissionModule.SALES_ORDERS,
+    PermissionAction.EDIT,
+  ),
+  SALES_ORDERS_EXPORT: PermissionKey.of(
+    PermissionModule.SALES_ORDERS,
     PermissionAction.EXPORT,
   ),
 

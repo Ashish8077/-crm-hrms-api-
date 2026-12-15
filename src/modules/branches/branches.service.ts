@@ -1,7 +1,8 @@
-import { Injectable, HttpStatus } from '@nestjs/common';
+import { Injectable, HttpStatus, Optional } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { Connection, Types } from 'mongoose';
 import { BranchRepository } from './repositories/branch.repository';
+import { EmployeeRepository } from '../employees/repositories/employee.repository';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import {
   AuditAction,
@@ -16,6 +17,7 @@ import { ErrorCode } from '../../common/errors/error-codes';
 import { ClientMetadata } from '../../common/types/client-metadata.type';
 import { PaginatedResult } from '../../common/pagination/types/pagination.types';
 import { getChangedFields } from '../../common/utils/change-detection.util';
+import { assertNoActiveEmployeesInOrgUnit } from '../../common/utils/org-reference-guard.util';
 import {
   BranchMapper,
   BranchResponse,
@@ -34,6 +36,7 @@ export class BranchesService {
     private readonly branchRepository: BranchRepository,
     private readonly auditLogsService: AuditLogsService,
     @InjectConnection() private readonly connection: Connection,
+    @Optional() private readonly employeeRepository?: EmployeeRepository,
   ) {}
 
   async create(
@@ -223,6 +226,16 @@ export class BranchesService {
           return;
         }
 
+        if (!dto.isActive) {
+          await assertNoActiveEmployeesInOrgUnit(
+            this.connection,
+            'branchId',
+            id,
+            'Branch',
+            session,
+          );
+        }
+
         updatedBranch = (await this.branchRepository.updateStatus(
           id,
           dto.isActive,
@@ -366,6 +379,22 @@ export class BranchesService {
             'Branch not found',
             HttpStatus.NOT_FOUND,
           );
+        }
+
+        if (this.employeeRepository) {
+          const hasActiveEmployees =
+            await this.employeeRepository.existsActiveReference(
+              'branchId',
+              id,
+              session,
+            );
+          if (hasActiveEmployees) {
+            throw new AppError(
+              ErrorCode.VALIDATION_ERROR,
+              'Cannot delete branch because it is currently assigned to active employees',
+              HttpStatus.CONFLICT,
+            );
+          }
         }
 
         await this.branchRepository.softDelete(id, actorId, session);

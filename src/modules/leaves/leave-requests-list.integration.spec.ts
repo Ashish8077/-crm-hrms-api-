@@ -528,7 +528,27 @@ describe('List Leave Requests API Production Integration Suite (GET /api/v1/leav
           page: number = 1,
           limit: number = 20,
           filter: Record<string, unknown> = {},
+          directReportIds?: Types.ObjectId[],
         ): Promise<PaginatedResult<LeaveRequestLean>> => {
+          if (Array.isArray(directReportIds)) {
+            if (directReportIds.length === 0) {
+              return Promise.resolve({
+                data: [],
+                meta: buildPaginationMeta(0, page, limit),
+              });
+            }
+            const scopedFilter: Record<string, unknown> = {
+              ...filter,
+              status: LeaveRequestStatus.PENDING,
+            };
+            if (!scopedFilter.employeeId) {
+              scopedFilter.employeeId = { $in: directReportIds };
+            }
+            return mockLeaveRequestRepo.findList(scopedFilter, page, limit, {
+              createdAt: -1,
+            });
+          }
+
           const mId =
             typeof managerEmployeeId === 'string'
               ? new Types.ObjectId(managerEmployeeId)
@@ -1876,6 +1896,47 @@ describe('List Leave Requests API Production Integration Suite (GET /api/v1/leav
         statusCode: HttpStatus.BAD_REQUEST,
         code: ErrorCode.VALIDATION_ERROR,
       });
+    });
+
+    it('should surface pending requests submitted before reportingManagerId assignment and drop access after reassignment', async () => {
+      const preAssignedReq = createLeaveRequest({
+        employeeId: emp1Id,
+        reportingManagerId: null, // submitted before manager was assigned
+        leaveTypeId: ltAnnual._id,
+        startDate: '2026-09-10',
+        endDate: '2026-09-11',
+        status: LeaveRequestStatus.PENDING,
+        yearBreakdown: [{ year: 2026, days: 2 }],
+        reason: 'Pre-assignment pending leave',
+      });
+
+      // Old pending request that had snapshot reportingManagerId = managerEmployeeId on another employee now reassigned away
+      const otherManagerEmpId = new Types.ObjectId();
+      createEmployee({
+        _id: unrelatedEmpId,
+        userId: new Types.ObjectId(),
+        firstName: 'Bob',
+        lastName: 'Reassigned',
+        reportingManagerId: otherManagerEmpId,
+      });
+      createLeaveRequest({
+        employeeId: unrelatedEmpId,
+        reportingManagerId: managerEmployeeId, // stale snapshot from previous manager
+        leaveTypeId: ltAnnual._id,
+        startDate: '2026-09-15',
+        endDate: '2026-09-16',
+        status: LeaveRequestStatus.PENDING,
+        yearBreakdown: [{ year: 2026, days: 2 }],
+        reason: 'Reassigned away stale snapshot leave',
+      });
+
+      const response = await executeGetPendingApprovalsApi({}, managerToken);
+      const reasons = response.data.map((r) => r.reason);
+      expect(reasons).toContain('Pre-assignment pending leave');
+      expect(reasons).not.toContain('Reassigned away stale snapshot leave');
+      expect(
+        response.data.some((r) => r.id === preAssignedReq._id.toString()),
+      ).toBe(true);
     });
   });
 });

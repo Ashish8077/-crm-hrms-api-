@@ -44,6 +44,27 @@ export enum HolidayType {
   OPTIONAL = 'OPTIONAL',
 }
 
+export const MANDATORY_HOLIDAY_TYPES: readonly HolidayType[] = [
+  HolidayType.PUBLIC,
+  HolidayType.REGIONAL,
+  HolidayType.COMPANY,
+];
+
+/**
+ * Returns true for mandatory holiday types (PUBLIC, REGIONAL, COMPANY).
+ * OPTIONAL holidays are excluded from automatic off-day behavior because
+ * employee-level holiday selection is not supported.
+ * Minimal legacy test fixtures that omit `type` default to mandatory (PUBLIC).
+ */
+export function isMandatoryHolidayType(
+  type?: HolidayType | string | null,
+): boolean {
+  if (type === undefined || type === null) {
+    return true;
+  }
+  return MANDATORY_HOLIDAY_TYPES.includes(type as HolidayType);
+}
+
 export const LEAVES_CONSTANTS = {
   DEFAULT_COMP_OFF_VALIDITY_DAYS: 90,
   COMP_OFF_CONFIG_SINGLETON_KEY: 'DEFAULT',

@@ -42,6 +42,12 @@ export class SessionRepository {
     });
   }
 
+  async findSessionByRefreshTokenHash(
+    refreshTokenHash: string,
+  ): Promise<SessionDocument | null> {
+    return this.sessionModel.findOne({ refreshTokenHash });
+  }
+
   async findActiveSessionByIdAndUserId(
     sessionId: Types.ObjectId,
     userId: Types.ObjectId,

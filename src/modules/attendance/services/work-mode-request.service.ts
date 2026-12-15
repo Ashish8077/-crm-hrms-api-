@@ -287,10 +287,14 @@ export class WorkModeRequestService {
     const isApproverOperational =
       !approverEmployee ||
       ActiveEmploymentStatuses.includes(approverEmployee.employmentStatus);
+    const isTargetOperational = ActiveEmploymentStatuses.includes(
+      requestedEmployee.employmentStatus,
+    );
 
     const isReportingManager = Boolean(
       approverEmployee &&
       isApproverOperational &&
+      isTargetOperational &&
       requestedEmployee.reportingManagerId &&
       requestedEmployee.reportingManagerId.toString() ===
         approverEmployee._id.toString(),
@@ -317,6 +321,29 @@ export class WorkModeRequestService {
       requestedEmployee,
       isReportingManager,
     };
+  }
+
+  private async getActiveDirectReports(
+    managerEmployeeId: Types.ObjectId,
+  ): Promise<EmployeeLean[]> {
+    const directReports =
+      typeof this.employeeRepository.findActiveByReportingManager === 'function'
+        ? await this.employeeRepository.findActiveByReportingManager(
+            managerEmployeeId,
+          )
+        : typeof this.employeeRepository.findByReportingManager === 'function'
+          ? await this.employeeRepository.findByReportingManager(
+              managerEmployeeId,
+            )
+          : [];
+
+    const managerIdStr = managerEmployeeId.toString();
+    return directReports.filter(
+      (emp) =>
+        !emp.deletedAt &&
+        emp._id.toString() !== managerIdStr &&
+        ActiveEmploymentStatuses.includes(emp.employmentStatus),
+    );
   }
 
   /**
@@ -542,6 +569,9 @@ export class WorkModeRequestService {
       actorId,
       PermissionKeys.ATTENDANCE_VIEW,
     );
+    const hasBroadAccess = hasApprovePermission || hasViewPermission;
+    const page = query.page || 1;
+    const limit = query.limit || 20;
     const isOperational =
       !currentEmployee ||
       ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus);
@@ -549,7 +579,7 @@ export class WorkModeRequestService {
     if (!isOperational) {
       return {
         data: [],
-        meta: buildPaginationMeta(0, query.page || 1, query.limit || 20),
+        meta: buildPaginationMeta(0, page, limit),
       };
     }
 
@@ -557,24 +587,61 @@ export class WorkModeRequestService {
       status: WorkModeRequestStatus.PENDING,
     };
 
-    if (hasApprovePermission || hasViewPermission) {
+    if (query.scope === 'org') {
+      if (!hasBroadAccess) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permission to view organization pending approvals',
+          HttpStatus.FORBIDDEN,
+        );
+      }
       if (query.employeeId) {
         filter.employeeId = new Types.ObjectId(query.employeeId);
       } else if (currentEmployee) {
         // Exclude own requests from HR approval inbox (self-approval is forbidden)
         filter.employeeId = { $ne: currentEmployee._id };
       }
-    } else if (currentEmployee) {
-      filter.reportingManagerId = currentEmployee._id;
+    } else if (query.scope === 'team' || !hasBroadAccess) {
+      if (!currentEmployee) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permission to view pending approvals',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      const directReports = await this.getActiveDirectReports(
+        currentEmployee._id,
+      );
+      const directReportIds = directReports.map((emp) => emp._id);
+      if (directReportIds.length === 0) {
+        return {
+          data: [],
+          meta: buildPaginationMeta(0, page, limit),
+        };
+      }
+
       if (query.employeeId) {
+        const isDirectReport = directReportIds.some(
+          (id) => id.toString() === query.employeeId,
+        );
+        if (!isDirectReport) {
+          return {
+            data: [],
+            meta: buildPaginationMeta(0, page, limit),
+          };
+        }
         filter.employeeId = new Types.ObjectId(query.employeeId);
+      } else {
+        filter.employeeId = { $in: directReportIds };
       }
     } else {
-      throw new AppError(
-        ErrorCode.FORBIDDEN,
-        'Insufficient permission to view pending approvals',
-        HttpStatus.FORBIDDEN,
-      );
+      if (query.employeeId) {
+        filter.employeeId = new Types.ObjectId(query.employeeId);
+      } else if (currentEmployee) {
+        // Exclude own requests from HR approval inbox (self-approval is forbidden)
+        filter.employeeId = { $ne: currentEmployee._id };
+      }
     }
 
     if (query.requestType) filter.requestType = query.requestType;
@@ -583,8 +650,8 @@ export class WorkModeRequestService {
 
     const result = await this.workModeRequestRepository.findList(
       filter,
-      query.page || 1,
-      query.limit || 20,
+      page,
+      limit,
     );
 
     const empMap = await this.fetchEmployeeSummaryMap(result.data);
@@ -616,10 +683,61 @@ export class WorkModeRequestService {
       PermissionKeys.ATTENDANCE_VIEW,
     );
     const hasBroadAccess = hasApprovePermission || hasViewPermission;
+    const page = query.page || 1;
+    const limit = query.limit || 20;
 
     const filter: Record<string, unknown> = {};
 
-    if (query.employeeId) {
+    if (query.scope === 'org') {
+      if (!hasBroadAccess) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permission to view organization WFH / On Duty requests',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+      if (query.employeeId) {
+        filter.employeeId = new Types.ObjectId(query.employeeId);
+      }
+    } else if (query.scope === 'team') {
+      if (
+        !currentEmployee ||
+        !ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus)
+      ) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Active linked employee profile required to view team WFH / On Duty requests',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      const directReports = await this.getActiveDirectReports(
+        currentEmployee._id,
+      );
+      const directReportIds = directReports.map((emp) => emp._id);
+
+      if (query.employeeId) {
+        const isDirectReport = directReportIds.some(
+          (id) => id.toString() === query.employeeId,
+        );
+        if (!isDirectReport) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Insufficient permission to view employee WFH / On Duty requests',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+        filter.employeeId = new Types.ObjectId(query.employeeId);
+      } else {
+        if (directReportIds.length === 0) {
+          return {
+            data: [],
+            meta: buildPaginationMeta(0, page, limit),
+          };
+        }
+        filter.employeeId = { $in: directReportIds };
+      }
+    } else if (query.employeeId) {
       const targetEmployeeId = new Types.ObjectId(query.employeeId);
       const isSelf =
         currentEmployee?._id.toString() === targetEmployeeId.toString();
@@ -637,6 +755,8 @@ export class WorkModeRequestService {
 
         const isReportingManager = Boolean(
           currentEmployee &&
+          ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus) &&
+          ActiveEmploymentStatuses.includes(targetEmployee.employmentStatus) &&
           targetEmployee.reportingManagerId &&
           targetEmployee.reportingManagerId.toString() ===
             currentEmployee._id.toString(),
@@ -661,12 +781,9 @@ export class WorkModeRequestService {
         );
       }
 
-      const directReports =
-        typeof this.employeeRepository.findByReportingManager === 'function'
-          ? await this.employeeRepository.findByReportingManager(
-              currentEmployee._id,
-            )
-          : [];
+      const directReports = await this.getActiveDirectReports(
+        currentEmployee._id,
+      );
       const allowedIds = [
         currentEmployee._id,
         ...directReports.map((emp) => emp._id),
@@ -681,8 +798,8 @@ export class WorkModeRequestService {
 
     const result = await this.workModeRequestRepository.findList(
       filter,
-      query.page || 1,
-      query.limit || 20,
+      page,
+      limit,
     );
 
     const empMap = await this.fetchEmployeeSummaryMap(result.data);
@@ -725,7 +842,10 @@ export class WorkModeRequestService {
         currentEmployee?._id.toString() === request.employeeId.toString();
       const isReportingManager = Boolean(
         currentEmployee &&
-        targetEmployee?.reportingManagerId &&
+        ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus) &&
+        targetEmployee &&
+        ActiveEmploymentStatuses.includes(targetEmployee.employmentStatus) &&
+        targetEmployee.reportingManagerId &&
         targetEmployee.reportingManagerId.toString() ===
           currentEmployee._id.toString(),
       );

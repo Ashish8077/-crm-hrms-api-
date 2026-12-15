@@ -476,6 +476,8 @@ export class PayrollReviewService {
     );
     const approvedAt = new Date();
     const expectedVersion = period.__v ?? 0;
+    const expectedTxLock =
+      (period as typeof period & { _txLock?: number })._txLock ?? 0;
 
     const txOutcome = await this.runInTransaction(async (session) => {
       const failuresCount =
@@ -600,6 +602,7 @@ export class PayrollReviewService {
           {
             periodId,
             expectedPeriodVersion: expectedVersion,
+            expectedTxLock,
             actorId,
             approvalState: {
               approvedBy: actorId,

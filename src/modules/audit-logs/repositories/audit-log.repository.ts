@@ -48,11 +48,9 @@ export class AuditLogRepository {
       .exec();
   }
 
-  async findPaginated(
+  private buildMongoFilter(
     filter: AuditLogQueryFilter,
-    skip: number,
-    limit: number,
-  ): Promise<{ logs: AuditLogDocument[]; total: number }> {
+  ): Record<string, unknown> {
     const mongoFilter: Record<string, unknown> = {};
 
     if (filter.targetModels?.length) {
@@ -68,6 +66,16 @@ export class AuditLogRepository {
       mongoFilter.action = filter.action;
     }
 
+    return mongoFilter;
+  }
+
+  async findPaginated(
+    filter: AuditLogQueryFilter,
+    skip: number,
+    limit: number,
+  ): Promise<{ logs: AuditLogDocument[]; total: number }> {
+    const mongoFilter = this.buildMongoFilter(filter);
+
     const [logs, total] = await Promise.all([
       this.auditLogModel
         .find(mongoFilter)
@@ -80,5 +88,19 @@ export class AuditLogRepository {
     ]);
 
     return { logs, total };
+  }
+
+  async findForExport(
+    filter: AuditLogQueryFilter,
+    limit = 5000,
+  ): Promise<AuditLogDocument[]> {
+    const mongoFilter = this.buildMongoFilter(filter);
+
+    return this.auditLogModel
+      .find(mongoFilter)
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(limit)
+      .lean<AuditLogDocument[]>()
+      .exec();
   }
 }

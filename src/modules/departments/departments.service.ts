@@ -1,7 +1,9 @@
-import { Injectable, HttpStatus } from '@nestjs/common';
+import { Injectable, HttpStatus, Optional } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { Connection, Types } from 'mongoose';
 import { DepartmentRepository } from './repositories/department.repository';
+import { EmployeeRepository } from '../employees/repositories/employee.repository';
+import { TeamRepository } from '../teams/repositories/team.repository';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import {
   AuditAction,
@@ -18,6 +20,10 @@ import { PaginatedResult } from '../../common/pagination/types/pagination.types'
 import { DepartmentLean } from './repositories/department.repository';
 import { getChangedFields } from '../../common/utils/change-detection.util';
 import {
+  assertNoActiveEmployeesInOrgUnit,
+  assertNoActiveTeamsInDepartment,
+} from '../../common/utils/org-reference-guard.util';
+import {
   DepartmentMapper,
   DepartmentMapperInput,
   DepartmentResponse,
@@ -29,6 +35,8 @@ export class DepartmentsService {
     private readonly departmentRepository: DepartmentRepository,
     private readonly auditLogsService: AuditLogsService,
     @InjectConnection() private readonly connection: Connection,
+    @Optional() private readonly employeeRepository?: EmployeeRepository,
+    @Optional() private readonly teamRepository?: TeamRepository,
   ) {}
 
   async create(
@@ -215,10 +223,16 @@ export class DepartmentsService {
           return;
         }
 
-        // NOTE: Business rule around deactivation cascade goes here.
-        // For now, we allow it but do not implicitly cascade to Teams.
-        // We defer Teams handling to when Teams are actually built,
-        // which may involve checking if active teams exist in this department.
+        if (!dto.isActive) {
+          await assertNoActiveTeamsInDepartment(this.connection, id, session);
+          await assertNoActiveEmployeesInOrgUnit(
+            this.connection,
+            'departmentId',
+            id,
+            'Department',
+            session,
+          );
+        }
 
         updatedDepartment = await this.departmentRepository.updateStatus(
           id,
@@ -269,7 +283,41 @@ export class DepartmentsService {
           );
         }
 
-        // NOTE: Soft deletion cascade logic is also deferred based on business rules.
+        if (this.teamRepository) {
+          const hasActiveTeams =
+            await this.teamRepository.existsActiveByDepartment(id, session);
+          if (hasActiveTeams) {
+            throw new AppError(
+              ErrorCode.VALIDATION_ERROR,
+              'Cannot delete department because it has active teams',
+              HttpStatus.CONFLICT,
+            );
+          }
+        }
+        await assertNoActiveTeamsInDepartment(this.connection, id, session);
+
+        if (this.employeeRepository) {
+          const hasActiveEmployees =
+            await this.employeeRepository.existsActiveReference(
+              'departmentId',
+              id,
+              session,
+            );
+          if (hasActiveEmployees) {
+            throw new AppError(
+              ErrorCode.VALIDATION_ERROR,
+              'Cannot delete department because it is currently assigned to active employees',
+              HttpStatus.CONFLICT,
+            );
+          }
+        }
+        await assertNoActiveEmployeesInOrgUnit(
+          this.connection,
+          'departmentId',
+          id,
+          'Department',
+          session,
+        );
 
         await this.departmentRepository.softDelete(id, actorId, session);
 

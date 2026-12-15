@@ -12,6 +12,12 @@ import {
   isOwnerIdAllowedInScope,
   isUnrestrictedOrgScope,
 } from '../dashboard/types/data-scope.types';
+import { DASHBOARD_DEALS_EPOCH_KEY } from '../dashboard/constants/dashboard-cache.constant';
+import { RedisService } from '../../common/redis/redis.service';
+import { isEntityWithinDataScope } from '../dashboard/services/hierarchy-scope.helper';
+import { AuthorizationService } from '../authorization/authorization.service';
+import { PermissionKeys } from '../permissions/constants/permission.constant';
+import { UserStatus } from '../users/constants/user-status.constant';
 import {
   CrmActivityLean,
   CrmActivityRepository,
@@ -67,7 +73,18 @@ export class ActivitiesService {
     private readonly auditLogsService: AuditLogsService,
     @InjectConnection() private readonly connection: Connection,
     @Optional() private readonly dataScopeService?: DataScopeService,
+    @Optional() private readonly authorizationService?: AuthorizationService,
+    @Optional() private readonly redisService?: RedisService,
   ) {}
+
+  private async bumpAnalyticsEpoch(): Promise<void> {
+    if (typeof this.redisService?.incr !== 'function') return;
+    try {
+      await this.redisService.incr(DASHBOARD_DEALS_EPOCH_KEY);
+    } catch {
+      // Fail-open cache epoch bump
+    }
+  }
 
   private async isUserAdmin(userId: Types.ObjectId): Promise<boolean> {
     const user = await this.userRepository.findById(userId);
@@ -84,13 +101,14 @@ export class ActivitiesService {
     const user = await this.userRepository.findById(userId);
     if (!user || !user.roleIds?.length) return false;
     const activeRoles = await this.roleRepository.findActiveByIds(user.roleIds);
-    return activeRoles.some(
-      (r) =>
-        r.key === (SystemRole.SALES_MANAGER as string) ||
-        r.key === (SystemRole.HR_MANAGER as string) ||
-        r.key.toLowerCase().includes('manager') ||
-        r.key.toLowerCase().includes('lead'),
-    );
+    const crmManagementRoleKeys = new Set<string>([
+      SystemRole.SUPER_ADMIN,
+      SystemRole.ADMIN,
+      'business-head',
+      SystemRole.SALES_HEAD,
+      SystemRole.SALES_MANAGER,
+    ]);
+    return activeRoles.some((r) => crmManagementRoleKeys.has(r.key));
   }
 
   private async buildAccessFilter(
@@ -222,19 +240,58 @@ export class ActivitiesService {
     },
     scope: DataScope,
   ): boolean {
-    if (isUnrestrictedOrgScope(scope)) return true;
-    if (scope.ownerIds.length === 0) return false;
+    return isEntityWithinDataScope(entity, scope);
+  }
 
-    const primaryOwner =
-      entity.ownerId?.toString() ?? entity.assignedTo?.toString() ?? null;
-    if (primaryOwner) {
-      return scope.ownerIds.some((id) => id.toString() === primaryOwner);
+  private async validateActiveScopedUserIds(
+    rawIds: Array<string | Types.ObjectId>,
+    scope: DataScope | undefined,
+    fieldName: string,
+  ): Promise<Types.ObjectId[]> {
+    const unique: Types.ObjectId[] = [];
+    const seen = new Set<string>();
+    for (const raw of rawIds) {
+      const idStr = raw.toString();
+      if (!Types.ObjectId.isValid(idStr)) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          `Invalid ${fieldName} user ID format`,
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      if (!seen.has(idStr)) {
+        seen.add(idStr);
+        unique.push(new Types.ObjectId(idStr));
+      }
     }
-    const creator = entity.createdBy ? entity.createdBy.toString() : null;
-    if (creator) {
-      return scope.ownerIds.some((id) => id.toString() === creator);
+
+    for (const uid of unique) {
+      const userDoc = await this.userRepository.findById(uid);
+      if (
+        !userDoc ||
+        userDoc.deletedAt ||
+        (userDoc.status && userDoc.status !== UserStatus.ACTIVE)
+      ) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          `${fieldName} contains an inactive or non-existent user`,
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      if (
+        scope &&
+        scope.scopeLevel !== 'ORGANIZATION' &&
+        !scope.ownerIds.some((id) => id.equals(uid))
+      ) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          `${fieldName} references a user outside your authorized scope`,
+          HttpStatus.FORBIDDEN,
+        );
+      }
     }
-    return true;
+
+    return unique;
   }
 
   private async validateParentEntity(
@@ -316,6 +373,22 @@ export class ActivitiesService {
       : new Date();
     const performerEmp = await this.employeeRepository.findByUserId(actorId);
 
+    const resolvedOrganizerId = dto.organizerId
+      ? (
+          await this.validateActiveScopedUserIds(
+            [dto.organizerId],
+            scopeCtx?.scope,
+            'organizerId',
+          )
+        )[0]
+      : actorId;
+
+    const resolvedAttendeeIds = await this.validateActiveScopedUserIds(
+      dto.internalAttendeeIds ?? [],
+      scopeCtx?.scope,
+      'internalAttendeeIds',
+    );
+
     const activityData = {
       entityType: dto.entityType,
       entityId,
@@ -341,12 +414,8 @@ export class ActivitiesService {
       timezone: dto.timezone?.trim() ?? null,
       location: dto.location?.trim() ?? null,
       meetingLink: dto.meetingLink?.trim() ?? null,
-      organizerId: dto.organizerId
-        ? new Types.ObjectId(dto.organizerId)
-        : actorId,
-      internalAttendeeIds: (dto.internalAttendeeIds ?? []).map(
-        (id) => new Types.ObjectId(id),
-      ),
+      organizerId: resolvedOrganizerId,
+      internalAttendeeIds: resolvedAttendeeIds,
       externalAttendees: (dto.externalAttendees ?? []).map((ext) => ({
         name: ext.name.trim(),
         email: ext.email?.trim() ?? null,
@@ -385,6 +454,7 @@ export class ActivitiesService {
       userAgent: null,
     });
 
+    await this.bumpAnalyticsEpoch();
     return ActivityMapper.toResponse(created);
   }
 
@@ -662,10 +732,15 @@ export class ActivitiesService {
       updatePayload.location = dto.location?.trim() ?? null;
     if (dto.meetingLink !== undefined)
       updatePayload.meetingLink = dto.meetingLink?.trim() ?? null;
-    if (dto.internalAttendeeIds !== undefined)
-      updatePayload.internalAttendeeIds = dto.internalAttendeeIds.map(
-        (uid) => new Types.ObjectId(uid),
-      );
+    if (dto.internalAttendeeIds !== undefined) {
+      const scopeCtx = await this.resolveScopeContext(user);
+      updatePayload.internalAttendeeIds =
+        await this.validateActiveScopedUserIds(
+          dto.internalAttendeeIds,
+          scopeCtx?.scope,
+          'internalAttendeeIds',
+        );
+    }
     if (dto.externalAttendees !== undefined)
       updatePayload.externalAttendees = dto.externalAttendees.map((ext) => ({
         name: ext.name.trim(),
@@ -707,6 +782,7 @@ export class ActivitiesService {
       userAgent: null,
     });
 
+    await this.bumpAnalyticsEpoch();
     return ActivityMapper.toResponse(updated);
   }
 
@@ -735,11 +811,46 @@ export class ActivitiesService {
     await this.verifyActivityAccess(activity, user);
 
     if (dto.spawnFollowUpTask) {
+      if (activity.spawnedTaskId) {
+        throw new AppError(
+          ErrorCode.CONCURRENT_MODIFICATION,
+          'A follow-up task has already been spawned for this activity',
+          HttpStatus.CONFLICT,
+        );
+      }
       if (!dto.followUpDueDate) {
         throw new AppError(
           ErrorCode.VALIDATION_ERROR,
           'followUpDueDate is required when spawnFollowUpTask is true',
           HttpStatus.BAD_REQUEST,
+        );
+      }
+
+      const targetAssigneeId = dto.followUpAssignedTo
+        ? dto.followUpAssignedTo
+        : activity.performedBy.toString();
+
+      if (this.authorizationService) {
+        const requiredPerms = [PermissionKeys.TASKS_CREATE];
+        if (targetAssigneeId !== user.userId.toString()) {
+          requiredPerms.push(PermissionKeys.TASKS_ASSIGN);
+        }
+        const permitted = await this.authorizationService.hasPermissions(
+          user.roleIds,
+          requiredPerms,
+        );
+        if (!permitted) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'TASKS_CREATE (and TASKS_ASSIGN if reassigning) permission required to spawn a follow-up task',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+      } else {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Authorization context unavailable for spawning follow-up task',
+          HttpStatus.FORBIDDEN,
         );
       }
 
@@ -774,10 +885,6 @@ export class ActivitiesService {
           session,
         );
 
-        const targetAssigneeId = dto.followUpAssignedTo
-          ? dto.followUpAssignedTo
-          : activity.performedBy.toString();
-
         let relatedToType: TaskRelatedEntityType | undefined;
         let relatedToId: string | undefined;
 
@@ -807,7 +914,7 @@ export class ActivitiesService {
             relatedToType,
             relatedToId,
           },
-          user.userId,
+          user,
           session,
         );
 
@@ -832,6 +939,7 @@ export class ActivitiesService {
           userAgent: null,
         });
 
+        await this.bumpAnalyticsEpoch();
         return {
           activity: ActivityMapper.toResponse(updatedActivity!),
           followUpTask,
@@ -877,6 +985,7 @@ export class ActivitiesService {
         userAgent: null,
       });
 
+      await this.bumpAnalyticsEpoch();
       return { activity: ActivityMapper.toResponse(updated!) };
     }
   }
@@ -926,6 +1035,7 @@ export class ActivitiesService {
       userAgent: null,
     });
 
+    await this.bumpAnalyticsEpoch();
     return { success: true };
   }
 
@@ -952,7 +1062,15 @@ export class ActivitiesService {
 
     const scopeCtx = await this.resolveScopeContext(user);
     let checkUserId = user.userId;
-    if (targetUserId && Types.ObjectId.isValid(targetUserId)) {
+    let inspectingOtherUser = false;
+    if (targetUserId !== undefined && targetUserId.trim() !== '') {
+      if (!Types.ObjectId.isValid(targetUserId)) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Invalid targetUserId format',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
       const candidate = new Types.ObjectId(targetUserId);
       if (scopeCtx && !isOwnerIdAllowedInScope(candidate, scopeCtx.scope)) {
         throw new AppError(
@@ -961,6 +1079,7 @@ export class ActivitiesService {
           HttpStatus.FORBIDDEN,
         );
       }
+      inspectingOtherUser = !candidate.equals(user.userId);
       checkUserId = candidate;
     }
 
@@ -976,9 +1095,22 @@ export class ActivitiesService {
       excludeId,
     );
 
+    const mappedConflicts = ActivityMapper.toResponseList(conflicts).map(
+      (item) =>
+        inspectingOtherUser
+          ? {
+              ...item,
+              subject: 'Busy',
+              description: null,
+              meetingNotes: null,
+              agenda: null,
+            }
+          : item,
+    );
+
     return {
-      hasConflict: conflicts.length > 0,
-      conflicts: ActivityMapper.toResponseList(conflicts),
+      hasConflict: mappedConflicts.length > 0,
+      conflicts: mappedConflicts,
     };
   }
 

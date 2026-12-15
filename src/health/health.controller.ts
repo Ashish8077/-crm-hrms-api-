@@ -4,8 +4,10 @@ import {
   HealthCheckService,
   MongooseHealthIndicator,
 } from '@nestjs/terminus';
+import { Public } from '../common/decorators/public.decorator.js';
 import { RedisHealthIndicator } from './redis.health.js';
 
+@Public()
 @Controller({
   path: 'health',
   version: VERSION_NEUTRAL,

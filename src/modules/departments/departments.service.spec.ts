@@ -6,6 +6,8 @@ import {
   DepartmentRepository,
   DepartmentLean,
 } from './repositories/department.repository';
+import { EmployeeRepository } from '../employees/repositories/employee.repository';
+import { TeamRepository } from '../teams/repositories/team.repository';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 
 import { ErrorCode } from '../../common/errors/error-codes';
@@ -14,6 +16,8 @@ import { ClientMetadata } from '../../common/types/client-metadata.type';
 describe('DepartmentsService', () => {
   let service: DepartmentsService;
   let departmentRepository: jest.Mocked<DepartmentRepository>;
+  let employeeRepository: { existsActiveReference: jest.Mock };
+  let teamRepository: { existsActiveByDepartment: jest.Mock };
   let auditLogsService: jest.Mocked<AuditLogsService>;
 
   const mockSession = {
@@ -47,6 +51,19 @@ describe('DepartmentsService', () => {
             updateById: jest.fn(),
             findById: jest.fn(),
             findList: jest.fn(),
+            softDelete: jest.fn(),
+          },
+        },
+        {
+          provide: EmployeeRepository,
+          useValue: {
+            existsActiveReference: jest.fn().mockResolvedValue(false),
+          },
+        },
+        {
+          provide: TeamRepository,
+          useValue: {
+            existsActiveByDepartment: jest.fn().mockResolvedValue(false),
           },
         },
         {
@@ -64,9 +81,13 @@ describe('DepartmentsService', () => {
 
     service = module.get<DepartmentsService>(DepartmentsService);
     departmentRepository = module.get(DepartmentRepository);
+    employeeRepository = module.get(EmployeeRepository);
+    teamRepository = module.get(TeamRepository);
     auditLogsService = module.get(AuditLogsService);
 
     jest.clearAllMocks();
+    employeeRepository.existsActiveReference.mockResolvedValue(false);
+    teamRepository.existsActiveByDepartment.mockResolvedValue(false);
   });
 
   describe('create', () => {
@@ -319,6 +340,66 @@ describe('DepartmentsService', () => {
         limit: 10,
         search: 'Eng',
       });
+    });
+  });
+
+  describe('delete', () => {
+    it('blocks soft-delete with 409 when active teams reference the department', async () => {
+      const id = new Types.ObjectId();
+      departmentRepository.findById.mockResolvedValue({
+        _id: id,
+        name: 'Engineering',
+        isActive: true,
+      } as unknown as DepartmentLean);
+      teamRepository.existsActiveByDepartment.mockResolvedValue(true);
+
+      await expect(
+        service.delete(id, actorId, clientMetadata),
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: ErrorCode.VALIDATION_ERROR,
+      });
+      // eslint-disable-next-line @typescript-eslint/unbound-method
+      expect(departmentRepository.softDelete).not.toHaveBeenCalled();
+    });
+
+    it('blocks soft-delete with 409 when active employees reference the department', async () => {
+      const id = new Types.ObjectId();
+      departmentRepository.findById.mockResolvedValue({
+        _id: id,
+        name: 'Engineering',
+        isActive: true,
+      } as unknown as DepartmentLean);
+      employeeRepository.existsActiveReference.mockResolvedValue(true);
+
+      await expect(
+        service.delete(id, actorId, clientMetadata),
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        code: ErrorCode.VALIDATION_ERROR,
+      });
+      // eslint-disable-next-line @typescript-eslint/unbound-method
+      expect(departmentRepository.softDelete).not.toHaveBeenCalled();
+    });
+
+    it('soft-deletes when no active teams or active employees reference the department', async () => {
+      const id = new Types.ObjectId();
+      departmentRepository.findById.mockResolvedValue({
+        _id: id,
+        name: 'Retired Dept',
+        isActive: false,
+      } as unknown as DepartmentLean);
+
+      await service.delete(id, actorId, clientMetadata);
+
+      // eslint-disable-next-line @typescript-eslint/unbound-method
+      expect(departmentRepository.softDelete).toHaveBeenCalledWith(
+        id,
+        actorId,
+        mockSession,
+      );
+      // eslint-disable-next-line @typescript-eslint/unbound-method
+      expect(auditLogsService.createAuditLog).toHaveBeenCalled();
     });
   });
 });

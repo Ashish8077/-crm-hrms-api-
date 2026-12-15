@@ -9,9 +9,11 @@ import {
   Req,
   Res,
   Query,
+  Headers,
   HttpStatus,
   HttpCode,
   Ip,
+  VERSION_NEUTRAL,
   UseGuards,
 } from '@nestjs/common';
 import {
@@ -21,7 +23,7 @@ import {
   ApiParam,
   ApiBearerAuth,
 } from '@nestjs/swagger';
-import type { Response } from 'express';
+import type { Request, Response } from 'express';
 import { Types } from 'mongoose';
 import { ParseObjectIdPipe } from '@nestjs/mongoose';
 import {
@@ -31,8 +33,12 @@ import {
 import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
 import { PermissionKeys } from '../permissions/constants/permission.constant';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
+import type { ClientMetadata } from '../../common/types/client-metadata.type';
 import { QuotationsService } from './services/quotations.service';
-import { QuotationWebhookGuard } from './guards/quotation-webhook.guard';
+import {
+  QuotationWebhookGuard,
+  VERIFIED_WEBHOOK_REQUESTS,
+} from './guards/quotation-webhook.guard';
 import { CreateQuotationDto } from './dto/create-quotation.dto';
 import { UpdateQuotationDto } from './dto/update-quotation.dto';
 import { UpdateQuotationStatusDto } from './dto/update-quotation-status.dto';
@@ -48,23 +54,29 @@ import { EmailWebhookDto } from './dto/email-webhook.dto';
 
 @ApiTags('CRM - Quotations')
 @ApiBearerAuth('access-token')
-@Controller('quotes')
+@Controller({ path: 'quotes', version: [VERSION_NEUTRAL, '1'] })
 export class QuotationsController {
   constructor(private readonly quotationsService: QuotationsService) {}
 
+  private getClientMetadata(req: AuthenticatedRequest): ClientMetadata {
+    return {
+      ipAddress: req.ip ?? null,
+      userAgent: req.headers?.['user-agent'] ?? null,
+    };
+  }
+
   // =========================================================================
-  // PUBLIC PORTAL & WEBHOOK ROUTES (Placed First Before Dynamic :id)
+  // PUBLIC PORTAL ROUTES (Token Verified)
   // =========================================================================
 
   @Public()
   @Get('portal/:token')
   @ApiOperation({
-    summary: 'Customer Portal: View proposal online by secure token',
+    summary: 'Public customer portal view for quotation proposal',
   })
   @ApiParam({
     name: 'token',
-    description: 'Hex-encoded random portal token',
-    type: String,
+    description: 'Cryptographic quotation portal access token',
   })
   async getPortalView(@Param('token') token: string) {
     return this.quotationsService.getPortalView(token);
@@ -74,17 +86,17 @@ export class QuotationsController {
   @Post('portal/:token/respond')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
-    summary: 'Customer Portal: Accept or reject quotation proposal',
+    summary:
+      'Customer digital signature acceptance or rejection via secure portal',
   })
   @ApiParam({
     name: 'token',
-    description: 'Hex-encoded random portal token',
-    type: String,
+    description: 'Cryptographic quotation portal access token',
   })
   async respondPortal(
     @Param('token') token: string,
     @Body() dto: CustomerResponseDto,
-    @Ip() clientIp?: string,
+    @Ip() clientIp: string,
   ) {
     return this.quotationsService.respondPortal(token, dto, clientIp);
   }
@@ -97,29 +109,34 @@ export class QuotationsController {
   @ApiOperation({
     summary: 'Webhook: Email delivery, bounce and engagement events',
   })
-  async handleEmailWebhook(@Body() payload: EmailWebhookDto) {
-    return this.quotationsService.handleEmailWebhook(payload);
+  async handleEmailWebhook(
+    @Body() payload: EmailWebhookDto,
+    @Headers('x-webhook-signature') signature?: string,
+    @Headers('x-webhook-timestamp') timestamp?: string,
+    @Req() req?: Request,
+  ) {
+    if (req && VERIFIED_WEBHOOK_REQUESTS.has(req)) {
+      return this.quotationsService.handleEmailWebhook(payload);
+    }
+    return this.quotationsService.handleEmailWebhook(
+      payload,
+      signature,
+      timestamp,
+    );
   }
 
   // =========================================================================
-  // STATIC ANALYTICS & QUERY ROUTES (Placed Before Dynamic :id)
+  // ANALYTICS & UTILITY ROUTES (Must declare before ':id')
   // =========================================================================
 
   @Get('expired')
   @RequirePermissions(PermissionKeys.QUOTES_VIEW)
-  @ApiOperation({ summary: 'List expired quotations in authorized scope' })
+  @ApiOperation({ summary: 'List expired quotations in caller DataScope' })
   async findExpired(
     @Query() query: ListQuotationsQueryDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isAdminOrManager = await this.quotationsService.isUserAdminOrManager(
-      req.user.roleIds,
-    );
-    return this.quotationsService.findExpired(
-      query,
-      req.user,
-      isAdminOrManager,
-    );
+    return this.quotationsService.findExpired(query, req.user);
   }
 
   @Get('summary')
@@ -135,31 +152,29 @@ export class QuotationsController {
 
   @Post()
   @RequirePermissions(PermissionKeys.QUOTES_CREATE)
-  @ApiOperation({ summary: 'Create a new quotation proposal (v1 Draft)' })
-  @ApiCreatedResponse({ description: 'Quotation created successfully' })
+  @ApiCreatedResponse({ description: 'Quotation draft created successfully' })
+  @ApiOperation({ summary: 'Create a new quotation (Draft v1)' })
   async create(
     @Body() dto: CreateQuotationDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isAdminOrManager = await this.quotationsService.isUserAdminOrManager(
-      req.user.roleIds,
+    return this.quotationsService.create(
+      dto,
+      req.user,
+      this.getClientMetadata(req),
     );
-    return this.quotationsService.create(dto, req.user, isAdminOrManager);
   }
 
   @Get()
   @RequirePermissions(PermissionKeys.QUOTES_VIEW)
   @ApiOperation({
-    summary: 'List quotations with filtering, pagination and sorting',
+    summary: 'List quotations with pagination and filtering within DataScope',
   })
   async findAll(
     @Query() query: ListQuotationsQueryDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isAdminOrManager = await this.quotationsService.isUserAdminOrManager(
-      req.user.roleIds,
-    );
-    return this.quotationsService.findAll(query, req.user, isAdminOrManager);
+    return this.quotationsService.findAll(query, req.user);
   }
 
   @Get(':id')
@@ -170,16 +185,13 @@ export class QuotationsController {
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isAdminOrManager = await this.quotationsService.isUserAdminOrManager(
-      req.user.roleIds,
-    );
-    return this.quotationsService.findById(id, req.user, isAdminOrManager);
+    return this.quotationsService.findById(id, req.user);
   }
 
   @Patch(':id')
   @RequirePermissions(PermissionKeys.QUOTES_EDIT)
   @ApiOperation({
-    summary: 'Update quotation draft (before approval/acceptance)',
+    summary: 'Update quotation line items, terms, or validity (Draft only)',
   })
   @ApiParam({ name: 'id', description: 'Quotation ObjectId', type: String })
   async update(
@@ -187,29 +199,32 @@ export class QuotationsController {
     @Body() dto: UpdateQuotationDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isAdminOrManager = await this.quotationsService.isUserAdminOrManager(
-      req.user.roleIds,
+    return this.quotationsService.update(
+      id,
+      dto,
+      req.user,
+      this.getClientMetadata(req),
     );
-    return this.quotationsService.update(id, dto, req.user, isAdminOrManager);
   }
+
+  // =========================================================================
+  // STATUS & LIFECYCLE ROUTES
+  // =========================================================================
 
   @Patch(':id/status')
   @RequirePermissions(PermissionKeys.QUOTES_EDIT)
-  @ApiOperation({ summary: 'Update quotation status via state machine' })
+  @ApiOperation({ summary: 'Transition quotation status (FSM validated)' })
   @ApiParam({ name: 'id', description: 'Quotation ObjectId', type: String })
   async updateStatus(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Body() dto: UpdateQuotationStatusDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isAdminOrManager = await this.quotationsService.isUserAdminOrManager(
-      req.user.roleIds,
-    );
     return this.quotationsService.updateStatus(
       id,
       dto,
       req.user,
-      isAdminOrManager,
+      this.getClientMetadata(req),
     );
   }
 
@@ -219,7 +234,9 @@ export class QuotationsController {
 
   @Post(':id/pdf')
   @RequirePermissions(PermissionKeys.QUOTES_EXPORT)
-  @ApiOperation({ summary: 'Generate quotation PDF and persist to storage' })
+  @ApiOperation({
+    summary: 'Generate PDF invoice/proposal and store in cloud storage',
+  })
   @ApiParam({ name: 'id', description: 'Quotation ObjectId', type: String })
   async generatePdf(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
@@ -230,8 +247,8 @@ export class QuotationsController {
   }
 
   @Get(':id/pdf')
-  @RequirePermissions(PermissionKeys.QUOTES_VIEW)
-  @ApiOperation({ summary: 'Download generated quotation PDF document' })
+  @RequirePermissions(PermissionKeys.QUOTES_EXPORT)
+  @ApiOperation({ summary: 'Download rendered PDF document stream' })
   @ApiParam({ name: 'id', description: 'Quotation ObjectId', type: String })
   async downloadPdf(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
@@ -242,59 +259,70 @@ export class QuotationsController {
       id,
       req.user,
     );
+
     res.set({
       'Content-Type': 'application/pdf',
       'Content-Disposition': `attachment; filename="${filename}"`,
       'Content-Length': buffer.length,
     });
-    res.end(buffer);
+    res.send(buffer);
   }
 
   // =========================================================================
-  // EMAIL DISPATCH
+  // EMAIL DISPATCH (TRANSACTIONAL OUTBOX)
   // =========================================================================
 
   @Post(':id/send')
   @RequirePermissions(PermissionKeys.QUOTES_EDIT)
-  @ApiOperation({
-    summary: 'Send quotation email to client with portal link & PDF attachment',
-  })
+  @HttpCode(HttpStatus.ACCEPTED)
+  @ApiOperation({ summary: 'Send quotation to customer via async Outbox' })
   @ApiParam({ name: 'id', description: 'Quotation ObjectId', type: String })
   async sendEmail(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Body() dto: SendQuotationEmailDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    return this.quotationsService.sendEmail(id, dto, req.user);
+    return this.quotationsService.sendEmail(
+      id,
+      dto,
+      req.user,
+      this.getClientMetadata(req),
+    );
   }
 
   @Post(':id/resend')
   @RequirePermissions(PermissionKeys.QUOTES_EDIT)
-  @ApiOperation({ summary: 'Resend quotation email' })
+  @HttpCode(HttpStatus.ACCEPTED)
+  @ApiOperation({
+    summary: 'Resend quotation email to contact using fresh portal token',
+  })
   @ApiParam({ name: 'id', description: 'Quotation ObjectId', type: String })
   async resendEmail(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Req() req: AuthenticatedRequest,
   ) {
-    return this.quotationsService.resendEmail(id, req.user);
+    return this.quotationsService.resendEmail(
+      id,
+      req.user,
+      this.getClientMetadata(req),
+    );
   }
 
   // =========================================================================
-  // REVISIONS & CLONING
+  // REVISIONS & DUPLICATION
   // =========================================================================
 
   @Post(':id/duplicate')
   @RequirePermissions(PermissionKeys.QUOTES_CREATE)
-  @ApiOperation({ summary: 'Duplicate quotation into a new draft' })
+  @ApiOperation({
+    summary: 'Clone an existing quotation into a fresh Draft v1',
+  })
   @ApiParam({ name: 'id', description: 'Quotation ObjectId', type: String })
   async duplicate(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isAdminOrManager = await this.quotationsService.isUserAdminOrManager(
-      req.user.roleIds,
-    );
-    return this.quotationsService.duplicate(id, req.user, isAdminOrManager);
+    return this.quotationsService.duplicate(id, req.user);
   }
 
   @Get(':id/revisions')
@@ -305,10 +333,7 @@ export class QuotationsController {
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isAdminOrManager = await this.quotationsService.isUserAdminOrManager(
-      req.user.roleIds,
-    );
-    return this.quotationsService.findRevisions(id, req.user, isAdminOrManager);
+    return this.quotationsService.findRevisions(id, req.user);
   }
 
   @Post(':id/revisions')
@@ -320,14 +345,11 @@ export class QuotationsController {
     @Body() dto: SpawnRevisionDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isAdminOrManager = await this.quotationsService.isUserAdminOrManager(
-      req.user.roleIds,
-    );
     return this.quotationsService.spawnRevision(
       id,
       dto,
       req.user,
-      isAdminOrManager,
+      this.getClientMetadata(req),
     );
   }
 
@@ -340,19 +362,11 @@ export class QuotationsController {
     @Body() dto: ExtendValidityDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isAdminOrManager = await this.quotationsService.isUserAdminOrManager(
-      req.user.roleIds,
-    );
-    return this.quotationsService.extendValidity(
-      id,
-      dto,
-      req.user,
-      isAdminOrManager,
-    );
+    return this.quotationsService.extendValidity(id, dto, req.user);
   }
 
   // =========================================================================
-  // MULTI-TIER APPROVALS
+  // MULTI-TIER APPROVAL WORKFLOW
   // =========================================================================
 
   @Post(':id/approval')
@@ -364,15 +378,7 @@ export class QuotationsController {
     @Body() dto: SubmitApprovalDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isAdminOrManager = await this.quotationsService.isUserAdminOrManager(
-      req.user.roleIds,
-    );
-    return this.quotationsService.submitApproval(
-      id,
-      dto,
-      req.user,
-      isAdminOrManager,
-    );
+    return this.quotationsService.submitApproval(id, dto, req.user);
   }
 
   @Patch(':id/approval')
@@ -384,25 +390,22 @@ export class QuotationsController {
     @Body() dto: ReviewApprovalDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isAdminOrManager = await this.quotationsService.isUserAdminOrManager(
-      req.user.roleIds,
-    );
     return this.quotationsService.reviewApproval(
       id,
       dto,
       req.user,
-      isAdminOrManager,
+      this.getClientMetadata(req),
     );
   }
 
   // =========================================================================
-  // ORDER CONVERSION (O2C)
+  // ORDER-TO-CASH CONVERSION (O2C)
   // =========================================================================
 
   @Post(':id/convert-to-order')
   @RequirePermissions(PermissionKeys.QUOTES_EDIT)
   @ApiOperation({
-    summary: 'Convert accepted quotation into a confirmed Sales Order',
+    summary: 'Atomically convert ACCEPTED quotation to Sales Order',
   })
   @ApiParam({ name: 'id', description: 'Quotation ObjectId', type: String })
   async convertToOrder(
@@ -410,25 +413,22 @@ export class QuotationsController {
     @Body() dto: ConvertToOrderDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    const isAdminOrManager = await this.quotationsService.isUserAdminOrManager(
-      req.user.roleIds,
-    );
     return this.quotationsService.convertToOrder(
       id,
       dto,
       req.user,
-      isAdminOrManager,
+      this.getClientMetadata(req),
     );
   }
 
   // =========================================================================
-  // AUDIT & COMMUNICATION HISTORY
+  // EMAIL OUTBOX & ACTIVITY LOG HISTORY
   // =========================================================================
 
   @Get(':id/emails')
   @RequirePermissions(PermissionKeys.QUOTES_VIEW)
   @ApiOperation({
-    summary: 'Get quotation email dispatch and delivery history',
+    summary: 'Get delivery audit history of emails sent for this quotation',
   })
   @ApiParam({ name: 'id', description: 'Quotation ObjectId', type: String })
   async getEmailHistory(
@@ -441,7 +441,7 @@ export class QuotationsController {
   @Get(':id/activities')
   @RequirePermissions(PermissionKeys.QUOTES_VIEW)
   @ApiOperation({
-    summary: 'Get quotation lifecycle activity and audit history',
+    summary: 'Get full CRM commercial activity timeline for quotation',
   })
   @ApiParam({ name: 'id', description: 'Quotation ObjectId', type: String })
   async getActivityHistory(
@@ -458,13 +458,17 @@ export class QuotationsController {
   @Delete(':id')
   @RequirePermissions(PermissionKeys.QUOTES_DELETE)
   @ApiOperation({
-    summary: 'Soft-delete a quotation (if not accepted/converted)',
+    summary: 'Soft delete a quotation (Blocked if ACCEPTED or Converted)',
   })
   @ApiParam({ name: 'id', description: 'Quotation ObjectId', type: String })
   async softDelete(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Req() req: AuthenticatedRequest,
   ) {
-    return this.quotationsService.softDelete(id, req.user);
+    return this.quotationsService.softDelete(
+      id,
+      req.user,
+      this.getClientMetadata(req),
+    );
   }
 }

@@ -16,6 +16,7 @@ import {
   QuotationActivityLogSchema,
 } from './schemas/quotation-activity-log.schema';
 import { QuotationsController } from './quotations.controller';
+import { SalesOrdersController } from './sales-orders.controller';
 import { QuotationsService } from './services/quotations.service';
 import { QuotationRepository } from './repositories/quotation.repository';
 import { QuotationSequenceRepository } from './repositories/quotation-sequence.repository';
@@ -29,7 +30,12 @@ import { QuotationExpiryScheduler } from './schedulers/quotation-expiry.schedule
 import { QuotationWebhookGuard } from './guards/quotation-webhook.guard';
 import { ProductsModule } from '../products/products.module';
 import { DealsModule } from '../deals/deals.module';
+import { ContactsModule } from '../contacts/contacts.module';
+import { CompaniesModule } from '../companies/companies.module';
+import { LeadsModule } from '../leads/leads.module';
+import { UsersModule } from '../users/users.module';
 import { RolesModule } from '../roles/roles.module';
+import { AuthorizationModule } from '../authorization/authorization.module';
 import { AuditLogsModule } from '../audit-logs/audit-logs.module';
 import { RedisModule } from '../../common/redis/redis.module';
 import { StorageModule } from '../storage/storage.module';
@@ -47,13 +53,18 @@ import { DashboardModule } from '../dashboard/dashboard.module';
     ]),
     ProductsModule,
     DealsModule,
+    ContactsModule,
+    CompaniesModule,
+    LeadsModule,
+    UsersModule,
     RolesModule,
+    AuthorizationModule,
     AuditLogsModule,
     RedisModule,
     StorageModule,
     DashboardModule,
   ],
-  controllers: [QuotationsController],
+  controllers: [QuotationsController, SalesOrdersController],
   providers: [
     QuotationsService,
     QuotationRepository,

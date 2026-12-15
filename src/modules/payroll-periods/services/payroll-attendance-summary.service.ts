@@ -1,12 +1,8 @@
-import { HttpStatus, Injectable } from '@nestjs/common';
+import { HttpStatus, Injectable, Optional } from '@nestjs/common';
 import { Types } from 'mongoose';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
-import {
-  ATTENDANCE_CONSTANTS,
-  AttendanceStatus,
-  RegularizationStatus,
-} from '../../attendance/constants/attendance.constant';
+import { ATTENDANCE_CONSTANTS } from '../../attendance/constants/attendance.constant';
 import { AttendanceRegularizationRepository } from '../../attendance/repositories/attendance-regularization.repository';
 import { AttendanceRepository } from '../../attendance/repositories/attendance.repository';
 import { AttendanceCalculationUtil } from '../../attendance/utils/attendance-calculation.util';
@@ -15,79 +11,41 @@ import {
   EmployeeRepository,
   PayrollAttendanceEmployeeProjection,
 } from '../../employees/repositories/employee.repository';
-import { evaluateEmployeePayrollPeriodEligibility } from '../../employees/utils/payroll-eligibility.util';
-import { LeaveRequestStatus } from '../../leaves/constants/leaves.constant';
-import { HolidayRepository } from '../../leaves/repositories/holiday.repository';
 import {
-  LeaveRequestLean,
-  LeaveRequestRepository,
-} from '../../leaves/repositories/leave-request.repository';
+  PayrollPeriodEligibilityResult,
+  evaluateEmployeePayrollPeriodEligibility,
+} from '../../employees/utils/payroll-eligibility.util';
+import { HolidayRepository } from '../../leaves/repositories/holiday.repository';
+import { LeaveRequestRepository } from '../../leaves/repositories/leave-request.repository';
 import { LeaveCalculationUtil } from '../../leaves/utils/leave-calculation.util';
-import { WEEKLY_OFF_CONSTANTS } from '../../work-schedules/constants/weekly-off.constant';
 import { WeeklyOffConfigRepository } from '../../work-schedules/repositories/weekly-off-config.repository';
-import { WeeklyOffConfigLean } from '../../work-schedules/mappers/weekly-off-config.mapper';
-import { WeeklyOffCalculationUtil } from '../../work-schedules/utils/weekly-off-calculation.util';
 import { PayrollAttendanceSummaryQueryDto } from '../dto/payroll-attendance-summary-query.dto';
 import {
   EmployeePayrollAttendanceSummaryDto,
   PayrollAttendanceFinalizationStateDto,
   PayrollAttendancePeriodInfoDto,
-  PayrollAttendanceStatusBreakdownDto,
-  PayrollAttendanceWarningCode,
-  PayrollLeaveTypeBreakdownItemDto,
   PayrollPeriodAttendanceSummaryResponseDto,
 } from '../dto/payroll-attendance-summary-response.dto';
 import { PayrollPeriodRepository } from '../repositories/payroll-period.repository';
-
-interface AggregatedAttendanceDay {
-  employeeId: Types.ObjectId;
-  attendanceDate: string;
-  recordCount: number;
-  status: AttendanceStatus;
-  statuses: AttendanceStatus[];
-  isLate: boolean;
-  lateMinutes: number;
-  isEarlyDeparture: boolean;
-  earlyDepartureMinutes: number;
-  totalWorkMinutes: number;
-  totalBreakMinutes: number;
-  overtimeMinutes: number;
-  regularizationId: Types.ObjectId | null;
-  leaveRequestId: Types.ObjectId | null;
-}
-
-interface VerifiedRegularizationInfo {
-  employeeId: Types.ObjectId;
-  attendanceDate: string;
-  status: RegularizationStatus;
-}
+import { roundPayrollDays } from '../utils/payroll-calendar.util';
+import {
+  PayrollLeaveAttendanceResolution,
+  PayrollLeaveAttendanceResolverService,
+} from './payroll-leave-attendance-resolver.service';
 
 interface EligibleEmployeeTenure {
   employee: PayrollAttendanceEmployeeProjection;
+  decision: Extract<PayrollPeriodEligibilityResult, { eligible: true }>;
   branchIdStr: string;
   branchTimezone: string;
-  dateOfJoiningStr: string;
-  effectiveExitDateStr: string | null;
-  effectiveStartDate: string;
-  effectiveEndDate: string;
 }
-
-interface BranchCalendarLookup {
-  weeklyOffConfigsByBranch: Map<string, WeeklyOffConfigLean[]>;
-  companyWeeklyOffConfigs: WeeklyOffConfigLean[];
-  holidaysByBranch: Map<string, Set<string>>;
-  globalHolidays: Set<string>;
-}
-
-const INCLUDED_LEAVE_STATUSES: LeaveRequestStatus[] = [
-  LeaveRequestStatus.APPROVED,
-  LeaveRequestStatus.CANCELLATION_REQUESTED,
-];
 
 const MS_PER_DAY = 86_400_000;
 
 @Injectable()
 export class PayrollAttendanceSummaryService {
+  private readonly fallbackResolver: PayrollLeaveAttendanceResolverService;
+
   constructor(
     private readonly payrollPeriodRepository: PayrollPeriodRepository,
     private readonly employeeRepository: EmployeeRepository,
@@ -97,7 +55,18 @@ export class PayrollAttendanceSummaryService {
     private readonly leaveRequestRepository: LeaveRequestRepository,
     private readonly holidayRepository: HolidayRepository,
     private readonly weeklyOffConfigRepository: WeeklyOffConfigRepository,
-  ) {}
+    @Optional()
+    private readonly payrollLeaveAttendanceResolver?: PayrollLeaveAttendanceResolverService,
+  ) {
+    this.fallbackResolver = new PayrollLeaveAttendanceResolverService(
+      this.branchRepository,
+      this.attendanceRepository,
+      this.attendanceRegularizationRepository,
+      this.leaveRequestRepository,
+      this.holidayRepository,
+      this.weeklyOffConfigRepository,
+    );
+  }
 
   async getPeriodAttendanceSummary(
     periodId: Types.ObjectId,
@@ -169,29 +138,18 @@ export class PayrollAttendanceSummaryService {
       return this.buildEmptyResponse(periodInfo, periodEndStr, now);
     }
 
+    const resolver =
+      this.payrollLeaveAttendanceResolver ?? this.fallbackResolver;
     const uniqueBranchIds = this.extractUniqueBranchIds(candidateEmployees);
-
-    const [branches, activeHolidays, activeWeeklyOffConfigs] =
-      await Promise.all([
-        this.branchRepository.findByIds(uniqueBranchIds),
-        this.holidayRepository.findActiveInRange(periodStartStr, periodEndStr),
-        this.weeklyOffConfigRepository.findActiveEffectiveInRange(
-          periodStartStr,
-          periodEndStr,
-        ),
-      ]);
-
-    const branchTimezoneMap = new Map<string, string>();
-    for (const branch of branches) {
-      branchTimezoneMap.set(
-        branch._id.toHexString(),
-        branch.timezone?.trim() || ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
-      );
-    }
+    const calendarContext = await resolver.preloadCalendarContext({
+      periodStartStr,
+      periodEndStr,
+      branchIds: uniqueBranchIds,
+    });
 
     const eligibleEmployees = this.resolveEligibleEmployees(
       candidateEmployees,
-      branchTimezoneMap,
+      calendarContext.branchTimezoneMap,
       periodStartStr,
       periodEndStr,
     );
@@ -200,37 +158,16 @@ export class PayrollAttendanceSummaryService {
       return this.buildEmptyResponse(periodInfo, periodEndStr, now);
     }
 
-    const eligibleEmployeeIds = eligibleEmployees.map((e) => e.employee._id);
-
-    const [attendanceBuckets, leaveRequests] = await Promise.all([
-      this.attendanceRepository.aggregateForPayrollPeriod(
-        eligibleEmployeeIds,
-        periodStartStr,
-        periodEndStr,
-      ),
-      this.leaveRequestRepository.findOverlappingForEmployees(
-        eligibleEmployeeIds,
-        periodStartStr,
-        periodEndStr,
-        INCLUDED_LEAVE_STATUSES,
-      ),
-    ]);
-
-    const regIdsToVerify = this.extractRegularizationIds(attendanceBuckets);
-    const regularizationMap = await this.loadRegularizationMap(regIdsToVerify);
-
-    const attendanceByEmployee =
-      this.groupAttendanceByEmployee(attendanceBuckets);
-    const leavesByEmployee = this.groupLeavesByEmployee(leaveRequests);
-
-    const calendarLookup = this.buildCalendarLookup(
-      activeHolidays,
-      activeWeeklyOffConfigs,
-    );
-    const branchDayCache = new Map<
-      string,
-      { isWeeklyOff: boolean; isHoliday: boolean }
-    >();
+    const resolutions = await resolver.resolveBatch({
+      periodStartStr,
+      periodEndStr,
+      targets: eligibleEmployees.map((e) => ({
+        employee: e.employee,
+        tenure: e.decision,
+      })),
+      now,
+      preloadedCalendar: calendarContext,
+    });
 
     const allSummaries: EmployeePayrollAttendanceSummaryDto[] = [];
     let periodEndedAcrossBranches = true;
@@ -245,22 +182,23 @@ export class PayrollAttendanceSummaryService {
       }
 
       const empIdStr = tenure.employee._id.toHexString();
-      const empAttendance = attendanceByEmployee.get(empIdStr) ?? [];
-      const empLeaves = leavesByEmployee.get(empIdStr) ?? [];
+      const resolution = resolutions.get(empIdStr);
+      if (!resolution) {
+        throw new AppError(
+          ErrorCode.INTERNAL_SERVER_ERROR,
+          `Failed to resolve payroll attendance summary for employee '${empIdStr}'.`,
+          HttpStatus.INTERNAL_SERVER_ERROR,
+        );
+      }
 
-      const summary = this.buildEmployeeSummary(
-        tenure,
-        periodStartStr,
-        periodEndStr,
-        periodDates,
-        branchTodayStr,
-        empAttendance,
-        empLeaves,
-        regularizationMap,
-        calendarLookup,
-        branchDayCache,
+      allSummaries.push(
+        this.mapResolutionToEmployeeSummary(
+          tenure,
+          periodStartStr,
+          periodEndStr,
+          resolution,
+        ),
       );
-      allSummaries.push(summary);
     }
 
     return this.assemblePeriodResponse(
@@ -368,551 +306,22 @@ export class PayrollAttendanceSummaryService {
 
       eligible.push({
         employee,
+        decision,
         branchIdStr,
         branchTimezone,
-        dateOfJoiningStr: decision.dateOfJoiningStr,
-        effectiveExitDateStr: decision.effectiveExitDateStr,
-        effectiveStartDate: decision.effectiveStartStr,
-        effectiveEndDate: decision.effectiveEndStr,
       });
     }
 
     return eligible;
   }
 
-  private extractRegularizationIds(
-    buckets: AggregatedAttendanceDay[],
-  ): Types.ObjectId[] {
-    const seen = new Map<string, Types.ObjectId>();
-    for (const bucket of buckets) {
-      if (bucket.regularizationId) {
-        const key = bucket.regularizationId.toHexString();
-        if (!seen.has(key)) {
-          seen.set(key, bucket.regularizationId);
-        }
-      }
-    }
-    return Array.from(seen.values());
-  }
-
-  private async loadRegularizationMap(
-    regIds: Types.ObjectId[],
-  ): Promise<Map<string, VerifiedRegularizationInfo>> {
-    const docs =
-      await this.attendanceRegularizationRepository.findByIds(regIds);
-    const map = new Map<string, VerifiedRegularizationInfo>();
-    for (const doc of docs) {
-      map.set(doc._id.toHexString(), {
-        employeeId: doc.employeeId,
-        attendanceDate: doc.attendanceDate,
-        status: doc.status,
-      });
-    }
-    return map;
-  }
-
-  private groupAttendanceByEmployee(
-    buckets: AggregatedAttendanceDay[],
-  ): Map<string, AggregatedAttendanceDay[]> {
-    const map = new Map<string, AggregatedAttendanceDay[]>();
-    for (const bucket of buckets) {
-      const key = bucket.employeeId.toHexString();
-      const list = map.get(key);
-      if (list) {
-        list.push(bucket);
-      } else {
-        map.set(key, [bucket]);
-      }
-    }
-    return map;
-  }
-
-  private groupLeavesByEmployee(
-    leaves: LeaveRequestLean[],
-  ): Map<string, LeaveRequestLean[]> {
-    const map = new Map<string, LeaveRequestLean[]>();
-    for (const leave of leaves) {
-      const key = leave.employeeId.toHexString();
-      const list = map.get(key);
-      if (list) {
-        list.push(leave);
-      } else {
-        map.set(key, [leave]);
-      }
-    }
-    return map;
-  }
-
-  private buildCalendarLookup(
-    holidays: Array<{ date: string; branchId: Types.ObjectId | null }>,
-    weeklyOffConfigs: WeeklyOffConfigLean[],
-  ): BranchCalendarLookup {
-    const globalHolidays = new Set<string>();
-    const holidaysByBranch = new Map<string, Set<string>>();
-
-    for (const holiday of holidays) {
-      if (!holiday.branchId) {
-        globalHolidays.add(holiday.date);
-      } else {
-        const bKey = holiday.branchId.toHexString();
-        let set = holidaysByBranch.get(bKey);
-        if (!set) {
-          set = new Set<string>();
-          holidaysByBranch.set(bKey, set);
-        }
-        set.add(holiday.date);
-      }
-    }
-
-    const companyWeeklyOffConfigs: WeeklyOffConfigLean[] = [];
-    const weeklyOffConfigsByBranch = new Map<string, WeeklyOffConfigLean[]>();
-
-    for (const cfg of weeklyOffConfigs) {
-      if (!cfg.branchId) {
-        companyWeeklyOffConfigs.push(cfg);
-      } else {
-        const bKey = cfg.branchId.toHexString();
-        const list = weeklyOffConfigsByBranch.get(bKey);
-        if (list) {
-          list.push(cfg);
-        } else {
-          weeklyOffConfigsByBranch.set(bKey, [cfg]);
-        }
-      }
-    }
-
-    return {
-      weeklyOffConfigsByBranch,
-      companyWeeklyOffConfigs,
-      holidaysByBranch,
-      globalHolidays,
-    };
-  }
-
-  private resolveBranchDayStatus(
-    branchIdStr: string,
-    dateStr: string,
-    lookup: BranchCalendarLookup,
-    cache: Map<string, { isWeeklyOff: boolean; isHoliday: boolean }>,
-  ): { isWeeklyOff: boolean; isHoliday: boolean } {
-    const cacheKey = `${branchIdStr}:${dateStr}`;
-    const cached = cache.get(cacheKey);
-    if (cached) {
-      return cached;
-    }
-
-    const isHoliday =
-      lookup.globalHolidays.has(dateStr) ||
-      Boolean(lookup.holidaysByBranch.get(branchIdStr)?.has(dateStr));
-
-    const branchCfgs = lookup.weeklyOffConfigsByBranch.get(branchIdStr) ?? [];
-    const matchedBranchCfg = branchCfgs.find(
-      (cfg) =>
-        cfg.effectiveFrom <= dateStr &&
-        (cfg.effectiveTo === null || cfg.effectiveTo >= dateStr),
-    );
-
-    let isWeeklyOff: boolean;
-    if (matchedBranchCfg) {
-      isWeeklyOff = WeeklyOffCalculationUtil.isDateWeeklyOff(
-        dateStr,
-        matchedBranchCfg.days,
-      );
-    } else {
-      const matchedCompanyCfg = lookup.companyWeeklyOffConfigs.find(
-        (cfg) =>
-          cfg.effectiveFrom <= dateStr &&
-          (cfg.effectiveTo === null || cfg.effectiveTo >= dateStr),
-      );
-      if (matchedCompanyCfg) {
-        isWeeklyOff = WeeklyOffCalculationUtil.isDateWeeklyOff(
-          dateStr,
-          matchedCompanyCfg.days,
-        );
-      } else {
-        isWeeklyOff = WeeklyOffCalculationUtil.isDateWeeklyOff(
-          dateStr,
-          WEEKLY_OFF_CONSTANTS.DEFAULT_WEEKLY_OFF_DAYS,
-        );
-      }
-    }
-
-    const result = { isWeeklyOff, isHoliday };
-    cache.set(cacheKey, result);
-    return result;
-  }
-
-  private buildEmployeeSummary(
+  private mapResolutionToEmployeeSummary(
     tenure: EligibleEmployeeTenure,
     periodStartStr: string,
     periodEndStr: string,
-    periodDates: string[],
-    branchTodayStr: string,
-    attendanceBuckets: AggregatedAttendanceDay[],
-    leaves: LeaveRequestLean[],
-    regularizationMap: Map<string, VerifiedRegularizationInfo>,
-    calendarLookup: BranchCalendarLookup,
-    branchDayCache: Map<string, { isWeeklyOff: boolean; isHoliday: boolean }>,
+    resolution: PayrollLeaveAttendanceResolution,
   ): EmployeePayrollAttendanceSummaryDto {
-    const {
-      employee,
-      branchIdStr,
-      branchTimezone,
-      dateOfJoiningStr,
-      effectiveExitDateStr,
-      effectiveStartDate,
-      effectiveEndDate,
-    } = tenure;
-
-    const tenureDates = periodDates.filter(
-      (d) => d >= effectiveStartDate && d <= effectiveEndDate,
-    );
-
-    let weeklyOffDays = 0;
-    let holidayDays = 0;
-    let evaluatableCalendarDays = 0;
-    const scheduledWorkingDates: string[] = [];
-    const evaluatableWorkingDates: string[] = [];
-
-    for (const dateStr of tenureDates) {
-      if (dateStr <= branchTodayStr) {
-        evaluatableCalendarDays++;
-      }
-      const { isWeeklyOff, isHoliday } = this.resolveBranchDayStatus(
-        branchIdStr,
-        dateStr,
-        calendarLookup,
-        branchDayCache,
-      );
-
-      if (isWeeklyOff) {
-        weeklyOffDays++;
-      } else if (isHoliday) {
-        holidayDays++;
-      } else {
-        scheduledWorkingDates.push(dateStr);
-        if (dateStr <= branchTodayStr) {
-          evaluatableWorkingDates.push(dateStr);
-        }
-      }
-    }
-
-    const statusBreakdown: PayrollAttendanceStatusBreakdownDto = {
-      present: 0,
-      late: 0,
-      regularized: 0,
-      halfDay: 0,
-      absent: 0,
-      onLeave: 0,
-      incomplete: 0,
-      checkedIn: 0,
-      onBreak: 0,
-      weekOffRecordCount: 0,
-      holidayRecordCount: 0,
-    };
-
-    let presentDays = 0;
-    let halfDays = 0;
-    let absentDays = 0;
-    let incompleteDays = 0;
-    let totalWorkMinutes = 0;
-    let totalBreakMinutes = 0;
-    let totalOvertimeMinutes = 0;
-    let totalLateMinutes = 0;
-    let totalEarlyDepartureMinutes = 0;
-    let lateInstanceCount = 0;
-    let earlyDepartureCount = 0;
-
-    const duplicateAttendanceDates = new Set<string>();
-    const unapprovedRegularizedDates = new Set<string>();
-    const openSessionDates = new Set<string>();
-    const incompleteDates = new Set<string>();
-    const missingDates = new Set<string>();
-    const leaveAttendanceMismatchDates = new Set<string>();
-    const outsideTenureAttendanceDates = new Set<string>();
-
-    const validAttendanceByDate = new Map<string, AggregatedAttendanceDay>();
-
-    for (const bucket of attendanceBuckets) {
-      if (
-        bucket.attendanceDate < effectiveStartDate ||
-        bucket.attendanceDate > effectiveEndDate
-      ) {
-        outsideTenureAttendanceDates.add(bucket.attendanceDate);
-        continue;
-      }
-
-      if (bucket.recordCount > 1) {
-        duplicateAttendanceDates.add(bucket.attendanceDate);
-      }
-
-      validAttendanceByDate.set(bucket.attendanceDate, bucket);
-
-      const hasVerifiedApprovedRegularization =
-        bucket.regularizationId !== null &&
-        this.isVerifiedApprovedRegularization(
-          regularizationMap.get(bucket.regularizationId.toHexString()),
-          employee._id,
-          bucket.attendanceDate,
-        );
-
-      if (
-        bucket.status === AttendanceStatus.REGULARIZED &&
-        !hasVerifiedApprovedRegularization
-      ) {
-        unapprovedRegularizedDates.add(bucket.attendanceDate);
-        continue;
-      }
-
-      if (
-        bucket.regularizationId !== null &&
-        !hasVerifiedApprovedRegularization
-      ) {
-        unapprovedRegularizedDates.add(bucket.attendanceDate);
-        continue;
-      }
-
-      switch (bucket.status) {
-        case AttendanceStatus.PRESENT:
-          presentDays++;
-          statusBreakdown.present++;
-          break;
-        case AttendanceStatus.LATE:
-          presentDays++;
-          statusBreakdown.late++;
-          break;
-        case AttendanceStatus.REGULARIZED:
-          presentDays++;
-          statusBreakdown.regularized++;
-          break;
-        case AttendanceStatus.HALF_DAY:
-          halfDays++;
-          statusBreakdown.halfDay++;
-          break;
-        case AttendanceStatus.ABSENT:
-          absentDays++;
-          statusBreakdown.absent++;
-          break;
-        case AttendanceStatus.ON_LEAVE:
-          statusBreakdown.onLeave++;
-          break;
-        case AttendanceStatus.INCOMPLETE:
-          incompleteDays++;
-          statusBreakdown.incomplete++;
-          incompleteDates.add(bucket.attendanceDate);
-          break;
-        case AttendanceStatus.CHECKED_IN:
-          incompleteDays++;
-          statusBreakdown.checkedIn++;
-          openSessionDates.add(bucket.attendanceDate);
-          break;
-        case AttendanceStatus.ON_BREAK:
-          incompleteDays++;
-          statusBreakdown.onBreak++;
-          openSessionDates.add(bucket.attendanceDate);
-          break;
-        case AttendanceStatus.WEEK_OFF:
-          statusBreakdown.weekOffRecordCount++;
-          break;
-        case AttendanceStatus.HOLIDAY:
-          statusBreakdown.holidayRecordCount++;
-          break;
-      }
-
-      totalWorkMinutes += bucket.totalWorkMinutes;
-      totalBreakMinutes += bucket.totalBreakMinutes;
-      totalOvertimeMinutes += bucket.overtimeMinutes;
-      totalLateMinutes += bucket.lateMinutes;
-      totalEarlyDepartureMinutes += bucket.earlyDepartureMinutes;
-
-      if (bucket.isLate || bucket.status === AttendanceStatus.LATE) {
-        lateInstanceCount++;
-      }
-      if (bucket.isEarlyDeparture) {
-        earlyDepartureCount++;
-      }
-    }
-
-    // Resolve approved & cancellation-requested leaves clipped strictly to tenure within period
-    const fullDayLeaveDates = new Set<string>();
-    const halfDayLeaveDates = new Set<string>();
-    const leaveWeightByDate = new Map<string, number>();
-    const leaveTypeMap = new Map<string, PayrollLeaveTypeBreakdownItemDto>();
-
-    let paidLeaveDays = 0;
-    let unpaidLeaveDays = 0;
-    let halfDayLeaveCount = 0;
-    let pendingCancellationLeaveDays = 0;
-
-    for (const leave of leaves) {
-      const clipStart =
-        leave.startDate > effectiveStartDate
-          ? leave.startDate
-          : effectiveStartDate;
-      const clipEnd =
-        leave.endDate < effectiveEndDate ? leave.endDate : effectiveEndDate;
-
-      if (clipStart > clipEnd) {
-        continue;
-      }
-
-      const candidateDates = LeaveCalculationUtil.enumerateDateStrings(
-        clipStart,
-        clipEnd,
-      );
-      const hasExplicitExcludedDates =
-        Array.isArray(leave.excludedDates) && leave.excludedDates.length > 0;
-      const excludedSet = hasExplicitExcludedDates
-        ? new Set(leave.excludedDates)
-        : null;
-
-      let applicableLeaveDaysForRequest = 0;
-
-      for (const dStr of candidateDates) {
-        if (excludedSet) {
-          if (excludedSet.has(dStr)) {
-            continue;
-          }
-        } else {
-          const { isWeeklyOff, isHoliday } = this.resolveBranchDayStatus(
-            branchIdStr,
-            dStr,
-            calendarLookup,
-            branchDayCache,
-          );
-          if (
-            (isWeeklyOff && !leave.leaveTypeSnapshot.deductWeekends) ||
-            (isHoliday && !leave.leaveTypeSnapshot.deductHolidays)
-          ) {
-            continue;
-          }
-        }
-
-        const weight = leave.isHalfDay ? 0.5 : 1;
-        applicableLeaveDaysForRequest += weight;
-
-        const prevWeight = leaveWeightByDate.get(dStr) ?? 0;
-        const nextWeight = prevWeight + weight;
-        leaveWeightByDate.set(dStr, nextWeight);
-        if (nextWeight > 1) {
-          leaveAttendanceMismatchDates.add(dStr);
-        }
-
-        if (leave.isHalfDay) {
-          halfDayLeaveDates.add(dStr);
-          halfDayLeaveCount++;
-        } else {
-          fullDayLeaveDates.add(dStr);
-        }
-      }
-
-      if (applicableLeaveDaysForRequest <= 0) {
-        continue;
-      }
-
-      if (leave.leaveTypeSnapshot.isPaid) {
-        paidLeaveDays += applicableLeaveDaysForRequest;
-      } else {
-        unpaidLeaveDays += applicableLeaveDaysForRequest;
-      }
-
-      if (leave.status === LeaveRequestStatus.CANCELLATION_REQUESTED) {
-        pendingCancellationLeaveDays += applicableLeaveDaysForRequest;
-      }
-
-      const ltId = leave.leaveTypeId.toHexString();
-      const existingType = leaveTypeMap.get(ltId);
-      if (existingType) {
-        existingType.days += applicableLeaveDaysForRequest;
-      } else {
-        leaveTypeMap.set(ltId, {
-          leaveTypeId: ltId,
-          leaveTypeCode: leave.leaveTypeSnapshot.code,
-          leaveTypeName: leave.leaveTypeSnapshot.name,
-          isPaid: leave.leaveTypeSnapshot.isPaid,
-          days: applicableLeaveDaysForRequest,
-        });
-      }
-    }
-
-    // Identify missing evaluatable working days (not recorded in attendances & not covered by full-day approved leave)
-    for (const dStr of evaluatableWorkingDates) {
-      const att = validAttendanceByDate.get(dStr);
-      const hasFullDayLeave = fullDayLeaveDates.has(dStr);
-      const hasHalfDayLeave = halfDayLeaveDates.has(dStr);
-
-      if (!att && !hasFullDayLeave) {
-        missingDates.add(dStr);
-        if (hasHalfDayLeave) {
-          leaveAttendanceMismatchDates.add(dStr);
-        }
-      }
-    }
-
-    // Reconcile leave vs attendance consistency across tenure dates
-    for (const dStr of tenureDates) {
-      const att = validAttendanceByDate.get(dStr);
-      const hasFullDayLeave = fullDayLeaveDates.has(dStr);
-      const hasAnyApprovedLeave =
-        hasFullDayLeave || halfDayLeaveDates.has(dStr);
-
-      if (hasFullDayLeave && !att && dStr <= branchTodayStr) {
-        leaveAttendanceMismatchDates.add(dStr);
-      } else if (
-        hasFullDayLeave &&
-        att &&
-        att.status !== AttendanceStatus.ON_LEAVE
-      ) {
-        leaveAttendanceMismatchDates.add(dStr);
-      } else if (
-        att?.status === AttendanceStatus.ON_LEAVE &&
-        !hasAnyApprovedLeave
-      ) {
-        leaveAttendanceMismatchDates.add(dStr);
-      }
-    }
-
-    const sortedDuplicateDates = Array.from(duplicateAttendanceDates).sort();
-    const sortedUnapprovedRegDates = Array.from(
-      unapprovedRegularizedDates,
-    ).sort();
-    const sortedOpenSessionDates = Array.from(openSessionDates).sort();
-    const sortedIncompleteDates = Array.from(incompleteDates).sort();
-    const sortedMissingDates = Array.from(missingDates).sort();
-    const sortedLeaveMismatchDates = Array.from(
-      leaveAttendanceMismatchDates,
-    ).sort();
-    const sortedOutsideTenureDates = Array.from(
-      outsideTenureAttendanceDates,
-    ).sort();
-
-    const warnings: PayrollAttendanceWarningCode[] = [];
-    if (sortedMissingDates.length > 0) {
-      warnings.push('UNFINALIZED_MISSING_DAYS');
-    }
-    if (sortedOpenSessionDates.length > 0) {
-      warnings.push('OPEN_ATTENDANCE_SESSION');
-    }
-    if (sortedIncompleteDates.length > 0) {
-      warnings.push('INCOMPLETE_ATTENDANCE_RECORD');
-    }
-    if (sortedDuplicateDates.length > 0) {
-      warnings.push('DUPLICATE_ATTENDANCE_RECORD');
-    }
-    if (sortedUnapprovedRegDates.length > 0) {
-      warnings.push('UNAPPROVED_REGULARIZED_ATTENDANCE');
-    }
-    if (sortedLeaveMismatchDates.length > 0) {
-      warnings.push('LEAVE_ATTENDANCE_MISMATCH');
-    }
-    if (sortedOutsideTenureDates.length > 0) {
-      warnings.push('OUTSIDE_TENURE_ATTENDANCE');
-    }
-    if (pendingCancellationLeaveDays > 0) {
-      warnings.push('PENDING_LEAVE_CANCELLATION_RECONCILIATION');
-    }
-
-    const hasAnomalies = warnings.length > 0;
+    const { employee, decision, branchIdStr, branchTimezone } = tenure;
 
     return {
       employeeId: employee._id.toHexString(),
@@ -924,69 +333,68 @@ export class PayrollAttendanceSummaryService {
       branchTimezone,
       departmentId: employee.departmentId.toHexString(),
       designationId: employee.designationId.toHexString(),
-      dateOfJoining: dateOfJoiningStr,
-      effectiveExitDate: effectiveExitDateStr,
-      effectiveStartDate,
-      effectiveEndDate,
-      isMidPeriodJoiner: dateOfJoiningStr > periodStartStr,
+      dateOfJoining: decision.dateOfJoiningStr,
+      effectiveExitDate: decision.effectiveExitDateStr,
+      effectiveStartDate: decision.effectiveStartStr,
+      effectiveEndDate: decision.effectiveEndStr,
+      isMidPeriodJoiner: decision.dateOfJoiningStr > periodStartStr,
       isMidPeriodLeaver:
-        effectiveExitDateStr !== null && effectiveExitDateStr < periodEndStr,
-      tenureCalendarDays: tenureDates.length,
-      evaluatableCalendarDays,
-      weeklyOffDays,
-      holidayDays,
-      scheduledWorkingDays: scheduledWorkingDates.length,
-      evaluatableWorkingDays: evaluatableWorkingDates.length,
-      futureScheduledWorkingDays:
-        scheduledWorkingDates.length - evaluatableWorkingDates.length,
-      presentDays,
-      halfDays,
-      absentDays,
-      incompleteDays,
-      missingDays: sortedMissingDates.length,
-      statusBreakdown,
-      totalWorkMinutes,
-      totalBreakMinutes,
-      totalOvertimeMinutes,
-      totalLateMinutes,
-      totalEarlyDepartureMinutes,
-      lateInstanceCount,
-      earlyDepartureCount,
+        decision.effectiveExitDateStr !== null &&
+        decision.effectiveExitDateStr < periodEndStr,
+      tenureCalendarDays: resolution.tenureCalendarDays,
+      evaluatableCalendarDays: resolution.evaluatableCalendarDays ?? 0,
+      weeklyOffDays: resolution.weeklyOffDays,
+      holidayDays: resolution.holidayDays,
+      scheduledWorkingDays: resolution.eligibleWorkingDays,
+      evaluatableWorkingDays: resolution.evaluatableWorkingDays ?? 0,
+      futureScheduledWorkingDays: resolution.futureScheduledWorkingDays ?? 0,
+      presentDays: resolution.presentDays,
+      halfDays: resolution.halfDays,
+      absentDays: resolution.absentDays ?? 0,
+      incompleteDays: resolution.incompleteDays,
+      missingDays: resolution.missingDates.length,
+      statusBreakdown: resolution.statusBreakdown ?? {
+        present: 0,
+        late: 0,
+        regularized: 0,
+        halfDay: 0,
+        absent: 0,
+        onLeave: 0,
+        incomplete: 0,
+        checkedIn: 0,
+        onBreak: 0,
+        weekOffRecordCount: 0,
+        holidayRecordCount: 0,
+      },
+      totalWorkMinutes: resolution.totalWorkMinutes ?? 0,
+      totalBreakMinutes: resolution.totalBreakMinutes ?? 0,
+      totalOvertimeMinutes: resolution.totalOvertimeMinutes ?? 0,
+      totalLateMinutes: resolution.totalLateMinutes ?? 0,
+      totalEarlyDepartureMinutes: resolution.totalEarlyDepartureMinutes ?? 0,
+      lateInstanceCount: resolution.lateInstanceCount ?? 0,
+      earlyDepartureCount: resolution.earlyDepartureCount ?? 0,
       leaveSummary: {
-        paidLeaveDays,
-        unpaidLeaveDays,
-        totalLeaveDays: paidLeaveDays + unpaidLeaveDays,
-        halfDayLeaveCount,
-        pendingCancellationLeaveDays,
-        leaveTypeBreakdown: Array.from(leaveTypeMap.values()).sort((a, b) =>
-          a.leaveTypeCode.localeCompare(b.leaveTypeCode),
+        paidLeaveDays: resolution.paidLeaveDays,
+        unpaidLeaveDays: resolution.unpaidLeaveDays,
+        totalLeaveDays: roundPayrollDays(
+          resolution.paidLeaveDays + resolution.unpaidLeaveDays,
         ),
+        halfDayLeaveCount: resolution.halfDayLeaveCount ?? 0,
+        pendingCancellationLeaveDays: resolution.pendingCancellationLeaveDays,
+        leaveTypeBreakdown: resolution.leaveTypeBreakdown,
       },
       anomalies: {
-        hasAnomalies,
-        duplicateAttendanceDates: sortedDuplicateDates,
-        unapprovedRegularizedDates: sortedUnapprovedRegDates,
-        openSessionDates: sortedOpenSessionDates,
-        incompleteDates: sortedIncompleteDates,
-        missingDates: sortedMissingDates,
-        leaveAttendanceMismatchDates: sortedLeaveMismatchDates,
-        outsideTenureAttendanceDates: sortedOutsideTenureDates,
-        warnings,
+        hasAnomalies: resolution.warnings.length > 0,
+        duplicateAttendanceDates: resolution.duplicateAttendanceDates,
+        unapprovedRegularizedDates: resolution.unapprovedRegularizedDates,
+        openSessionDates: resolution.openSessionDates,
+        incompleteDates: resolution.incompleteDates,
+        missingDates: resolution.missingDates,
+        leaveAttendanceMismatchDates: resolution.leaveAttendanceMismatchDates,
+        outsideTenureAttendanceDates: resolution.outsideTenureAttendanceDates,
+        warnings: resolution.warnings,
       },
     };
-  }
-
-  private isVerifiedApprovedRegularization(
-    reg: VerifiedRegularizationInfo | undefined,
-    employeeId: Types.ObjectId,
-    attendanceDate: string,
-  ): boolean {
-    if (!reg) return false;
-    return (
-      reg.status === RegularizationStatus.APPROVED &&
-      reg.employeeId.equals(employeeId) &&
-      reg.attendanceDate === attendanceDate
-    );
   }
 
   private assemblePeriodResponse(

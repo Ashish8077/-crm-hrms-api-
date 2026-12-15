@@ -38,6 +38,7 @@ import { ContactsModule } from '../contacts/contacts.module';
 import { CompaniesModule } from '../companies/companies.module';
 import { DashboardModule } from '../dashboard/dashboard.module';
 import { DealsModule } from '../deals/deals.module';
+import { AuthorizationModule } from '../authorization/authorization.module';
 
 @Module({
   imports: [
@@ -62,6 +63,7 @@ import { DealsModule } from '../deals/deals.module';
     ContactsModule,
     CompaniesModule,
     forwardRef(() => DealsModule),
+    forwardRef(() => AuthorizationModule),
     DashboardModule,
   ],
   controllers: [TasksController],

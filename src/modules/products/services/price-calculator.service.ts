@@ -1,4 +1,5 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
+import Decimal from 'decimal.js';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
 import { BillingCycle } from '../constants/billing-cycle.constant';
@@ -6,8 +7,10 @@ import { PricingType } from '../constants/pricing-type.constant';
 import { DiscountApprovalStatus } from '../constants/product.constant';
 import { PricingTier, ProductLean } from '../schemas/product.schema';
 
-export function roundCurrency(val: number): number {
-  return Math.round((val + Number.EPSILON) * 100) / 100;
+export function roundCurrency(val: number, precision = 2): number {
+  return new Decimal(val)
+    .toDecimalPlaces(precision, Decimal.ROUND_HALF_UP)
+    .toNumber();
 }
 
 export interface GstSplitResult {
@@ -68,8 +71,8 @@ export interface QuoteCalculationSummary {
 
 @Injectable()
 export class PriceCalculatorService {
-  roundCurrency(val: number): number {
-    return roundCurrency(val);
+  roundCurrency(val: number, precision = 2): number {
+    return roundCurrency(val, precision);
   }
 
   validateAndSortPricingTiers(tiers: PricingTier[]): PricingTier[] {
@@ -132,9 +135,10 @@ export class PriceCalculatorService {
   resolveEffectiveUnitPrice(
     product: { unitPrice: number; pricingTiers?: PricingTier[] },
     quantity: number,
+    precision = 2,
   ): number {
     if (!product.pricingTiers || product.pricingTiers.length === 0) {
-      return roundCurrency(product.unitPrice);
+      return roundCurrency(product.unitPrice, precision);
     }
 
     const matchingTier = product.pricingTiers.find((tier) => {
@@ -148,6 +152,7 @@ export class PriceCalculatorService {
 
     return roundCurrency(
       matchingTier ? matchingTier.unitPrice : product.unitPrice,
+      precision,
     );
   }
 
@@ -160,17 +165,23 @@ export class PriceCalculatorService {
     requestedDiscountPercent: number,
     effectiveUnitPrice: number,
     isManagerOrAdmin: boolean,
+    precision = 2,
   ): DiscountGuardrailResult {
     const discountPercent = Math.max(
       0,
       Math.min(100, requestedDiscountPercent || 0),
     );
-    const discountAmount = roundCurrency(
-      (effectiveUnitPrice * discountPercent) / 100,
-    );
-    const discountedPrice = roundCurrency(effectiveUnitPrice - discountAmount);
+    const discountAmount = new Decimal(effectiveUnitPrice)
+      .times(discountPercent)
+      .dividedBy(100)
+      .toDecimalPlaces(precision, Decimal.ROUND_HALF_UP)
+      .toNumber();
+    const discountedPrice = new Decimal(effectiveUnitPrice)
+      .minus(discountAmount)
+      .toDecimalPlaces(precision, Decimal.ROUND_HALF_UP)
+      .toNumber();
 
-    // Check 1: Floor Price Breach (Absolute Guardrail)
+    // Check 1: Floor Price Breach (Absolute Guardrail - never leak numeric floorPrice)
     if (product.floorPrice > 0 && discountedPrice < product.floorPrice) {
       return {
         status: DiscountApprovalStatus.REJECTED_FLOOR_BREACH,
@@ -178,7 +189,7 @@ export class PriceCalculatorService {
         unitPriceAfterDiscount: discountedPrice,
         discountPerUnit: discountAmount,
         totalDiscount: discountAmount,
-        reason: `Discounted price (${discountedPrice}) is below absolute floor price (${product.floorPrice})`,
+        reason: `Discounted price (${discountedPrice}) is below absolute floor price guardrail`,
       };
     }
 
@@ -233,8 +244,9 @@ export class PriceCalculatorService {
     isTaxInclusive: boolean,
     sellerState?: string,
     buyerState?: string,
+    precision = 2,
   ): GstSplitResult {
-    const netAmount = roundCurrency(netAmountAfterDiscount);
+    const netAmount = roundCurrency(netAmountAfterDiscount, precision);
     const sState = (sellerState || 'MH').trim().toUpperCase();
     const bState = (buyerState || sellerState || 'MH').trim().toUpperCase();
     const isInterState = sState !== bState;
@@ -244,15 +256,31 @@ export class PriceCalculatorService {
     let grandTotal: number;
 
     if (isTaxInclusive) {
-      // Reverse tax calculation
-      taxableAmount = roundCurrency(netAmount / (1 + taxRate / 100));
-      totalTax = roundCurrency(netAmount - taxableAmount);
+      // Reverse tax calculation using arbitrary-precision decimal arithmetic
+      const taxFactor = new Decimal(1).plus(
+        new Decimal(taxRate).dividedBy(100),
+      );
+      taxableAmount = new Decimal(netAmount)
+        .dividedBy(taxFactor)
+        .toDecimalPlaces(precision, Decimal.ROUND_HALF_UP)
+        .toNumber();
+      totalTax = new Decimal(netAmount)
+        .minus(taxableAmount)
+        .toDecimalPlaces(precision, Decimal.ROUND_HALF_UP)
+        .toNumber();
       grandTotal = netAmount;
     } else {
       // Forward tax calculation
       taxableAmount = netAmount;
-      totalTax = roundCurrency((taxableAmount * taxRate) / 100);
-      grandTotal = roundCurrency(taxableAmount + totalTax);
+      totalTax = new Decimal(taxableAmount)
+        .times(taxRate)
+        .dividedBy(100)
+        .toDecimalPlaces(precision, Decimal.ROUND_HALF_UP)
+        .toNumber();
+      grandTotal = new Decimal(taxableAmount)
+        .plus(totalTax)
+        .toDecimalPlaces(precision, Decimal.ROUND_HALF_UP)
+        .toNumber();
     }
 
     let cgstRate = 0;
@@ -266,11 +294,17 @@ export class PriceCalculatorService {
       igstRate = taxRate;
       igstAmount = totalTax;
     } else {
-      cgstRate = roundCurrency(taxRate / 2);
-      sgstRate = roundCurrency(taxRate / 2);
-      cgstAmount = roundCurrency(totalTax / 2);
+      cgstRate = roundCurrency(new Decimal(taxRate).dividedBy(2).toNumber(), 2);
+      sgstRate = cgstRate;
+      cgstAmount = new Decimal(totalTax)
+        .dividedBy(2)
+        .toDecimalPlaces(precision, Decimal.ROUND_HALF_UP)
+        .toNumber();
       // Exact penny balancing: sgstAmount = totalTax - cgstAmount
-      sgstAmount = roundCurrency(totalTax - cgstAmount);
+      sgstAmount = new Decimal(totalTax)
+        .minus(cgstAmount)
+        .toDecimalPlaces(precision, Decimal.ROUND_HALF_UP)
+        .toNumber();
     }
 
     return {
@@ -293,6 +327,7 @@ export class PriceCalculatorService {
     netAmount: number,
     pricingType: PricingType,
     billingCycle: BillingCycle,
+    precision = 2,
   ): { mrr: number; arr: number } {
     if (pricingType !== PricingType.RECURRING) {
       return { mrr: 0, arr: 0 };
@@ -301,18 +336,30 @@ export class PriceCalculatorService {
     switch (billingCycle) {
       case BillingCycle.MONTHLY:
         return {
-          mrr: roundCurrency(netAmount),
-          arr: roundCurrency(netAmount * 12),
+          mrr: roundCurrency(netAmount, precision),
+          arr: new Decimal(netAmount)
+            .times(12)
+            .toDecimalPlaces(precision, Decimal.ROUND_HALF_UP)
+            .toNumber(),
         };
       case BillingCycle.QUARTERLY:
         return {
-          mrr: roundCurrency(netAmount / 3),
-          arr: roundCurrency(netAmount * 4),
+          mrr: new Decimal(netAmount)
+            .dividedBy(3)
+            .toDecimalPlaces(precision, Decimal.ROUND_HALF_UP)
+            .toNumber(),
+          arr: new Decimal(netAmount)
+            .times(4)
+            .toDecimalPlaces(precision, Decimal.ROUND_HALF_UP)
+            .toNumber(),
         };
       case BillingCycle.ANNUALLY:
         return {
-          mrr: roundCurrency(netAmount / 12),
-          arr: roundCurrency(netAmount),
+          mrr: new Decimal(netAmount)
+            .dividedBy(12)
+            .toDecimalPlaces(precision, Decimal.ROUND_HALF_UP)
+            .toNumber(),
+          arr: roundCurrency(netAmount, precision),
         };
       default:
         return { mrr: 0, arr: 0 };
@@ -331,16 +378,16 @@ export class PriceCalculatorService {
   ): QuoteCalculationSummary {
     const lineItems: CalculatedQuoteLineItem[] = [];
 
-    let totalBaseAmount = 0;
-    let totalDiscountAmount = 0;
-    let totalTaxableAmount = 0;
-    let totalCgstAmount = 0;
-    let totalSgstAmount = 0;
-    let totalIgstAmount = 0;
-    let totalTaxAmount = 0;
-    let grandTotal = 0;
-    let totalMrr = 0;
-    let totalArr = 0;
+    let totalBaseAmount = new Decimal(0);
+    let totalDiscountAmount = new Decimal(0);
+    let totalTaxableAmount = new Decimal(0);
+    let totalCgstAmount = new Decimal(0);
+    let totalSgstAmount = new Decimal(0);
+    let totalIgstAmount = new Decimal(0);
+    let totalTaxAmount = new Decimal(0);
+    let grandTotal = new Decimal(0);
+    let totalMrr = new Decimal(0);
+    let totalArr = new Decimal(0);
     let requiresManagerApproval = false;
     let hasRejections = false;
 
@@ -351,7 +398,10 @@ export class PriceCalculatorService {
 
       // 1. Resolve effective unit price from slabs
       const effectiveUnitPrice = this.resolveEffectiveUnitPrice(prod, qty);
-      const lineBaseTotal = roundCurrency(effectiveUnitPrice * qty);
+      const lineBaseTotal = new Decimal(effectiveUnitPrice)
+        .times(qty)
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+        .toNumber();
 
       // 2. Evaluate discount guardrail
       const guardrail = this.evaluateDiscountGuardrail(
@@ -361,10 +411,14 @@ export class PriceCalculatorService {
         isManagerOrAdmin,
       );
 
-      const lineTotalDiscount = roundCurrency(guardrail.discountPerUnit * qty);
-      const netLineTotal = roundCurrency(
-        guardrail.unitPriceAfterDiscount * qty,
-      );
+      const lineTotalDiscount = new Decimal(guardrail.discountPerUnit)
+        .times(qty)
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+        .toNumber();
+      const netLineTotal = new Decimal(guardrail.unitPriceAfterDiscount)
+        .times(qty)
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+        .toNumber();
 
       if (
         guardrail.status === DiscountApprovalStatus.MANAGER_APPROVAL_REQUIRED
@@ -391,20 +445,16 @@ export class PriceCalculatorService {
         prod.billingCycle,
       );
 
-      totalBaseAmount = roundCurrency(totalBaseAmount + lineBaseTotal);
-      totalDiscountAmount = roundCurrency(
-        totalDiscountAmount + lineTotalDiscount,
-      );
-      totalTaxableAmount = roundCurrency(
-        totalTaxableAmount + gst.taxableAmount,
-      );
-      totalCgstAmount = roundCurrency(totalCgstAmount + gst.cgstAmount);
-      totalSgstAmount = roundCurrency(totalSgstAmount + gst.sgstAmount);
-      totalIgstAmount = roundCurrency(totalIgstAmount + gst.igstAmount);
-      totalTaxAmount = roundCurrency(totalTaxAmount + gst.totalTax);
-      grandTotal = roundCurrency(grandTotal + gst.grandTotal);
-      totalMrr = roundCurrency(totalMrr + mrr);
-      totalArr = roundCurrency(totalArr + arr);
+      totalBaseAmount = totalBaseAmount.plus(lineBaseTotal);
+      totalDiscountAmount = totalDiscountAmount.plus(lineTotalDiscount);
+      totalTaxableAmount = totalTaxableAmount.plus(gst.taxableAmount);
+      totalCgstAmount = totalCgstAmount.plus(gst.cgstAmount);
+      totalSgstAmount = totalSgstAmount.plus(gst.sgstAmount);
+      totalIgstAmount = totalIgstAmount.plus(gst.igstAmount);
+      totalTaxAmount = totalTaxAmount.plus(gst.totalTax);
+      grandTotal = grandTotal.plus(gst.grandTotal);
+      totalMrr = totalMrr.plus(mrr);
+      totalArr = totalArr.plus(arr);
 
       lineItems.push({
         productId: prod._id.toString(),
@@ -428,16 +478,32 @@ export class PriceCalculatorService {
 
     return {
       lineItems,
-      totalBaseAmount,
-      totalDiscountAmount,
-      totalTaxableAmount,
-      totalCgstAmount,
-      totalSgstAmount,
-      totalIgstAmount,
-      totalTaxAmount,
-      grandTotal,
-      totalMrr,
-      totalArr,
+      totalBaseAmount: totalBaseAmount
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+        .toNumber(),
+      totalDiscountAmount: totalDiscountAmount
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+        .toNumber(),
+      totalTaxableAmount: totalTaxableAmount
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+        .toNumber(),
+      totalCgstAmount: totalCgstAmount
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+        .toNumber(),
+      totalSgstAmount: totalSgstAmount
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+        .toNumber(),
+      totalIgstAmount: totalIgstAmount
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+        .toNumber(),
+      totalTaxAmount: totalTaxAmount
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+        .toNumber(),
+      grandTotal: grandTotal
+        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+        .toNumber(),
+      totalMrr: totalMrr.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber(),
+      totalArr: totalArr.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber(),
       requiresManagerApproval,
       hasRejections,
     };

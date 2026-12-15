@@ -1,5 +1,6 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument, Types } from 'mongoose';
+import { EmailDeliveryStatus } from '../constants/quotation-status.constant';
 
 export type EmailOutboxDocument = HydratedDocument<EmailOutbox>;
 
@@ -21,8 +22,14 @@ export class EmailOutbox {
   @Prop({ type: Types.ObjectId, ref: 'Quotation', required: true, index: true })
   quotationId!: Types.ObjectId;
 
-  @Prop({ type: Types.ObjectId, ref: 'Company', required: true, index: true })
-  companyId!: Types.ObjectId;
+  @Prop({
+    type: Types.ObjectId,
+    ref: 'Company',
+    required: false,
+    default: null,
+    index: true,
+  })
+  companyId?: Types.ObjectId | null;
 
   @Prop({ type: String, required: true, trim: true })
   recipientEmail!: string;
@@ -51,16 +58,8 @@ export class EmailOutbox {
 
   @Prop({
     type: String,
-    enum: [
-      'PENDING',
-      'PROCESSING',
-      'SENT',
-      'DELIVERED',
-      'BOUNCED',
-      'FAILED',
-      'FAILED_PERMANENT',
-    ],
-    default: 'PENDING',
+    enum: Object.values(EmailDeliveryStatus),
+    default: EmailDeliveryStatus.PENDING,
     index: true,
   })
   status!: string;

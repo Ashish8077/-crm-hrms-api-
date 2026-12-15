@@ -1,15 +1,21 @@
 import {
   IsEnum,
+  IsInt,
   IsMongoId,
   IsNotEmpty,
   IsOptional,
   IsString,
   Matches,
+  Max,
   MaxLength,
+  Min,
 } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { WorkMode } from '../constants/attendance.constant';
+import {
+  ATTENDANCE_CONSTANTS,
+  WorkMode,
+} from '../constants/attendance.constant';
 
 export class AdminManualAttendanceDto {
   @ApiProperty({ description: 'Target employee ID' })
@@ -84,6 +90,18 @@ export class AdminManualAttendanceDto {
   @IsOptional()
   @IsString()
   attendanceType?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Optional recorded break duration in minutes for manual entry (effective break = max(recorded, shift break))',
+    minimum: ATTENDANCE_CONSTANTS.MIN_BREAK_DURATION_MINUTES,
+    maximum: ATTENDANCE_CONSTANTS.MAX_BREAK_DURATION_MINUTES,
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(ATTENDANCE_CONSTANTS.MIN_BREAK_DURATION_MINUTES)
+  @Max(ATTENDANCE_CONSTANTS.MAX_BREAK_DURATION_MINUTES)
+  breakDurationMinutes?: number;
 
   @ApiPropertyOptional({
     description:

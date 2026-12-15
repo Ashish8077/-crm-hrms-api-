@@ -19,6 +19,7 @@ import { SystemRole } from '../../roles/constants/role.constant';
 import { UserStatus } from '../../users/constants/user-status.constant';
 import { AppError } from '../../../common/errors/app-error';
 import { AuthenticatedUser } from '../../auth/types/auth-request.type';
+import { AuthorizationService } from '../../authorization/authorization.service';
 import { DataScopeService } from '../../dashboard/services/data-scope.service';
 
 describe('TasksService', () => {
@@ -29,6 +30,7 @@ describe('TasksService', () => {
   let roleRepository: jest.Mocked<RoleRepository>;
   let auditLogsService: jest.Mocked<AuditLogsService>;
   let leadRepository: jest.Mocked<LeadRepository>;
+  let dataScopeService: jest.Mocked<DataScopeService>;
 
   const adminUserId = new Types.ObjectId();
   const salesRepId = new Types.ObjectId();
@@ -157,6 +159,18 @@ describe('TasksService', () => {
           provide: getConnectionToken(),
           useValue: mockConnection,
         },
+        {
+          provide: AuthorizationService,
+          useValue: {
+            hasPermissions: jest.fn().mockResolvedValue(true),
+          },
+        },
+        {
+          provide: DataScopeService,
+          useValue: {
+            resolveCallerDataScope: jest.fn(),
+          },
+        },
       ],
     }).compile();
 
@@ -167,6 +181,7 @@ describe('TasksService', () => {
     roleRepository = module.get(RoleRepository);
     auditLogsService = module.get(AuditLogsService);
     leadRepository = module.get(LeadRepository);
+    dataScopeService = module.get(DataScopeService);
 
     // Default setup for role check
     userRepository.findById.mockImplementation(async (id) => {
@@ -199,6 +214,28 @@ describe('TasksService', () => {
       _id: new Types.ObjectId(),
       teamId,
     } as any);
+
+    dataScopeService.resolveCallerDataScope.mockImplementation(
+      async (caller) => {
+        if (caller.userId.equals(adminUserId)) {
+          return {
+            scopeLevel: 'ORGANIZATION',
+            isOrganizationUnrestricted: true,
+            ownerIds: [adminUserId, salesRepId, otherRepId],
+            callerUserId: adminUserId,
+            canViewFinancial: true,
+            canAccessHRData: false,
+          };
+        }
+        return {
+          scopeLevel: 'SELF',
+          ownerIds: [salesRepId],
+          callerUserId: salesRepId,
+          canViewFinancial: false,
+          canAccessHRData: false,
+        };
+      },
+    );
   });
 
   describe('create', () => {
@@ -445,6 +482,45 @@ describe('TasksService', () => {
 
       const result = await service.findById(taskId.toString(), adminUser);
       expect(result.id).toBe(taskId.toString());
+    });
+
+    it('should resolve reporting subtree tasks in findTeam even when caller employee has no teamId', async () => {
+      employeeRepository.findByUserId.mockResolvedValueOnce(null);
+      dataScopeService.resolveCallerDataScope.mockResolvedValue({
+        scopeLevel: 'TEAM',
+        ownerIds: [salesRepId, otherRepId],
+        callerUserId: salesRepId,
+        canViewFinancial: false,
+        canAccessHRData: false,
+      });
+      roleRepository.findActiveByIds.mockResolvedValue([
+        { _id: repRoleId, key: SystemRole.SALES_MANAGER, isActive: true },
+      ] as any);
+      taskRepository.findAll.mockResolvedValue({
+        data: [createMockTask({ assignedTo: otherRepId })],
+        meta: {
+          total: 1,
+          page: 1,
+          limit: 20,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const result = await service.findTeam({ page: 1, limit: 20 }, repUser);
+      expect(result.data).toHaveLength(1);
+      const findAllCalls = (
+        taskRepository.findAll as unknown as {
+          mock: { calls: Array<[Record<string, unknown>]> };
+        }
+      ).mock.calls;
+      const passedFilter = findAllCalls[0]?.[0] as {
+        $and?: Array<Record<string, unknown>>;
+      };
+      expect(passedFilter.$and).toContainEqual({
+        assignedTo: { $in: [salesRepId, otherRepId] },
+      });
     });
   });
 
