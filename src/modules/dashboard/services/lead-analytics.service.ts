@@ -24,6 +24,16 @@ export class LeadAnalyticsService {
     return { createdAt: dateFilter };
   }
 
+  private buildScopeOwnerMatch(scope: DataScope): Record<string, unknown> {
+    if (scope.ownerIds.length === 0) {
+      return { ownerId: { $in: [] } };
+    }
+    if (scope.scopeLevel === 'ORGANIZATION') {
+      return {};
+    }
+    return { ownerId: { $in: scope.ownerIds } };
+  }
+
   async getLeadKpiSummary(
     scope: DataScope,
     startDate?: string,
@@ -32,7 +42,7 @@ export class LeadAnalyticsService {
     const pipeline: PipelineStage[] = [
       {
         $match: {
-          ownerId: { $in: scope.ownerIds },
+          ...this.buildScopeOwnerMatch(scope),
           deletedAt: null,
           ...this.buildDateFilter(startDate, endDate),
         },
@@ -91,7 +101,7 @@ export class LeadAnalyticsService {
     const pipeline: PipelineStage[] = [
       {
         $match: {
-          ownerId: { $in: scope.ownerIds },
+          ...this.buildScopeOwnerMatch(scope),
           deletedAt: null,
           ...this.buildDateFilter(startDate, endDate),
         },
@@ -155,7 +165,7 @@ export class LeadAnalyticsService {
     const sourcePipeline: PipelineStage[] = [
       {
         $match: {
-          ownerId: { $in: scope.ownerIds },
+          ...this.buildScopeOwnerMatch(scope),
           deletedAt: null,
           ...this.buildDateFilter(startDate, endDate),
         },
@@ -212,7 +222,7 @@ export class LeadAnalyticsService {
     const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
     return this.leadModel
       .countDocuments({
-        ownerId: { $in: scope.ownerIds },
+        ...this.buildScopeOwnerMatch(scope),
         status: { $in: [LeadStatus.NEW, LeadStatus.CONTACTED] },
         deletedAt: null,
         $or: [{ updatedAt: { $lte: sevenDaysAgo } }, { score: { $gte: 50 } }],

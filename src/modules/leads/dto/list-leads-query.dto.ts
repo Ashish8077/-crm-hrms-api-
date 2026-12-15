@@ -1,4 +1,5 @@
 import {
+  IsBoolean,
   IsEnum,
   IsInt,
   IsMongoId,
@@ -8,7 +9,7 @@ import {
   Min,
 } from 'class-validator';
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import { PaginationQueryDto } from '../../../common/pagination/dto/pagination-query.dto';
 import { LeadSource } from '../constants/lead-source.constant';
 import { LeadStatus } from '../constants/lead-status.constant';
@@ -124,4 +125,17 @@ export class ListLeadsQueryDto extends PaginationQueryDto {
   @IsOptional()
   @IsString()
   endDate?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'When true, returns soft-deleted leads instead of active leads (requires leads.restore)',
+  })
+  @IsOptional()
+  @Transform(({ value }: { value: unknown }) =>
+    value === undefined || value === ''
+      ? undefined
+      : value === true || value === 'true',
+  )
+  @IsBoolean()
+  deletedOnly?: boolean;
 }

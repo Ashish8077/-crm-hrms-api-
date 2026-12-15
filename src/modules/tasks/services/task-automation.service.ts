@@ -19,10 +19,13 @@ import {
 import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { AuthenticatedUser } from '../../auth/types/auth-request.type';
 import { DataScopeService } from '../../dashboard/services/data-scope.service';
+import { DASHBOARD_DEALS_EPOCH_KEY } from '../../dashboard/constants/dashboard-cache.constant';
 import { EmployeeRepository } from '../../employees/repositories/employee.repository';
+import { ActiveEmploymentStatuses } from '../../employees/constants/employee.constant';
 import { RoleRepository } from '../../roles/repositories/role.repository';
 import { SystemRole } from '../../roles/constants/role.constant';
 import { UserRepository } from '../../users/repositories/user.repository';
+import { UserStatus } from '../../users/constants/user-status.constant';
 import { TaskPriority } from '../constants/task-priority.constant';
 import { TaskStatus } from '../constants/task-status.constant';
 import { TaskType } from '../constants/task.constant';
@@ -149,12 +152,14 @@ export class TaskAutomationService implements OnModuleInit {
   private async assertCanManageRules(user: AuthenticatedUser): Promise<void> {
     const scope = await this.dataScopeService.resolveCallerDataScope(user);
     if (
-      scope.scopeLevel !== 'ORGANIZATION' &&
-      scope.scopeLevel !== 'SALES_DEPARTMENT'
+      !scope.canViewFinancial ||
+      (scope.scopeLevel !== 'ORGANIZATION' &&
+        scope.scopeLevel !== 'SALES_ORGANIZATION' &&
+        scope.scopeLevel !== 'SALES_DEPARTMENT')
     ) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
-        'Only Super Admin or Sales Head can manage CRM activity workflow rules',
+        'Only Super Admin, Business Head, or Sales Head can manage CRM activity workflow rules',
         HttpStatus.FORBIDDEN,
       );
     }
@@ -614,7 +619,8 @@ export class TaskAutomationService implements OnModuleInit {
       const result = await client.set(key, val, 'PX', ttlMs, 'NX');
       return result === 'OK';
     } catch {
-      return true;
+      // Fail closed when Redis is configured but unavailable so duplicate cron workers do not double-fire
+      return false;
     }
   }
 
@@ -787,32 +793,93 @@ export class TaskAutomationService implements OnModuleInit {
     return escalatedCount;
   }
 
+  private async isEligibleEscalationUser(
+    userId: Types.ObjectId,
+  ): Promise<boolean> {
+    const user = await this.userRepository.findById(userId);
+    if (!user || user.deletedAt || user.status !== UserStatus.ACTIVE) {
+      return false;
+    }
+    return true;
+  }
+
   private async resolveEscalationRecipient(
     assigneeUserId: Types.ObjectId,
     targetRole: EscalationTargetRole,
   ): Promise<Types.ObjectId | null> {
-    if (targetRole === EscalationTargetRole.MANAGER) {
-      const emp = await this.employeeRepository.findByUserId(assigneeUserId);
-      const reportingManagerId = emp?.reportingManagerId;
-      if (reportingManagerId) {
-        const managerEmp = await this.employeeRepository.findById(
-          new Types.ObjectId(reportingManagerId.toString()),
-        );
-        if (managerEmp?.userId) return managerEmp.userId;
+    const startEmp = await this.employeeRepository.findByUserId(assigneeUserId);
+    const visitedEmpIds = new Set<string>();
+    if (startEmp?._id) {
+      visitedEmpIds.add(startEmp._id.toString());
+    }
+
+    let nextManagerEmpId = startEmp?.reportingManagerId
+      ? new Types.ObjectId(startEmp.reportingManagerId.toString())
+      : null;
+
+    if (
+      targetRole === EscalationTargetRole.MANAGER ||
+      targetRole === EscalationTargetRole.SALES_HEAD
+    ) {
+      while (nextManagerEmpId) {
+        const mgrIdStr = nextManagerEmpId.toString();
+        if (visitedEmpIds.has(mgrIdStr)) break;
+        visitedEmpIds.add(mgrIdStr);
+
+        const managerEmp =
+          await this.employeeRepository.findById(nextManagerEmpId);
+        if (!managerEmp) break;
+
+        const empActive =
+          !managerEmp.deletedAt &&
+          ActiveEmploymentStatuses.includes(managerEmp.employmentStatus);
+
+        if (empActive && managerEmp.userId) {
+          const userDoc = await this.userRepository.findById(managerEmp.userId);
+          const userActive =
+            Boolean(userDoc) &&
+            !userDoc!.deletedAt &&
+            userDoc!.status === UserStatus.ACTIVE;
+
+          if (userActive && userDoc) {
+            if (targetRole === EscalationTargetRole.MANAGER) {
+              return userDoc._id;
+            }
+            const roles = userDoc.roleIds?.length
+              ? await this.roleRepository.findActiveByIds(userDoc.roleIds)
+              : [];
+            const isSalesHeadOrAbove = roles.some(
+              (r) =>
+                r.key === (SystemRole.SALES_HEAD as string) ||
+                r.key === 'business-head' ||
+                r.key === (SystemRole.SUPER_ADMIN as string) ||
+                r.key === (SystemRole.ADMIN as string),
+            );
+            if (isSalesHeadOrAbove) {
+              return userDoc._id;
+            }
+          }
+        }
+
+        nextManagerEmpId = managerEmp.reportingManagerId
+          ? new Types.ObjectId(managerEmp.reportingManagerId.toString())
+          : null;
       }
     }
 
-    const fallbackRoleKeys =
-      targetRole === EscalationTargetRole.SALES_HEAD
-        ? [SystemRole.SALES_HEAD, SystemRole.SUPER_ADMIN]
-        : [SystemRole.SUPER_ADMIN, SystemRole.ADMIN];
-
+    const fallbackRoleKeys = [SystemRole.SUPER_ADMIN, SystemRole.ADMIN];
     for (const key of fallbackRoleKeys) {
       const role = await this.roleRepository.findByKey(key);
       if (role?._id) {
         const users = await this.userRepository.findByRoleIds([role._id]);
-        if (users.length > 0 && users[0]._id) {
-          return users[0]._id;
+        for (const candidate of users) {
+          if (
+            candidate?._id &&
+            !candidate.deletedAt &&
+            candidate.status === UserStatus.ACTIVE
+          ) {
+            return candidate._id;
+          }
         }
       }
     }
@@ -924,6 +991,12 @@ export class TaskAutomationService implements OnModuleInit {
         ipAddress: null,
         userAgent: null,
       });
+
+      if (typeof this.redisService?.incr === 'function') {
+        await this.redisService
+          .incr(DASHBOARD_DEALS_EPOCH_KEY)
+          .catch(() => undefined);
+      }
     }
   }
 

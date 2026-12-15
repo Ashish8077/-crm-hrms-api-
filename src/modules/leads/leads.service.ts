@@ -27,6 +27,12 @@ import {
   ForecastCategory,
 } from '../deals/constants/deal.constant';
 import { DashboardCacheService } from '../dashboard/services/dashboard-cache.service';
+import { DASHBOARD_DEALS_EPOCH_KEY } from '../dashboard/constants/dashboard-cache.constant';
+import { CrmNotificationsService } from '../dashboard/services/crm-notifications.service';
+import { NotificationCategory } from '../tasks/schemas/activity-notification.schema';
+import { RedisService } from '../../common/redis/redis.service';
+import { COMPANY_CACHE_KEYS } from '../companies/constants/company.constant';
+import { CONTACT_CACHE_KEYS } from '../contacts/constants/contact.constant';
 import { UserRepository } from '../users/repositories/user.repository';
 import { UserStatus } from '../users/constants/user-status.constant';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
@@ -106,7 +112,25 @@ export class LeadsService {
     private readonly dealModel?: Model<DealDocumentType>,
     @Optional()
     private readonly dashboardCacheService?: DashboardCacheService,
+    @Optional()
+    private readonly redisService?: RedisService,
+    @Optional()
+    private readonly crmNotificationsService?: CrmNotificationsService,
   ) {}
+
+  private async bumpAnalyticsEpoch(): Promise<void> {
+    try {
+      if (this.dashboardCacheService) {
+        await this.dashboardCacheService.bumpDealsEpoch();
+        return;
+      }
+      if (typeof this.redisService?.incr === 'function') {
+        await this.redisService.incr(DASHBOARD_DEALS_EPOCH_KEY);
+      }
+    } catch {
+      // Fail-open cache epoch bump
+    }
+  }
 
   private async validateOwnerUser(
     ownerId: Types.ObjectId,
@@ -135,12 +159,7 @@ export class LeadsService {
     }
 
     if (scope.scopeLevel === 'ORGANIZATION') {
-      if (!lead.ownerId) {
-        return true;
-      }
-      return scope.ownerIds.some(
-        (id) => id.toString() === lead.ownerId!.toString(),
-      );
+      return true;
     }
 
     if (lead.ownerId) {
@@ -241,15 +260,21 @@ export class LeadsService {
       dto.phone,
     );
     if (duplicate) {
+      const canSeeDuplicate = this.isRecordAccessibleInScope(
+        duplicate.ownerId,
+        scope,
+      );
       throw new AppError(
         ErrorCode.RESOURCE_ALREADY_EXISTS,
         'Lead with this email or phone number already exists',
         HttpStatus.CONFLICT,
-        {
-          duplicateId: duplicate._id.toString(),
-          email: duplicate.email,
-          phone: duplicate.phone,
-        },
+        canSeeDuplicate
+          ? {
+              duplicateId: duplicate._id.toString(),
+              email: duplicate.email,
+              phone: duplicate.phone,
+            }
+          : undefined,
       );
     }
 
@@ -312,6 +337,7 @@ export class LeadsService {
       await session.endSession();
     }
 
+    await this.bumpAnalyticsEpoch();
     return LeadMapper.toResponse(result!);
   }
 
@@ -329,7 +355,9 @@ export class LeadsService {
       );
     }
     this.assertLeadAccess(lead, scope);
-    return LeadMapper.toResponse(lead);
+    return LeadMapper.toResponse(lead, {
+      canViewFinancial: scope.canViewFinancial,
+    });
   }
 
   async getAssignableOwners(caller: AuthenticatedUser) {
@@ -340,10 +368,28 @@ export class LeadsService {
     query: ListLeadsQueryDto,
     caller: AuthenticatedUser,
   ): Promise<PaginatedResult<LeadResponse>> {
+    if (query.deletedOnly) {
+      const canRestore = await this.authorizationService.hasPermission(
+        caller.roleIds,
+        PermissionKeys.LEADS_RESTORE,
+      );
+      if (!canRestore) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Viewing archived or deleted leads requires leads.restore permission.',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    }
+
     const scope = await this.dataScopeService.resolveCallerDataScope(caller);
     const paginated = await this.leadRepository.findList(query, scope);
     return {
-      data: paginated.data.map((lead) => LeadMapper.toResponse(lead)),
+      data: paginated.data.map((lead) =>
+        LeadMapper.toResponse(lead, {
+          canViewFinancial: scope.canViewFinancial,
+        }),
+      ),
       meta: paginated.meta,
     };
   }
@@ -474,6 +520,7 @@ export class LeadsService {
       await session.endSession();
     }
 
+    await this.bumpAnalyticsEpoch();
     return LeadMapper.toResponse(updated!);
   }
 
@@ -540,6 +587,7 @@ export class LeadsService {
       await session.endSession();
     }
 
+    await this.bumpAnalyticsEpoch();
     return LeadMapper.toResponse(updated!);
   }
 
@@ -606,6 +654,7 @@ export class LeadsService {
       await session.endSession();
     }
 
+    await this.bumpAnalyticsEpoch();
     return LeadMapper.toResponse(updated!);
   }
 
@@ -669,6 +718,16 @@ export class LeadsService {
       await session.endSession();
     }
 
+    await this.bumpAnalyticsEpoch();
+    await this.crmNotificationsService?.notifyUserSafe({
+      recipientUserId: ownerId,
+      actorUserId: actorId,
+      category: NotificationCategory.LEAD_ASSIGNED,
+      title: `Lead Assigned: ${existing.firstName} ${existing.lastName}`,
+      message: `A lead (${existing.email}) has been assigned to you.`,
+      entityType: 'Lead',
+      entityId: id,
+    });
     return LeadMapper.toResponse(updated!);
   }
 
@@ -734,6 +793,18 @@ export class LeadsService {
       await session.endSession();
     }
 
+    await this.bumpAnalyticsEpoch();
+    await this.crmNotificationsService?.notifyUserSafe({
+      recipientUserId: newOwnerId,
+      actorUserId: actorId,
+      category: NotificationCategory.LEAD_TRANSFERRED,
+      title: `Lead Transferred: ${existing.firstName} ${existing.lastName}`,
+      message: reason
+        ? `Transferred to you (${reason}).`
+        : `Lead (${existing.email}) was transferred to you.`,
+      entityType: 'Lead',
+      entityId: id,
+    });
     return LeadMapper.toResponse(updated!);
   }
 
@@ -800,6 +871,18 @@ export class LeadsService {
       await session.endSession();
     }
 
+    await this.bumpAnalyticsEpoch();
+    if (count > 0) {
+      await this.crmNotificationsService?.notifyUserSafe({
+        recipientUserId: targetOwnerId,
+        actorUserId: actorId,
+        category: NotificationCategory.LEAD_ASSIGNED,
+        title: `${count} Lead(s) Bulk Assigned`,
+        message: `${count} lead(s) were assigned to you.`,
+        entityType: 'Lead',
+        entityId: leadObjectIds[0],
+      });
+    }
     return {
       assignedCount: count,
       leadIds: uniqueLeadIdStrs,
@@ -862,6 +945,7 @@ export class LeadsService {
     } finally {
       await session.endSession();
     }
+    await this.bumpAnalyticsEpoch();
   }
 
   async restore(
@@ -881,6 +965,19 @@ export class LeadsService {
       );
     }
     this.assertLeadAccess(deletedLead, scope);
+
+    const existingDuplicate = await this.leadRepository.checkDuplicate(
+      deletedLead.email,
+      deletedLead.phone ?? undefined,
+      id,
+    );
+    if (existingDuplicate) {
+      throw new AppError(
+        ErrorCode.RESOURCE_ALREADY_EXISTS,
+        'Cannot restore lead: an active lead already exists with the same email or phone',
+        HttpStatus.CONFLICT,
+      );
+    }
 
     const session = await this.connection.startSession();
     let restored: LeadLean;
@@ -919,6 +1016,7 @@ export class LeadsService {
       await session.endSession();
     }
 
+    await this.bumpAnalyticsEpoch();
     return LeadMapper.toResponse(restored!);
   }
 
@@ -1492,6 +1590,9 @@ export class LeadsService {
       }
     }
 
+    if (result.successful > 0) {
+      await this.bumpAnalyticsEpoch();
+    }
     return result;
   }
 
@@ -1520,7 +1621,11 @@ export class LeadsService {
       userAgent: metadata?.userAgent ?? null,
     });
 
-    return leads.map((lead) => LeadMapper.toResponse(lead));
+    return leads.map((lead) =>
+      LeadMapper.toResponse(lead, {
+        canViewFinancial: scope.canViewFinancial,
+      }),
+    );
   }
 
   async getTimeline(
@@ -1571,8 +1676,7 @@ export class LeadsService {
   ): boolean {
     if (scope.ownerIds.length === 0) return false;
     if (scope.scopeLevel === 'ORGANIZATION') {
-      if (!ownerId) return true;
-      return scope.ownerIds.some((id) => id.toString() === ownerId.toString());
+      return true;
     }
     if (!ownerId) return false;
     return scope.ownerIds.some((id) => id.toString() === ownerId.toString());
@@ -1817,6 +1921,11 @@ export class LeadsService {
             HttpStatus.FORBIDDEN,
           );
         }
+        await this.ensureConversionPermission(
+          caller,
+          PermissionKeys.CONTACTS_EDIT,
+          'Updating an existing contact during conversion requires contacts.edit',
+        );
         const contactPatch: Record<string, unknown> = { updatedBy: actorId };
         if (resolvedCompanyId && !existingContact.companyId) {
           contactPatch.companyId = resolvedCompanyId;
@@ -1857,6 +1966,11 @@ export class LeadsService {
               HttpStatus.CONFLICT,
             );
           }
+          await this.ensureConversionPermission(
+            caller,
+            PermissionKeys.CONTACTS_EDIT,
+            'Updating a matched contact during conversion requires contacts.edit',
+          );
           const contactPatch: Record<string, unknown> = { updatedBy: actorId };
           if (resolvedCompanyId && !duplicateContact.companyId) {
             contactPatch.companyId = resolvedCompanyId;
@@ -1883,6 +1997,32 @@ export class LeadsService {
             PermissionKeys.CONTACTS_CREATE,
             'Creating a contact during conversion requires contacts.create',
           );
+          let hasExistingPrimaryContact = false;
+          if (
+            resolvedCompanyId &&
+            typeof this.contactModel?.findOne === 'function'
+          ) {
+            const existingPrimaryQuery = this.contactModel.findOne(
+              {
+                companyId: resolvedCompanyId,
+                isPrimaryContact: true,
+                deletedAt: null,
+              },
+              null,
+              txOpts,
+            );
+            const queryObj = existingPrimaryQuery as unknown as {
+              select?: (fields: string) => {
+                lean: () => { exec: () => Promise<unknown> };
+              };
+            } | null;
+            const existingPrimary =
+              queryObj && typeof queryObj.select === 'function'
+                ? await queryObj.select('_id').lean().exec()
+                : await (existingPrimaryQuery as unknown as Promise<unknown>);
+            hasExistingPrimaryContact = Boolean(existingPrimary);
+          }
+
           const createdContacts = await this.contactModel!.create(
             [
               {
@@ -1892,7 +2032,8 @@ export class LeadsService {
                 phone: lead.phone,
                 jobTitle: lead.jobTitle ?? null,
                 companyId: resolvedCompanyId,
-                isPrimaryContact: Boolean(resolvedCompanyId),
+                isPrimaryContact:
+                  Boolean(resolvedCompanyId) && !hasExistingPrimaryContact,
                 ...(lead.address ? { address: lead.address } : {}),
                 ownerId: resolvedOwnerId,
                 leadId: lead._id,
@@ -2073,14 +2214,41 @@ export class LeadsService {
         ipAddress: metadata?.ipAddress ?? null,
         userAgent: metadata?.userAgent ?? null,
       });
-      await this.dashboardCacheService?.bumpDealsEpoch();
+    }
+    await this.bumpAnalyticsEpoch();
+
+    if (typeof this.redisService?.del === 'function') {
+      const cacheKeysToInvalidate: string[] = [];
+      if (txResult.companySummary?.id) {
+        cacheKeysToInvalidate.push(
+          COMPANY_CACHE_KEYS.DETAIL(txResult.companySummary.id),
+          COMPANY_CACHE_KEYS.CONTACTS(txResult.companySummary.id),
+        );
+      }
+      if (txResult.contactSummary?.id) {
+        cacheKeysToInvalidate.push(
+          CONTACT_CACHE_KEYS.DETAIL(txResult.contactSummary.id),
+        );
+      }
+      if (cacheKeysToInvalidate.length > 0) {
+        await Promise.all(
+          cacheKeysToInvalidate.map((key) => this.redisService!.del(key)),
+        );
+      }
     }
 
     return {
-      lead: LeadMapper.toResponse(txResult.updatedLead),
+      lead: LeadMapper.toResponse(txResult.updatedLead, {
+        canViewFinancial: scope.canViewFinancial,
+      }),
       company: txResult.companySummary,
       contact: txResult.contactSummary,
-      deal: txResult.dealSummary,
+      deal: txResult.dealSummary
+        ? {
+            ...txResult.dealSummary,
+            amount: scope.canViewFinancial ? txResult.dealSummary.amount : 0,
+          }
+        : null,
     };
   }
 }

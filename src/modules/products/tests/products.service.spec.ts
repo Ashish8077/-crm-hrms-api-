@@ -440,5 +440,20 @@ describe('ProductsService', () => {
       expect(result.modifiedCount).toBe(2);
       expect(auditLogsService.createAuditLog).toHaveBeenCalled();
     });
+
+    it('F-11: returns accurate pagination meta(total, page, limit) from findAll', async () => {
+      productRepository.findAll.mockResolvedValue([mockProductLean]);
+      productRepository.count.mockResolvedValue(25);
+
+      const res = await service.findAll({ page: 2, limit: 10 }, true);
+      expect(res.meta).toEqual({
+        page: 2,
+        limit: 10,
+        total: 25,
+        totalPages: 3,
+        hasNextPage: true,
+        hasPreviousPage: true,
+      });
+    });
   });
 });

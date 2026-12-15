@@ -75,7 +75,7 @@ describe('ActivitiesController', () => {
     expect(result).toEqual(mockActivityResponse);
     expect(mockActivitiesService.logActivity).toHaveBeenCalledWith(
       dto,
-      actorId,
+      mockReq.user,
     );
   });
 

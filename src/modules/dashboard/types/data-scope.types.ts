@@ -1,12 +1,14 @@
 import { Types } from 'mongoose';
 
 /**
- * SELF   — only the caller's own records
- * TEAM   — caller + direct/indirect reporting subordinates (BFS maxDepth:3)
- * SALES_DEPARTMENT — all records within the sales department hierarchy (Sales Head)
- * ORGANIZATION — all active users (Super Admin, Admin, Finance, HR)
+ * SELF               — only the caller's own records
+ * TEAM               — manager + direct/indirect reporting subtree
+ * SALES_DEPARTMENT   — Sales Head + strict reporting subtree (isolated from peer Sales Heads)
+ * SALES_ORGANIZATION — Business Head + complete authorized Sales Organization subtree
+ * ORGANIZATION       — all active users (Super Admin, Admin, Finance, HR)
  */
-export type ScopeLevel = 'SELF' | 'TEAM' | 'SALES_DEPARTMENT' | 'ORGANIZATION';
+export type ScopeLevel =
+  'SELF' | 'TEAM' | 'SALES_DEPARTMENT' | 'SALES_ORGANIZATION' | 'ORGANIZATION';
 
 export interface DataScope {
   scopeLevel: ScopeLevel;

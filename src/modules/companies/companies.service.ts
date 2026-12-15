@@ -38,6 +38,7 @@ import {
 } from '../storage/schemas/failed-storage-operation.schema';
 import { DataScopeService } from '../dashboard/services/data-scope.service';
 import { DataScope } from '../dashboard/types/data-scope.types';
+import { DASHBOARD_DEALS_EPOCH_KEY } from '../dashboard/constants/dashboard-cache.constant';
 import { AuthorizationService } from '../authorization/authorization.service';
 import { PermissionKeys } from '../permissions/constants/permission.constant';
 import type { AuthenticatedUser } from '../auth/types/auth-request.type';
@@ -81,14 +82,11 @@ import {
   Quotation,
   QuotationDocument,
 } from '../quotations/schemas/quotation.schema';
-
-const ALLOWED_DOCUMENT_MIME_TYPES = [
-  'application/pdf',
-  'image/jpeg',
-  'image/png',
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-];
-const MAX_DOCUMENT_FILE_SIZE = 10 * 1024 * 1024; // 10MB
+import {
+  assertValidCrmUploadFile,
+  CRM_DOCUMENT_MAX_BYTES,
+  CRM_DOCUMENT_MIME_TYPES,
+} from '../../common/utils/crm-document-upload.util';
 
 interface CachedCompanyDetail {
   _v: 2;
@@ -240,8 +238,7 @@ export class CompaniesService {
     const createdByStr = record.createdBy ? record.createdBy.toString() : null;
 
     if (scope.scopeLevel === 'ORGANIZATION') {
-      if (!ownerStr) return true;
-      return scope.ownerIds.some((id) => id.toString() === ownerStr);
+      return true;
     }
 
     if (ownerStr) {
@@ -305,22 +302,25 @@ export class CompaniesService {
   ): Promise<Types.ObjectId | null | undefined> {
     const callerIdStr = caller.userId.toString();
 
-    if (requestedOwnerId === undefined || requestedOwnerId === '') {
+    if (requestedOwnerId === undefined) {
       if (isCreate && scope.scopeLevel === 'SELF') {
         return new Types.ObjectId(caller.userId);
       }
-      return requestedOwnerId === '' ? null : undefined;
+      return undefined;
     }
 
-    if (requestedOwnerId === null) {
+    if (requestedOwnerId === null || requestedOwnerId === '') {
+      if (isCreate && requestedOwnerId === '' && scope.scopeLevel === 'SELF') {
+        return new Types.ObjectId(caller.userId);
+      }
       const canAssign = await this.authorizationService.hasPermission(
         caller.roleIds,
         PermissionKeys.COMPANIES_ASSIGN,
       );
-      if (!canAssign && scope.scopeLevel === 'SELF') {
+      if (!canAssign || scope.scopeLevel === 'SELF') {
         throw new AppError(
           ErrorCode.FORBIDDEN,
-          'Insufficient permission. Unassigning company ownership requires companies.assign',
+          'Insufficient permission. Unassigning company ownership requires companies.assign and non-SELF scope',
           HttpStatus.FORBIDDEN,
         );
       }
@@ -360,6 +360,11 @@ export class CompaniesService {
       ),
     ];
     await Promise.all(keys.map((k) => this.redisService.del(k)));
+    if (typeof this.redisService?.incr === 'function') {
+      await this.redisService
+        .incr(DASHBOARD_DEALS_EPOCH_KEY)
+        .catch(() => undefined);
+    }
   }
 
   async getAssignableOwners(actorOrCaller: AuthenticatedUser | Types.ObjectId) {
@@ -535,6 +540,8 @@ export class CompaniesService {
       await session.endSession();
     }
 
+    await this.invalidateCompanyCaches(result!._id);
+
     return CompanyMapper.toResponse(result!);
   }
 
@@ -547,7 +554,11 @@ export class CompaniesService {
     const paginated = await this.companyRepository.findList(queryDto, scope);
 
     return {
-      data: paginated.data.map((company) => CompanyMapper.toResponse(company)),
+      data: paginated.data.map((company) =>
+        CompanyMapper.toResponse(company, null, null, null, {
+          canViewFinancial: scope.canViewFinancial,
+        }),
+      ),
       meta: paginated.meta,
     };
   }
@@ -585,6 +596,7 @@ export class CompaniesService {
             null,
             parsed.owner,
             allowedParent,
+            { canViewFinancial: scope.canViewFinancial },
           );
         } else {
           const legacy = parsed as CompanyResponse;
@@ -597,6 +609,7 @@ export class CompaniesService {
           );
           response = {
             ...legacy,
+            annualRevenue: scope.canViewFinancial ? legacy.annualRevenue : null,
             parentCompany:
               scope.scopeLevel === 'ORGANIZATION' ? legacy.parentCompany : null,
           };
@@ -664,6 +677,7 @@ export class CompaniesService {
         null,
         ownerRef,
         visibleParent,
+        { canViewFinancial: scope.canViewFinancial },
       );
     }
 
@@ -750,7 +764,7 @@ export class CompaniesService {
       scope.ownerIds.length === 0
         ? { ownerId: { $in: [] } }
         : scope.scopeLevel === 'ORGANIZATION'
-          ? { $or: [{ ownerId: { $in: scope.ownerIds } }, { ownerId: null }] }
+          ? {}
           : {
               $or: [
                 { ownerId: { $in: scope.ownerIds } },
@@ -956,11 +970,12 @@ export class CompaniesService {
       }
     }
 
+    let resolvedOwnerId: Types.ObjectId | null | undefined;
     if (
       dto.ownerId !== undefined &&
       dto.ownerId !== (existing.ownerId?.toString() ?? '')
     ) {
-      await this.resolveOwnerForCreateOrUpdate(
+      resolvedOwnerId = await this.resolveOwnerForCreateOrUpdate(
         dto.ownerId,
         caller,
         scope,
@@ -983,6 +998,9 @@ export class CompaniesService {
     try {
       await session.withTransaction(async (txSession: ClientSession) => {
         const updateData = CompanyMapper.toUpdateData(dto, actorId);
+        if (resolvedOwnerId !== undefined) {
+          updateData.ownerId = resolvedOwnerId;
+        }
         const updated = await this.companyRepository.updateById(
           id,
           updateData,
@@ -1019,9 +1037,24 @@ export class CompaniesService {
 
     const linkedContactIds =
       await this.contactRepository.findIdsByCompanyId(id);
+    const childCompanyIds =
+      dto.name !== undefined &&
+      dto.name !== existing.name &&
+      typeof this.companyRepository.findIdsByParentCompanyId === 'function'
+        ? await this.companyRepository.findIdsByParentCompanyId(id)
+        : [];
     await this.invalidateCompanyCaches(id, linkedContactIds);
+    if (childCompanyIds.length > 0) {
+      await Promise.all(
+        childCompanyIds.map((childId) =>
+          this.redisService.del(COMPANY_CACHE_KEYS.DETAIL(childId.toString())),
+        ),
+      );
+    }
 
-    return CompanyMapper.toResponse(result!);
+    return CompanyMapper.toResponse(result!, null, null, null, {
+      canViewFinancial: scope.canViewFinancial,
+    });
   }
 
   async softDelete(
@@ -1162,9 +1195,13 @@ export class CompaniesService {
       await session.endSession();
     }
 
-    await this.invalidateCompanyCaches(id);
+    const linkedContactIds =
+      await this.contactRepository.findIdsByCompanyId(id);
+    await this.invalidateCompanyCaches(id, linkedContactIds);
 
-    return CompanyMapper.toResponse(result!);
+    return CompanyMapper.toResponse(result!, null, null, null, {
+      canViewFinancial: scope.canViewFinancial,
+    });
   }
 
   async exportCompanies(
@@ -1339,6 +1376,7 @@ export class CompaniesService {
     }
 
     await this.invalidateCompanyCaches(companyId);
+
     return CompanyMapper.toResponse(result!);
   }
 
@@ -1437,11 +1475,14 @@ export class CompaniesService {
       );
     }
 
+    const trustedExtension = assertValidCrmUploadFile(file);
+
     const { key: fileKey } = await this.storageService.uploadFile(
       file,
       `crm/companies/${companyId.toString()}`,
-      ALLOWED_DOCUMENT_MIME_TYPES,
-      MAX_DOCUMENT_FILE_SIZE,
+      [...CRM_DOCUMENT_MIME_TYPES],
+      CRM_DOCUMENT_MAX_BYTES,
+      trustedExtension,
     );
 
     const session = await this.connection.startSession();
@@ -1498,6 +1539,7 @@ export class CompaniesService {
     }
 
     await this.invalidateCompanyCaches(companyId);
+
     return CompanyMapper.toResponse(result!);
   }
 
@@ -1531,6 +1573,8 @@ export class CompaniesService {
     const downloadUrl = await this.storageService.getSignedDownloadUrl(
       doc.fileKey,
       3600,
+      undefined,
+      { originalFileName: doc.fileName, disposition: 'attachment' },
     );
     return { downloadUrl, expiresIn: 3600 };
   }

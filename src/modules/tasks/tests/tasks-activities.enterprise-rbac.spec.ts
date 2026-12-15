@@ -26,6 +26,7 @@ import { CompanyRepository } from '../../companies/repositories/company.reposito
 import { DealRepository } from '../../deals/repositories/deal.repository';
 import { AppError } from '../../../common/errors/app-error';
 import { AuthenticatedUser } from '../../auth/types/auth-request.type';
+import { AuthorizationService } from '../../authorization/authorization.service';
 import { TaskStatus } from '../constants/task-status.constant';
 import { TaskPriority } from '../constants/task-priority.constant';
 import {
@@ -94,6 +95,8 @@ describe('Module 5.8 Enterprise RBAC, DataScope IDOR Prevention & Automation Sui
     let roleRepository: jest.Mocked<RoleRepository>;
     let dealRepository: jest.Mocked<DealRepository>;
     let leadRepository: jest.Mocked<LeadRepository>;
+
+    let authorizationService: jest.Mocked<AuthorizationService>;
 
     beforeEach(async () => {
       const module: TestingModule = await Test.createTestingModule({
@@ -204,6 +207,12 @@ describe('Module 5.8 Enterprise RBAC, DataScope IDOR Prevention & Automation Sui
               touchLastActivity: jest.fn().mockResolvedValue(undefined),
             },
           },
+          {
+            provide: AuthorizationService,
+            useValue: {
+              hasPermissions: jest.fn().mockResolvedValue(true),
+            },
+          },
         ],
       }).compile();
 
@@ -216,6 +225,7 @@ describe('Module 5.8 Enterprise RBAC, DataScope IDOR Prevention & Automation Sui
       roleRepository = module.get(RoleRepository);
       dealRepository = module.get(DealRepository);
       leadRepository = module.get(LeadRepository);
+      authorizationService = module.get(AuthorizationService);
     });
 
     it('TasksService.findAll combines accessFilter and search via $and (prevents $or IDOR overwrite)', async () => {
@@ -402,6 +412,103 @@ describe('Module 5.8 Enterprise RBAC, DataScope IDOR Prevention & Automation Sui
 
       expect(headers['Content-Type']).toContain('text/csv');
       expect(sentBody).toContain(`"'=CMD(""calc"")"`);
+    });
+
+    it('P0 Security: blocks qa-lead custom role from managing team tasks & blocks followerIds/dependsOnTaskIds out-of-scope', async () => {
+      dataScopeService.resolveCallerDataScope.mockResolvedValue(
+        buildScope(exec1Id, 'SELF', [exec1Id]),
+      );
+      roleRepository.findActiveByIds.mockResolvedValue([
+        { key: 'qa-lead' },
+      ] as never);
+
+      taskRepository.findById.mockResolvedValue({
+        _id: taskBId,
+        title: 'Teammate task',
+        assignedTo: exec2Id,
+        createdBy: exec2Id,
+        teamId: team1Id,
+        status: TaskStatus.PENDING,
+        priority: TaskPriority.HIGH,
+        dueDate: new Date(),
+        isReminderSent: false,
+        tags: [],
+        deletedAt: null,
+        deletedBy: null,
+      });
+
+      await expect(
+        tasksService.findById(taskBId.toString(), exec1User),
+      ).rejects.toMatchObject({ statusCode: 403 });
+
+      await expect(
+        tasksService.create(
+          {
+            title: 'Sneak follower',
+            assignedTo: exec1Id.toString(),
+            dueDate: new Date().toISOString(),
+            followerIds: [exec2Id.toString()],
+          },
+          exec1User,
+        ),
+      ).rejects.toMatchObject({ statusCode: 403 });
+
+      await expect(
+        tasksService.create(
+          {
+            title: 'Sneak dependency',
+            assignedTo: exec1Id.toString(),
+            dueDate: new Date().toISOString(),
+            dependsOnTaskIds: [taskBId.toString()],
+          },
+          exec1User,
+        ),
+      ).rejects.toMatchObject({ statusCode: 403 });
+    });
+
+    it('P0 Security: fail-closes parent entity with null owner and blocks unauthorized TASKS_CREATE/TASKS_ASSIGN in recordOutcome', async () => {
+      dataScopeService.resolveCallerDataScope.mockResolvedValue(
+        buildScope(exec1Id, 'SELF', [exec1Id]),
+      );
+      leadRepository.findById.mockResolvedValue({
+        _id: leadId,
+        ownerId: null,
+        createdBy: null,
+      } as never);
+
+      await expect(
+        activitiesService.logActivity(
+          {
+            entityType: ActivityEntityType.LEAD,
+            entityId: leadId.toString(),
+            type: ActivityType.CALL,
+            subject: 'Null owner lead',
+          },
+          exec1User,
+        ),
+      ).rejects.toMatchObject({ statusCode: 403 });
+
+      crmActivityRepository.findById.mockResolvedValue({
+        _id: new Types.ObjectId(),
+        entityType: ActivityEntityType.LEAD,
+        entityId: leadId,
+        performedBy: exec1Id,
+        subject: 'Followup',
+        deletedAt: null,
+      } as never);
+      authorizationService.hasPermissions.mockResolvedValueOnce(false);
+
+      await expect(
+        activitiesService.recordOutcome(
+          new Types.ObjectId().toString(),
+          {
+            outcome: 'COMPLETED' as never,
+            spawnFollowUpTask: true,
+            followUpDueDate: new Date().toISOString(),
+          },
+          exec1User,
+        ),
+      ).rejects.toMatchObject({ statusCode: 403 });
     });
   });
 

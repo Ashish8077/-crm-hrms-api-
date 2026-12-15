@@ -1,6 +1,7 @@
-import { ForbiddenException, Injectable } from '@nestjs/common';
+import { ForbiddenException, Injectable, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
+import { DataScopeService } from './data-scope.service';
 import { Deal, DealDocumentType } from '../../deals/schemas/deal.schema';
 import {
   DealStage,
@@ -45,7 +46,12 @@ import { DataScope, ScopeLevel } from '../types/data-scope.types';
 import { SalesDashboardQueryDto } from '../dto/sales-dashboard-query.dto';
 
 export type SalesDashboardRoleView =
-  'PERSONAL' | 'TEAM' | 'DEPARTMENT' | 'ORGANIZATION' | 'RESTRICTED';
+  | 'PERSONAL'
+  | 'TEAM'
+  | 'DEPARTMENT'
+  | 'BUSINESS_HEAD'
+  | 'ORGANIZATION'
+  | 'RESTRICTED';
 
 export interface SalesCurrencyBreakdownItem {
   currency: string;
@@ -161,6 +167,39 @@ export interface SalesManagerComparisonRow {
   overdueDealsCount: number;
 }
 
+export interface SalesHeadComparisonRow {
+  salesHeadId: string;
+  salesHeadName: string;
+  email: string;
+  managersCount: number;
+  teamSize: number;
+  totalDeals: number;
+  openDeals: number;
+  wonDeals: number;
+  lostDeals: number;
+  winRate: number;
+  openPipelineValue: number | null;
+  weightedPipelineValue: number | null;
+  closedWonRevenue: number | null;
+  quotaTarget: number | null;
+  quotaAttainmentPercent: number | null;
+  overdueDealsCount: number;
+}
+
+export interface SalesDashboardDrillDownContext {
+  targetUserId: string;
+  targetName: string;
+  targetEmail: string;
+  targetRoleKeys: string[];
+  scopeMode: 'SELF' | 'SUBTREE';
+  effectiveOwnerIdsCount: number;
+  hierarchyPath: Array<{
+    userId: string;
+    name: string;
+    roleKeys: string[];
+  }>;
+}
+
 export interface SalesDashboardResponse {
   scopeLevel: ScopeLevel;
   roleView: SalesDashboardRoleView;
@@ -241,6 +280,8 @@ export interface SalesDashboardResponse {
   };
   teamPerformance?: SalesTeamMemberPerformance[];
   managerComparison?: SalesManagerComparisonRow[];
+  salesHeadComparison?: SalesHeadComparisonRow[];
+  drillDownContext?: SalesDashboardDrillDownContext;
   orgOverview?: {
     unassignedDealsCount: number;
     activeSalesHeadsCount: number;
@@ -295,6 +336,8 @@ export class SalesDashboardAnalyticsService {
     private readonly employeeModel: Model<EmployeeDocument>,
     @InjectModel(Role.name)
     private readonly roleModel: Model<RoleDocument>,
+    @Optional()
+    private readonly dataScopeService?: DataScopeService,
   ) {}
 
   private resolvePeriodBounds(query: SalesDashboardQueryDto): {
@@ -381,6 +424,8 @@ export class SalesDashboardAnalyticsService {
         return 'TEAM';
       case 'SALES_DEPARTMENT':
         return 'DEPARTMENT';
+      case 'SALES_ORGANIZATION':
+        return 'BUSINESS_HEAD';
       case 'ORGANIZATION':
         return 'ORGANIZATION';
       default:
@@ -413,23 +458,39 @@ export class SalesDashboardAnalyticsService {
     const weekAhead = new Date(nowMs + 7 * 24 * 60 * 60 * 1000);
     const currentYear = now.getUTCFullYear();
 
+    const scopeMode: 'SELF' | 'SUBTREE' = query.scopeMode ?? 'SUBTREE';
     let effectiveOwnerIds = scope.ownerIds;
+    let requestedOwnerId: Types.ObjectId | null = null;
     if (query.ownerId) {
-      const requestedOwnerId = new Types.ObjectId(query.ownerId);
-      const permitted = scope.ownerIds.some((id) =>
-        id.equals(requestedOwnerId),
-      );
+      const targetOwnerId = new Types.ObjectId(query.ownerId);
+      requestedOwnerId = targetOwnerId;
+      const permitted = scope.ownerIds.some((id) => id.equals(targetOwnerId));
       if (!permitted) {
         throw new ForbiddenException(
           'Requested ownerId is outside your authorized data scope.',
         );
       }
-      effectiveOwnerIds = [requestedOwnerId];
+      if (scopeMode === 'SUBTREE' && this.dataScopeService) {
+        const subtreeIds =
+          await this.dataScopeService.resolveAuthorizedSubtreeForTarget(
+            scope,
+            targetOwnerId,
+          );
+        effectiveOwnerIds =
+          subtreeIds.length > 0 ? subtreeIds : [targetOwnerId];
+      } else {
+        effectiveOwnerIds = [targetOwnerId];
+      }
     }
+
+    const isUnfilteredOrgScope =
+      scope.scopeLevel === 'ORGANIZATION' &&
+      scope.ownerIds.length > 0 &&
+      !query.ownerId;
 
     const dealMatch: Record<string, unknown> = {
       deletedAt: null,
-      ownerId: { $in: effectiveOwnerIds },
+      ...(isUnfilteredOrgScope ? {} : { ownerId: { $in: effectiveOwnerIds } }),
     };
     if (query.currency) {
       dealMatch.currency = targetCurrency;
@@ -463,7 +524,9 @@ export class SalesDashboardAnalyticsService {
             .find({
               deletedAt: null,
               isLatestRevision: true,
-              ownerId: { $in: effectiveOwnerIds },
+              ...(isUnfilteredOrgScope
+                ? {}
+                : { ownerId: { $in: effectiveOwnerIds } }),
               status: {
                 $in: [
                   QuotationStatus.DRAFT,
@@ -486,7 +549,9 @@ export class SalesDashboardAnalyticsService {
         : this.taskModel
             .countDocuments({
               deletedAt: null,
-              assignedTo: { $in: effectiveOwnerIds },
+              ...(isUnfilteredOrgScope
+                ? {}
+                : { assignedTo: { $in: effectiveOwnerIds } }),
               dueDate: { $lt: now },
               status: { $nin: TERMINAL_TASK_STATUSES },
             })
@@ -496,7 +561,9 @@ export class SalesDashboardAnalyticsService {
         : this.taskModel
             .countDocuments({
               deletedAt: null,
-              assignedTo: { $in: effectiveOwnerIds },
+              ...(isUnfilteredOrgScope
+                ? {}
+                : { assignedTo: { $in: effectiveOwnerIds } }),
               dueDate: { $gte: now, $lte: weekAhead },
               status: {
                 $in: [TaskStatus.PENDING, TaskStatus.IN_PROGRESS],
@@ -508,7 +575,9 @@ export class SalesDashboardAnalyticsService {
         : this.activityModel
             .find({
               deletedAt: null,
-              performedBy: { $in: effectiveOwnerIds },
+              ...(isUnfilteredOrgScope
+                ? {}
+                : { performedBy: { $in: effectiveOwnerIds } }),
               entityType: {
                 $in: [
                   ActivityEntityType.DEAL,
@@ -531,7 +600,9 @@ export class SalesDashboardAnalyticsService {
               {
                 $match: {
                   deletedAt: null,
-                  performedBy: { $in: effectiveOwnerIds },
+                  ...(isUnfilteredOrgScope
+                    ? {}
+                    : { performedBy: { $in: effectiveOwnerIds } }),
                 },
               },
               { $group: { _id: '$performedBy', count: { $sum: 1 } } },
@@ -544,10 +615,13 @@ export class SalesDashboardAnalyticsService {
               deletedAt: null,
               userId: { $in: effectiveOwnerIds },
               year: currentYear,
-              month: null,
+              month:
+                preset === 'month'
+                  ? { $in: [null, now.getUTCMonth() + 1] }
+                  : null,
               ...(query.currency ? { currency: targetCurrency } : {}),
             })
-            .select('userId quotaAmount currency')
+            .select('userId quotaAmount currency month')
             .lean()
             .exec(),
       scope.ownerIds.length === 0
@@ -615,10 +689,48 @@ export class SalesDashboardAnalyticsService {
       activitiesPerUserAgg.map((a) => [a._id.toString(), a.count]),
     );
 
+    const dealVolumeByCurrency = new Map<string, number>();
+    for (const d of deals) {
+      const c = (d.currency || DEFAULT_CURRENCY).toUpperCase();
+      dealVolumeByCurrency.set(
+        c,
+        (dealVolumeByCurrency.get(c) || 0) + Number(d.amount || 0),
+      );
+    }
+
+    let headlineCurrency = targetCurrency;
+    if (!query.currency) {
+      if (dealVolumeByCurrency.has(DEFAULT_CURRENCY)) {
+        headlineCurrency = DEFAULT_CURRENCY;
+      } else if (dealVolumeByCurrency.size > 0) {
+        headlineCurrency = Array.from(dealVolumeByCurrency.entries()).sort(
+          (a, b) => b[1] - a[1],
+        )[0][0];
+      } else if (quotasRaw.length > 0) {
+        headlineCurrency = (
+          quotasRaw[0].currency || DEFAULT_CURRENCY
+        ).toUpperCase();
+      }
+    }
+
+    const currentMonth = now.getUTCMonth() + 1;
     const quotaByUser = new Map<string, number>();
+    const quotaPriorityByUser = new Map<string, 'MONTH' | 'ANNUAL'>();
     for (const q of quotasRaw) {
+      const qCurr = (q.currency || DEFAULT_CURRENCY).toUpperCase();
+      if (qCurr !== headlineCurrency) continue;
       const uid = q.userId.toString();
-      quotaByUser.set(uid, (quotaByUser.get(uid) || 0) + (q.quotaAmount || 0));
+      const qMonth = (q as { month?: number | null }).month ?? null;
+      const isMonthlyMatch = preset === 'month' && qMonth === currentMonth;
+      const isAnnualFallback = qMonth === null;
+
+      if (isMonthlyMatch) {
+        quotaByUser.set(uid, q.quotaAmount || 0);
+        quotaPriorityByUser.set(uid, 'MONTH');
+      } else if (isAnnualFallback && quotaPriorityByUser.get(uid) !== 'MONTH') {
+        quotaByUser.set(uid, q.quotaAmount || 0);
+        quotaPriorityByUser.set(uid, 'ANNUAL');
+      }
     }
 
     // Initialize stage and forecast accumulators
@@ -758,7 +870,6 @@ export class SalesDashboardAnalyticsService {
     const pendingApprovalsList: SalesActionDealItem[] = [];
 
     for (const d of deals) {
-      totalDeals++;
       const amount = Number(d.amount || 0);
       const curr = (d.currency || DEFAULT_CURRENCY).toUpperCase();
       const prob = Number(
@@ -766,7 +877,11 @@ export class SalesDashboardAnalyticsService {
       );
       const weighted = Number(((amount * prob) / 100).toFixed(2));
       const ownerStr = d.ownerId ? d.ownerId.toString() : null;
-      const userStat = ownerStr ? perUserStats.get(ownerStr) : undefined;
+      const matchesHeadlineCurrency = curr === headlineCurrency;
+      const userStat =
+        matchesHeadlineCurrency && ownerStr
+          ? perUserStats.get(ownerStr)
+          : undefined;
 
       if (!currencyAccum.has(curr)) {
         currencyAccum.set(curr, {
@@ -780,6 +895,91 @@ export class SalesDashboardAnalyticsService {
         });
       }
       const cEntry = currencyAccum.get(curr)!;
+
+      const createdAt = d.createdAt ? new Date(d.createdAt) : null;
+      const risk = DealMapper.computeRiskAssessment(d as unknown as DealLean);
+      const actionItem: SalesActionDealItem = {
+        dealId: d._id.toString(),
+        title: d.title,
+        stage: d.stage,
+        amount: canSeeMoney ? Number(amount.toFixed(2)) : null,
+        currency: curr,
+        expectedCloseDate: d.expectedCloseDate
+          ? new Date(d.expectedCloseDate).toISOString().slice(0, 10)
+          : null,
+        nextStep: d.nextStep ?? null,
+        ownerId: ownerStr,
+        ownerName: resolveOwnerName(d.ownerId),
+        approvalStatus: d.approvalStatus || DealApprovalStatus.NOT_REQUIRED,
+      };
+
+      if (d.status === DealStatus.OPEN) {
+        cEntry.openCount += 1;
+        cEntry.openAmount += amount;
+        cEntry.weightedAmount += weighted;
+
+        if (d.expectedCloseDate) {
+          const closeDt = new Date(d.expectedCloseDate);
+          if (closeDt < now) {
+            overdueDealsList.push(actionItem);
+          } else if (closeDt <= weekAhead) {
+            dealsClosingSoon.push(actionItem);
+          }
+        }
+
+        const lastTouch = d.lastActivityAt
+          ? new Date(d.lastActivityAt).getTime()
+          : d.updatedAt
+            ? new Date(d.updatedAt).getTime()
+            : createdAt
+              ? createdAt.getTime()
+              : nowMs;
+        const daysStalled = Math.max(
+          0,
+          Math.floor((nowMs - lastTouch) / 86400000),
+        );
+        if (daysStalled >= 14) {
+          stalledDealsList.push(actionItem);
+        }
+        if (!d.nextStep || !d.nextStep.trim()) {
+          dealsMissingNextStepList.push(actionItem);
+        }
+        if (d.approvalStatus === DealApprovalStatus.PENDING_APPROVAL) {
+          pendingApprovalsList.push(actionItem);
+        }
+        if (risk.riskReasons.length > 0) {
+          atRiskDealsAll.push({
+            dealId: d._id.toString(),
+            title: d.title,
+            stage: d.stage,
+            status: d.status,
+            amount: canSeeMoney ? Number(amount.toFixed(2)) : null,
+            rawAmount: amount,
+            currency: curr,
+            expectedCloseDate: d.expectedCloseDate
+              ? new Date(d.expectedCloseDate).toISOString().slice(0, 10)
+              : null,
+            ownerId: ownerStr,
+            ownerName: resolveOwnerName(d.ownerId),
+            daysStalled,
+            daysInCurrentStage: risk.daysInCurrentStage,
+            riskLevel: risk.riskLevel,
+            riskReasons: risk.riskReasons,
+          });
+        }
+      } else if (d.status === DealStatus.WON) {
+        cEntry.wonCount += 1;
+        cEntry.wonAmount += amount;
+      } else if (d.status === DealStatus.LOST) {
+        cEntry.lostCount += 1;
+        cEntry.lostAmount += amount;
+      }
+
+      if (!matchesHeadlineCurrency) {
+        continue;
+      }
+
+      totalDeals++;
 
       // Stage accumulation
       const stEntry = stageAccum.get(d.stage);
@@ -803,7 +1003,6 @@ export class SalesDashboardAnalyticsService {
       }
 
       // Period tracking
-      const createdAt = d.createdAt ? new Date(d.createdAt) : null;
       if (
         createdAt &&
         (!startDate || createdAt >= startDate) &&
@@ -823,30 +1022,10 @@ export class SalesDashboardAnalyticsService {
         }
       }
 
-      const risk = DealMapper.computeRiskAssessment(d as unknown as DealLean);
-
-      const actionItem: SalesActionDealItem = {
-        dealId: d._id.toString(),
-        title: d.title,
-        stage: d.stage,
-        amount: canSeeMoney ? Number(amount.toFixed(2)) : null,
-        currency: curr,
-        expectedCloseDate: d.expectedCloseDate
-          ? new Date(d.expectedCloseDate).toISOString().slice(0, 10)
-          : null,
-        nextStep: d.nextStep ?? null,
-        ownerId: ownerStr,
-        ownerName: resolveOwnerName(d.ownerId),
-        approvalStatus: d.approvalStatus || DealApprovalStatus.NOT_REQUIRED,
-      };
-
       if (d.status === DealStatus.OPEN) {
         openDeals++;
         totalPipelineValue += amount;
         weightedPipelineValue += weighted;
-        cEntry.openCount += 1;
-        cEntry.openAmount += amount;
-        cEntry.weightedAmount += weighted;
 
         openAgeSum += risk.dealAgeDays;
         for (const bucket of agingBuckets) {
@@ -871,10 +1050,8 @@ export class SalesDashboardAnalyticsService {
           if (closeDt < now) {
             overdueDealsCount++;
             if (userStat) userStat.overdueDealsCount += 1;
-            overdueDealsList.push(actionItem);
           } else if (closeDt <= weekAhead) {
             closingThisWeekCount++;
-            dealsClosingSoon.push(actionItem);
           }
         }
 
@@ -891,48 +1068,19 @@ export class SalesDashboardAnalyticsService {
         );
         if (daysStalled >= 14) {
           stalledDealsCount++;
-          stalledDealsList.push(actionItem);
-        }
-
-        if (!d.nextStep || !d.nextStep.trim()) {
-          dealsMissingNextStepList.push(actionItem);
         }
 
         if (d.approvalStatus === DealApprovalStatus.PENDING_APPROVAL) {
           pendingApprovalsCount++;
-          pendingApprovalsList.push(actionItem);
         }
 
         if (risk.riskLevel === DealRiskLevel.HIGH) {
           highRiskDealsCount++;
           if (userStat) userStat.highRiskDealsCount += 1;
         }
-
-        if (risk.riskReasons.length > 0) {
-          atRiskDealsAll.push({
-            dealId: d._id.toString(),
-            title: d.title,
-            stage: d.stage,
-            status: d.status,
-            amount: canSeeMoney ? Number(amount.toFixed(2)) : null,
-            rawAmount: amount,
-            currency: curr,
-            expectedCloseDate: d.expectedCloseDate
-              ? new Date(d.expectedCloseDate).toISOString().slice(0, 10)
-              : null,
-            ownerId: ownerStr,
-            ownerName: resolveOwnerName(d.ownerId),
-            daysStalled,
-            daysInCurrentStage: risk.daysInCurrentStage,
-            riskLevel: risk.riskLevel,
-            riskReasons: risk.riskReasons,
-          });
-        }
       } else if (d.status === DealStatus.WON) {
         wonDeals++;
         closedWonRevenue += amount;
-        cEntry.wonCount += 1;
-        cEntry.wonAmount += amount;
 
         if (userStat) {
           userStat.wonDeals += 1;
@@ -969,8 +1117,6 @@ export class SalesDashboardAnalyticsService {
         }
       } else if (d.status === DealStatus.LOST) {
         lostDeals++;
-        cEntry.lostCount += 1;
-        cEntry.lostAmount += amount;
 
         if (userStat) {
           userStat.lostDeals += 1;
@@ -1018,7 +1164,7 @@ export class SalesDashboardAnalyticsService {
       }
     }
     const quotaAttainmentPercent =
-      hasAnyQuota && totalQuotaTarget > 0
+      canSeeMoney && hasAnyQuota && totalQuotaTarget > 0
         ? Number(((closedWonRevenue / totalQuotaTarget) * 100).toFixed(2))
         : null;
 
@@ -1121,7 +1267,7 @@ export class SalesDashboardAnalyticsService {
         preset,
         startDate: startDate ? startDate.toISOString().slice(0, 10) : null,
         endDate: endDate ? endDate.toISOString().slice(0, 10) : null,
-        currency: query.currency ? targetCurrency : DEFAULT_CURRENCY,
+        currency: headlineCurrency,
       },
       kpis: {
         totalDeals,
@@ -1234,7 +1380,7 @@ export class SalesDashboardAnalyticsService {
           const closed = stat.wonDeals + stat.lostDeals;
           const qAmt = quotaByUser.get(uidStr);
           const attainment =
-            qAmt !== undefined && qAmt > 0
+            canSeeMoney && qAmt !== undefined && qAmt > 0
               ? Number(((stat.closedWonRevenue / qAmt) * 100).toFixed(2))
               : null;
           return {
@@ -1278,6 +1424,7 @@ export class SalesDashboardAnalyticsService {
 
     if (
       scope.scopeLevel === 'SALES_DEPARTMENT' ||
+      scope.scopeLevel === 'SALES_ORGANIZATION' ||
       scope.scopeLevel === 'ORGANIZATION'
     ) {
       const managerRollups = new Map<
@@ -1307,9 +1454,7 @@ export class SalesDashboardAnalyticsService {
         }
         let cursorEmp = empByUserId.get(userIdStr);
         const visited = new Set<string>([userIdStr]);
-        let depth = 0;
-        while (cursorEmp?.reportingManagerId && depth < 5) {
-          depth++;
+        while (cursorEmp?.reportingManagerId) {
           const mgrEmp = empById.get(cursorEmp.reportingManagerId.toString());
           if (!mgrEmp?.userId) break;
           const mgrUserIdStr = mgrEmp.userId.toString();
@@ -1396,7 +1541,7 @@ export class SalesDashboardAnalyticsService {
                 ? Number(m.quotaTarget.toFixed(2))
                 : null,
             quotaAttainmentPercent:
-              m.hasQuota && m.quotaTarget > 0
+              canSeeMoney && m.hasQuota && m.quotaTarget > 0
                 ? Number(
                     ((m.closedWonRevenue / m.quotaTarget) * 100).toFixed(2),
                   )
@@ -1411,7 +1556,146 @@ export class SalesDashboardAnalyticsService {
         );
     }
 
-    if (scope.scopeLevel === 'ORGANIZATION') {
+    if (
+      scope.scopeLevel === 'SALES_ORGANIZATION' ||
+      scope.scopeLevel === 'ORGANIZATION'
+    ) {
+      const headRollups = new Map<
+        string,
+        {
+          salesHeadId: string;
+          salesHeadName: string;
+          email: string;
+          managerIds: Set<string>;
+          memberIds: Set<string>;
+          totalDeals: number;
+          openDeals: number;
+          wonDeals: number;
+          lostDeals: number;
+          openPipelineValue: number;
+          weightedPipelineValue: number;
+          closedWonRevenue: number;
+          quotaTarget: number;
+          hasQuota: boolean;
+          overdueDealsCount: number;
+        }
+      >();
+
+      const resolveNearestSalesHeadUserId = (
+        userIdStr: string,
+      ): string | null => {
+        const meta = userMetaMap.get(userIdStr);
+        if (meta?.roleKeys.includes(SystemRole.SALES_HEAD)) {
+          return userIdStr;
+        }
+        let cursorEmp = empByUserId.get(userIdStr);
+        const visited = new Set<string>([userIdStr]);
+        while (cursorEmp?.reportingManagerId) {
+          const mgrEmp = empById.get(cursorEmp.reportingManagerId.toString());
+          if (!mgrEmp?.userId) break;
+          const mgrUserIdStr = mgrEmp.userId.toString();
+          if (visited.has(mgrUserIdStr)) break;
+          visited.add(mgrUserIdStr);
+          const mgrMeta = userMetaMap.get(mgrUserIdStr);
+          if (mgrMeta?.roleKeys.includes(SystemRole.SALES_HEAD)) {
+            return mgrUserIdStr;
+          }
+          cursorEmp = mgrEmp;
+        }
+        return null;
+      };
+
+      for (const uid of effectiveOwnerIds) {
+        const uidStr = uid.toString();
+        const headIdStr = resolveNearestSalesHeadUserId(uidStr);
+        if (!headIdStr) continue;
+        const headMeta = userMetaMap.get(headIdStr);
+        const uMeta = userMetaMap.get(uidStr);
+        const uStat = perUserStats.get(uidStr)!;
+        const uQuota = quotaByUser.get(uidStr);
+
+        if (!headRollups.has(headIdStr)) {
+          headRollups.set(headIdStr, {
+            salesHeadId: headIdStr,
+            salesHeadName:
+              headMeta?.name || `Sales Head ${headIdStr.slice(-6)}`,
+            email: headMeta?.email || '',
+            managerIds: new Set<string>(),
+            memberIds: new Set<string>(),
+            totalDeals: 0,
+            openDeals: 0,
+            wonDeals: 0,
+            lostDeals: 0,
+            openPipelineValue: 0,
+            weightedPipelineValue: 0,
+            closedWonRevenue: 0,
+            quotaTarget: 0,
+            hasQuota: false,
+            overdueDealsCount: 0,
+          });
+        }
+        const rollup = headRollups.get(headIdStr)!;
+        rollup.memberIds.add(uidStr);
+        if (uMeta?.roleKeys.includes(SystemRole.SALES_MANAGER)) {
+          rollup.managerIds.add(uidStr);
+        }
+        rollup.openDeals += uStat.openDeals;
+        rollup.wonDeals += uStat.wonDeals;
+        rollup.lostDeals += uStat.lostDeals;
+        rollup.totalDeals += uStat.openDeals + uStat.wonDeals + uStat.lostDeals;
+        rollup.openPipelineValue += uStat.openPipelineValue;
+        rollup.weightedPipelineValue += uStat.weightedPipelineValue;
+        rollup.closedWonRevenue += uStat.closedWonRevenue;
+        rollup.overdueDealsCount += uStat.overdueDealsCount;
+        if (uQuota !== undefined) {
+          rollup.quotaTarget += uQuota;
+          rollup.hasQuota = true;
+        }
+      }
+
+      response.salesHeadComparison = Array.from(headRollups.values())
+        .map((h) => {
+          const closed = h.wonDeals + h.lostDeals;
+          return {
+            salesHeadId: h.salesHeadId,
+            salesHeadName: h.salesHeadName,
+            email: h.email,
+            managersCount: h.managerIds.size,
+            teamSize: h.memberIds.size,
+            totalDeals: h.totalDeals,
+            openDeals: h.openDeals,
+            wonDeals: h.wonDeals,
+            lostDeals: h.lostDeals,
+            winRate:
+              closed > 0 ? Number(((h.wonDeals / closed) * 100).toFixed(2)) : 0,
+            openPipelineValue: canSeeMoney
+              ? Number(h.openPipelineValue.toFixed(2))
+              : null,
+            weightedPipelineValue: canSeeMoney
+              ? Number(h.weightedPipelineValue.toFixed(2))
+              : null,
+            closedWonRevenue: canSeeMoney
+              ? Number(h.closedWonRevenue.toFixed(2))
+              : null,
+            quotaTarget:
+              canSeeMoney && h.hasQuota
+                ? Number(h.quotaTarget.toFixed(2))
+                : null,
+            quotaAttainmentPercent:
+              canSeeMoney && h.hasQuota && h.quotaTarget > 0
+                ? Number(
+                    ((h.closedWonRevenue / h.quotaTarget) * 100).toFixed(2),
+                  )
+                : null,
+            overdueDealsCount: h.overdueDealsCount,
+          };
+        })
+        .sort(
+          (a, b) =>
+            (b.closedWonRevenue ?? 0) - (a.closedWonRevenue ?? 0) ||
+            b.totalDeals - a.totalDeals,
+        );
+
       let activeSalesHeadsCount = 0;
       let activeSalesManagersCount = 0;
       let activeSalesExecutivesCount = 0;
@@ -1427,11 +1711,49 @@ export class SalesDashboardAnalyticsService {
         }
       }
       response.orgOverview = {
-        unassignedDealsCount,
+        unassignedDealsCount:
+          scope.scopeLevel === 'ORGANIZATION' ? unassignedDealsCount : 0,
         activeSalesHeadsCount,
         activeSalesManagersCount,
         activeSalesExecutivesCount,
         quotaConfiguredUsersCount: quotaByUser.size,
+      };
+    }
+
+    if (requestedOwnerId) {
+      const targetStr = requestedOwnerId.toString();
+      const targetMeta = userMetaMap.get(targetStr);
+      const hierarchyPath: Array<{
+        userId: string;
+        name: string;
+        roleKeys: string[];
+      }> = [];
+      let cursorUid: string | null = targetStr;
+      const visited = new Set<string>();
+      const scopeSet = new Set(scope.ownerIds.map((id) => id.toString()));
+      while (cursorUid && !visited.has(cursorUid)) {
+        visited.add(cursorUid);
+        if (!scopeSet.has(cursorUid)) break;
+        const meta = userMetaMap.get(cursorUid);
+        hierarchyPath.unshift({
+          userId: cursorUid,
+          name: meta?.name || `User ${cursorUid.slice(-6)}`,
+          roleKeys: meta?.roleKeys || [],
+        });
+        const emp = empByUserId.get(cursorUid);
+        if (!emp?.reportingManagerId) break;
+        const mgrEmp = empById.get(emp.reportingManagerId.toString());
+        cursorUid = mgrEmp?.userId ? mgrEmp.userId.toString() : null;
+      }
+
+      response.drillDownContext = {
+        targetUserId: targetStr,
+        targetName: targetMeta?.name || `User ${targetStr.slice(-6)}`,
+        targetEmail: targetMeta?.email || '',
+        targetRoleKeys: targetMeta?.roleKeys || [],
+        scopeMode,
+        effectiveOwnerIdsCount: effectiveOwnerIds.length,
+        hierarchyPath,
       };
     }
 

@@ -25,6 +25,8 @@ import {
 } from './constants/role.constant';
 import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
+import { RedisService } from '../../common/redis/redis.service';
+import { DASHBOARD_DEALS_EPOCH_KEY } from '../dashboard/constants/dashboard-cache.constant';
 import { RoleDocument } from './schemas/role.schema';
 import { RoleLean } from './types/role.repository.types';
 import { RoleMapper, RoleResponse } from './mappers/role.mapper';
@@ -59,7 +61,18 @@ export class RolesService {
     @Optional()
     @Inject(forwardRef(() => AuthorizationService))
     private readonly authorizationService?: AuthorizationService,
+    @Optional()
+    private readonly redisService?: RedisService,
   ) {}
+
+  private async bumpAnalyticsEpoch(): Promise<void> {
+    if (typeof this.redisService?.incr !== 'function') return;
+    try {
+      await this.redisService.incr(DASHBOARD_DEALS_EPOCH_KEY);
+    } catch {
+      // Fail-open cache epoch bump
+    }
+  }
 
   /**
    * Enforces RBAC Rule 7 & 8: Only Super Admin may delegate arbitrary permissions;
@@ -159,6 +172,17 @@ export class RolesService {
       actorId,
       clientMetadata.actorRoleIds,
     );
+    const normalizedKey = dto.key.toLowerCase().trim();
+    const isReservedSystemKey = (
+      Object.values(SystemRole) as string[]
+    ).includes(normalizedKey);
+    if (isReservedSystemKey && !actorAuthority.isSuperAdmin) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        `Only Super Admin can create a role with reserved key '${normalizedKey}'`,
+        HttpStatus.FORBIDDEN,
+      );
+    }
     this.assertCanDelegatePermissions(actorAuthority, validatedPermissions);
 
     const roleData = RoleMapper.toCreateRole(dto, uniquePermissionIds);
@@ -193,6 +217,7 @@ export class RolesService {
       },
     );
 
+    await this.bumpAnalyticsEpoch();
     return RoleMapper.toResponse(newRole);
   }
 
@@ -360,6 +385,7 @@ export class RolesService {
       },
     );
 
+    await this.bumpAnalyticsEpoch();
     return RoleMapper.toResponse(updatedRole);
   }
 
@@ -526,6 +552,7 @@ export class RolesService {
           },
         );
 
+        await this.bumpAnalyticsEpoch();
         return RoleMapper.toResponse(updatedRole);
       } catch (error: unknown) {
         if (
@@ -631,6 +658,7 @@ export class RolesService {
       },
     );
 
+    await this.bumpAnalyticsEpoch();
     return RoleMapper.toResponse(updatedRole);
   }
 
@@ -689,10 +717,10 @@ export class RolesService {
       role.permissionIds || [],
     );
 
-    // Preserve existing user-role relationships: cannot delete role if assigned to users
+    // Preserve existing user-role relationships: cannot delete role if assigned to active users
     const isAssigned = await this.connection
       .collection('users')
-      .findOne({ roleIds: id });
+      .findOne({ roleIds: id, deletedAt: null });
     if (isAssigned) {
       throw new AppError(
         ErrorCode.VALIDATION_ERROR,
@@ -720,6 +748,7 @@ export class RolesService {
         session,
       );
     });
+    await this.bumpAnalyticsEpoch();
   }
 
   async setDefaultRole(
@@ -805,6 +834,7 @@ export class RolesService {
       },
     );
 
+    await this.bumpAnalyticsEpoch();
     return RoleMapper.toResponse(updatedRole);
   }
 

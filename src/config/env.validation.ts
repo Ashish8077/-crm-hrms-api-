@@ -92,6 +92,12 @@ export const envValidationSchema = Joi.object({
   }),
   SMTP_FROM: Joi.string().optional().allow(''),
   FRONTEND_URL: Joi.string().uri().optional().allow(''),
+  APP_BASE_URL: Joi.string().uri().optional().allow(''),
+  EMAIL_WEBHOOK_SECRET: Joi.string().when('NODE_ENV', {
+    is: 'production',
+    then: Joi.string().min(16).required(),
+    otherwise: Joi.string().optional().allow(''),
+  }),
   APP_NAME: Joi.string().optional().allow(''),
   ATTENDANCE_IP_SIMULATION_ENABLED: Joi.boolean().default(false),
   ATTENDANCE_SIMULATED_IP: Joi.string().allow('').default('122.161.64.85'),
@@ -101,11 +107,23 @@ export const envValidationSchema = Joi.object({
       NODE_ENV?: string;
       TRUST_PROXY?: unknown;
       TRUSTED_PROXY_IPS?: unknown;
+      FRONTEND_URL?: string;
+      APP_BASE_URL?: string;
       ATTENDANCE_IP_SIMULATION_ENABLED?: boolean;
       ATTENDANCE_SIMULATED_IP?: string;
     },
     helpers,
   ) => {
+    if (
+      value.NODE_ENV === 'production' &&
+      !value.FRONTEND_URL?.trim() &&
+      !value.APP_BASE_URL?.trim()
+    ) {
+      return helpers.message({
+        custom:
+          'Either FRONTEND_URL or APP_BASE_URL must be configured when NODE_ENV=production.',
+      });
+    }
     try {
       parseTrustedProxyConfig(value.TRUST_PROXY, value.TRUSTED_PROXY_IPS);
     } catch (error) {

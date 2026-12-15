@@ -1058,7 +1058,11 @@ describe('EmployeesService', () => {
         ]);
       });
 
-      it('Scenario 3: CRM-only role preserved on offboarding', async () => {
+      // SECURITY REMEDIATION (Phase 2 / Ambiguity A5): Replaced legacy Scenarios 3-6
+      // that preserved CRM/mixed roles and ACTIVE User.status on RESIGNED/TERMINATED offboarding.
+      // Offboarding MUST strip all non-Super-Admin roles (HRMS, CRM, and mixed) and
+      // deactivate/lock the User account so departed employees lose CRM access immediately.
+      it('Scenario 3: CRM-only and HRMS roles are BOTH stripped on resignation', async () => {
         employeeRepo.findById.mockResolvedValue(baseEmployee);
         const lwd = new Date('2026-12-15');
         employeeRepo.updateById.mockResolvedValue({
@@ -1098,7 +1102,7 @@ describe('EmployeesService', () => {
 
         expect(userRepo.updateRoles).toHaveBeenCalledWith(
           baseEmployee.userId,
-          [crmRoleId],
+          [],
           mockSession,
         );
         const auditLogCall3 = auditLogsService.createAuditLog.mock.calls[0] as [
@@ -1107,12 +1111,13 @@ describe('EmployeesService', () => {
         expect(auditLogCall3[0]?.details?.removedHrmsRoleIds).toEqual([
           hrmsRoleId.toString(),
         ]);
-        expect(auditLogCall3[0]?.details?.preservedRoleIds).toEqual([
+        expect(auditLogCall3[0]?.details?.removedCrmRoleIds).toEqual([
           crmRoleId.toString(),
         ]);
+        expect(auditLogCall3[0]?.details?.preservedRoleIds).toEqual([]);
       });
 
-      it('Scenario 4: User.status remains ACTIVE on employee offboarding', async () => {
+      it('Scenario 4: User.status transitions to inactive on resignation and locked on termination', async () => {
         employeeRepo.findById.mockResolvedValue(baseEmployee);
         const lwd = new Date('2026-12-15');
         employeeRepo.updateById.mockResolvedValue({
@@ -1145,10 +1150,14 @@ describe('EmployeesService', () => {
           metadata,
         );
 
-        expect(userRepo.updateStatus).not.toHaveBeenCalled();
+        expect(userRepo.updateStatus).toHaveBeenCalledWith(
+          baseEmployee.userId,
+          'inactive',
+          mockSession,
+        );
       });
 
-      it('Scenario 5: Existing CRM role permissions remain usable (CRM role preserved)', async () => {
+      it('Scenario 5: Standalone CRM role is revoked on offboarding', async () => {
         employeeRepo.findById.mockResolvedValue(baseEmployee);
         const lwd = new Date('2026-12-15');
         employeeRepo.updateById.mockResolvedValue({
@@ -1181,18 +1190,21 @@ describe('EmployeesService', () => {
           metadata,
         );
 
-        // No HRMS roles removed, CRM role preserved
-        expect(userRepo.updateRoles).not.toHaveBeenCalled();
+        expect(userRepo.updateRoles).toHaveBeenCalledWith(
+          baseEmployee.userId,
+          [],
+          mockSession,
+        );
         const auditLogCall5 = auditLogsService.createAuditLog.mock.calls[0] as [
           { details?: Record<string, unknown> },
         ];
-        expect(auditLogCall5[0]?.details?.removedHrmsRoleIds).toEqual([]);
-        expect(auditLogCall5[0]?.details?.preservedRoleIds).toEqual([
+        expect(auditLogCall5[0]?.details?.removedCrmRoleIds).toEqual([
           crmRoleId.toString(),
         ]);
+        expect(auditLogCall5[0]?.details?.preservedRoleIds).toEqual([]);
       });
 
-      it('Scenario 6: Mixed CRM + HRMS role preserved and logged/reported', async () => {
+      it('Scenario 6: Mixed CRM + HRMS role is revoked and logged on offboarding', async () => {
         employeeRepo.findById.mockResolvedValue(baseEmployee);
         const lwd = new Date('2026-12-15');
         employeeRepo.updateById.mockResolvedValue({
@@ -1225,17 +1237,18 @@ describe('EmployeesService', () => {
           metadata,
         );
 
-        // Mixed role must NOT be removed automatically
-        expect(userRepo.updateRoles).not.toHaveBeenCalled();
+        expect(userRepo.updateRoles).toHaveBeenCalledWith(
+          baseEmployee.userId,
+          [],
+          mockSession,
+        );
         const auditLogCall6 = auditLogsService.createAuditLog.mock.calls[0] as [
           { details?: Record<string, unknown> },
         ];
-        expect(auditLogCall6[0]?.details?.mixedRoleIds).toEqual([
+        expect(auditLogCall6[0]?.details?.removedMixedRoleIds).toEqual([
           mixedRoleId.toString(),
         ]);
-        expect(auditLogCall6[0]?.details?.preservedRoleIds).toEqual([
-          mixedRoleId.toString(),
-        ]);
+        expect(auditLogCall6[0]?.details?.preservedRoleIds).toEqual([]);
         expect(auditLogCall6[0]?.details?.removedHrmsRoleIds).toEqual([]);
       });
 
@@ -2524,7 +2537,9 @@ describe('EmployeesService', () => {
   });
 
   describe('delete (soft-delete side effects & transaction boundaries)', () => {
-    it('revokes pending invitation tokens, clears reportingManagerId on direct reports, preserves linked user, and audits cleanup counts', async () => {
+    // SECURITY REMEDIATION (Phase 2 / Ambiguity A5): Mandatory handover guard replaces
+    // auto-clearing reportingManagerId on softDelete so active subordinates are never orphaned.
+    it('revokes pending invitation tokens after verifying zero active direct reports, preserves linked user link, and audits cleanup', async () => {
       const empId = new Types.ObjectId();
       const linkedUserId = new Types.ObjectId();
       const actorId = new Types.ObjectId();
@@ -2545,9 +2560,6 @@ describe('EmployeesService', () => {
       } as any);
       invitationTokenRepo.revokePendingTokens.mockResolvedValueOnce(1);
       invitationTokenRepo.expireOldPendingTokens.mockResolvedValueOnce(2);
-      employeeRepo.clearReportingManagerForDirectReports.mockResolvedValueOnce(
-        3,
-      );
 
       await service.delete(empId, actorId, {
         ipAddress: '10.0.0.1',
@@ -2567,9 +2579,6 @@ describe('EmployeesService', () => {
         empId,
         mockSession,
       );
-      expect(
-        employeeRepo.clearReportingManagerForDirectReports,
-      ).toHaveBeenCalledWith(empId, actorId, mockSession);
       expect(userRepo.updateRoles).not.toHaveBeenCalled();
       expect(userRepo.updateStatus).not.toHaveBeenCalled();
       expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
@@ -2583,7 +2592,7 @@ describe('EmployeesService', () => {
             workEmail: 'deleted.emp@company.com',
             linkedUserId: linkedUserId.toString(),
             revokedInvitationCount: 1,
-            clearedDirectReportsCount: 3,
+            activeDirectReportsChecked: true,
           },
         }),
         mockSession,
@@ -2811,8 +2820,11 @@ describe('EmployeesService', () => {
     });
   });
 
-  describe('P1-4: Reporting Manager cleanup on RESIGNED / TERMINATED status transitions', () => {
-    it('clears subordinate reportingManagerId transactionally on RESIGNED and TERMINATED, leaves unrelated transitions intact, and rolls back cleanly on audit failure', async () => {
+  describe('P1-4 (Phase 2 Hardened): Mandatory Direct-Report Handover on RESIGNED / TERMINATED', () => {
+    // SECURITY REMEDIATION (Phase 2 / Ambiguity A5): Replaced legacy silent clearing of
+    // reportingManagerId on RESIGNED/TERMINATED with explicit 409 CONFLICT handover block
+    // when active direct reports remain, while allowing offboarding once 0 active reports remain.
+    it('blocks RESIGNED/TERMINATED with 409 CONFLICT when active direct reports exist, and allows offboarding when countActiveDirectReports is 0', async () => {
       const managerEmpId = new Types.ObjectId();
       const actorId = new Types.ObjectId();
       const metadata = { ipAddress: '10.0.0.1', userAgent: 'jest' };
@@ -2833,42 +2845,35 @@ describe('EmployeesService', () => {
         deletedAt: null,
       };
 
-      // 1. Manager resigns -> clears direct reports inside session transaction
+      const countMock = jest.fn().mockResolvedValueOnce(4);
+      (
+        employeeRepo as unknown as {
+          countActiveDirectReports?: jest.Mock;
+        }
+      ).countActiveDirectReports = countMock;
+
+      // 1. Manager resigns with 4 active direct reports -> blocked 409 CONFLICT
       employeeRepo.findById.mockResolvedValueOnce(managerEmployee as any);
-      employeeRepo.updateById.mockResolvedValueOnce({
-        ...managerEmployee,
-        employmentStatus: EmploymentStatus.RESIGNED,
-        lastWorkingDate: new Date('2026-12-31'),
-      } as any);
-      employeeStatusHistoryRepo.create.mockResolvedValueOnce({});
-      employeeRepo.clearReportingManagerForDirectReports.mockResolvedValueOnce(
-        4,
-      );
 
-      await service.updateStatus(
-        managerEmpId,
-        {
-          employmentStatus: EmploymentStatus.RESIGNED,
-          lastWorkingDate: new Date('2026-12-31'),
-          reason: 'Voluntary resignation',
-        },
-        actorId,
-        metadata,
-      );
-
-      expect(
-        employeeRepo.clearReportingManagerForDirectReports,
-      ).toHaveBeenCalledWith(managerEmpId, actorId, mockSession);
-      expect(auditLogsService.createAuditLog).toHaveBeenCalledTimes(1);
-      const [firstAuditCall] = auditLogsService.createAuditLog.mock
-        .calls as Array<[{ details?: Record<string, unknown> }, unknown]>;
-      expect(firstAuditCall?.[0]?.details).toMatchObject({
-        clearedDirectReportsCount: 4,
+      await expect(
+        service.updateStatus(
+          managerEmpId,
+          {
+            employmentStatus: EmploymentStatus.RESIGNED,
+            lastWorkingDate: new Date('2026-12-31'),
+            reason: 'Voluntary resignation',
+          },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.CONFLICT,
       });
-      expect(firstAuditCall?.[1]).toBe(mockSession);
+      expect(employeeRepo.updateById).not.toHaveBeenCalled();
 
-      // 2. Manager terminates (and normal employee with 0 direct reports) -> clears inside transaction
+      // 2. After handover (0 active direct reports) -> TERMINATED succeeds cleanly
       jest.clearAllMocks();
+      countMock.mockResolvedValueOnce(0);
       employeeRepo.findById.mockResolvedValueOnce(managerEmployee as any);
       employeeRepo.updateById.mockResolvedValueOnce({
         ...managerEmployee,
@@ -2876,9 +2881,6 @@ describe('EmployeesService', () => {
         terminationDate: new Date('2026-12-15'),
       } as any);
       employeeStatusHistoryRepo.create.mockResolvedValueOnce({});
-      employeeRepo.clearReportingManagerForDirectReports.mockResolvedValueOnce(
-        0,
-      );
 
       await service.updateStatus(
         managerEmpId,
@@ -2890,12 +2892,11 @@ describe('EmployeesService', () => {
         actorId,
         metadata,
       );
-      expect(
-        employeeRepo.clearReportingManagerForDirectReports,
-      ).toHaveBeenCalledWith(managerEmpId, actorId, mockSession);
+      expect(employeeRepo.updateById).toHaveBeenCalled();
 
-      // 3. Unrelated transition (PROBATION -> ACTIVE) must NOT clear reportingManagerId
+      // 3. Unrelated transition (PROBATION -> ACTIVE) must NOT check or block on direct reports
       jest.clearAllMocks();
+      countMock.mockResolvedValueOnce(4);
       employeeRepo.findById.mockResolvedValueOnce({
         ...managerEmployee,
         employmentStatus: EmploymentStatus.PROBATION,
@@ -2912,9 +2913,13 @@ describe('EmployeesService', () => {
         actorId,
         metadata,
       );
-      expect(
-        employeeRepo.clearReportingManagerForDirectReports,
-      ).not.toHaveBeenCalled();
+      expect(countMock).not.toHaveBeenCalled();
+
+      delete (
+        employeeRepo as unknown as {
+          countActiveDirectReports?: jest.Mock;
+        }
+      ).countActiveDirectReports;
     });
   });
 

@@ -34,6 +34,26 @@ export class ActivityAnalyticsService {
     return { activityDate: dateFilter };
   }
 
+  private buildPerformedByMatch(scope: DataScope): Record<string, unknown> {
+    if (scope.ownerIds.length === 0) {
+      return { performedBy: { $in: [] } };
+    }
+    if (scope.scopeLevel === 'ORGANIZATION') {
+      return {};
+    }
+    return { performedBy: { $in: scope.ownerIds } };
+  }
+
+  private buildAssignedToMatch(scope: DataScope): Record<string, unknown> {
+    if (scope.ownerIds.length === 0) {
+      return { assignedTo: { $in: [] } };
+    }
+    if (scope.scopeLevel === 'ORGANIZATION') {
+      return {};
+    }
+    return { assignedTo: { $in: scope.ownerIds } };
+  }
+
   async getActivityKpis(
     scope: DataScope,
     startDate?: string,
@@ -41,7 +61,7 @@ export class ActivityAnalyticsService {
     activityType?: string,
   ) {
     const matchFilter: Record<string, unknown> = {
-      performedBy: { $in: scope.ownerIds },
+      ...this.buildPerformedByMatch(scope),
       deletedAt: null,
       ...this.buildDateFilter(startDate, endDate),
     };
@@ -76,28 +96,29 @@ export class ActivityAnalyticsService {
 
     // Tasks metrics
     const now = new Date();
+    const taskOwnerMatch = this.buildAssignedToMatch(scope);
     const tasksOverdue = await this.taskModel.countDocuments({
-      assignedTo: { $in: scope.ownerIds },
+      ...taskOwnerMatch,
       deletedAt: null,
       dueDate: { $lt: now },
       status: { $nin: TERMINAL_TASK_STATUSES },
     });
 
     const tasksCompleted = await this.taskModel.countDocuments({
-      assignedTo: { $in: scope.ownerIds },
+      ...taskOwnerMatch,
       deletedAt: null,
       status: TaskStatus.COMPLETED,
     });
 
     const tasksCompletedOnTime = await this.taskModel.countDocuments({
-      assignedTo: { $in: scope.ownerIds },
+      ...taskOwnerMatch,
       deletedAt: null,
       status: TaskStatus.COMPLETED,
       $expr: { $lte: ['$completedAt', '$dueDate'] },
     });
 
     const totalTasks = await this.taskModel.countDocuments({
-      assignedTo: { $in: scope.ownerIds },
+      ...taskOwnerMatch,
       deletedAt: null,
     });
 
@@ -119,7 +140,7 @@ export class ActivityAnalyticsService {
     const now = new Date();
     return this.taskModel
       .countDocuments({
-        assignedTo: { $in: scope.ownerIds },
+        ...this.buildAssignedToMatch(scope),
         deletedAt: null,
         dueDate: { $lt: now },
         status: { $nin: TERMINAL_TASK_STATUSES },
@@ -135,7 +156,7 @@ export class ActivityAnalyticsService {
 
     return this.taskModel
       .countDocuments({
-        assignedTo: { $in: scope.ownerIds },
+        ...this.buildAssignedToMatch(scope),
         deletedAt: null,
         dueDate: { $gte: todayStart, $lte: todayEnd },
         status: { $nin: TERMINAL_TASK_STATUSES },
@@ -151,7 +172,7 @@ export class ActivityAnalyticsService {
 
     return this.activityModel
       .countDocuments({
-        performedBy: { $in: scope.ownerIds },
+        ...this.buildPerformedByMatch(scope),
         deletedAt: null,
         type: { $in: [ActivityType.CALL, ActivityType.MEETING] },
         activityDate: { $gte: todayStart, $lte: todayEnd },
@@ -162,7 +183,7 @@ export class ActivityAnalyticsService {
   async getRecentActivities(scope: DataScope, limit = 5) {
     return this.activityModel
       .find({
-        performedBy: { $in: scope.ownerIds },
+        ...this.buildPerformedByMatch(scope),
         deletedAt: null,
       })
       .sort({ activityDate: -1 })
@@ -182,7 +203,7 @@ export class ActivityAnalyticsService {
     const pipeline: PipelineStage[] = [
       {
         $match: {
-          performedBy: { $in: scope.ownerIds },
+          ...this.buildPerformedByMatch(scope),
           deletedAt: null,
           ...this.buildDateFilter(startDate, endDate),
         },
@@ -196,10 +217,14 @@ export class ActivityAnalyticsService {
     ];
 
     const results = await this.activityModel
-      .aggregate<{ _id: Types.ObjectId; count: number }>(pipeline)
+      .aggregate<{ _id: Types.ObjectId | null; count: number }>(pipeline)
       .exec();
-    return new Map<string, number>(
-      results.map((r) => [r._id.toString(), r.count]),
-    );
+    const map = new Map<string, number>();
+    for (const r of results) {
+      if (r._id) {
+        map.set(r._id.toString(), r.count);
+      }
+    }
+    return map;
   }
 }

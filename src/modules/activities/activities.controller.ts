@@ -10,6 +10,7 @@ import {
   Query,
   Req,
   Res,
+  VERSION_NEUTRAL,
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
@@ -33,7 +34,7 @@ import { UpdateActivityDto } from './dto/update-activity.dto';
 
 @ApiTags('CRM - Activities')
 @ApiBearerAuth('access-token')
-@Controller('activities')
+@Controller({ path: 'activities', version: [VERSION_NEUTRAL, '1'] })
 export class ActivitiesController {
   constructor(private readonly activitiesService: ActivitiesService) {}
 
@@ -49,7 +50,7 @@ export class ActivitiesController {
     @Body() dto: LogActivityDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    return this.activitiesService.logActivity(dto, req.user.userId);
+    return this.activitiesService.logActivity(dto, req.user);
   }
 
   @Get()

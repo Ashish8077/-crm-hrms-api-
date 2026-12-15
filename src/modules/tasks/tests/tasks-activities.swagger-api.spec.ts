@@ -125,7 +125,7 @@ describe('Tasks & Activities - Complete Swagger API Master Suite (All 26 Endpoin
       };
       const res = await tasksController.create(dto, mockReq);
       expect(res).toEqual(mockTaskResponse);
-      expect(mockTasksService.create).toHaveBeenCalledWith(dto, actorId);
+      expect(mockTasksService.create).toHaveBeenCalledWith(dto, mockReq.user);
     });
 
     it('API 02: GET /tasks - List and filter tasks', async () => {

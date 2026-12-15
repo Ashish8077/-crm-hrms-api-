@@ -66,6 +66,23 @@ import {
   normalizeBankDetailsInput,
   toMaskedBankDetailsResponse,
 } from './utils/bank-details.util';
+import { SessionRepository } from '../auth/repositories/session.repository';
+import { EmployeeTransferHistoryRepository } from './repositories/employee-transfer-history.repository';
+import { TransferEmployeeDto } from './dto/transfer-employee.dto';
+import { ReassignDirectReportsDto } from './dto/reassign-direct-reports.dto';
+import { UserStatus } from '../users/constants/user-status.constant';
+import { RedisService } from '../../common/redis/redis.service';
+import { DASHBOARD_DEALS_EPOCH_KEY } from '../dashboard/constants/dashboard-cache.constant';
+import { DataScopeService } from '../dashboard/services/data-scope.service';
+import { DashboardCacheService } from '../dashboard/services/dashboard-cache.service';
+import type { DataScope } from '../dashboard/types/data-scope.types';
+
+const SALES_ROLE_RANK: Readonly<Record<string, number>> = {
+  [SystemRole.SALES_EXECUTIVE]: 1,
+  [SystemRole.SALES_MANAGER]: 2,
+  [SystemRole.SALES_HEAD]: 3,
+  [SystemRole.BUSINESS_HEAD]: 4,
+};
 
 @Injectable()
 export class EmployeesService {
@@ -87,7 +104,134 @@ export class EmployeesService {
     @InjectConnection() private readonly connection: Connection,
     @Optional()
     private readonly authorizationService?: AuthorizationService,
+    @Optional()
+    private readonly sessionRepository?: SessionRepository,
+    @Optional()
+    private readonly employeeTransferHistoryRepository?: EmployeeTransferHistoryRepository,
+    @Optional()
+    private readonly redisService?: RedisService,
+    @Optional()
+    private readonly dataScopeService?: DataScopeService,
+    @Optional()
+    private readonly dashboardCacheService?: DashboardCacheService,
   ) {}
+
+  private async bumpAnalyticsEpoch(): Promise<void> {
+    if (this.dashboardCacheService) {
+      await this.dashboardCacheService.bumpDealsEpoch();
+      return;
+    }
+    if (!this.redisService) return;
+    try {
+      await this.redisService.incr(DASHBOARD_DEALS_EPOCH_KEY);
+    } catch {
+      // Fail-open analytics cache epoch invalidation
+    }
+  }
+
+  private async resolveHierarchyScope(
+    actorId: Types.ObjectId,
+    metadata: ClientMetadata,
+  ): Promise<DataScope | null> {
+    if (!this.dataScopeService) {
+      return null;
+    }
+    let actorRoleIds = metadata.actorRoleIds;
+    if (!actorRoleIds) {
+      const actorUser = await this.userRepository.findById(actorId);
+      actorRoleIds = actorUser?.roleIds ?? [];
+    }
+    return this.dataScopeService.resolveCallerDataScope({
+      userId: actorId,
+      roleIds: actorRoleIds,
+      sessionId: new Types.ObjectId(),
+    });
+  }
+
+  private async isEmployeeReportingUnderScopeUsers(
+    employee: {
+      userId?: Types.ObjectId | null;
+      reportingManagerId?: Types.ObjectId | null;
+    },
+    allowedUserIds: Set<string>,
+  ): Promise<boolean> {
+    if (employee.userId && allowedUserIds.has(employee.userId.toString())) {
+      return true;
+    }
+    let currentMgrId = employee.reportingManagerId ?? null;
+    const visited = new Set<string>();
+    for (let depth = 0; depth < 20 && currentMgrId; depth++) {
+      const mgrIdStr = currentMgrId.toString();
+      if (visited.has(mgrIdStr)) {
+        break;
+      }
+      visited.add(mgrIdStr);
+      const mgr = await this.employeeRepository.findById(currentMgrId);
+      if (!mgr || mgr.deletedAt) {
+        break;
+      }
+      if (mgr.userId && allowedUserIds.has(mgr.userId.toString())) {
+        return true;
+      }
+      currentMgrId = mgr.reportingManagerId ?? null;
+    }
+    return false;
+  }
+
+  private async resolveSalesProfile(
+    userId?: Types.ObjectId | null,
+    overrideRoleIds?: Types.ObjectId[],
+  ): Promise<{
+    isUserActive: boolean;
+    maxSalesRank: number | null;
+    roleKeys: Set<string>;
+    roleIds: Types.ObjectId[];
+  }> {
+    let isUserActive = true;
+    let roleIds: Types.ObjectId[] = overrideRoleIds ? [...overrideRoleIds] : [];
+
+    if (!overrideRoleIds && userId) {
+      const user = await this.userRepository.findById(userId);
+      if (user === null) {
+        isUserActive = false;
+      } else if (user !== undefined) {
+        isUserActive = user.status === UserStatus.ACTIVE;
+        roleIds = user.roleIds ?? [];
+      }
+    }
+
+    if (roleIds.length === 0) {
+      return {
+        isUserActive,
+        maxSalesRank: null,
+        roleKeys: new Set<string>(),
+        roleIds: [],
+      };
+    }
+
+    const roles =
+      typeof this.roleRepository?.findByIds === 'function'
+        ? await this.roleRepository.findByIds(roleIds)
+        : undefined;
+    const roleList = Array.isArray(roles) ? roles : [];
+    const roleKeys = new Set<string>();
+    let maxSalesRank: number | null = null;
+
+    for (const role of roleList) {
+      const key = role.key?.toLowerCase();
+      if (!key) continue;
+      roleKeys.add(key);
+      const rank = SALES_ROLE_RANK[key];
+      if (
+        rank !== undefined &&
+        (maxSalesRank === null || rank > maxSalesRank)
+      ) {
+        maxSalesRank = rank;
+      }
+    }
+
+    return { isUserActive, maxSalesRank, roleKeys, roleIds };
+  }
 
   private async validateRelationships(
     departmentId: Types.ObjectId,
@@ -96,6 +240,10 @@ export class EmployeesService {
     teamId?: Types.ObjectId | null,
     reportingManagerId?: Types.ObjectId | null,
     employeeId?: Types.ObjectId,
+    employeeContext?: {
+      employeeUserId?: Types.ObjectId | null;
+      employeeRoleIds?: Types.ObjectId[];
+    },
   ): Promise<void> {
     const [department, designation, branch] = await Promise.all([
       this.departmentRepository.findById(departmentId),
@@ -144,13 +292,22 @@ export class EmployeesService {
     }
 
     if (reportingManagerId) {
-      await this.validateReportingManager(reportingManagerId, employeeId);
+      await this.validateReportingManager(reportingManagerId, employeeId, {
+        employeeDepartmentId: departmentId,
+        employeeUserId: employeeContext?.employeeUserId,
+        employeeRoleIds: employeeContext?.employeeRoleIds,
+      });
     }
   }
 
   private async validateReportingManager(
     managerId: Types.ObjectId,
     employeeId?: Types.ObjectId,
+    options?: {
+      employeeDepartmentId?: Types.ObjectId;
+      employeeUserId?: Types.ObjectId | null;
+      employeeRoleIds?: Types.ObjectId[];
+    },
   ): Promise<void> {
     if (employeeId && managerId.equals(employeeId)) {
       throw new AppError(
@@ -163,6 +320,7 @@ export class EmployeesService {
     const manager = await this.employeeRepository.findById(managerId);
     if (
       !manager ||
+      manager.deletedAt ||
       !ActiveEmploymentStatuses.includes(manager.employmentStatus)
     ) {
       throw new AppError(
@@ -172,6 +330,16 @@ export class EmployeesService {
       );
     }
 
+    const mgrProfile = await this.resolveSalesProfile(manager.userId ?? null);
+    if (!mgrProfile.isUserActive) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Reporting manager user account is inactive or locked',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    // Cycle detection across unlimited hierarchy depth
     if (employeeId) {
       let currentManagerId = manager.reportingManagerId;
       const visited = new Set<string>([
@@ -196,6 +364,52 @@ export class EmployeesService {
         visited.add(currentManager._id.toString());
 
         currentManagerId = currentManager.reportingManagerId;
+      }
+    }
+
+    // Sales hierarchy rank and department consistency enforcement
+    if (options?.employeeUserId || options?.employeeRoleIds) {
+      const subProfile = await this.resolveSalesProfile(
+        options.employeeUserId ?? null,
+        options.employeeRoleIds,
+      );
+      if (subProfile.maxSalesRank !== null) {
+        const mgrIsOrgLeader =
+          mgrProfile.roleKeys.has(SystemRole.SUPER_ADMIN) ||
+          mgrProfile.roleKeys.has(SystemRole.ADMIN);
+
+        if (mgrIsOrgLeader) {
+          // Super Admin / Organization Admin leaders may supervise any sales tier across departments
+        } else if (mgrProfile.maxSalesRank !== null) {
+          if (mgrProfile.maxSalesRank <= subProfile.maxSalesRank) {
+            throw new AppError(
+              ErrorCode.VALIDATION_ERROR,
+              'Reporting manager must hold a higher Sales Hierarchy role than the employee',
+              HttpStatus.BAD_REQUEST,
+            );
+          }
+        } else {
+          throw new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            'Sales hierarchy employees must report to a higher Sales leadership role or Organization Admin',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+
+        if (
+          options.employeeDepartmentId &&
+          manager.departmentId &&
+          mgrProfile.maxSalesRank !== null &&
+          mgrProfile.maxSalesRank < SALES_ROLE_RANK[SystemRole.BUSINESS_HEAD] &&
+          !mgrIsOrgLeader &&
+          !manager.departmentId.equals(options.employeeDepartmentId)
+        ) {
+          throw new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            'Sales reporting manager below Business Head must belong to the same department',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
       }
     }
   }
@@ -258,6 +472,10 @@ export class EmployeesService {
       });
     } finally {
       await session.endSession();
+    }
+
+    if (dto.reportingManagerId || dto.teamId) {
+      await this.bumpAnalyticsEpoch();
     }
 
     return result!;
@@ -762,6 +980,33 @@ export class EmployeesService {
           ? (changedFields.reportingManagerId as Types.ObjectId | null)
           : employeeBefore.reportingManagerId;
 
+      const deptChanged =
+        changedFields.departmentId !== undefined &&
+        !(changedFields.departmentId as Types.ObjectId).equals(
+          employeeBefore.departmentId,
+        );
+      const prevTeamId = employeeBefore.teamId ?? null;
+      const teamChanged =
+        changedFields.teamId !== undefined &&
+        ((targetTeamId === null && prevTeamId !== null) ||
+          (targetTeamId !== null &&
+            (prevTeamId === null || !targetTeamId.equals(prevTeamId))));
+
+      if (
+        (deptChanged || teamChanged) &&
+        typeof this.employeeRepository.countActiveDirectReports === 'function'
+      ) {
+        const activeDirectReports =
+          await this.employeeRepository.countActiveDirectReports(id);
+        if (activeDirectReports > 0) {
+          throw new AppError(
+            ErrorCode.CONCURRENT_MODIFICATION,
+            `Cannot change department or team while ${activeDirectReports} active direct report(s) remain assigned. Reassign direct reports first.`,
+            HttpStatus.CONFLICT,
+          );
+        }
+      }
+
       await this.validateRelationships(
         targetDepartmentId,
         targetDesignationId,
@@ -769,6 +1014,7 @@ export class EmployeesService {
         targetTeamId,
         targetManagerId,
         employeeBefore._id,
+        { employeeUserId: employeeBefore.userId ?? null },
       );
     }
 
@@ -835,6 +1081,15 @@ export class EmployeesService {
       });
     } finally {
       await session.endSession();
+    }
+
+    if (
+      changedFields.departmentId !== undefined ||
+      changedFields.teamId !== undefined ||
+      changedFields.reportingManagerId !== undefined ||
+      changedFields.employmentStatus !== undefined
+    ) {
+      await this.bumpAnalyticsEpoch();
     }
 
     return result!;
@@ -950,9 +1205,29 @@ export class EmployeesService {
 
     const session = await this.connection.startSession();
     let result: EmployeeResponse;
+    let shouldBumpEpoch = false;
 
     try {
       await session.withTransaction(async (session: ClientSession) => {
+        const isOffboarding =
+          dto.employmentStatus === EmploymentStatus.RESIGNED ||
+          dto.employmentStatus === EmploymentStatus.TERMINATED;
+
+        if (
+          isOffboarding &&
+          typeof this.employeeRepository.countActiveDirectReports === 'function'
+        ) {
+          const activeDirectReports =
+            await this.employeeRepository.countActiveDirectReports(id, session);
+          if (activeDirectReports > 0) {
+            throw new AppError(
+              ErrorCode.CONCURRENT_MODIFICATION,
+              `Cannot offboard employee while ${activeDirectReports} active direct report(s) still report to them. Reassign direct reports first.`,
+              HttpStatus.CONFLICT,
+            );
+          }
+        }
+
         const updatePayload: Record<string, unknown> = {
           employmentStatus: dto.employmentStatus,
           updatedBy: actorId,
@@ -992,24 +1267,12 @@ export class EmployeesService {
           session,
         );
 
-        const isOffboarding =
-          dto.employmentStatus === EmploymentStatus.RESIGNED ||
-          dto.employmentStatus === EmploymentStatus.TERMINATED;
-
-        const clearedDirectReportsCount = isOffboarding
-          ? typeof this.employeeRepository
-              .clearReportingManagerForDirectReports === 'function'
-            ? await this.employeeRepository.clearReportingManagerForDirectReports(
-                id,
-                actorId,
-                session,
-              )
-            : 0
-          : 0;
-
         const removedHrmsRoleIds: Types.ObjectId[] = [];
+        const removedCrmRoleIds: Types.ObjectId[] = [];
+        const removedMixedRoleIds: Types.ObjectId[] = [];
         const preservedRoleIds: Types.ObjectId[] = [];
-        const mixedRoleIds: Types.ObjectId[] = [];
+        let revokedSessionsCount = 0;
+        let updatedUserStatus: UserStatus | null = null;
 
         if (isOffboarding && employeeBefore.userId) {
           const user = await this.userRepository.findById(
@@ -1017,89 +1280,136 @@ export class EmployeesService {
             session,
           );
 
-          if (user && user.roleIds && user.roleIds.length > 0) {
-            const roles = await this.roleRepository.findByIds(
-              user.roleIds,
-              session,
-            );
+          if (user) {
+            if (user.roleIds && user.roleIds.length > 0) {
+              const roles = await this.roleRepository.findByIds(
+                user.roleIds,
+                session,
+              );
 
-            const allPermissionIds: Types.ObjectId[] = [];
-            for (const role of roles) {
-              if (role.permissionIds && role.permissionIds.length > 0) {
-                allPermissionIds.push(...role.permissionIds);
-              }
-            }
-
-            const permissions =
-              allPermissionIds.length > 0
-                ? await this.permissionRepository.findByIds(
-                    allPermissionIds,
-                    session,
-                  )
-                : [];
-
-            const permissionMap = new Map<string, string>();
-            for (const perm of permissions) {
-              permissionMap.set(perm._id.toString(), perm.module.toLowerCase());
-            }
-
-            for (const role of roles) {
-              const roleKey = role.key?.toLowerCase();
-              if (
-                roleKey === 'super-admin' ||
-                roleKey === String(SystemRole.SUPER_ADMIN)
-              ) {
-                preservedRoleIds.push(role._id);
-                continue;
-              }
-
-              let hasHrms = false;
-              let hasCrm = false;
-
-              if (role.permissionIds && role.permissionIds.length > 0) {
-                for (const permId of role.permissionIds) {
-                  const mod = permissionMap.get(permId.toString());
-                  if (mod) {
-                    if (HRMS_OFFBOARDING_MODULES.has(mod)) {
-                      hasHrms = true;
-                    }
-                    if (CRM_MODULES.has(mod)) {
-                      hasCrm = true;
-                    }
-                  }
+              const allPermissionIds: Types.ObjectId[] = [];
+              for (const role of roles) {
+                if (role.permissionIds && role.permissionIds.length > 0) {
+                  allPermissionIds.push(...role.permissionIds);
                 }
               }
 
-              if (hasHrms && !hasCrm) {
-                removedHrmsRoleIds.push(role._id);
-              } else if (hasHrms && hasCrm) {
-                mixedRoleIds.push(role._id);
-                preservedRoleIds.push(role._id);
-              } else {
-                preservedRoleIds.push(role._id);
+              const permissions =
+                allPermissionIds.length > 0
+                  ? await this.permissionRepository.findByIds(
+                      allPermissionIds,
+                      session,
+                    )
+                  : [];
+
+              const permissionMap = new Map<string, string>();
+              for (const perm of permissions) {
+                permissionMap.set(
+                  perm._id.toString(),
+                  perm.module.toLowerCase(),
+                );
+              }
+
+              const removedRoleIds: Types.ObjectId[] = [];
+              for (const role of roles) {
+                const roleKey = role.key?.toLowerCase();
+                if (
+                  roleKey === 'super-admin' ||
+                  roleKey === String(SystemRole.SUPER_ADMIN)
+                ) {
+                  preservedRoleIds.push(role._id);
+                  continue;
+                }
+
+                let hasHrms = false;
+                let hasCrm = false;
+
+                if (role.permissionIds && role.permissionIds.length > 0) {
+                  for (const permId of role.permissionIds) {
+                    const mod = permissionMap.get(permId.toString());
+                    if (mod) {
+                      if (HRMS_OFFBOARDING_MODULES.has(mod)) {
+                        hasHrms = true;
+                      }
+                      if (CRM_MODULES.has(mod)) {
+                        hasCrm = true;
+                      }
+                    }
+                  }
+                }
+
+                removedRoleIds.push(role._id);
+                if (hasHrms && !hasCrm) {
+                  removedHrmsRoleIds.push(role._id);
+                } else if (hasCrm && !hasHrms) {
+                  removedCrmRoleIds.push(role._id);
+                } else {
+                  removedMixedRoleIds.push(role._id);
+                }
+              }
+
+              if (removedRoleIds.length > 0) {
+                const removedSet = new Set(
+                  removedRoleIds.map((rid) => rid.toString()),
+                );
+                const remainingRoleIds = user.roleIds.filter(
+                  (rid) => !removedSet.has(rid.toString()),
+                );
+                await this.userRepository.updateRoles(
+                  user._id,
+                  remainingRoleIds,
+                  session,
+                );
               }
             }
 
-            if (removedHrmsRoleIds.length > 0) {
-              const removedSet = new Set(
-                removedHrmsRoleIds.map((rid) => rid.toString()),
-              );
-              const remainingRoleIds = user.roleIds.filter(
-                (rid) => !removedSet.has(rid.toString()),
-              );
-              await this.userRepository.updateRoles(
+            // Lock terminated users and deactivate resigned users to block CRM & HRMS access immediately
+            const targetUserStatus =
+              dto.employmentStatus === EmploymentStatus.TERMINATED
+                ? UserStatus.LOCKED
+                : UserStatus.INACTIVE;
+            updatedUserStatus = targetUserStatus;
+
+            if (
+              typeof this.userRepository.updateStatus === 'function' &&
+              user.status !== targetUserStatus
+            ) {
+              await this.userRepository.updateStatus(
                 user._id,
-                remainingRoleIds,
+                targetUserStatus,
                 session,
               );
             }
 
-            if (mixedRoleIds.length > 0) {
-              this.logger.warn(
-                `User ${user._id.toString()} has mixed CRM/HRMS roles that were preserved during offboarding: ${mixedRoleIds.map((rid) => rid.toString()).join(', ')}. Manual administrative review is required.`,
+            if (
+              typeof this.userRepository.setActiveBusinessHeadFlag ===
+              'function'
+            ) {
+              await this.userRepository.setActiveBusinessHeadFlag(
+                user._id,
+                false,
+                session,
               );
             }
+
+            if (
+              typeof this.sessionRepository?.revokeAllSessionsForUser ===
+              'function'
+            ) {
+              revokedSessionsCount =
+                await this.sessionRepository.revokeAllSessionsForUser(
+                  user._id,
+                  new Date(),
+                  session,
+                );
+            }
           }
+          shouldBumpEpoch = true;
+        } else if (
+          dto.employmentStatus === EmploymentStatus.ACTIVE ||
+          dto.employmentStatus === EmploymentStatus.PROBATION
+        ) {
+          shouldBumpEpoch = true;
         }
 
         const auditDetails: Record<string, unknown> = {
@@ -1108,18 +1418,21 @@ export class EmployeesService {
           reason: dto.reason || null,
         };
 
-        if (isOffboarding) {
-          auditDetails.clearedDirectReportsCount = clearedDirectReportsCount;
-        }
-
         if (isOffboarding && employeeBefore.userId) {
           auditDetails.removedHrmsRoleIds = removedHrmsRoleIds.map((rid) =>
+            rid.toString(),
+          );
+          auditDetails.removedCrmRoleIds = removedCrmRoleIds.map((rid) =>
+            rid.toString(),
+          );
+          auditDetails.removedMixedRoleIds = removedMixedRoleIds.map((rid) =>
             rid.toString(),
           );
           auditDetails.preservedRoleIds = preservedRoleIds.map((rid) =>
             rid.toString(),
           );
-          auditDetails.mixedRoleIds = mixedRoleIds.map((rid) => rid.toString());
+          auditDetails.updatedUserStatus = updatedUserStatus;
+          auditDetails.revokedSessionsCount = revokedSessionsCount;
         }
 
         const auditLogData: CreateAuditLogParams = {
@@ -1138,6 +1451,10 @@ export class EmployeesService {
       });
     } finally {
       await session.endSession();
+    }
+
+    if (shouldBumpEpoch) {
+      await this.bumpAnalyticsEpoch();
     }
 
     return result!;
@@ -1161,6 +1478,52 @@ export class EmployeesService {
 
     try {
       await session.withTransaction(async (session: ClientSession) => {
+        if (
+          employeeBefore.userId &&
+          typeof this.userRepository.findById === 'function'
+        ) {
+          const linkedUser = await this.userRepository.findById(
+            employeeBefore.userId,
+            session,
+          );
+          if (
+            linkedUser?.roleIds &&
+            linkedUser.roleIds.length > 0 &&
+            typeof this.roleRepository?.findByIds === 'function'
+          ) {
+            const linkedRoles = await this.roleRepository.findByIds(
+              linkedUser.roleIds,
+              session,
+            );
+            const isSuperAdmin =
+              Array.isArray(linkedRoles) &&
+              linkedRoles.some(
+                (r) => r.key?.toLowerCase() === String(SystemRole.SUPER_ADMIN),
+              );
+            if (isSuperAdmin) {
+              throw new AppError(
+                ErrorCode.FORBIDDEN,
+                'Cannot delete employee linked to a Super Admin account',
+                HttpStatus.FORBIDDEN,
+              );
+            }
+          }
+        }
+
+        if (
+          typeof this.employeeRepository.countActiveDirectReports === 'function'
+        ) {
+          const activeDirectReports =
+            await this.employeeRepository.countActiveDirectReports(id, session);
+          if (activeDirectReports > 0) {
+            throw new AppError(
+              ErrorCode.CONCURRENT_MODIFICATION,
+              `Cannot delete employee while ${activeDirectReports} active direct report(s) remain assigned. Reassign direct reports first.`,
+              HttpStatus.CONFLICT,
+            );
+          }
+        }
+
         const deletedEmployee = await this.employeeRepository.softDelete(
           id,
           actorId,
@@ -1183,21 +1546,28 @@ export class EmployeesService {
           session,
         );
 
-        // Policy for direct reports: clear reportingManagerId to null on active direct reports
-        // so active employees do not keep dangling references to a soft-deleted manager,
-        // while preserving subordinate profiles, user links, and CRM access.
-        const clearedDirectReportsCount =
-          typeof this.employeeRepository
-            .clearReportingManagerForDirectReports === 'function'
-            ? await this.employeeRepository.clearReportingManagerForDirectReports(
-                id,
-                actorId,
-                session,
-              )
-            : 0;
+        if (employeeBefore.userId) {
+          if (
+            typeof this.userRepository.setActiveBusinessHeadFlag === 'function'
+          ) {
+            await this.userRepository.setActiveBusinessHeadFlag(
+              employeeBefore.userId,
+              false,
+              session,
+            );
+          }
+          if (
+            typeof this.sessionRepository?.revokeAllSessionsForUser ===
+            'function'
+          ) {
+            await this.sessionRepository.revokeAllSessionsForUser(
+              employeeBefore.userId,
+              new Date(),
+              session,
+            );
+          }
+        }
 
-        // Keep userId on the soft-deleted Employee document so historical audit links remain intact
-        // and HrmsAccessGuard can distinguish soft-deleted employees from unlinked Admin/HR users.
         const auditLogData: CreateAuditLogParams = {
           action: AuditAction.EMPLOYEE_DELETED,
           targetModel: AuditTargetModel.EMPLOYEE,
@@ -1208,7 +1578,7 @@ export class EmployeesService {
             workEmail: deletedEmployee.workEmail,
             linkedUserId: deletedEmployee.userId?.toString() ?? null,
             revokedInvitationCount,
-            clearedDirectReportsCount,
+            activeDirectReportsChecked: true,
           },
           ipAddress: metadata.ipAddress,
           userAgent: metadata.userAgent,
@@ -1219,6 +1589,597 @@ export class EmployeesService {
     } finally {
       await session.endSession();
     }
+
+    await this.bumpAnalyticsEpoch();
+  }
+
+  async transferEmployee(
+    id: Types.ObjectId,
+    dto: TransferEmployeeDto,
+    actorId: Types.ObjectId,
+    metadata: ClientMetadata,
+  ): Promise<EmployeeResponse> {
+    const employeeBefore = await this.employeeRepository.findById(id);
+    if (!employeeBefore || employeeBefore.deletedAt) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Employee not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    if (!ActiveEmploymentStatuses.includes(employeeBefore.employmentStatus)) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Only active employees can be transferred',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const toDepartmentId = dto.toDepartmentId
+      ? new Types.ObjectId(dto.toDepartmentId)
+      : employeeBefore.departmentId;
+    const toDesignationId = dto.toDesignationId
+      ? new Types.ObjectId(dto.toDesignationId)
+      : employeeBefore.designationId;
+    const toBranchId = dto.toBranchId
+      ? new Types.ObjectId(dto.toBranchId)
+      : employeeBefore.branchId;
+    const toTeamId =
+      dto.toTeamId !== undefined
+        ? dto.toTeamId
+          ? new Types.ObjectId(dto.toTeamId)
+          : null
+        : (employeeBefore.teamId ?? null);
+    const toReportingManagerId =
+      dto.toReportingManagerId !== undefined
+        ? dto.toReportingManagerId
+          ? new Types.ObjectId(dto.toReportingManagerId)
+          : null
+        : (employeeBefore.reportingManagerId ?? null);
+
+    const callerScope = await this.resolveHierarchyScope(actorId, metadata);
+    if (callerScope && callerScope.scopeLevel !== 'ORGANIZATION') {
+      const allowedUserIds = new Set(
+        callerScope.ownerIds.map((uid) => uid.toString()),
+      );
+      if (
+        !employeeBefore.userId ||
+        !allowedUserIds.has(employeeBefore.userId.toString())
+      ) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Cannot transfer an employee outside your authorized sales organization scope',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      if (dto.toReportingManagerId !== undefined) {
+        if (toReportingManagerId === null) {
+          if (!employeeBefore.userId.equals(actorId)) {
+            throw new AppError(
+              ErrorCode.FORBIDDEN,
+              'Cannot detach reporting manager outside your authorized scope',
+              HttpStatus.FORBIDDEN,
+            );
+          }
+        } else {
+          const destManager =
+            await this.employeeRepository.findById(toReportingManagerId);
+          if (
+            !destManager ||
+            !destManager.userId ||
+            !allowedUserIds.has(destManager.userId.toString())
+          ) {
+            throw new AppError(
+              ErrorCode.FORBIDDEN,
+              'Target reporting manager is outside your authorized sales organization scope',
+              HttpStatus.FORBIDDEN,
+            );
+          }
+        }
+      }
+    }
+
+    let uniqueNewRoleIds: Types.ObjectId[] | undefined;
+    let currentRoleIds: Types.ObjectId[] = [];
+    let currentMaxSalesRank: number | null = null;
+    let newMaxSalesRank: number | null = null;
+    let assignBusinessHeadRoleId: Types.ObjectId | null = null;
+    let targetUserStatus: UserStatus | null = null;
+
+    if (employeeBefore.userId) {
+      const currentProfile = await this.resolveSalesProfile(
+        employeeBefore.userId,
+      );
+      currentRoleIds = currentProfile.roleIds;
+      currentMaxSalesRank = currentProfile.maxSalesRank;
+
+      if (currentProfile.roleKeys.has(SystemRole.SUPER_ADMIN)) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Cannot transfer or modify a Super Admin user through employee transfer',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      const linkedUser = await this.userRepository.findById(
+        employeeBefore.userId,
+      );
+      targetUserStatus = linkedUser?.status ?? null;
+    }
+
+    if (dto.toRoleIds !== undefined) {
+      if (!employeeBefore.userId) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'Cannot assign roles during transfer because employee has no linked user account',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+
+      if (actorId.equals(employeeBefore.userId)) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Privilege escalation blocked: cannot modify your own roles through employee transfer',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      if (
+        this.authorizationService &&
+        typeof this.authorizationService.assertIsActiveSuperAdmin === 'function'
+      ) {
+        await this.authorizationService.assertIsActiveSuperAdmin(actorId);
+      }
+
+      const dedupedMap = new Map<string, Types.ObjectId>();
+      for (const rawId of dto.toRoleIds) {
+        const oid = new Types.ObjectId(rawId);
+        dedupedMap.set(oid.toString(), oid);
+      }
+      uniqueNewRoleIds = Array.from(dedupedMap.values());
+
+      const activeRoles =
+        uniqueNewRoleIds.length > 0 &&
+        typeof this.roleRepository.findActiveByIds === 'function'
+          ? await this.roleRepository.findActiveByIds(uniqueNewRoleIds)
+          : uniqueNewRoleIds.length > 0
+            ? await this.roleRepository.findByIds(uniqueNewRoleIds)
+            : [];
+
+      if (activeRoles.length !== uniqueNewRoleIds.length) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'One or more target roles are invalid or inactive',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+
+      for (const role of activeRoles) {
+        const roleKey = role.key?.toLowerCase();
+        if (roleKey === String(SystemRole.SUPER_ADMIN)) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Super Admin role cannot be assigned through employee transfer',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+        if (roleKey === String(SystemRole.BUSINESS_HEAD)) {
+          assignBusinessHeadRoleId = role._id;
+        }
+        const rank = roleKey ? SALES_ROLE_RANK[roleKey] : undefined;
+        if (
+          rank !== undefined &&
+          (newMaxSalesRank === null || rank > newMaxSalesRank)
+        ) {
+          newMaxSalesRank = rank;
+        }
+      }
+    }
+
+    const departmentChanged = !toDepartmentId.equals(
+      employeeBefore.departmentId,
+    );
+    const prevTeamId = employeeBefore.teamId ?? null;
+    const teamChanged =
+      (toTeamId === null && prevTeamId !== null) ||
+      (toTeamId !== null &&
+        (prevTeamId === null || !toTeamId.equals(prevTeamId)));
+    const rankDemoted =
+      uniqueNewRoleIds !== undefined &&
+      currentMaxSalesRank !== null &&
+      (newMaxSalesRank === null || newMaxSalesRank < currentMaxSalesRank);
+
+    if (
+      (departmentChanged || teamChanged || rankDemoted) &&
+      typeof this.employeeRepository.countActiveDirectReports === 'function'
+    ) {
+      const activeDirectReports =
+        await this.employeeRepository.countActiveDirectReports(id);
+      if (activeDirectReports > 0) {
+        throw new AppError(
+          ErrorCode.CONCURRENT_MODIFICATION,
+          `Reassign all ${activeDirectReports} active direct report(s) before changing department, changing team, or demoting sales leadership role.`,
+          HttpStatus.CONFLICT,
+        );
+      }
+    }
+
+    await this.validateRelationships(
+      toDepartmentId,
+      toDesignationId,
+      toBranchId,
+      toTeamId,
+      toReportingManagerId,
+      employeeBefore._id,
+      {
+        employeeUserId: employeeBefore.userId ?? null,
+        employeeRoleIds: uniqueNewRoleIds,
+      },
+    );
+
+    const effectiveDate = dto.effectiveDate
+      ? new Date(dto.effectiveDate)
+      : new Date();
+    const ownershipPreserved = dto.preserveHistoricalOwnership ?? true;
+
+    const session = await this.connection.startSession();
+    let result: EmployeeResponse;
+
+    try {
+      await session.withTransaction(async (txSession: ClientSession) => {
+        if (uniqueNewRoleIds !== undefined && employeeBefore.userId) {
+          const shouldBeActiveBh = Boolean(
+            assignBusinessHeadRoleId && targetUserStatus === UserStatus.ACTIVE,
+          );
+          if (
+            shouldBeActiveBh &&
+            assignBusinessHeadRoleId &&
+            typeof this.userRepository.findActiveOtherBusinessHead ===
+              'function'
+          ) {
+            const conflict =
+              await this.userRepository.findActiveOtherBusinessHead(
+                assignBusinessHeadRoleId,
+                employeeBefore.userId,
+                txSession,
+              );
+            if (conflict) {
+              throw new AppError(
+                ErrorCode.RESOURCE_ALREADY_EXISTS,
+                'Only one active Business Head is permitted in the organization.',
+                HttpStatus.CONFLICT,
+              );
+            }
+          }
+
+          await this.userRepository.updateRoles(
+            employeeBefore.userId,
+            uniqueNewRoleIds,
+            txSession,
+          );
+
+          if (
+            typeof this.userRepository.setActiveBusinessHeadFlag === 'function'
+          ) {
+            await this.userRepository.setActiveBusinessHeadFlag(
+              employeeBefore.userId,
+              shouldBeActiveBh,
+              txSession,
+            );
+          }
+
+          const oldRoleSet = new Set(
+            currentRoleIds.map((rid) => rid.toString()),
+          );
+          const rolesMutated =
+            oldRoleSet.size !== uniqueNewRoleIds.length ||
+            uniqueNewRoleIds.some((rid) => !oldRoleSet.has(rid.toString()));
+          if (
+            rolesMutated &&
+            typeof this.sessionRepository?.revokeAllSessionsForUser ===
+              'function'
+          ) {
+            await this.sessionRepository.revokeAllSessionsForUser(
+              employeeBefore.userId,
+              new Date(),
+              txSession,
+            );
+          }
+        }
+
+        const updatePayload: Record<string, unknown> = {
+          departmentId: toDepartmentId,
+          designationId: toDesignationId,
+          branchId: toBranchId,
+          teamId: toTeamId,
+          reportingManagerId: toReportingManagerId,
+          updatedBy: actorId,
+          updatedAt: new Date(),
+        };
+
+        const employeeAfter = await this.employeeRepository.updateById(
+          id,
+          updatePayload,
+          txSession,
+        );
+        if (!employeeAfter) {
+          throw new AppError(
+            ErrorCode.RESOURCE_NOT_FOUND,
+            'Employee not found',
+            HttpStatus.NOT_FOUND,
+          );
+        }
+
+        const finalRoleIds = uniqueNewRoleIds ?? currentRoleIds;
+
+        if (this.employeeTransferHistoryRepository) {
+          await this.employeeTransferHistoryRepository.create(
+            {
+              employeeId: employeeAfter._id,
+              fromDepartmentId: employeeBefore.departmentId ?? null,
+              toDepartmentId,
+              fromTeamId: employeeBefore.teamId ?? null,
+              toTeamId,
+              fromBranchId: employeeBefore.branchId ?? null,
+              toBranchId,
+              fromDesignationId: employeeBefore.designationId ?? null,
+              toDesignationId,
+              fromReportingManagerId: employeeBefore.reportingManagerId ?? null,
+              toReportingManagerId,
+              fromRoleIds: currentRoleIds,
+              toRoleIds: finalRoleIds,
+              effectiveDate,
+              reason: dto.reason.trim(),
+              transferredBy: actorId,
+              ownershipPreserved,
+            },
+            txSession,
+          );
+        }
+
+        await this.auditLogsService.createAuditLog(
+          {
+            action: AuditAction.EMPLOYEE_TRANSFERRED,
+            targetModel: AuditTargetModel.EMPLOYEE,
+            targetId: employeeAfter._id,
+            actorId,
+            details: {
+              fromDepartmentId: employeeBefore.departmentId?.toString() ?? null,
+              toDepartmentId: toDepartmentId.toString(),
+              fromTeamId: employeeBefore.teamId?.toString() ?? null,
+              toTeamId: toTeamId?.toString() ?? null,
+              fromReportingManagerId:
+                employeeBefore.reportingManagerId?.toString() ?? null,
+              toReportingManagerId: toReportingManagerId?.toString() ?? null,
+              fromRoleIds: currentRoleIds.map((r) => r.toString()),
+              toRoleIds: finalRoleIds.map((r) => r.toString()),
+              effectiveDate: effectiveDate.toISOString(),
+              reason: dto.reason.trim(),
+              ownershipPreserved,
+            },
+            ipAddress: metadata.ipAddress,
+            userAgent: metadata.userAgent,
+          },
+          txSession,
+        );
+
+        result = EmployeeMapper.toResponse(employeeAfter);
+      });
+    } catch (err: unknown) {
+      if (
+        err &&
+        typeof err === 'object' &&
+        (err as { code?: unknown }).code === 11000 &&
+        typeof (err as { message?: unknown }).message === 'string' &&
+        (err as { message: string }).message.includes('isActiveBusinessHead')
+      ) {
+        throw new AppError(
+          ErrorCode.RESOURCE_ALREADY_EXISTS,
+          'Only one active Business Head is permitted in the organization.',
+          HttpStatus.CONFLICT,
+        );
+      }
+      throw err;
+    } finally {
+      await session.endSession();
+    }
+
+    await this.bumpAnalyticsEpoch();
+    return result!;
+  }
+
+  async reassignDirectReports(
+    managerId: Types.ObjectId,
+    dto: ReassignDirectReportsDto,
+    actorId: Types.ObjectId,
+    metadata: ClientMetadata,
+  ): Promise<{ reassignedCount: number; targetManagerId: string }> {
+    const fromManager = await this.employeeRepository.findById(managerId);
+    if (!fromManager || fromManager.deletedAt) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Source reporting manager not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    const targetManagerId = new Types.ObjectId(dto.targetManagerId);
+    if (targetManagerId.equals(managerId)) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Target reporting manager must differ from current reporting manager',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const requestedIds = dto.employeeIds?.length
+      ? Array.from(
+          new Map(
+            dto.employeeIds.map((raw) => {
+              const oid = new Types.ObjectId(raw);
+              return [oid.toString(), oid] as const;
+            }),
+          ).values(),
+        )
+      : undefined;
+
+    const directReports =
+      typeof this.employeeRepository.findActiveDirectReports === 'function'
+        ? await this.employeeRepository.findActiveDirectReports(
+            managerId,
+            requestedIds,
+          )
+        : [];
+
+    if (requestedIds && directReports.length !== requestedIds.length) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'One or more specified employees are not active direct reports of the source manager',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (directReports.length === 0) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'No active direct reports found to reassign',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const callerScope = await this.resolveHierarchyScope(actorId, metadata);
+    if (callerScope && callerScope.scopeLevel !== 'ORGANIZATION') {
+      const allowedUserIds = new Set(
+        callerScope.ownerIds.map((uid) => uid.toString()),
+      );
+      const fromMgrInScope = await this.isEmployeeReportingUnderScopeUsers(
+        fromManager,
+        allowedUserIds,
+      );
+      const reportsInScope = directReports.every(
+        (report) =>
+          report.userId && allowedUserIds.has(report.userId.toString()),
+      );
+      if (!fromMgrInScope || !reportsInScope) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Cannot reassign direct reports outside your authorized sales organization scope',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+      const targetMgr = await this.employeeRepository.findById(targetManagerId);
+      if (
+        !targetMgr ||
+        !targetMgr.userId ||
+        !allowedUserIds.has(targetMgr.userId.toString())
+      ) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Target reporting manager is outside your authorized sales organization scope',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    }
+
+    // Validate cycle, active status, user status, and sales rank for every report
+    for (const report of directReports) {
+      await this.validateReportingManager(targetManagerId, report._id, {
+        employeeDepartmentId: report.departmentId,
+        employeeUserId: report.userId ?? null,
+      });
+    }
+
+    const reportIds = directReports.map((r) => r._id);
+    const reason = dto.reason?.trim() || 'Reporting manager handover';
+    const session = await this.connection.startSession();
+    let reassignedCount = 0;
+
+    try {
+      await session.withTransaction(async (txSession: ClientSession) => {
+        reassignedCount =
+          typeof this.employeeRepository
+            .reassignReportingManagerForDirectReports === 'function'
+            ? await this.employeeRepository.reassignReportingManagerForDirectReports(
+                managerId,
+                targetManagerId,
+                actorId,
+                reportIds,
+                txSession,
+              )
+            : 0;
+
+        if (this.employeeTransferHistoryRepository) {
+          for (const report of directReports) {
+            await this.employeeTransferHistoryRepository.create(
+              {
+                employeeId: report._id,
+                fromDepartmentId: report.departmentId ?? null,
+                toDepartmentId: report.departmentId ?? null,
+                fromTeamId: report.teamId ?? null,
+                toTeamId: report.teamId ?? null,
+                fromBranchId: report.branchId ?? null,
+                toBranchId: report.branchId ?? null,
+                fromDesignationId: report.designationId ?? null,
+                toDesignationId: report.designationId ?? null,
+                fromReportingManagerId: managerId,
+                toReportingManagerId: targetManagerId,
+                fromRoleIds: [],
+                toRoleIds: [],
+                effectiveDate: new Date(),
+                reason,
+                transferredBy: actorId,
+                ownershipPreserved: true,
+              },
+              txSession,
+            );
+          }
+        }
+
+        await this.auditLogsService.createAuditLog(
+          {
+            action: AuditAction.EMPLOYEE_REPORTS_REASSIGNED,
+            targetModel: AuditTargetModel.EMPLOYEE,
+            targetId: managerId,
+            actorId,
+            details: {
+              fromManagerId: managerId.toString(),
+              toManagerId: targetManagerId.toString(),
+              reassignedCount,
+              employeeIds: reportIds.map((oid) => oid.toString()),
+              reason,
+            },
+            ipAddress: metadata.ipAddress,
+            userAgent: metadata.userAgent,
+          },
+          txSession,
+        );
+      });
+    } finally {
+      await session.endSession();
+    }
+
+    await this.bumpAnalyticsEpoch();
+    return {
+      reassignedCount,
+      targetManagerId: targetManagerId.toString(),
+    };
+  }
+
+  async getTransferHistory(employeeId: Types.ObjectId) {
+    const employee = await this.employeeRepository.findById(employeeId);
+    if (!employee || employee.deletedAt) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Employee not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+    if (!this.employeeTransferHistoryRepository) {
+      return [];
+    }
+    return this.employeeTransferHistoryRepository.findByEmployeeId(employeeId);
   }
 
   async getStatusHistory(

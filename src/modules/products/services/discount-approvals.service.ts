@@ -16,8 +16,12 @@ import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { AuthenticatedUser } from '../../auth/types/auth-request.type';
 import { DashboardCacheService } from '../../dashboard/services/dashboard-cache.service';
 import { DataScopeService } from '../../dashboard/services/data-scope.service';
+import { CrmNotificationsService } from '../../dashboard/services/crm-notifications.service';
+import { NotificationCategory } from '../../tasks/schemas/activity-notification.schema';
 import { SystemRole } from '../../roles/constants/role.constant';
 import { RoleRepository } from '../../roles/repositories/role.repository';
+import { UserRepository } from '../../users/repositories/user.repository';
+import { UserStatus } from '../../users/constants/user-status.constant';
 import { DiscountApprovalStatus } from '../constants/product.constant';
 import {
   CreateDiscountApprovalDto,
@@ -95,6 +99,9 @@ export class DiscountApprovalsService {
     private readonly auditLogsService: AuditLogsService,
     @Optional() private readonly dataScopeService?: DataScopeService,
     @Optional() private readonly dashboardCacheService?: DashboardCacheService,
+    @Optional() private readonly userRepository?: UserRepository,
+    @Optional()
+    private readonly crmNotificationsService?: CrmNotificationsService,
   ) {}
 
   private mapToResponse(
@@ -368,6 +375,17 @@ export class DiscountApprovalsService {
     });
 
     await this.dashboardCacheService?.bumpDealsEpoch();
+    if (created.assignedApproverId) {
+      await this.crmNotificationsService?.notifyUserSafe({
+        recipientUserId: created.assignedApproverId,
+        actorUserId: actorId,
+        category: NotificationCategory.DISCOUNT_APPROVAL,
+        title: `Discount Approval Requested: ${created.requestNumber}`,
+        message: `${product.name} (${dto.requestedDiscountPercent}% discount) awaits your approval.`,
+        entityType: 'DiscountApproval',
+        entityId: created._id,
+      });
+    }
     return this.mapToResponse(created, visibility);
   }
 
@@ -408,7 +426,7 @@ export class DiscountApprovalsService {
 
     return {
       data: items.map((doc) => this.mapToResponse(doc, visibility)),
-      meta: buildPaginationMeta(page, limit, total),
+      meta: buildPaginationMeta(total, page, limit),
     };
   }
 
@@ -464,6 +482,7 @@ export class DiscountApprovalsService {
     const isSalesHeadOrAdmin =
       visibility.isSuperAdmin ||
       roleKeys.has(SystemRole.ADMIN) ||
+      roleKeys.has('business-head') ||
       roleKeys.has(SystemRole.SALES_HEAD) ||
       roleKeys.has(SystemRole.FINANCE);
 
@@ -527,12 +546,24 @@ export class DiscountApprovalsService {
       }
 
       if (
+        doc.requiredTier === DiscountApprovalTier.PRICE_OVERRIDE &&
+        !visibility.canOverridePrice &&
+        !visibility.isSuperAdmin
+      ) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'This discount tier requires price override permission',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      if (
         doc.requiredTier === DiscountApprovalTier.SALES_HEAD &&
         !isSalesHeadOrAdmin
       ) {
         throw new AppError(
           ErrorCode.FORBIDDEN,
-          'This discount tier requires Sales Head or Admin authority',
+          'This discount tier requires Sales Head, Business Head, Finance, or Admin authority',
           HttpStatus.FORBIDDEN,
         );
       }
@@ -579,6 +610,17 @@ export class DiscountApprovalsService {
     });
 
     await this.dashboardCacheService?.bumpDealsEpoch();
+    await this.crmNotificationsService?.notifyUserSafe({
+      recipientUserId: doc.requestedBy,
+      actorUserId: callerId,
+      category: NotificationCategory.DISCOUNT_APPROVAL,
+      title: `Discount Request ${nextStatus}: ${doc.requestNumber}`,
+      message: dto.comment?.trim()
+        ? `${nextStatus}: ${dto.comment.trim()}`
+        : `Your discount request for ${doc.productName} was ${nextStatus.toLowerCase()}.`,
+      entityType: 'DiscountApproval',
+      entityId: id,
+    });
     return this.mapToResponse(updated || doc, visibility);
   }
 
@@ -610,14 +652,51 @@ export class DiscountApprovalsService {
       );
     }
 
-    const escalatedTo = dto.escalateToUserId
-      ? new Types.ObjectId(dto.escalateToUserId)
-      : null;
+    let escalatedTo: Types.ObjectId | null = null;
+    if (dto.escalateToUserId) {
+      escalatedTo = new Types.ObjectId(dto.escalateToUserId);
+      if (this.userRepository) {
+        const targetUser = await this.userRepository.findById(escalatedTo);
+        if (
+          !targetUser ||
+          targetUser.deletedAt ||
+          targetUser.status !== UserStatus.ACTIVE
+        ) {
+          throw new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            'Escalation target user must exist and be active',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+        const targetRoles = targetUser.roleIds?.length
+          ? await this.roleRepository.findActiveByIds(targetUser.roleIds)
+          : [];
+        const allowedApproverRoles = new Set<string>([
+          SystemRole.SUPER_ADMIN,
+          SystemRole.ADMIN,
+          'business-head',
+          SystemRole.SALES_HEAD,
+          SystemRole.FINANCE,
+        ]);
+        if (!targetRoles.some((r) => allowedApproverRoles.has(r.key))) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Escalation target user does not hold senior discount approval leadership role',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+      }
+    }
+
+    const nextRequiredTier =
+      doc.requiredTier === DiscountApprovalTier.PRICE_OVERRIDE
+        ? DiscountApprovalTier.PRICE_OVERRIDE
+        : DiscountApprovalTier.SALES_HEAD;
 
     const updated = await this.discountApprovalRepository.updateById(id, {
       $set: {
         status: DiscountApprovalRequestStatus.ESCALATED,
-        requiredTier: DiscountApprovalTier.SALES_HEAD,
+        requiredTier: nextRequiredTier,
         escalatedTo,
         escalatedAt: new Date(),
       },
@@ -648,6 +727,17 @@ export class DiscountApprovalsService {
     });
 
     await this.dashboardCacheService?.bumpDealsEpoch();
+    if (escalatedTo) {
+      await this.crmNotificationsService?.notifyUserSafe({
+        recipientUserId: escalatedTo,
+        actorUserId: callerId,
+        category: NotificationCategory.DISCOUNT_APPROVAL,
+        title: `Escalated Discount Approval: ${doc.requestNumber}`,
+        message: `Escalated for your review (${dto.reason.trim()}).`,
+        entityType: 'DiscountApproval',
+        entityId: id,
+      });
+    }
     return this.mapToResponse(updated || doc, visibility);
   }
 

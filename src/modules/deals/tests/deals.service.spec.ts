@@ -18,6 +18,7 @@ import {
 } from '../../../common/schemas/crm-activity.schema';
 import { DealStage } from '../constants/deal-stage.constant';
 import { DealStatus } from '../constants/deal-status.constant';
+import { DealApprovalStatus } from '../constants/deal.constant';
 import { SystemRole } from '../../roles/constants/role.constant';
 import { UserStatus } from '../../users/constants/user-status.constant';
 import { AppError } from '../../../common/errors/app-error';
@@ -233,10 +234,14 @@ describe('DealsService', () => {
       },
     );
 
-    companyRepository.findById.mockResolvedValue({ _id: companyId } as any);
+    companyRepository.findById.mockResolvedValue({
+      _id: companyId,
+      ownerId: salesRepId,
+    } as any);
     contactRepository.findById.mockResolvedValue({
       _id: contactId,
       companyId,
+      ownerId: salesRepId,
     } as any);
   });
 
@@ -725,6 +730,52 @@ describe('DealsService', () => {
         expect.any(Array),
         newOwnerId,
         adminUserId,
+        mockSession,
+      );
+    });
+
+    it('F-08: blocks creating a deal directly in CLOSED_WON/CLOSED_LOST and re-triggers PENDING_APPROVAL when amount increases on approved high-value deal', async () => {
+      await expect(
+        service.create(
+          {
+            title: 'Bypass Closed Won',
+            amount: 100000,
+            stage: DealStage.CLOSED_WON,
+          },
+          salesRepId,
+          mockMetadata,
+        ),
+      ).rejects.toThrow(AppError);
+
+      const approvedDeal = createMockDeal({
+        amount: 600000,
+        approvalStatus: DealApprovalStatus.APPROVED,
+        status: DealStatus.OPEN,
+      });
+      dealRepository.findById.mockResolvedValueOnce(approvedDeal);
+      dealRepository.updateById.mockResolvedValueOnce({
+        ...approvedDeal,
+        amount: 900000,
+        approvalStatus: DealApprovalStatus.PENDING_APPROVAL,
+      });
+      dealRepository.findByIdPopulated.mockResolvedValueOnce({
+        ...approvedDeal,
+        amount: 900000,
+        approvalStatus: DealApprovalStatus.PENDING_APPROVAL,
+      });
+
+      await service.update(
+        dealId,
+        { amount: 900000 },
+        salesRepId,
+        mockMetadata,
+      );
+      expect(dealRepository.updateById).toHaveBeenCalledWith(
+        dealId,
+        expect.objectContaining({
+          amount: 900000,
+          approvalStatus: DealApprovalStatus.PENDING_APPROVAL,
+        }),
         mockSession,
       );
     });

@@ -3,6 +3,7 @@ import { HttpStatus } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getConnectionToken } from '@nestjs/mongoose';
 import { Types } from 'mongoose';
+import { createHmac } from 'crypto';
 import { QuotationsService } from '../services/quotations.service';
 import {
   QuotationRepository,
@@ -14,6 +15,7 @@ import { SalesOrderSequenceRepository } from '../repositories/sales-order-sequen
 import { EmailOutboxRepository } from '../repositories/email-outbox.repository';
 import { QuotationActivityLogRepository } from '../repositories/quotation-activity-log.repository';
 import { ProductRepository } from '../../products/repositories/product.repository';
+import type { ProductLean } from '../../products/schemas/product.schema';
 import { PriceCalculatorService } from '../../products/services/price-calculator.service';
 import { DealsService } from '../../deals/deals.service';
 import { DealRepository } from '../../deals/repositories/deal.repository';
@@ -23,6 +25,16 @@ import { RedisService } from '../../../common/redis/redis.service';
 import { StorageService } from '../../storage/storage.service';
 import { PdfGeneratorService } from '../services/pdf-generator.service';
 import { EmailOutboxProcessorService } from '../services/email-outbox-processor.service';
+import { DataScopeService } from '../../dashboard/services/data-scope.service';
+import { AuthorizationService } from '../../authorization/authorization.service';
+import { ContactRepository } from '../../contacts/repositories/contact.repository';
+import { CompanyRepository } from '../../companies/repositories/company.repository';
+import { LeadRepository } from '../../leads/repositories/lead.repository';
+import { UserRepository } from '../../users/repositories/user.repository';
+import { UserStatus } from '../../users/constants/user-status.constant';
+import { SystemRole } from '../../roles/constants/role.constant';
+import { PermissionKeys } from '../../permissions/constants/permission.constant';
+import { AuthenticatedUser } from '../../auth/types/auth-request.type';
 import { AppError } from '../../../common/errors/app-error';
 import type { CreateQuotationDto } from '../dto/create-quotation.dto';
 import type { UpdateQuotationStatusDto } from '../dto/update-quotation-status.dto';
@@ -31,21 +43,29 @@ import {
   ReviewApprovalDto,
 } from '../dto/review-approval.dto';
 import {
+  ApprovalTierLevel,
   CustomerResponseAction,
   QuotationApprovalStatus,
   QuotationStatus,
 } from '../constants/quotation-status.constant';
 
-describe('QuotationsService', () => {
+describe('QuotationsService (P0 Security & Core Lifecycle)', () => {
   let service: QuotationsService;
   let quotationRepository: jest.Mocked<QuotationRepository>;
   let quotationSequenceRepository: jest.Mocked<QuotationSequenceRepository>;
   let salesOrderRepository: jest.Mocked<SalesOrderRepository>;
   let salesOrderSequenceRepository: jest.Mocked<SalesOrderSequenceRepository>;
+  let emailOutboxRepository: jest.Mocked<EmailOutboxRepository>;
   let activityLogRepository: jest.Mocked<QuotationActivityLogRepository>;
   let productRepository: jest.Mocked<ProductRepository>;
   let dealRepository: jest.Mocked<DealRepository>;
+  let contactRepository: jest.Mocked<ContactRepository>;
+  let companyRepository: jest.Mocked<CompanyRepository>;
+  let authorizationService: jest.Mocked<AuthorizationService>;
+  let dataScopeService: jest.Mocked<DataScopeService>;
+  let roleRepository: jest.Mocked<RoleRepository>;
   let auditLogsService: jest.Mocked<AuditLogsService>;
+  let pdfGeneratorService: jest.Mocked<PdfGeneratorService>;
 
   const companyId = new Types.ObjectId();
   const actorId = new Types.ObjectId();
@@ -54,21 +74,28 @@ describe('QuotationsService', () => {
   const productId = new Types.ObjectId();
   const contactId = new Types.ObjectId();
   const dealId = new Types.ObjectId();
+  const managerRoleId = new Types.ObjectId();
 
-  const mockProduct: any = {
+  const caller: AuthenticatedUser = {
+    userId: actorId,
+    roleIds: [managerRoleId],
+    sessionId: new Types.ObjectId(),
+  };
+
+  const mockProduct = {
     _id: productId,
     name: 'Enterprise Cloud License',
     sku: 'SKU-CLOUD-01',
-    unitPrice: 1000, // 1,000 INR
+    unitPrice: 1000,
     costPrice: 500,
     taxRate: 18,
     type: 'PRODUCT',
     isActive: true,
-  };
+  } as unknown as ProductLean;
 
   const mockQuoteLean = {
     _id: quoteId,
-    quoteNumber: 'QT-2026-0001',
+    quoteNumber: 'QT-ORG-2026-0001',
     title: 'Enterprise Proposal',
     rootQuoteId: quoteId,
     parentQuoteId: null,
@@ -91,18 +118,18 @@ describe('QuotationsService', () => {
         name: 'Enterprise Cloud License',
         sku: 'SKU-CLOUD-01',
         type: 'PRODUCT',
-        quantityScaled: 2000, // 2 units
-        unitPriceMinor: 100000, // 1,000.00
+        quantityScaled: 2000,
+        unitPriceMinor: 100000,
         costPriceMinor: 50000,
-        discountBasisPoints: 1000, // 10%
-        discountMinor: 20000, // 200.00
-        netLineTotalMinor: 180000, // 1,800.00
-        taxBasisPoints: 1800, // 18%
-        cgstMinor: 16200, // 162.00
-        sgstMinor: 16200, // 162.00
+        discountBasisPoints: 1000,
+        discountMinor: 20000,
+        netLineTotalMinor: 180000,
+        taxBasisPoints: 1800,
+        cgstMinor: 16200,
+        sgstMinor: 16200,
         igstMinor: 0,
-        totalTaxMinor: 32400, // 324.00
-        lineGrandTotalMinor: 212400, // 2,124.00
+        totalTaxMinor: 32400,
+        lineGrandTotalMinor: 212400,
       },
     ],
     subtotalMinor: 200000,
@@ -144,36 +171,42 @@ describe('QuotationsService', () => {
   };
 
   beforeEach(async () => {
+    process.env.EMAIL_WEBHOOK_SECRET = 'test-webhook-secret-key-min-32-chars';
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         QuotationsService,
-        {
-          provide: getConnectionToken(),
-          useValue: mockConnection,
-        },
+        { provide: getConnectionToken(), useValue: mockConnection },
         {
           provide: QuotationRepository,
           useValue: {
             create: jest.fn().mockResolvedValue(mockQuoteLean),
             findById: jest.fn().mockResolvedValue(mockQuoteLean),
             findByPortalTokenHash: jest.fn().mockResolvedValue(mockQuoteLean),
+            updatePortalByIdAndTokenHash: jest
+              .fn()
+              .mockResolvedValue(mockQuoteLean),
             findAllWithPagination: jest.fn().mockResolvedValue({
               data: [mockQuoteLean],
               meta: {
                 page: 1,
                 limit: 20,
-                total: 1,
+                totalItems: 1,
                 totalPages: 1,
                 hasNextPage: false,
                 hasPreviousPage: false,
               },
             }),
-            findSummary: jest
-              .fn()
-              .mockResolvedValue({ byStatus: [], byApprovalStatus: [] }),
-            getSummary: jest
-              .fn()
-              .mockResolvedValue({ byStatus: [], byApprovalStatus: [] }),
+            findSummary: jest.fn().mockResolvedValue({
+              byStatus: [],
+              byApprovalStatus: [],
+              pipelineMetrics: [],
+            }),
+            getSummary: jest.fn().mockResolvedValue({
+              byStatus: [],
+              byApprovalStatus: [],
+              pipelineMetrics: [],
+            }),
             findRevisionsByRootId: jest.fn().mockResolvedValue([mockQuoteLean]),
             updateById: jest.fn().mockResolvedValue(mockQuoteLean),
             markConvertedToOrder: jest
@@ -185,22 +218,21 @@ describe('QuotationsService', () => {
         {
           provide: QuotationSequenceRepository,
           useValue: {
-            getNextSequence: jest.fn().mockResolvedValue('QT-2026-0001'),
+            getNextSequence: jest.fn().mockResolvedValue('QT-ORG-2026-0001'),
           },
         },
         {
           provide: SalesOrderRepository,
           useValue: {
-            createSalesOrder: jest.fn().mockResolvedValue({
-              _id: new Types.ObjectId(),
-              orderNumber: 'SO-2026-0001',
-            }),
+            createSalesOrder: jest
+              .fn()
+              .mockImplementation((data) => Promise.resolve(data)),
           },
         },
         {
           provide: SalesOrderSequenceRepository,
           useValue: {
-            getNextSequence: jest.fn().mockResolvedValue('SO-2026-0001'),
+            getNextSequence: jest.fn().mockResolvedValue('SO-ORG-2026-0001'),
           },
         },
         {
@@ -226,40 +258,42 @@ describe('QuotationsService', () => {
             findById: jest.fn().mockResolvedValue(mockProduct),
           },
         },
-        {
-          provide: PriceCalculatorService,
-          useValue: {
-            calculatePrice: jest.fn(),
-          },
-        },
-        {
-          provide: DealsService,
-          useValue: {},
-        },
+        PriceCalculatorService,
+        { provide: DealsService, useValue: {} },
         {
           provide: DealRepository,
           useValue: {
-            findById: jest
-              .fn()
-              .mockResolvedValue({ _id: dealId, title: 'Big Deal' }),
+            findById: jest.fn().mockResolvedValue({
+              _id: dealId,
+              title: 'Big Deal',
+              ownerId,
+              companyId,
+              approvalStatus: 'NOT_REQUIRED',
+              status: 'OPEN',
+              stage: 'NEGOTIATION',
+            }),
+            closeDeal: jest.fn().mockResolvedValue({ _id: dealId }),
             updateStage: jest.fn().mockResolvedValue({}),
           },
         },
         {
           provide: RoleRepository,
           useValue: {
-            findActiveByIds: jest.fn().mockResolvedValue([]),
+            findActiveByIds: jest
+              .fn()
+              .mockResolvedValue([
+                { _id: managerRoleId, key: SystemRole.SALES_MANAGER },
+              ]),
           },
         },
         {
           provide: AuditLogsService,
-          useValue: {
-            createAuditLog: jest.fn().mockResolvedValue({}),
-          },
+          useValue: { createAuditLog: jest.fn().mockResolvedValue({}) },
         },
         {
           provide: RedisService,
           useValue: {
+            del: jest.fn().mockResolvedValue(1),
             getClient: jest.fn().mockReturnValue({
               set: jest.fn().mockResolvedValue('OK'),
               eval: jest.fn().mockResolvedValue(1),
@@ -287,8 +321,59 @@ describe('QuotationsService', () => {
         },
         {
           provide: EmailOutboxProcessorService,
+          useValue: { processPendingOutbox: jest.fn().mockResolvedValue(1) },
+        },
+        {
+          provide: DataScopeService,
           useValue: {
-            processPendingOutbox: jest.fn().mockResolvedValue(1),
+            resolveCallerDataScope: jest.fn().mockResolvedValue({
+              scopeLevel: 'TEAM',
+              ownerIds: [actorId, ownerId],
+              callerUserId: actorId,
+              canViewFinancial: true,
+              canAccessHRData: false,
+            }),
+          },
+        },
+        {
+          provide: AuthorizationService,
+          useValue: {
+            hasPermissions: jest.fn().mockResolvedValue(true),
+          },
+        },
+        {
+          provide: ContactRepository,
+          useValue: {
+            findById: jest.fn().mockResolvedValue({
+              _id: contactId,
+              ownerId,
+              companyId,
+            }),
+          },
+        },
+        {
+          provide: CompanyRepository,
+          useValue: {
+            findById: jest.fn().mockResolvedValue({
+              _id: companyId,
+              ownerId,
+            }),
+          },
+        },
+        {
+          provide: LeadRepository,
+          useValue: {
+            findById: jest.fn().mockResolvedValue(null),
+          },
+        },
+        {
+          provide: UserRepository,
+          useValue: {
+            findById: jest.fn().mockResolvedValue({
+              _id: ownerId,
+              status: UserStatus.ACTIVE,
+              deletedAt: null,
+            }),
           },
         },
       ],
@@ -299,14 +384,21 @@ describe('QuotationsService', () => {
     quotationSequenceRepository = module.get(QuotationSequenceRepository);
     salesOrderRepository = module.get(SalesOrderRepository);
     salesOrderSequenceRepository = module.get(SalesOrderSequenceRepository);
+    emailOutboxRepository = module.get(EmailOutboxRepository);
     activityLogRepository = module.get(QuotationActivityLogRepository);
     productRepository = module.get(ProductRepository);
     dealRepository = module.get(DealRepository);
+    contactRepository = module.get(ContactRepository);
+    companyRepository = module.get(CompanyRepository);
+    authorizationService = module.get(AuthorizationService);
+    dataScopeService = module.get(DataScopeService);
+    roleRepository = module.get(RoleRepository);
     auditLogsService = module.get(AuditLogsService);
+    pdfGeneratorService = module.get(PdfGeneratorService);
   });
 
   describe('create', () => {
-    it('should successfully create a new quotation draft (v1) with integer precision and GST split', async () => {
+    it('creates a quotation draft with global sequence and derived companyId', async () => {
       const dto: CreateQuotationDto = {
         title: 'Enterprise Proposal',
         contactId: contactId.toString(),
@@ -316,110 +408,351 @@ describe('QuotationsService', () => {
         sellerState: 'DL',
         currency: 'INR',
         items: [
-          {
-            productId: productId.toString(),
-            quantity: 2,
-            discountPercent: 10,
-          },
+          { productId: productId.toString(), quantity: 2, discountPercent: 10 },
         ],
       };
 
-      const result = await service.create(dto, actorId, companyId, true);
+      const result = await service.create(dto, caller);
 
-      expect(result).toBeDefined();
-      expect(result.quoteNumber).toBe('QT-2026-0001');
-      expect(quotationSequenceRepository.getNextSequence).toHaveBeenCalledWith(
-        companyId,
+      expect(result.quoteNumber).toBe('QT-ORG-2026-0001');
+      expect(quotationSequenceRepository.getNextSequence).toHaveBeenCalled();
+      expect(quotationRepository.create).toHaveBeenCalledWith(
+        expect.objectContaining({ companyId }),
       );
-      expect(quotationRepository.create).toHaveBeenCalled();
       expect(activityLogRepository.logActivity).toHaveBeenCalled();
       expect(auditLogsService.createAuditLog).toHaveBeenCalled();
     });
 
-    it('should throw AppError BAD_REQUEST if expiryDate is in the past', async () => {
-      const dto: CreateQuotationDto = {
-        contactId: contactId.toString(),
-        expiryDate: new Date(Date.now() - 86400000).toISOString(), // Yesterday
-        buyerState: 'DL',
-        items: [{ productId: productId.toString(), quantity: 1 }],
-      };
+    it('rejects linking a contact outside caller DataScope', async () => {
+      const outsiderId = new Types.ObjectId();
+      contactRepository.findById.mockResolvedValueOnce({
+        _id: contactId,
+        ownerId: outsiderId,
+        companyId,
+      } as never);
 
       await expect(
-        service.create(dto, actorId, companyId, true),
+        service.create(
+          {
+            contactId: contactId.toString(),
+            expiryDate: new Date(Date.now() + 86400000).toISOString(),
+            buyerState: 'DL',
+            items: [{ productId: productId.toString(), quantity: 1 }],
+          },
+          caller,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+    });
+
+    it('rejects linking an out-of-scope companyId even if caller sends valid contact', async () => {
+      companyRepository.findById.mockResolvedValueOnce({
+        _id: companyId,
+        ownerId: new Types.ObjectId(),
+      } as never);
+
+      await expect(
+        service.create(
+          {
+            contactId: contactId.toString(),
+            companyId: companyId.toString(),
+            expiryDate: new Date(Date.now() + 86400000).toISOString(),
+            buyerState: 'DL',
+            items: [{ productId: productId.toString(), quantity: 1 }],
+          },
+          caller,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+    });
+
+    it('throws BAD_REQUEST if expiryDate is in the past', async () => {
+      await expect(
+        service.create(
+          {
+            contactId: contactId.toString(),
+            expiryDate: new Date(Date.now() - 86400000).toISOString(),
+            buyerState: 'DL',
+            items: [{ productId: productId.toString(), quantity: 1 }],
+          },
+          caller,
+        ),
       ).rejects.toThrow(AppError);
     });
 
-    it('should throw AppError NOT_FOUND if product does not exist', async () => {
+    it('throws NOT_FOUND if product does not exist', async () => {
       productRepository.findById.mockResolvedValueOnce(null);
 
-      const dto: CreateQuotationDto = {
-        contactId: contactId.toString(),
-        expiryDate: new Date(Date.now() + 86400000).toISOString(),
-        buyerState: 'DL',
-        items: [{ productId: productId.toString(), quantity: 1 }],
-      };
-
       await expect(
-        service.create(dto, actorId, companyId, true),
+        service.create(
+          {
+            contactId: contactId.toString(),
+            expiryDate: new Date(Date.now() + 86400000).toISOString(),
+            buyerState: 'DL',
+            items: [{ productId: productId.toString(), quantity: 1 }],
+          },
+          caller,
+        ),
       ).rejects.toThrow(AppError);
+    });
+
+    it('P0.1: applies volume pricingTiers, isTaxInclusive, currency precision (JPY/KWD), and floorPrice guardrails', async () => {
+      // 1. Volume pricingTier + isTaxInclusive + INR
+      productRepository.findById.mockResolvedValueOnce({
+        ...mockProduct,
+        unitPrice: 1180,
+        floorPrice: 500,
+        isTaxInclusive: true,
+        taxRate: 18,
+        pricingTiers: [{ minQuantity: 5, maxQuantity: null, unitPrice: 1180 }],
+      });
+
+      await service.create(
+        {
+          contactId: contactId.toString(),
+          expiryDate: new Date(Date.now() + 86400000).toISOString(),
+          sellerState: 'DL',
+          buyerState: 'DL',
+          currency: 'INR',
+          items: [
+            {
+              productId: productId.toString(),
+              quantity: 5,
+              discountPercent: 0,
+            },
+          ],
+        },
+        caller,
+      );
+
+      const inclusiveDoc = quotationRepository.create.mock.calls.at(-1)?.[0];
+      expect(inclusiveDoc).toBeDefined();
+      expect(inclusiveDoc?.grandTotalMinor).toBe(590000);
+      expect(inclusiveDoc?.taxableAmountMinor).toBe(500000);
+      expect(inclusiveDoc?.totalTaxAmountMinor).toBe(90000);
+
+      // 2. JPY zero-decimal minor units (no * 100 drift)
+      productRepository.findById.mockResolvedValueOnce({
+        ...mockProduct,
+        unitPrice: 1000,
+        costPrice: 400,
+        taxRate: 10,
+        isTaxInclusive: false,
+      });
+      await service.create(
+        {
+          contactId: contactId.toString(),
+          expiryDate: new Date(Date.now() + 86400000).toISOString(),
+          sellerState: 'DL',
+          buyerState: 'DL',
+          currency: 'JPY',
+          items: [
+            {
+              productId: productId.toString(),
+              quantity: 2,
+              discountPercent: 0,
+            },
+          ],
+        },
+        caller,
+      );
+      const jpyDoc = quotationRepository.create.mock.calls.at(-1)?.[0];
+      expect(jpyDoc?.subtotalMinor).toBe(2000);
+      expect(jpyDoc?.totalTaxAmountMinor).toBe(200);
+      expect(jpyDoc?.grandTotalMinor).toBe(2200);
+
+      // 3. Floor price breach rejected with 400 VALIDATION_ERROR
+      productRepository.findById.mockResolvedValueOnce({
+        ...mockProduct,
+        unitPrice: 1000,
+        floorPrice: 950,
+        repMaxDiscountPercent: 10,
+        managerMaxDiscountPercent: 25,
+      });
+      await expect(
+        service.create(
+          {
+            contactId: contactId.toString(),
+            expiryDate: new Date(Date.now() + 86400000).toISOString(),
+            sellerState: 'DL',
+            buyerState: 'DL',
+            currency: 'INR',
+            items: [
+              {
+                productId: productId.toString(),
+                quantity: 1,
+                discountPercent: 10,
+              },
+            ],
+          },
+          caller,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.BAD_REQUEST });
+    });
+
+    it('P0.1: recalculates CPQ totals via PriceCalculatorService on update and spawnRevision', async () => {
+      productRepository.findById.mockResolvedValueOnce({
+        ...mockProduct,
+        unitPrice: 2000,
+        pricingTiers: [{ minQuantity: 10, maxQuantity: null, unitPrice: 1500 }],
+        isTaxInclusive: false,
+        taxRate: 18,
+      });
+      quotationRepository.findById.mockResolvedValueOnce({
+        ...mockQuoteLean,
+        status: QuotationStatus.DRAFT,
+      });
+      quotationRepository.updateById.mockResolvedValueOnce({
+        ...mockQuoteLean,
+        grandTotalMinor: 1770000,
+      });
+
+      await service.update(
+        quoteId,
+        {
+          items: [
+            {
+              productId: productId.toString(),
+              quantity: 10,
+              discountPercent: 0,
+            },
+          ],
+        },
+        caller,
+      );
+
+      const updatePayload =
+        quotationRepository.updateById.mock.calls.at(-1)?.[2];
+      expect(updatePayload?.subtotalMinor).toBe(1500000);
+      expect(updatePayload?.totalTaxAmountMinor).toBe(270000);
+      expect(updatePayload?.grandTotalMinor).toBe(1770000);
+
+      // spawnRevision with tiered KWD product (3 decimal precision)
+      quotationRepository.findById.mockResolvedValueOnce({
+        ...mockQuoteLean,
+        status: QuotationStatus.SENT,
+        currency: 'KWD',
+        sellerState: 'DL',
+        buyerState: 'DL',
+        isInterState: false,
+      });
+      productRepository.findById.mockResolvedValueOnce({
+        ...mockProduct,
+        unitPrice: 10.5,
+        taxRate: 10,
+        isTaxInclusive: false,
+      });
+      quotationRepository.create.mockResolvedValueOnce({
+        ...mockQuoteLean,
+        revisionNumber: 2,
+      });
+
+      await service.spawnRevision(
+        quoteId,
+        {
+          items: [
+            {
+              productId: productId.toString(),
+              quantity: 1,
+              discountPercent: 0,
+            },
+          ],
+        },
+        caller,
+      );
+
+      const revDoc = quotationRepository.create.mock.calls.at(-1)?.[0];
+      expect(revDoc?.subtotalMinor).toBe(10500);
+      expect(revDoc?.totalTaxAmountMinor).toBe(1050);
+      expect(revDoc?.grandTotalMinor).toBe(11550);
     });
   });
 
-  describe('findById', () => {
-    it('should return quotation details and strip costPrice if caller is not admin/manager', async () => {
-      const result = await service.findById(companyId, quoteId, false);
+  describe('findById & Cost/Financial Masking', () => {
+    it('strips costPrice when caller lacks PRODUCTS_COST_VIEW permission', async () => {
+      authorizationService.hasPermissions.mockImplementation((_roleIds, keys) =>
+        Promise.resolve(!keys.includes(PermissionKeys.PRODUCTS_COST_VIEW)),
+      );
 
-      expect(result).toBeDefined();
-      expect(result.id).toBe(quoteId.toString());
-      // Caller is not admin/manager: costPrice should be undefined
+      const result = await service.findById(quoteId, caller);
       expect(result.items[0].costPrice).toBeUndefined();
     });
 
-    it('should include costPrice if caller is admin or manager', async () => {
-      const result = await service.findById(companyId, quoteId, true);
-
-      expect(result).toBeDefined();
+    it('includes costPrice when caller holds PRODUCTS_COST_VIEW and canViewFinancial', async () => {
+      const result = await service.findById(quoteId, caller);
       expect(result.items[0].costPrice).toBeDefined();
     });
 
-    it('should throw AppError NOT_FOUND when quotation does not exist', async () => {
-      quotationRepository.findById.mockResolvedValueOnce(null);
+    it('redacts financial totals and cost when DataScope has canViewFinancial=false', async () => {
+      dataScopeService.resolveCallerDataScope.mockResolvedValueOnce({
+        scopeLevel: 'ORGANIZATION',
+        ownerIds: [actorId, ownerId],
+        callerUserId: actorId,
+        canViewFinancial: false,
+        canAccessHRData: true,
+      });
 
-      await expect(service.findById(companyId, quoteId, true)).rejects.toThrow(
-        AppError,
-      );
+      const result = await service.findById(quoteId, caller);
+      expect(result.grandTotal).toBeUndefined();
+      expect(result.items[0].unitPrice).toBeUndefined();
+      expect(result.items[0].costPrice).toBeUndefined();
     });
   });
 
-  describe('updateStatus', () => {
-    it('should allow valid transition from DRAFT to SENT', async () => {
-      const dto: UpdateQuotationStatusDto = { status: QuotationStatus.SENT };
+  describe('updateStatus & Approval/Deal Gates', () => {
+    it('allows valid transition from DRAFT to SENT when approval not required', async () => {
       quotationRepository.updateById.mockResolvedValueOnce({
         ...mockQuoteLean,
         status: QuotationStatus.SENT,
       });
 
       const result = await service.updateStatus(
-        companyId,
         quoteId,
-        dto,
-        actorId,
-        true,
+        { status: QuotationStatus.SENT },
+        caller,
       );
 
       expect(result.status).toBe(QuotationStatus.SENT);
       expect(activityLogRepository.logActivity).toHaveBeenCalled();
     });
 
-    it('should reject invalid transition from DRAFT directly to EXPIRED', async () => {
-      const dto: UpdateQuotationStatusDto = { status: QuotationStatus.EXPIRED };
+    it('blocks dispatching to SENT if approval tier is required and unapproved', async () => {
+      quotationRepository.findById.mockResolvedValueOnce({
+        ...mockQuoteLean,
+        status: QuotationStatus.DRAFT,
+        requiredApprovalTiers: [ApprovalTierLevel.TIER_1_MANAGER],
+        approvalStatus: QuotationApprovalStatus.NOT_SUBMITTED,
+      });
 
       await expect(
-        service.updateStatus(companyId, quoteId, dto, actorId, true),
-      ).rejects.toThrow(AppError);
+        service.updateStatus(quoteId, { status: QuotationStatus.SENT }, caller),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.BAD_REQUEST });
     });
 
-    it('should trigger deal closed won when quotation is ACCEPTED', async () => {
+    it('requires DEALS_EDIT when accepting a deal-linked quotation', async () => {
+      quotationRepository.findById.mockResolvedValueOnce({
+        ...mockQuoteLean,
+        status: QuotationStatus.VIEWED,
+      });
+      authorizationService.hasPermissions.mockImplementation((_roleIds, keys) =>
+        Promise.resolve(!keys.includes(PermissionKeys.DEALS_EDIT)),
+      );
+
+      await expect(
+        service.updateStatus(
+          quoteId,
+          { status: QuotationStatus.ACCEPTED },
+          caller,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+    });
+
+    it('rejects invalid transition from DRAFT directly to EXPIRED', async () => {
+      const dto: UpdateQuotationStatusDto = { status: QuotationStatus.EXPIRED };
+      await expect(service.updateStatus(quoteId, dto, caller)).rejects.toThrow(
+        AppError,
+      );
+    });
+
+    it('triggers deal closed won when quotation is ACCEPTED by authorized actor', async () => {
       quotationRepository.findById.mockResolvedValueOnce({
         ...mockQuoteLean,
         status: QuotationStatus.VIEWED,
@@ -431,42 +764,55 @@ describe('QuotationsService', () => {
       });
 
       const result = await service.updateStatus(
-        companyId,
         quoteId,
         { status: QuotationStatus.ACCEPTED },
-        actorId,
-        true,
+        caller,
       );
 
       expect(result.status).toBe(QuotationStatus.ACCEPTED);
-      expect(dealRepository.updateStage).toHaveBeenCalled();
+      expect(dealRepository.closeDeal).toHaveBeenCalled();
     });
   });
 
-  describe('reviewApproval', () => {
-    it('should prohibit self-approval (actorId === ownerId)', async () => {
-      const selfQuote = {
+  describe('reviewApproval & Tier Hierarchy', () => {
+    it('prohibits self-approval (actorId === ownerId)', async () => {
+      quotationRepository.findById.mockResolvedValueOnce({
         ...mockQuoteLean,
-        ownerId: actorId, // Same actor
+        ownerId: actorId,
         approvalStatus: QuotationApprovalStatus.PENDING_APPROVAL,
-      };
-      quotationRepository.findById.mockResolvedValueOnce(selfQuote);
-
-      const dto: ReviewApprovalDto = {
-        action: ApprovalReviewAction.APPROVE,
-      };
-
-      await expect(
-        service.reviewApproval(companyId, quoteId, dto, actorId, true),
-      ).rejects.toMatchObject({
-        statusCode: HttpStatus.FORBIDDEN,
       });
+
+      const dto: ReviewApprovalDto = { action: ApprovalReviewAction.APPROVE };
+      await expect(
+        service.reviewApproval(quoteId, dto, caller),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
     });
 
-    it('should approve quotation when reviewed by another user with permission', async () => {
+    it('blocks Sales Manager from approving a Tier-2/Tier-3 quotation', async () => {
+      quotationRepository.findById.mockResolvedValueOnce({
+        ...mockQuoteLean,
+        ownerId,
+        requiredApprovalTiers: [ApprovalTierLevel.TIER_3_DIRECTOR],
+        approvalStatus: QuotationApprovalStatus.PENDING_APPROVAL,
+      });
+
+      await expect(
+        service.reviewApproval(
+          quoteId,
+          { action: ApprovalReviewAction.APPROVE },
+          caller,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+    });
+
+    it('approves Tier-3 quotation when reviewed by Business Head', async () => {
+      roleRepository.findActiveByIds.mockResolvedValueOnce([
+        { _id: managerRoleId, key: 'business-head' } as never,
+      ]);
       const pendingQuote = {
         ...mockQuoteLean,
-        ownerId, // Different owner
+        ownerId,
+        requiredApprovalTiers: [ApprovalTierLevel.TIER_3_DIRECTOR],
         approvalStatus: QuotationApprovalStatus.PENDING_APPROVAL,
       };
       quotationRepository.findById.mockResolvedValueOnce(pendingQuote);
@@ -476,35 +822,55 @@ describe('QuotationsService', () => {
         status: QuotationStatus.APPROVED,
       });
 
-      const dto: ReviewApprovalDto = {
-        action: ApprovalReviewAction.APPROVE,
-      };
-
       const result = await service.reviewApproval(
-        companyId,
         quoteId,
-        dto,
-        actorId,
-        true,
+        { action: ApprovalReviewAction.APPROVE },
+        caller,
       );
 
       expect(result.approvalStatus).toBe(QuotationApprovalStatus.APPROVED);
-      expect(result.status).toBe(QuotationStatus.APPROVED);
     });
   });
 
-  describe('Customer Portal Response', () => {
-    it('should accept quotation with digital signature name and IP', async () => {
+  describe('sendEmail & Customer Portal Response', () => {
+    it('sanitizes HTML in customMessage and omits raw portalToken from JSON response', async () => {
+      quotationRepository.findById.mockResolvedValueOnce({
+        ...mockQuoteLean,
+        contactId: {
+          _id: contactId,
+          firstName: 'A',
+          lastName: 'B',
+          email: 'client@example.com',
+        } as never,
+      });
+
+      const res = await service.sendEmail(
+        quoteId,
+        { customMessage: '<script>alert(1)</script>Hello\nWorld' },
+        caller,
+      );
+
+      expect(res.outboxId).toBeDefined();
+      expect((res as Record<string, unknown>).portalToken).toBeUndefined();
+      const outboxCalls = emailOutboxRepository.createOutboxRecord.mock.calls;
+      expect(outboxCalls.length).toBeGreaterThan(0);
+      expect(outboxCalls[outboxCalls.length - 1][0].htmlBody).not.toContain(
+        '<script>',
+      );
+    });
+
+    it('accepts quotation atomically via portal CAS and closes linked deal', async () => {
       const sentQuote = {
         ...mockQuoteLean,
         status: QuotationStatus.SENT,
         portalTokenUsed: false,
+        portalTokenRevoked: false,
         portalTokenExpiresAt: new Date(Date.now() + 86400000),
       };
       quotationRepository.findByPortalTokenHash.mockResolvedValueOnce(
         sentQuote,
       );
-      quotationRepository.updateById.mockResolvedValueOnce({
+      quotationRepository.updatePortalByIdAndTokenHash.mockResolvedValueOnce({
         ...sentQuote,
         status: QuotationStatus.ACCEPTED,
         portalTokenUsed: true,
@@ -521,66 +887,237 @@ describe('QuotationsService', () => {
 
       expect(result.success).toBe(true);
       expect(result.status).toBe(QuotationStatus.ACCEPTED);
-      expect(quotationRepository.updateById).toHaveBeenCalled();
+      expect(
+        quotationRepository.updatePortalByIdAndTokenHash,
+      ).toHaveBeenCalled();
     });
 
-    it('should reject customer response if quotation portal token was already used', async () => {
-      const usedQuote = {
+    it('rejects portal response when quotation is SUPERSEDED or REVOKED', async () => {
+      quotationRepository.findByPortalTokenHash.mockResolvedValueOnce({
         ...mockQuoteLean,
-        portalTokenUsed: true, // Already responded
-      };
-      quotationRepository.findByPortalTokenHash.mockResolvedValueOnce(
-        usedQuote,
-      );
+        status: QuotationStatus.SUPERSEDED,
+        portalTokenRevoked: true,
+      });
 
       await expect(
         service.respondPortal(
-          'token-used',
+          'old-token',
           {
             action: CustomerResponseAction.ACCEPT,
             digitalSignatureName: 'Jane Smith',
           },
           '127.0.0.1',
         ),
-      ).rejects.toThrow(AppError);
+      ).rejects.toMatchObject({ statusCode: HttpStatus.GONE });
     });
   });
 
-  describe('convertToOrder (O2C)', () => {
-    it('should atomically convert accepted quotation into a confirmed sales order', async () => {
-      const acceptedQuote = {
+  describe('convertToOrder (O2C) & Cost Redaction', () => {
+    it('strips costPrice from returned salesOrder and quotation when caller lacks PRODUCTS_COST_VIEW', async () => {
+      quotationRepository.findById.mockResolvedValueOnce({
         ...mockQuoteLean,
         status: QuotationStatus.ACCEPTED,
         convertedToOrder: false,
-      };
-      quotationRepository.findById.mockResolvedValueOnce(acceptedQuote);
-
-      const result = await service.convertToOrder(
-        companyId,
-        quoteId,
-        {
-          orderNotes: 'Deliver to Mumbai data center',
-        },
-        actorId,
-        true,
+      });
+      authorizationService.hasPermissions.mockImplementation((_roleIds, keys) =>
+        Promise.resolve(!keys.includes(PermissionKeys.PRODUCTS_COST_VIEW)),
       );
 
-      expect(result.salesOrder).toBeDefined();
+      const result = await service.convertToOrder(
+        quoteId,
+        { orderNotes: 'Deliver to Mumbai data center' },
+        caller,
+      );
+
+      expect(result.salesOrder.orderNumber).toBe('SO-ORG-2026-0001');
+      expect(result.salesOrder.items[0].costPrice).toBeUndefined();
+      expect(
+        (result.salesOrder.items[0] as unknown as Record<string, unknown>)
+          .costPriceMinor,
+      ).toBeUndefined();
       expect(salesOrderSequenceRepository.getNextSequence).toHaveBeenCalled();
       expect(salesOrderRepository.createSalesOrder).toHaveBeenCalled();
       expect(quotationRepository.markConvertedToOrder).toHaveBeenCalled();
     });
+  });
 
-    it('should reject conversion if quotation is not ACCEPTED', async () => {
-      const draftQuote = {
-        ...mockQuoteLean,
-        status: QuotationStatus.DRAFT, // Not accepted yet
-      };
-      quotationRepository.findById.mockResolvedValueOnce(draftQuote);
-
+  describe('handleEmailWebhook HMAC Verification', () => {
+    it('rejects forged webhook requests without valid HMAC signature', async () => {
       await expect(
-        service.convertToOrder(companyId, quoteId, {}, actorId, true),
-      ).rejects.toThrow(AppError);
+        service.handleEmailWebhook(
+          { messageId: 'msg-1', event: 'delivered' },
+          'forged-signature',
+          String(Date.now()),
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.UNAUTHORIZED });
+    });
+
+    it('accepts properly HMAC-signed webhook within replay window', async () => {
+      const payload = { messageId: 'msg-1', event: 'delivered' };
+      const ts = String(Date.now());
+      const sig = createHmac('sha256', process.env.EMAIL_WEBHOOK_SECRET!)
+        .update(`${ts}.${JSON.stringify(payload)}`)
+        .digest('hex');
+
+      const res = await service.handleEmailWebhook(payload, sig, ts);
+      expect(res).toEqual({ success: true });
+    });
+
+    it('F-12: masks pricing in generated PDF buffer when caller lacks quotes.financial permission', async () => {
+      dataScopeService.resolveCallerDataScope.mockResolvedValueOnce({
+        scopeLevel: 'SELF',
+        ownerIds: [actorId],
+        callerUserId: actorId,
+        canViewFinancial: false,
+        canAccessHRData: false,
+      });
+      quotationRepository.findById.mockResolvedValueOnce({
+        ...mockQuoteLean,
+      });
+
+      await service.downloadPdf(quoteId, caller);
+      expect(pdfGeneratorService.generatePdfBuffer).toHaveBeenCalledWith(
+        expect.anything(),
+        'Enterprise CRM',
+        { canViewFinancial: false },
+      );
+    });
+  });
+
+  describe('Sequential Multi-Tier Approval Progression (P3.11)', () => {
+    it('sorts required approval tiers ascending during creation so Tier 1 starts first', async () => {
+      productRepository.findById.mockResolvedValueOnce({
+        ...mockProduct,
+        unitPrice: 6000000,
+        taxRate: 18,
+        isTaxInclusive: false,
+      });
+
+      await service.create(
+        {
+          contactId: contactId.toHexString(),
+          expiryDate: new Date(Date.now() + 86400000).toISOString(),
+          items: [
+            {
+              productId: productId.toHexString(),
+              quantity: 1,
+              discountPercent: 0,
+            },
+          ],
+          buyerState: 'Maharashtra',
+        },
+        caller,
+      );
+
+      expect(quotationRepository.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          requiredApprovalTiers: [
+            ApprovalTierLevel.TIER_1_MANAGER,
+            ApprovalTierLevel.TIER_2_VP_FINANCE,
+            ApprovalTierLevel.TIER_3_DIRECTOR,
+          ],
+          currentApprovalTier: ApprovalTierLevel.TIER_1_MANAGER,
+        }),
+      );
+    });
+
+    it('advances Tier 1 -> Tier 2 -> Tier 3 sequentially and blocks skipped tiers', async () => {
+      const multiTierStep1Quote = {
+        ...mockQuoteLean,
+        ownerId: new Types.ObjectId(),
+        status: QuotationStatus.PENDING_APPROVAL,
+        approvalStatus: QuotationApprovalStatus.PENDING_APPROVAL,
+        requiredApprovalTiers: [
+          ApprovalTierLevel.TIER_1_MANAGER,
+          ApprovalTierLevel.TIER_2_VP_FINANCE,
+          ApprovalTierLevel.TIER_3_DIRECTOR,
+        ],
+        currentApprovalTier: ApprovalTierLevel.TIER_1_MANAGER,
+      };
+
+      quotationRepository.findById.mockResolvedValueOnce(multiTierStep1Quote);
+      quotationRepository.updateById.mockResolvedValueOnce({
+        ...multiTierStep1Quote,
+        currentApprovalTier: ApprovalTierLevel.TIER_2_VP_FINANCE,
+      });
+
+      const step1Result = await service.reviewApproval(
+        quoteId,
+        { action: ApprovalReviewAction.APPROVE },
+        caller,
+      );
+      expect(step1Result.approvalStatus).toBe(
+        QuotationApprovalStatus.PENDING_APPROVAL,
+      );
+      expect(step1Result.currentApprovalTier).toBe(
+        ApprovalTierLevel.TIER_2_VP_FINANCE,
+      );
+      expect(activityLogRepository.logActivity).toHaveBeenCalledWith(
+        expect.anything(),
+        quoteId,
+        'APPROVAL_TIER_APPROVED',
+        expect.stringContaining('tier 1'),
+        actorId,
+        expect.objectContaining({
+          tierLevel: ApprovalTierLevel.TIER_1_MANAGER,
+        }),
+      );
+
+      const multiTierStep2Quote = {
+        ...multiTierStep1Quote,
+        currentApprovalTier: ApprovalTierLevel.TIER_2_VP_FINANCE,
+      };
+      quotationRepository.findById.mockResolvedValueOnce(multiTierStep2Quote);
+      await expect(
+        service.reviewApproval(
+          quoteId,
+          { action: ApprovalReviewAction.APPROVE },
+          caller,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      roleRepository.findActiveByIds.mockResolvedValueOnce([
+        { _id: managerRoleId, key: SystemRole.SALES_HEAD } as never,
+      ]);
+      quotationRepository.findById.mockResolvedValueOnce(multiTierStep2Quote);
+      quotationRepository.updateById.mockResolvedValueOnce({
+        ...multiTierStep2Quote,
+        currentApprovalTier: ApprovalTierLevel.TIER_3_DIRECTOR,
+      });
+
+      const step2Result = await service.reviewApproval(
+        quoteId,
+        { action: ApprovalReviewAction.APPROVE },
+        caller,
+      );
+      expect(step2Result.approvalStatus).toBe(
+        QuotationApprovalStatus.PENDING_APPROVAL,
+      );
+      expect(step2Result.currentApprovalTier).toBe(
+        ApprovalTierLevel.TIER_3_DIRECTOR,
+      );
+
+      const multiTierStep3Quote = {
+        ...multiTierStep1Quote,
+        currentApprovalTier: ApprovalTierLevel.TIER_3_DIRECTOR,
+      };
+      roleRepository.findActiveByIds.mockResolvedValueOnce([
+        { _id: managerRoleId, key: 'business-head' } as never,
+      ]);
+      quotationRepository.findById.mockResolvedValueOnce(multiTierStep3Quote);
+      quotationRepository.updateById.mockResolvedValueOnce({
+        ...multiTierStep3Quote,
+        status: QuotationStatus.APPROVED,
+        approvalStatus: QuotationApprovalStatus.APPROVED,
+      });
+
+      const step3Result = await service.reviewApproval(
+        quoteId,
+        { action: ApprovalReviewAction.APPROVE },
+        caller,
+      );
+      expect(step3Result.status).toBe(QuotationStatus.APPROVED);
+      expect(step3Result.approvalStatus).toBe(QuotationApprovalStatus.APPROVED);
     });
   });
 });

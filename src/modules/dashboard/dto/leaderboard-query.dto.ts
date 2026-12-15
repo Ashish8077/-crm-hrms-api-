@@ -5,6 +5,7 @@ import {
   IsEnum,
   IsInt,
   IsOptional,
+  IsString,
   Max,
   Min,
 } from 'class-validator';
@@ -49,4 +50,12 @@ export class LeaderboardQueryDto {
   @Max(50)
   @IsOptional()
   limit?: number = 10;
+
+  @ApiPropertyOptional({
+    description: 'Target currency for revenue ranking & quota comparison',
+    example: 'USD',
+  })
+  @IsString()
+  @IsOptional()
+  currency?: string;
 }

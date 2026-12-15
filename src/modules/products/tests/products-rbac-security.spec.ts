@@ -26,6 +26,8 @@ import { ProductLean } from '../schemas/product.schema';
 import { DiscountApprovalsService } from '../services/discount-approvals.service';
 import { PriceCalculatorService } from '../services/price-calculator.service';
 import { ProductsService } from '../services/products.service';
+import { UserRepository } from '../../users/repositories/user.repository';
+import { UserStatus } from '../../users/constants/user-status.constant';
 
 describe('Products & CPQ Security, Field Masking & Discount Approvals RBAC', () => {
   let productsService: ProductsService;
@@ -35,6 +37,7 @@ describe('Products & CPQ Security, Field Masking & Discount Approvals RBAC', () 
   let productRepo: jest.Mocked<ProductRepository>;
   let approvalRepo: jest.Mocked<DiscountApprovalRepository>;
   let dataScopeService: jest.Mocked<DataScopeService>;
+  let userRepo: jest.Mocked<UserRepository>;
 
   const catId = new Types.ObjectId();
   const prodId = new Types.ObjectId();
@@ -160,6 +163,7 @@ describe('Products & CPQ Security, Field Masking & Discount Approvals RBAC', () 
         { provide: AuditLogsService, useValue: { createAuditLog: jest.fn() } },
         { provide: DiscountApprovalRepository, useValue: mockApprovalRepo },
         { provide: DataScopeService, useValue: mockDataScope },
+        { provide: UserRepository, useValue: { findById: jest.fn() } },
       ],
     }).compile();
 
@@ -170,6 +174,7 @@ describe('Products & CPQ Security, Field Masking & Discount Approvals RBAC', () 
     productRepo = module.get(ProductRepository);
     approvalRepo = module.get(DiscountApprovalRepository);
     dataScopeService = module.get(DataScopeService);
+    userRepo = module.get(UserRepository);
     void permRepo;
   });
 
@@ -404,5 +409,128 @@ describe('Products & CPQ Security, Field Masking & Discount Approvals RBAC', () 
     ).rejects.toMatchObject({ statusCode: HttpStatus.BAD_REQUEST });
 
     expect(DiscountApprovalStatus.APPROVED).toBe('APPROVED');
+  });
+
+  it('6. Phase 1.7: PriceCalculator hides numeric floorPrice from guardrail message & escalation preserves PRICE_OVERRIDE tier and validates target user role', async () => {
+    const calculator = new PriceCalculatorService();
+    const guardrail = calculator.evaluateDiscountGuardrail(
+      {
+        floorPrice: 700,
+        repMaxDiscountPercent: 20,
+        managerMaxDiscountPercent: 30,
+      },
+      35,
+      1000,
+      true,
+    );
+    expect(guardrail.status).toBe(DiscountApprovalStatus.REJECTED_FLOOR_BREACH);
+    expect(guardrail.reason).not.toContain('700');
+
+    const reqId = new Types.ObjectId();
+    const overrideDoc = {
+      _id: reqId,
+      requestNumber: 'DSC-2026-OVRD',
+      productId: prodId,
+      productName: 'CRM Enterprise Suite',
+      productSku: 'PRD-SAAS-991A',
+      quantity: 5,
+      currency: 'INR',
+      baseUnitPrice: 10000,
+      effectiveUnitPrice: 10000,
+      requestedDiscountPercent: 40,
+      requestedUnitPrice: 6000,
+      discountAmountPerUnit: 4000,
+      commercialImpact: 20000,
+      floorPriceSnapshot: 7000,
+      repMaxDiscountSnapshot: 10,
+      managerMaxDiscountSnapshot: 25,
+      requiredTier: DiscountApprovalTier.PRICE_OVERRIDE,
+      requestReason: 'Executive price override',
+      status: DiscountApprovalRequestStatus.PENDING,
+      requestedBy: execId,
+      ownerId: execId,
+      expiresAt: new Date(Date.now() + 86400000),
+      approvalHistory: [],
+    };
+    approvalRepo.findById.mockResolvedValue(overrideDoc);
+    dataScopeService.resolveCallerDataScope.mockResolvedValue({
+      scopeLevel: 'TEAM',
+      ownerIds: [mgrId, execId],
+      callerUserId: mgrId,
+      canViewFinancial: true,
+      canAccessHRData: false,
+    });
+
+    // Target holding only EMPLOYEE role (no senior discount approval leadership role) -> 403
+    const nonSeniorUserId = new Types.ObjectId();
+    const empRoleId = new Types.ObjectId();
+    const bhRoleId = new Types.ObjectId();
+    userRepo.findById.mockResolvedValueOnce({
+      _id: nonSeniorUserId,
+      status: UserStatus.ACTIVE,
+      roleIds: [empRoleId],
+    } as never);
+    roleRepo.findActiveByIds.mockResolvedValueOnce([
+      { _id: empRoleId, key: SystemRole.EMPLOYEE } as never,
+    ]);
+    await expect(
+      discountService.escalateRequest(
+        reqId,
+        { escalateToUserId: nonSeniorUserId.toString(), reason: 'Escalate' },
+        { userId: mgrId, sessionId: new Types.ObjectId(), roleIds: [] },
+        {
+          canViewCost: false,
+          canViewFloorPrice: false,
+          canViewMargin: false,
+          canApproveDiscount: true,
+          canManagePricing: false,
+          canViewAnalytics: true,
+          canExport: false,
+          canOverridePrice: false,
+          isSuperAdmin: false,
+        },
+      ),
+    ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+    // Valid BUSINESS_HEAD target succeeds and preserves PRICE_OVERRIDE tier (not downgraded to SALES_HEAD)
+    userRepo.findById.mockResolvedValueOnce({
+      _id: headId,
+      status: UserStatus.ACTIVE,
+      roleIds: [bhRoleId],
+    } as never);
+    roleRepo.findActiveByIds.mockResolvedValueOnce([
+      { _id: bhRoleId, key: 'business-head' } as never,
+    ]);
+    approvalRepo.updateById.mockResolvedValueOnce({
+      ...overrideDoc,
+      status: DiscountApprovalRequestStatus.ESCALATED,
+      requiredTier: DiscountApprovalTier.PRICE_OVERRIDE,
+      escalatedTo: headId,
+    });
+    const escalated = await discountService.escalateRequest(
+      reqId,
+      { escalateToUserId: headId.toString(), reason: 'Needs BH signoff' },
+      { userId: mgrId, sessionId: new Types.ObjectId(), roleIds: [] },
+      {
+        canViewCost: false,
+        canViewFloorPrice: false,
+        canViewMargin: false,
+        canApproveDiscount: true,
+        canManagePricing: false,
+        canViewAnalytics: true,
+        canExport: false,
+        canOverridePrice: false,
+        isSuperAdmin: false,
+      },
+    );
+    expect(escalated.requiredTier).toBe(DiscountApprovalTier.PRICE_OVERRIDE);
+    const updateCalls = approvalRepo.updateById.mock.calls;
+    expect(updateCalls.length).toBeGreaterThan(0);
+    const updatePayload = updateCalls[updateCalls.length - 1][1] as {
+      $set?: { requiredTier?: DiscountApprovalTier };
+    };
+    expect(updatePayload.$set?.requiredTier).toBe(
+      DiscountApprovalTier.PRICE_OVERRIDE,
+    );
   });
 });

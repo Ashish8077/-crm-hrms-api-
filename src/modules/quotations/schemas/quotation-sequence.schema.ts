@@ -12,7 +12,7 @@ export class QuotationSequence {
   @Prop({ type: String, required: true, unique: true })
   key!: string; // Format: 'QT-{companyId}-{YYYY}'
 
-  @Prop({ type: Number, required: true, default: 1000 })
+  @Prop({ type: Number, required: true })
   seq!: number;
 }
 

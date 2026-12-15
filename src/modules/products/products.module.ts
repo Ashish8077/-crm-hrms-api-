@@ -9,6 +9,7 @@ import {
   QuotationSchema,
 } from '../quotations/schemas/quotation.schema';
 import { RolesModule } from '../roles/roles.module';
+import { UsersModule } from '../users/users.module';
 import { ProductsController } from './products.controller';
 import { DiscountApprovalRepository } from './repositories/discount-approval.repository';
 import { ProductCategoryRepository } from './repositories/product-category.repository';
@@ -37,6 +38,7 @@ import { ProductsService } from './services/products.service';
       { name: Quotation.name, schema: QuotationSchema },
     ]),
     RolesModule,
+    UsersModule,
     PermissionsModule,
     AuditLogsModule,
     DashboardModule,

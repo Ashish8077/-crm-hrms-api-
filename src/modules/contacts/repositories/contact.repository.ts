@@ -65,9 +65,7 @@ export class ContactRepository {
     }
 
     if (scope.scopeLevel === 'ORGANIZATION') {
-      return {
-        $or: [{ ownerId: { $in: scope.ownerIds } }, { ownerId: null }],
-      };
+      return {};
     }
 
     return {

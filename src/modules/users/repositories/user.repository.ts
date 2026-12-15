@@ -205,4 +205,35 @@ export class UserRepository {
       .lean<UserLean[]>()
       .exec();
   }
+
+  async findActiveOtherBusinessHead(
+    businessHeadRoleId: Types.ObjectId,
+    excludeUserId: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<UserLean | null> {
+    const query = this.userModel.findOne({
+      _id: { $ne: excludeUserId },
+      deletedAt: null,
+      status: UserStatus.ACTIVE,
+      $or: [{ roleIds: businessHeadRoleId }, { isActiveBusinessHead: true }],
+    });
+    if (session) {
+      query.session(session);
+    }
+    return query.lean<UserLean>().exec();
+  }
+
+  async setActiveBusinessHeadFlag(
+    userId: Types.ObjectId,
+    isActiveBusinessHead: boolean,
+    session?: ClientSession,
+  ): Promise<void> {
+    await this.userModel
+      .updateOne(
+        { _id: userId, deletedAt: null },
+        { $set: { isActiveBusinessHead } },
+        session ? { session } : undefined,
+      )
+      .exec();
+  }
 }

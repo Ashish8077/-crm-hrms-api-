@@ -89,6 +89,15 @@ export class AuthService {
     // 2. Find user via UserRepository
     const user = await this.userRepository.findByEmail(email);
     if (!user) {
+      // Constant-time timing mitigation against user enumeration
+      try {
+        await PasswordUtil.verify(
+          '$argon2id$v=19$m=65536,p=4,t=3$IdPYFOkopl2whC4TLMfzqQ$IPP9YsL+kYrQx7p6qNyfTtVVKrgBR0RioUHISCDduD0',
+          loginData.password,
+        );
+      } catch {
+        // Ignore hash errors in test mocks
+      }
       await this.loginSecurityService.incrementFailedAttempts(email);
       return this.handleLoginFailure(
         email,
@@ -239,12 +248,40 @@ export class AuthService {
       );
 
     if (!session) {
-      this.logger.warn('Refresh rejected: valid session not found');
-      await this.auditLogsService.recordRefreshFailure(
-        AuditLogFailureReason.INVALID_REFRESH_TOKEN,
-        clientMetadata.ipAddress,
-        clientMetadata.userAgent,
-      );
+      const existingTokenRecord =
+        typeof this.sessionRepository.findSessionByRefreshTokenHash ===
+        'function'
+          ? await this.sessionRepository.findSessionByRefreshTokenHash(
+              refreshTokenHash,
+            )
+          : null;
+
+      if (existingTokenRecord?.revokedAt) {
+        this.logger.warn(
+          `Refresh token replay detected for user ${existingTokenRecord.userId.toString()}; revoking all active sessions`,
+        );
+        if (
+          typeof this.sessionRepository.revokeAllSessionsForUser === 'function'
+        ) {
+          await this.sessionRepository.revokeAllSessionsForUser(
+            existingTokenRecord.userId,
+            new Date(),
+          );
+        }
+        await this.auditLogsService.recordRefreshFailure(
+          AuditLogFailureReason.REFRESH_TOKEN_REUSE,
+          clientMetadata.ipAddress,
+          clientMetadata.userAgent,
+          existingTokenRecord.userId,
+        );
+      } else {
+        this.logger.warn('Refresh rejected: valid session not found');
+        await this.auditLogsService.recordRefreshFailure(
+          AuditLogFailureReason.INVALID_REFRESH_TOKEN,
+          clientMetadata.ipAddress,
+          clientMetadata.userAgent,
+        );
+      }
       throw new AppError(
         ErrorCode.INVALID_REFRESH_TOKEN,
         'Invalid or expired refresh token',
@@ -289,6 +326,15 @@ export class AuthService {
       if (!isRevoked) {
         this.logger.warn('Refresh rejected: token rotation conflict');
         await dbSession.abortTransaction();
+
+        if (
+          typeof this.sessionRepository.revokeAllSessionsForUser === 'function'
+        ) {
+          await this.sessionRepository.revokeAllSessionsForUser(
+            userId,
+            new Date(),
+          );
+        }
 
         // Token was already consumed or concurrent attempt
         await this.auditLogsService.recordRefreshFailure(

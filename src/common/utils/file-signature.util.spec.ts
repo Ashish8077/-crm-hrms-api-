@@ -1,8 +1,54 @@
 import {
+  DOCX_MIME_TYPE,
   detectMimeTypeFromBuffer,
   validateFileContent,
+  validateDeclaredFileMetadata,
   getTrustedExtension,
 } from './file-signature.util';
+
+/** Builds a minimal valid stored (uncompressed) ZIP archive for testing OOXML/ZIP handling. */
+function buildStoredZip(
+  entries: Array<{ name: string; content: string }>,
+): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const dataBuf = Buffer.from(entry.content, 'utf8');
+
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt32LE(dataBuf.length, 18);
+    local.writeUInt32LE(dataBuf.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    localParts.push(local, nameBuf, dataBuf);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt32LE(dataBuf.length, 20);
+    central.writeUInt32LE(dataBuf.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centralParts.push(central, nameBuf);
+
+    offset += local.length + nameBuf.length + dataBuf.length;
+  }
+
+  const centralDirSize = centralParts.reduce((s, b) => s + b.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDirSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...localParts, ...centralParts, eocd]);
+}
 
 describe('file-signature.util', () => {
   const validPdfBuffer = Buffer.from('%PDF-1.7 sample content');
@@ -25,6 +71,32 @@ describe('file-signature.util', () => {
 
     it('should detect PNG magic bytes', () => {
       expect(detectMimeTypeFromBuffer(validPngBuffer)).toBe('image/png');
+    });
+
+    it('should detect authentic OOXML DOCX archives', () => {
+      const validDocx = buildStoredZip([
+        { name: '[Content_Types].xml', content: '<Types/>' },
+        { name: 'word/document.xml', content: '<w:document/>' },
+      ]);
+      expect(detectMimeTypeFromBuffer(validDocx)).toBe(DOCX_MIME_TYPE);
+    });
+
+    it('should reject arbitrary ZIP, XLSX, and path-traversal ZIPs when detecting DOCX', () => {
+      const plainZip = buildStoredZip([
+        { name: 'hello.txt', content: 'plain text' },
+      ]);
+      const xlsxDisguised = buildStoredZip([
+        { name: '[Content_Types].xml', content: '<Types/>' },
+        { name: 'xl/workbook.xml', content: '<workbook/>' },
+      ]);
+      const traversalZip = buildStoredZip([
+        { name: '[Content_Types].xml', content: '<Types/>' },
+        { name: '../word/document.xml', content: '<w:document/>' },
+      ]);
+
+      expect(detectMimeTypeFromBuffer(plainZip)).toBeNull();
+      expect(detectMimeTypeFromBuffer(xlsxDisguised)).toBeNull();
+      expect(detectMimeTypeFromBuffer(traversalZip)).toBeNull();
     });
 
     it('should return null for unrecognized buffers', () => {
@@ -78,6 +150,53 @@ describe('file-signature.util', () => {
       expect(result.isValid).toBe(false);
       expect(result.error).toContain('not allowed');
     });
+
+    it('should accept valid DOCX and reject ZIP spoofed as DOCX or mismatched extensions', () => {
+      const validDocx = buildStoredZip([
+        { name: '[Content_Types].xml', content: '<Types/>' },
+        { name: 'word/document.xml', content: '<w:document/>' },
+      ]);
+      const plainZip = buildStoredZip([
+        { name: 'payload.exe', content: 'MZ...' },
+      ]);
+
+      expect(
+        validateFileContent(
+          validDocx,
+          DOCX_MIME_TYPE,
+          [DOCX_MIME_TYPE],
+          'contract.docx',
+        ),
+      ).toEqual({ isValid: true, detectedMime: DOCX_MIME_TYPE });
+
+      const zipSpoof = validateFileContent(
+        plainZip,
+        DOCX_MIME_TYPE,
+        [DOCX_MIME_TYPE],
+        'archive.docx',
+      );
+      expect(zipSpoof.isValid).toBe(false);
+
+      const extSpoof = validateFileContent(
+        validPdfBuffer,
+        'application/pdf',
+        ['application/pdf'],
+        'malicious.png',
+      );
+      expect(extSpoof.isValid).toBe(false);
+      expect(extSpoof.error).toContain('extension');
+
+      expect(
+        validateDeclaredFileMetadata(DOCX_MIME_TYPE, 'bad.zip', [
+          DOCX_MIME_TYPE,
+        ]).isValid,
+      ).toBe(false);
+      expect(
+        validateDeclaredFileMetadata(DOCX_MIME_TYPE, 'good.docx', [
+          DOCX_MIME_TYPE,
+        ]).isValid,
+      ).toBe(true);
+    });
   });
 
   describe('getTrustedExtension', () => {
@@ -86,6 +205,7 @@ describe('file-signature.util', () => {
       expect(getTrustedExtension('image/jpeg')).toBe('.jpg');
       expect(getTrustedExtension('image/jpg')).toBe('.jpg');
       expect(getTrustedExtension('image/png')).toBe('.png');
+      expect(getTrustedExtension(DOCX_MIME_TYPE)).toBe('.docx');
     });
 
     it('should return empty string for unknown MIME types', () => {

@@ -18,6 +18,10 @@ import { PaginatedResult } from '../../common/pagination/types/pagination.types'
 import { DepartmentLean } from './repositories/department.repository';
 import { getChangedFields } from '../../common/utils/change-detection.util';
 import {
+  assertNoActiveEmployeesInOrgUnit,
+  assertNoActiveTeamsInDepartment,
+} from '../../common/utils/org-reference-guard.util';
+import {
   DepartmentMapper,
   DepartmentMapperInput,
   DepartmentResponse,
@@ -215,10 +219,16 @@ export class DepartmentsService {
           return;
         }
 
-        // NOTE: Business rule around deactivation cascade goes here.
-        // For now, we allow it but do not implicitly cascade to Teams.
-        // We defer Teams handling to when Teams are actually built,
-        // which may involve checking if active teams exist in this department.
+        if (!dto.isActive) {
+          await assertNoActiveTeamsInDepartment(this.connection, id, session);
+          await assertNoActiveEmployeesInOrgUnit(
+            this.connection,
+            'departmentId',
+            id,
+            'Department',
+            session,
+          );
+        }
 
         updatedDepartment = await this.departmentRepository.updateStatus(
           id,
@@ -269,7 +279,14 @@ export class DepartmentsService {
           );
         }
 
-        // NOTE: Soft deletion cascade logic is also deferred based on business rules.
+        await assertNoActiveTeamsInDepartment(this.connection, id, session);
+        await assertNoActiveEmployeesInOrgUnit(
+          this.connection,
+          'departmentId',
+          id,
+          'Department',
+          session,
+        );
 
         await this.departmentRepository.softDelete(id, actorId, session);
 

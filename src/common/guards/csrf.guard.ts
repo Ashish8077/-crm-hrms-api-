@@ -3,9 +3,12 @@ import {
   ExecutionContext,
   ForbiddenException,
   Injectable,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Reflector } from '@nestjs/core';
 import { Request } from 'express';
+import { SKIP_CSRF_KEY } from '../decorators/skip-csrf.decorator';
 import {
   parseExactHttpOrigin,
   parseExactOriginList,
@@ -13,9 +16,20 @@ import {
 
 @Injectable()
 export class CsrfGuard implements CanActivate {
-  constructor(private readonly configService: ConfigService) {}
+  constructor(
+    private readonly configService: ConfigService,
+    @Optional() private readonly reflector?: Reflector,
+  ) {}
 
   canActivate(context: ExecutionContext): boolean {
+    const skipCsrf = this.reflector?.getAllAndOverride<boolean>(SKIP_CSRF_KEY, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    if (skipCsrf) {
+      return true;
+    }
+
     const request = context.switchToHttp().getRequest<Request>();
     const method = request.method.toUpperCase();
 

@@ -25,6 +25,8 @@ import { AuditLogsService } from '../../audit-logs/audit-logs.service';
 import { AppError } from '../../../common/errors/app-error';
 import { AuthenticatedUser } from '../../auth/types/auth-request.type';
 import { SystemRole } from '../../roles/constants/role.constant';
+import { AuthorizationService } from '../../authorization/authorization.service';
+import { UserStatus } from '../../users/constants/user-status.constant';
 import { TaskStatus } from '../../tasks/constants/task-status.constant';
 import { TaskPriority } from '../../tasks/constants/task-priority.constant';
 
@@ -162,6 +164,12 @@ describe('ActivitiesService', () => {
           provide: getConnectionToken(),
           useValue: mockConnection,
         },
+        {
+          provide: AuthorizationService,
+          useValue: {
+            hasPermissions: jest.fn().mockResolvedValue(true),
+          },
+        },
       ],
     }).compile();
 
@@ -175,9 +183,17 @@ describe('ActivitiesService', () => {
 
     userRepository.findById.mockImplementation(async (id) => {
       if (id.equals(adminUserId)) {
-        return { _id: adminUserId, roleIds: [adminRoleId] } as any;
+        return {
+          _id: adminUserId,
+          status: UserStatus.ACTIVE,
+          roleIds: [adminRoleId],
+        } as any;
       }
-      return { _id: id, roleIds: [repRoleId] } as any;
+      return {
+        _id: id,
+        status: UserStatus.ACTIVE,
+        roleIds: [repRoleId],
+      } as any;
     });
 
     roleRepository.findActiveByIds.mockImplementation(async (roleIds) => {
@@ -194,7 +210,10 @@ describe('ActivitiesService', () => {
 
   describe('logActivity', () => {
     it('should verify parent entity exists and log CRM activity', async () => {
-      leadRepository.findById.mockResolvedValue({ _id: leadId } as any);
+      leadRepository.findById.mockResolvedValue({
+        _id: leadId,
+        ownerId: salesRepId,
+      } as any);
       const mockActivity = createMockActivity();
       crmActivityRepository.create.mockResolvedValue(mockActivity);
 
@@ -298,7 +317,7 @@ describe('ActivitiesService', () => {
           assignedTo: salesRepId.toString(),
           priority: TaskPriority.HIGH,
         }),
-        repUser.userId,
+        repUser,
         mockSession,
       );
     });

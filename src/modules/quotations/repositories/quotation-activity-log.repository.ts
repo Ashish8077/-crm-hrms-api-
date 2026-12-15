@@ -26,17 +26,17 @@ export class QuotationActivityLogRepository {
   }
 
   async logActivity(
-    companyId: Types.ObjectId,
+    companyId: Types.ObjectId | null | undefined,
     quotationId: Types.ObjectId,
     action: string,
     description: string,
     performedBy?: Types.ObjectId | null,
-    metadata?: Record<string, any>,
+    metadata?: Record<string, unknown>,
     session?: ClientSession,
   ): Promise<QuotationActivityLogLean> {
     return this.create(
       {
-        companyId,
+        companyId: companyId ?? null,
         quotationId,
         action,
         description,
@@ -48,16 +48,10 @@ export class QuotationActivityLogRepository {
   }
 
   async findByQuotationId(
-    arg1: Types.ObjectId,
-    arg2: Types.ObjectId,
+    quotationId: Types.ObjectId,
   ): Promise<QuotationActivityLogLean[]> {
     return this.logModel
-      .find({
-        $or: [
-          { quotationId: arg1, companyId: arg2 },
-          { quotationId: arg2, companyId: arg1 },
-        ],
-      })
+      .find({ quotationId })
       .sort({ createdAt: -1 })
       .populate('performedBy', 'email firstName lastName')
       .lean<QuotationActivityLogLean[]>()

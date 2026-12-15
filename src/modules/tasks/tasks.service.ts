@@ -15,6 +15,11 @@ import {
 } from '../../common/schemas/crm-activity.schema';
 import { DataScopeService } from '../dashboard/services/data-scope.service';
 import { DataScope } from '../dashboard/types/data-scope.types';
+import { DASHBOARD_DEALS_EPOCH_KEY } from '../dashboard/constants/dashboard-cache.constant';
+import { RedisService } from '../../common/redis/redis.service';
+import { isEntityWithinDataScope } from '../dashboard/services/hierarchy-scope.helper';
+import { AuthorizationService } from '../authorization/authorization.service';
+import { PermissionKeys } from '../permissions/constants/permission.constant';
 import { PaginationQueryDto } from '../../common/pagination/dto/pagination-query.dto';
 import { buildPaginationMeta } from '../../common/pagination/pagination.util';
 import {
@@ -109,7 +114,20 @@ export class TasksService {
     @Optional()
     @InjectModel(Deal.name)
     private readonly dealModel?: Model<DealDocumentType>,
+    @Optional()
+    private readonly authorizationService?: AuthorizationService,
+    @Optional()
+    private readonly redisService?: RedisService,
   ) {}
+
+  private async bumpAnalyticsEpoch(): Promise<void> {
+    if (typeof this.redisService?.incr !== 'function') return;
+    try {
+      await this.redisService.incr(DASHBOARD_DEALS_EPOCH_KEY);
+    } catch {
+      // Fail-open cache epoch bump
+    }
+  }
 
   private async isUserAdmin(userId: Types.ObjectId): Promise<boolean> {
     const user = await this.userRepository.findById(userId);
@@ -126,13 +144,14 @@ export class TasksService {
     const user = await this.userRepository.findById(userId);
     if (!user || !user.roleIds?.length) return false;
     const activeRoles = await this.roleRepository.findActiveByIds(user.roleIds);
-    return activeRoles.some(
-      (r) =>
-        r.key === (SystemRole.SALES_MANAGER as string) ||
-        r.key === (SystemRole.HR_MANAGER as string) ||
-        r.key.toLowerCase().includes('manager') ||
-        r.key.toLowerCase().includes('lead'),
-    );
+    const crmManagementRoleKeys = new Set<string>([
+      SystemRole.SUPER_ADMIN,
+      SystemRole.ADMIN,
+      'business-head',
+      SystemRole.SALES_HEAD,
+      SystemRole.SALES_MANAGER,
+    ]);
+    return activeRoles.some((r) => crmManagementRoleKeys.has(r.key));
   }
 
   private combineClauses(
@@ -200,19 +219,7 @@ export class TasksService {
     },
     scope: DataScope,
   ): boolean {
-    if (scope.scopeLevel === 'ORGANIZATION') return true;
-    if (scope.ownerIds.length === 0) return false;
-
-    const ownerStr =
-      entity.ownerId?.toString() ?? entity.assignedTo?.toString() ?? null;
-    if (ownerStr) {
-      return scope.ownerIds.some((id) => id.toString() === ownerStr);
-    }
-    const createdByStr = entity.createdBy ? entity.createdBy.toString() : null;
-    if (createdByStr) {
-      return scope.ownerIds.some((id) => id.toString() === createdByStr);
-    }
-    return true;
+    return isEntityWithinDataScope(entity, scope);
   }
 
   private async buildAccessFilter(
@@ -226,36 +233,18 @@ export class TasksService {
       if (scope.scopeLevel === 'ORGANIZATION') {
         return {};
       }
-      const employee = await this.employeeRepository.findByUserId(user.userId);
-      const isManager = await this.isUserManager(user.userId);
-      const clauses: Record<string, unknown>[] = [
-        { assignedTo: { $in: scope.ownerIds } },
-        { createdBy: { $in: scope.ownerIds } },
-        { followerIds: user.userId },
-      ];
-      if (isManager && employee?.teamId) {
-        clauses.push({ teamId: employee.teamId });
-      }
-      return { $or: clauses };
+      return {
+        $or: [
+          { assignedTo: { $in: scope.ownerIds } },
+          { createdBy: { $in: scope.ownerIds } },
+          { followerIds: user.userId },
+        ],
+      };
     }
 
     const isAdmin = await this.isUserAdmin(user.userId);
     if (isAdmin) {
       return {};
-    }
-
-    const employee = await this.employeeRepository.findByUserId(user.userId);
-    const isManager = await this.isUserManager(user.userId);
-
-    if (isManager && employee?.teamId) {
-      return {
-        $or: [
-          { assignedTo: user.userId },
-          { createdBy: user.userId },
-          { followerIds: user.userId },
-          { teamId: employee.teamId },
-        ],
-      };
     }
 
     return {
@@ -293,16 +282,6 @@ export class TasksService {
       ) {
         return;
       }
-      const employee = await this.employeeRepository.findByUserId(user.userId);
-      const isManager = await this.isUserManager(user.userId);
-      if (
-        isManager &&
-        employee?.teamId &&
-        task.teamId &&
-        task.teamId.toString() === employee.teamId.toString()
-      ) {
-        return;
-      }
       throw new AppError(
         ErrorCode.FORBIDDEN,
         'You do not have access to this task',
@@ -321,22 +300,99 @@ export class TasksService {
       return;
     }
 
-    const employee = await this.employeeRepository.findByUserId(user.userId);
-    const isManager = await this.isUserManager(user.userId);
-    if (
-      isManager &&
-      employee?.teamId &&
-      task.teamId &&
-      task.teamId.toString() === employee.teamId.toString()
-    ) {
-      return;
-    }
-
     throw new AppError(
       ErrorCode.FORBIDDEN,
       'You do not have access to this task',
       HttpStatus.FORBIDDEN,
     );
+  }
+
+  private async validateFollowerIds(
+    rawIds: string[] | undefined,
+    scope: DataScope | undefined,
+    session?: ClientSession,
+  ): Promise<Types.ObjectId[]> {
+    if (!rawIds || rawIds.length === 0) return [];
+    const uniqueIds: Types.ObjectId[] = [];
+    const seen = new Set<string>();
+    for (const rawId of rawIds) {
+      if (!Types.ObjectId.isValid(rawId)) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          `Invalid follower user ID: ${rawId}`,
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      if (!seen.has(rawId)) {
+        seen.add(rawId);
+        uniqueIds.push(new Types.ObjectId(rawId));
+      }
+    }
+
+    for (const followerId of uniqueIds) {
+      const userDoc = await this.userRepository.findById(followerId, session);
+      if (
+        !userDoc ||
+        userDoc.deletedAt ||
+        userDoc.status !== UserStatus.ACTIVE
+      ) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          'All follower users must exist and be active',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      if (
+        scope &&
+        scope.scopeLevel !== 'ORGANIZATION' &&
+        !scope.ownerIds.some((id) => id.equals(followerId))
+      ) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Cannot add follower outside your authorized reporting scope',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    }
+
+    return uniqueIds;
+  }
+
+  private async validateDependencyIds(
+    rawIds: string[] | undefined,
+    caller: AuthenticatedUser,
+    session?: ClientSession,
+  ): Promise<Types.ObjectId[]> {
+    if (!rawIds || rawIds.length === 0) return [];
+    const uniqueIds: Types.ObjectId[] = [];
+    const seen = new Set<string>();
+    for (const rawId of rawIds) {
+      if (!Types.ObjectId.isValid(rawId)) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          `Invalid dependency task ID: ${rawId}`,
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      if (!seen.has(rawId)) {
+        seen.add(rawId);
+        uniqueIds.push(new Types.ObjectId(rawId));
+      }
+    }
+
+    for (const depId of uniqueIds) {
+      const depTask = await this.taskRepository.findById(depId, session);
+      if (!depTask) {
+        throw new AppError(
+          ErrorCode.RESOURCE_NOT_FOUND,
+          'Dependency task not found',
+          HttpStatus.NOT_FOUND,
+        );
+      }
+      await this.verifyTaskAccess(depTask, caller);
+    }
+
+    return uniqueIds;
   }
 
   private async validateAssigneeUser(
@@ -459,6 +515,20 @@ export class TasksService {
     );
     const scopeCtx = await this.resolveScopeContext(caller);
     const assignedToId = new Types.ObjectId(dto.assignedTo);
+    if (assignedToId.toString() !== actorId.toString()) {
+      const canAssign = this.authorizationService
+        ? await this.authorizationService.hasPermissions(caller.roleIds, [
+            PermissionKeys.TASKS_ASSIGN,
+          ])
+        : await this.isUserAdmin(actorId);
+      if (!canAssign) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'TASKS_ASSIGN permission is required to assign tasks to other users',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    }
     const relatedToId = dto.relatedToId
       ? new Types.ObjectId(dto.relatedToId)
       : undefined;
@@ -525,12 +595,16 @@ export class TasksService {
       await this.verifyTaskAccess(parentTask, caller);
     }
 
-    const dependsOnIds = (dto.dependsOnTaskIds ?? [])
-      .filter((d) => Types.ObjectId.isValid(d))
-      .map((d) => new Types.ObjectId(d));
-    const followerIds = (dto.followerIds ?? [])
-      .filter((f) => Types.ObjectId.isValid(f))
-      .map((f) => new Types.ObjectId(f));
+    const dependsOnIds = await this.validateDependencyIds(
+      dto.dependsOnTaskIds,
+      caller,
+      session,
+    );
+    const followerIds = await this.validateFollowerIds(
+      dto.followerIds,
+      scopeCtx?.scope,
+      session,
+    );
 
     const taskData: Record<string, unknown> = {
       title: dto.title.trim(),
@@ -618,6 +692,7 @@ export class TasksService {
         .catch(() => undefined);
     }
 
+    await this.bumpAnalyticsEpoch();
     return TaskMapper.toResponse(created);
   }
 
@@ -764,7 +839,25 @@ export class TasksService {
   ): Promise<PaginatedResult<TaskResponse>> {
     const accessFilter = await this.buildAccessFilter(user);
     const employee = await this.employeeRepository.findByUserId(user.userId);
-    if (!employee?.teamId) {
+    const scope = this.dataScopeService
+      ? await this.dataScopeService.resolveCallerDataScope(user)
+      : null;
+
+    let teamScopeClause: Record<string, unknown> | null = null;
+    if (scope && scope.scopeLevel !== 'SELF' && scope.ownerIds.length > 0) {
+      teamScopeClause = employee?.teamId
+        ? {
+            $or: [
+              { assignedTo: { $in: scope.ownerIds } },
+              { teamId: employee.teamId },
+            ],
+          }
+        : { assignedTo: { $in: scope.ownerIds } };
+    } else if (employee?.teamId) {
+      teamScopeClause = { teamId: employee.teamId };
+    }
+
+    if (!teamScopeClause) {
       return {
         data: [],
         meta: buildPaginationMeta(0, queryDto.page ?? 1, queryDto.limit ?? 20),
@@ -774,7 +867,7 @@ export class TasksService {
     const queryClauses = this.buildQueryClausesFromDto(queryDto);
     const filter = this.combineClauses(
       accessFilter,
-      { teamId: employee.teamId },
+      teamScopeClause,
       ...queryClauses,
     );
 
@@ -1059,6 +1152,7 @@ export class TasksService {
       userAgent: null,
     });
 
+    await this.bumpAnalyticsEpoch();
     return TaskMapper.toResponse(updated);
   }
 
@@ -1278,6 +1372,7 @@ export class TasksService {
       userAgent: null,
     });
 
+    await this.bumpAnalyticsEpoch();
     return TaskMapper.toResponse(updated);
   }
 
@@ -1363,6 +1458,7 @@ export class TasksService {
         .catch(() => undefined);
     }
 
+    await this.bumpAnalyticsEpoch();
     return TaskMapper.toResponse(updated);
   }
 
@@ -1460,6 +1556,7 @@ export class TasksService {
       userAgent: null,
     });
 
+    await this.bumpAnalyticsEpoch();
     return { modifiedCount };
   }
 
@@ -1589,6 +1686,7 @@ export class TasksService {
       userAgent: null,
     });
 
+    await this.bumpAnalyticsEpoch();
     return { success: true };
   }
 
@@ -1793,8 +1891,10 @@ export class TasksService {
     user: AuthenticatedUser,
   ): Promise<TaskResponse> {
     const { taskId } = await this.loadAuthorizedTask(id, user);
-    const followerIds = Array.from(new Set(dto.followerIds)).map(
-      (f) => new Types.ObjectId(f),
+    const scopeCtx = await this.resolveScopeContext(user);
+    const followerIds = await this.validateFollowerIds(
+      dto.followerIds,
+      scopeCtx?.scope,
     );
     const updated = await this.taskRepository.updateById(taskId, {
       followerIds,
@@ -1808,9 +1908,7 @@ export class TasksService {
     user: AuthenticatedUser,
   ): Promise<TaskResponse> {
     const { taskId } = await this.loadAuthorizedTask(id, user);
-    const depIds = Array.from(new Set(dto.dependsOnTaskIds)).map(
-      (d) => new Types.ObjectId(d),
-    );
+    const depIds = await this.validateDependencyIds(dto.dependsOnTaskIds, user);
     if (this.taskCollaborationService && depIds.length > 0) {
       await this.taskCollaborationService.assertNoDependencyCycle(
         taskId,

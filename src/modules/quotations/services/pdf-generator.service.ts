@@ -85,7 +85,9 @@ export class PdfGeneratorService {
   async generatePdfBuffer(
     quotation: QuotationDocument | QuotationLean | PdfQuotationInput,
     companyName: string = 'Enterprise CRM',
+    options?: { canViewFinancial?: boolean },
   ): Promise<Buffer> {
+    const canViewFinancial = options?.canViewFinancial ?? true;
     const q = quotation as PdfQuotationInput;
     const currency = q.currency || 'INR';
 
@@ -111,16 +113,19 @@ export class PdfGeneratorService {
 
     q.items.forEach((item, idx: number) => {
       const qtyStr = unscaleQuantity(item.quantityScaled ?? 1000).toString();
-      const unitPriceStr = fromMinorUnits(
-        item.unitPriceMinor ?? 0,
-        currency,
-      ).toString();
+      const unitPriceStr = canViewFinancial
+        ? fromMinorUnits(item.unitPriceMinor ?? 0, currency).toString()
+        : 'Restricted';
       const discountMinor = item.discountMinor ?? item.discountAmountMinor ?? 0;
-      const discountStr = fromMinorUnits(discountMinor, currency).toString();
+      const discountStr = canViewFinancial
+        ? fromMinorUnits(discountMinor, currency).toString()
+        : 'Restricted';
       const taxBps = item.taxBasisPoints ?? item.taxRateBps ?? 0;
       const taxRateStr = `${(taxBps / 100).toFixed(2)}%`;
       const lineTotalMinor = item.lineGrandTotalMinor ?? item.totalMinor ?? 0;
-      const lineTotalStr = fromMinorUnits(lineTotalMinor, currency).toString();
+      const lineTotalStr = canViewFinancial
+        ? fromMinorUnits(lineTotalMinor, currency).toString()
+        : 'Restricted';
 
       itemsTableBody.push([
         { text: (idx + 1).toString(), style: 'tableRow', alignment: 'center' },
@@ -147,14 +152,30 @@ export class PdfGeneratorService {
     const totalTaxMinor = q.totalTaxAmountMinor ?? q.totalTaxMinor ?? 0;
     const grandTotalMinor = q.grandTotalMinor ?? q.totalAmountMinor ?? 0;
 
-    const subtotalStr = fromMinorUnits(q.subtotalMinor ?? 0, currency);
-    const discountStr = fromMinorUnits(q.totalDiscountMinor ?? 0, currency);
-    const taxableStr = fromMinorUnits(q.taxableAmountMinor ?? 0, currency);
-    const cgstStr = fromMinorUnits(cgstMinor, currency);
-    const sgstStr = fromMinorUnits(sgstMinor, currency);
-    const igstStr = fromMinorUnits(igstMinor, currency);
-    const totalTaxStr = fromMinorUnits(totalTaxMinor, currency);
-    const grandTotalStr = fromMinorUnits(grandTotalMinor, currency);
+    const subtotalStr = canViewFinancial
+      ? `${currency} ${fromMinorUnits(q.subtotalMinor ?? 0, currency)}`
+      : 'Restricted';
+    const discountStr = canViewFinancial
+      ? `- ${currency} ${fromMinorUnits(q.totalDiscountMinor ?? 0, currency)}`
+      : 'Restricted';
+    const taxableStr = canViewFinancial
+      ? `${currency} ${fromMinorUnits(q.taxableAmountMinor ?? 0, currency)}`
+      : 'Restricted';
+    const cgstStr = canViewFinancial
+      ? `${currency} ${fromMinorUnits(cgstMinor, currency)}`
+      : 'Restricted';
+    const sgstStr = canViewFinancial
+      ? `${currency} ${fromMinorUnits(sgstMinor, currency)}`
+      : 'Restricted';
+    const igstStr = canViewFinancial
+      ? `${currency} ${fromMinorUnits(igstMinor, currency)}`
+      : 'Restricted';
+    const totalTaxStr = canViewFinancial
+      ? `${currency} ${fromMinorUnits(totalTaxMinor, currency)}`
+      : 'Restricted';
+    const grandTotalStr = canViewFinancial
+      ? `${currency} ${fromMinorUnits(grandTotalMinor, currency)}`
+      : 'Restricted';
 
     const expiryDate = q.expiryDate || q.validUntil;
     const validUntilStr = expiryDate
@@ -327,14 +348,14 @@ export class PdfGeneratorService {
                   [
                     { text: 'Subtotal:', style: 'summaryLabel' },
                     {
-                      text: `${currency} ${subtotalStr}`,
+                      text: subtotalStr,
                       style: 'summaryValue',
                     },
                   ],
                   [
                     { text: 'Total Discount:', style: 'summaryLabel' },
                     {
-                      text: `- ${currency} ${discountStr}`,
+                      text: discountStr,
                       style: 'summaryValue',
                       color: '#059669',
                     },
@@ -342,7 +363,7 @@ export class PdfGeneratorService {
                   [
                     { text: 'Taxable Amount:', style: 'summaryLabel' },
                     {
-                      text: `${currency} ${taxableStr}`,
+                      text: taxableStr,
                       style: 'summaryValue',
                     },
                   ],
@@ -351,7 +372,7 @@ export class PdfGeneratorService {
                         [
                           { text: 'CGST:', style: 'summaryLabel' },
                           {
-                            text: `${currency} ${cgstStr}`,
+                            text: cgstStr,
                             style: 'summaryValue',
                           },
                         ],
@@ -362,7 +383,7 @@ export class PdfGeneratorService {
                         [
                           { text: 'SGST:', style: 'summaryLabel' },
                           {
-                            text: `${currency} ${sgstStr}`,
+                            text: sgstStr,
                             style: 'summaryValue',
                           },
                         ],
@@ -373,7 +394,7 @@ export class PdfGeneratorService {
                         [
                           { text: 'IGST:', style: 'summaryLabel' },
                           {
-                            text: `${currency} ${igstStr}`,
+                            text: igstStr,
                             style: 'summaryValue',
                           },
                         ],
@@ -382,14 +403,14 @@ export class PdfGeneratorService {
                   [
                     { text: 'Total Tax:', style: 'summaryLabel' },
                     {
-                      text: `${currency} ${totalTaxStr}`,
+                      text: totalTaxStr,
                       style: 'summaryValue',
                     },
                   ],
                   [
                     { text: 'Grand Total:', style: 'summaryTotalLabel' },
                     {
-                      text: `${currency} ${grandTotalStr}`,
+                      text: grandTotalStr,
                       style: 'summaryTotalValue',
                     },
                   ],

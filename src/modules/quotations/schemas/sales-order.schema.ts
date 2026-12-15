@@ -21,8 +21,14 @@ export class SalesOrder {
   })
   quotationId!: Types.ObjectId;
 
-  @Prop({ type: Types.ObjectId, ref: 'Company', required: true, index: true })
-  companyId!: Types.ObjectId;
+  @Prop({
+    type: Types.ObjectId,
+    ref: 'Company',
+    required: false,
+    default: null,
+    index: true,
+  })
+  companyId?: Types.ObjectId | null;
 
   @Prop({ type: Types.ObjectId, ref: 'Contact', required: true, index: true })
   contactId!: Types.ObjectId;
@@ -98,4 +104,13 @@ export class SalesOrder {
 
 export const SalesOrderSchema = SchemaFactory.createForClass(SalesOrder);
 SalesOrderSchema.index({ companyId: 1, status: 1, deletedAt: 1 });
-SalesOrderSchema.index({ companyId: 1, orderNumber: 1 }, { unique: true });
+SalesOrderSchema.index(
+  { companyId: 1, orderNumber: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { deletedAt: null },
+    name: 'uidx_sales_orders_company_order_number',
+  },
+);
+SalesOrderSchema.index({ dealId: 1, deletedAt: 1 });
+SalesOrderSchema.index({ ownerId: 1, status: 1, deletedAt: 1 });

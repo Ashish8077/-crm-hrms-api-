@@ -15,25 +15,23 @@ describe('QuotationsController', () => {
   let controller: QuotationsController;
   let service: jest.Mocked<QuotationsService>;
 
-  const companyId = new Types.ObjectId();
   const userId = new Types.ObjectId();
   const quoteId = new Types.ObjectId();
 
   const mockAuthenticatedReq = {
     user: {
       userId,
-      companyId,
       sessionId: new Types.ObjectId(),
       roleIds: [new Types.ObjectId()],
     },
     headers: {
-      'x-company-id': companyId.toString(),
+      'x-company-id': new Types.ObjectId().toString(),
     },
   } as unknown as AuthenticatedRequest;
 
   const mockQuoteResponse = {
     id: quoteId.toString(),
-    quoteNumber: 'QT-2026-0001',
+    quoteNumber: 'QT-ORG-2026-0001',
     status: QuotationStatus.DRAFT,
     grandTotal: 1000,
     items: [],
@@ -74,7 +72,7 @@ describe('QuotationsController', () => {
             reviewApproval: jest.fn().mockResolvedValue(mockQuoteResponse),
             getPortalView: jest
               .fn()
-              .mockResolvedValue({ quoteNumber: 'QT-2026-0001' }),
+              .mockResolvedValue({ quoteNumber: 'QT-ORG-2026-0001' }),
             respondPortal: jest
               .fn()
               .mockResolvedValue({ success: true, message: 'Accepted' }),
@@ -86,7 +84,6 @@ describe('QuotationsController', () => {
             getActivityHistory: jest.fn().mockResolvedValue([]),
             softDelete: jest.fn().mockResolvedValue({ message: 'Deleted' }),
             handleEmailWebhook: jest.fn().mockResolvedValue({ success: true }),
-            isUserAdminOrManager: jest.fn().mockResolvedValue(true),
           },
         },
       ],
@@ -104,7 +101,7 @@ describe('QuotationsController', () => {
     it('getPortalView should call service.getPortalView without auth context', async () => {
       const result = await controller.getPortalView('valid-token');
       expect(service.getPortalView).toHaveBeenCalledWith('valid-token');
-      expect(result.quoteNumber).toBe('QT-2026-0001');
+      expect(result.quoteNumber).toBe('QT-ORG-2026-0001');
     });
 
     it('respondPortal should call service.respondPortal', async () => {
@@ -126,8 +123,8 @@ describe('QuotationsController', () => {
     });
   });
 
-  describe('CRUD Endpoints', () => {
-    it('create should call service.create with authenticated user and company', async () => {
+  describe('CRUD & Security Endpoints', () => {
+    it('create should pass req.user without trusting x-company-id header', async () => {
       const dto: CreateQuotationDto = {
         contactId: new Types.ObjectId().toString(),
         buyerState: 'DL',
@@ -135,30 +132,56 @@ describe('QuotationsController', () => {
         items: [],
       };
       const result = await controller.create(dto, mockAuthenticatedReq);
-      expect(service.create).toHaveBeenCalled();
+      expect(service.create).toHaveBeenCalledWith(
+        dto,
+        mockAuthenticatedReq.user,
+        { ipAddress: null, userAgent: null },
+      );
       expect(result.id).toBe(quoteId.toString());
     });
 
-    it('findById should call service.findById', async () => {
+    it('findById should call service.findById with req.user', async () => {
       const result = await controller.findById(quoteId, mockAuthenticatedReq);
-      expect(service.findById).toHaveBeenCalled();
+      expect(service.findById).toHaveBeenCalledWith(
+        quoteId,
+        mockAuthenticatedReq.user,
+      );
       expect(result.id).toBe(quoteId.toString());
     });
 
-    it('convertToOrder should call service.convertToOrder', async () => {
+    it('convertToOrder should call service.convertToOrder with req.user', async () => {
       const result = await controller.convertToOrder(
         quoteId,
         {},
         mockAuthenticatedReq,
       );
-      expect(service.convertToOrder).toHaveBeenCalled();
+      expect(service.convertToOrder).toHaveBeenCalledWith(
+        quoteId,
+        {},
+        mockAuthenticatedReq.user,
+        { ipAddress: null, userAgent: null },
+      );
       expect(result.quotation).toBeDefined();
     });
 
-    it('softDelete should call service.softDelete', async () => {
+    it('softDelete should call service.softDelete with req.user', async () => {
       const result = await controller.softDelete(quoteId, mockAuthenticatedReq);
-      expect(service.softDelete).toHaveBeenCalled();
+      expect(service.softDelete).toHaveBeenCalledWith(
+        quoteId,
+        mockAuthenticatedReq.user,
+        { ipAddress: null, userAgent: null },
+      );
       expect(result.message).toBe('Deleted');
+    });
+
+    it('handleEmailWebhook should forward signature and timestamp headers', async () => {
+      const payload = { messageId: 'm1', event: 'delivered' };
+      await controller.handleEmailWebhook(payload, 'sig-abc', '1700000000');
+      expect(service.handleEmailWebhook).toHaveBeenCalledWith(
+        payload,
+        'sig-abc',
+        '1700000000',
+      );
     });
   });
 });

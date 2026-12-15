@@ -39,11 +39,9 @@ export class SalesQuotaRepository {
     const filter: Record<string, unknown> = {
       userId: { $in: userIds },
       year,
+      month: month !== undefined ? month : null,
       deletedAt: null,
     };
-    if (month !== undefined && month !== null) {
-      filter.month = month;
-    }
     if (currency) {
       filter.currency = currency.toUpperCase();
     }

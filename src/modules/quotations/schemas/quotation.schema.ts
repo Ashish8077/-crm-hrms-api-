@@ -35,9 +35,15 @@ export class Quotation {
   @Prop({ type: Boolean, required: true, default: true, index: true })
   isLatestRevision!: boolean;
 
-  // ── Multi-Tenant & Scoping References ────────────────────────────────────
-  @Prop({ type: Types.ObjectId, ref: 'Company', required: true, index: true })
-  companyId!: Types.ObjectId;
+  // ── CRM Entity & Ownership References ────────────────────────────────────
+  @Prop({
+    type: Types.ObjectId,
+    ref: 'Company',
+    required: false,
+    default: null,
+    index: true,
+  })
+  companyId?: Types.ObjectId | null;
 
   @Prop({ type: Types.ObjectId, ref: 'Contact', required: true, index: true })
   contactId!: Types.ObjectId;
@@ -224,8 +230,12 @@ export const QuotationSchema = SchemaFactory.createForClass(Quotation);
 
 // Compound ESR Indexes
 QuotationSchema.index(
-  { companyId: 1, quoteNumber: 1 },
-  { unique: true, name: 'uidx_quotes_company_number' },
+  { companyId: 1, quoteNumber: 1, revisionNumber: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { deletedAt: null },
+    name: 'uidx_quotes_company_number',
+  },
 );
 
 QuotationSchema.index(
@@ -269,4 +279,9 @@ QuotationSchema.index(
 QuotationSchema.index(
   { companyId: 1, approvalStatus: 1, currentApprovalTier: 1, deletedAt: 1 },
   { name: 'idx_quotes_approval_queue' },
+);
+
+QuotationSchema.index(
+  { ownerId: 1, isLatestRevision: 1, status: 1, deletedAt: 1 },
+  { name: 'idx_quotes_owner_latest_status' },
 );

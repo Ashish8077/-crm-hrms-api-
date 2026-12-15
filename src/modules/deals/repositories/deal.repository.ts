@@ -53,9 +53,7 @@ export class DealRepository {
     }
 
     if (scoped.scopeLevel === 'ORGANIZATION') {
-      return {
-        $or: [{ ownerId: { $in: scoped.ownerIds } }, { ownerId: null }],
-      };
+      return null;
     }
 
     return {

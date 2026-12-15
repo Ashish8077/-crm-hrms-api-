@@ -14,31 +14,34 @@ export class QuotationSequenceRepository {
   ) {}
 
   async getNextQuoteNumber(
-    companyId: Types.ObjectId,
+    _legacyCompanyId?: Types.ObjectId | null,
     year = new Date().getFullYear(),
     session?: ClientSession,
   ): Promise<string> {
-    const key = `QT-${companyId.toString()}-${year}`;
+    // Organization-wide monotonic sequence prevents collisions across CRM Companies
+    // and guarantees clean QT-ORG-YYYY-NNNN numbering while preserving legacy docs.
+    const key = `QT-ORG-${year}`;
 
     const query = this.sequenceModel.findOneAndUpdate(
       { key },
       { $inc: { seq: 1 } },
-      { upsert: true, new: true, setDefaultsOnInsert: true },
+      { upsert: true, returnDocument: 'after' },
     );
     if (session) query.session(session);
 
     const doc = await query.exec();
-    return `QT-${year}-${doc.seq}`;
+    return `QT-ORG-${year}-${String(doc.seq).padStart(4, '0')}`;
   }
 
   async getNextSequence(
-    companyId: Types.ObjectId,
-    session?: ClientSession,
+    companyIdOrSession?: Types.ObjectId | ClientSession | null,
+    sessionArg?: ClientSession,
   ): Promise<string> {
-    return this.getNextQuoteNumber(
-      companyId,
-      new Date().getFullYear(),
-      session,
-    );
+    const isClientSession =
+      companyIdOrSession &&
+      typeof companyIdOrSession === 'object' &&
+      'inTransaction' in companyIdOrSession;
+    const session = isClientSession ? companyIdOrSession : sessionArg;
+    return this.getNextQuoteNumber(null, new Date().getFullYear(), session);
   }
 }

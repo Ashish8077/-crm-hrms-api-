@@ -6,6 +6,7 @@ import { Role } from '../../roles/schemas/role.schema';
 import { SystemRole } from '../../roles/constants/role.constant';
 import { User } from '../../users/schemas/user.schema';
 import { Employee } from '../../employees/schemas/employee.schema';
+import { Permission } from '../../permissions/schemas/permission.schema';
 import { AuthenticatedUser } from '../../auth/types/auth-request.type';
 
 describe('DataScopeService', () => {
@@ -24,8 +25,23 @@ describe('DataScopeService', () => {
     find: jest.fn(),
   };
 
+  const mockPermissionModel = {
+    find: jest.fn(),
+  };
+
+  const makeFindExec = (rows: unknown[]) => ({
+    select: () => ({
+      lean: () => ({
+        exec: jest.fn().mockResolvedValue(rows),
+      }),
+    }),
+    lean: () => ({
+      exec: jest.fn().mockResolvedValue(rows),
+    }),
+  });
+
   beforeEach(async () => {
-    jest.clearAllMocks();
+    jest.resetAllMocks();
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -42,6 +58,10 @@ describe('DataScopeService', () => {
           provide: getModelToken(Employee.name),
           useValue: mockEmployeeModel,
         },
+        {
+          provide: getModelToken(Permission.name),
+          useValue: mockPermissionModel,
+        },
       ],
     }).compile();
 
@@ -54,23 +74,12 @@ describe('DataScopeService', () => {
     const allUser1 = new Types.ObjectId();
     const allUser2 = new Types.ObjectId();
 
-    mockRoleModel.find.mockReturnValue({
-      lean: () => ({
-        exec: jest
-          .fn()
-          .mockResolvedValue([{ _id: roleId, key: SystemRole.SUPER_ADMIN }]),
-      }),
-    });
-
-    mockUserModel.find.mockReturnValue({
-      select: () => ({
-        lean: () => ({
-          exec: jest
-            .fn()
-            .mockResolvedValue([{ _id: allUser1 }, { _id: allUser2 }]),
-        }),
-      }),
-    });
+    mockRoleModel.find.mockReturnValue(
+      makeFindExec([{ _id: roleId, key: SystemRole.SUPER_ADMIN }]),
+    );
+    mockUserModel.find.mockReturnValue(
+      makeFindExec([{ _id: allUser1 }, { _id: allUser2 }]),
+    );
 
     const caller: AuthenticatedUser = {
       userId: callerId,
@@ -90,21 +99,10 @@ describe('DataScopeService', () => {
     const callerId = new Types.ObjectId();
     const roleId = new Types.ObjectId();
 
-    mockRoleModel.find.mockReturnValue({
-      lean: () => ({
-        exec: jest
-          .fn()
-          .mockResolvedValue([{ _id: roleId, key: SystemRole.HR_MANAGER }]),
-      }),
-    });
-
-    mockUserModel.find.mockReturnValue({
-      select: () => ({
-        lean: () => ({
-          exec: jest.fn().mockResolvedValue([{ _id: callerId }]),
-        }),
-      }),
-    });
+    mockRoleModel.find.mockReturnValue(
+      makeFindExec([{ _id: roleId, key: SystemRole.HR_MANAGER }]),
+    );
+    mockUserModel.find.mockReturnValue(makeFindExec([{ _id: callerId }]));
 
     const caller: AuthenticatedUser = {
       userId: callerId,
@@ -115,7 +113,8 @@ describe('DataScopeService', () => {
     const scope = await service.resolveCallerDataScope(caller);
 
     expect(scope.scopeLevel).toBe('ORGANIZATION');
-    expect(scope.canViewFinancial).toBe(false); // HR cannot view CRM financial amounts
+    expect(scope.canViewFinancial).toBe(false);
+    expect(scope.canAccessHRData).toBe(true);
   });
 
   it('should resolve TEAM scope for SALES_MANAGER with subordinates via BFS', async () => {
@@ -125,41 +124,20 @@ describe('DataScopeService', () => {
     const sub1EmpId = new Types.ObjectId();
     const roleId = new Types.ObjectId();
 
-    mockRoleModel.find.mockReturnValue({
-      lean: () => ({
-        exec: jest
-          .fn()
-          .mockResolvedValue([{ _id: roleId, key: SystemRole.SALES_MANAGER }]),
-      }),
-    });
-
-    // Manager employee record
-    mockEmployeeModel.findOne.mockReturnValue({
-      select: () => ({
-        lean: () => ({
-          exec: jest.fn().mockResolvedValue({ _id: managerEmpId }),
-        }),
-      }),
-    });
-
-    // Subordinates
+    mockRoleModel.find.mockReturnValue(
+      makeFindExec([{ _id: roleId, key: SystemRole.SALES_MANAGER }]),
+    );
+    mockUserModel.find.mockReturnValue(
+      makeFindExec([{ _id: managerUserId }, { _id: sub1UserId }]),
+    );
+    mockEmployeeModel.findOne.mockReturnValue(
+      makeFindExec({ _id: managerEmpId } as never),
+    );
     mockEmployeeModel.find
-      .mockReturnValueOnce({
-        select: () => ({
-          lean: () => ({
-            exec: jest
-              .fn()
-              .mockResolvedValue([{ _id: sub1EmpId, userId: sub1UserId }]),
-          }),
-        }),
-      })
-      .mockReturnValueOnce({
-        select: () => ({
-          lean: () => ({
-            exec: jest.fn().mockResolvedValue([]),
-          }),
-        }),
-      });
+      .mockReturnValueOnce(
+        makeFindExec([{ _id: sub1EmpId, userId: sub1UserId }]),
+      )
+      .mockReturnValueOnce(makeFindExec([]));
 
     const caller: AuthenticatedUser = {
       userId: managerUserId,
@@ -170,158 +148,238 @@ describe('DataScopeService', () => {
     const scope = await service.resolveCallerDataScope(caller);
 
     expect(scope.scopeLevel).toBe('TEAM');
-    expect(scope.ownerIds).toHaveLength(2); // manager + subordinate
+    expect(scope.ownerIds).toHaveLength(2);
     expect(scope.canViewFinancial).toBe(true);
   });
 
-  it('should resolve SELF scope for SALES_EXECUTIVE', async () => {
+  it('should resolve SELF scope for SALES_EXECUTIVE even if another employee references them', async () => {
     const execUserId = new Types.ObjectId();
     const roleId = new Types.ObjectId();
 
-    mockRoleModel.find.mockReturnValue({
-      lean: () => ({
-        exec: jest
-          .fn()
-          .mockResolvedValue([
-            { _id: roleId, key: SystemRole.SALES_EXECUTIVE },
-          ]),
-      }),
-    });
+    mockRoleModel.find.mockReturnValue(
+      makeFindExec([{ _id: roleId, key: SystemRole.SALES_EXECUTIVE }]),
+    );
+    mockUserModel.find.mockReturnValue(makeFindExec([{ _id: execUserId }]));
 
-    // No subordinates
-    mockEmployeeModel.findOne.mockReturnValue({
-      select: () => ({
-        lean: () => ({
-          exec: jest.fn().mockResolvedValue(null),
-        }),
-      }),
-    });
-
-    const caller: AuthenticatedUser = {
+    const scope = await service.resolveCallerDataScope({
       userId: execUserId,
       roleIds: [roleId],
       sessionId: new Types.ObjectId(),
-    };
-
-    const scope = await service.resolveCallerDataScope(caller);
+    });
 
     expect(scope.scopeLevel).toBe('SELF');
     expect(scope.ownerIds).toHaveLength(1);
     expect(scope.ownerIds[0].equals(execUserId)).toBe(true);
     expect(scope.canViewFinancial).toBe(true);
     expect(scope.canAccessHRData).toBe(false);
+    // Executives never even trigger reporting-tree traversal for escalation
+    expect(mockEmployeeModel.find).not.toHaveBeenCalled();
   });
 
-  it('should resolve SALES_DEPARTMENT scope for SALES_HEAD scoped strictly to Sales department members', async () => {
-    const headUserId = new Types.ObjectId();
-    const headEmpId = new Types.ObjectId();
-    const salesDeptId = new Types.ObjectId();
-    const mgrUserId = new Types.ObjectId();
-    const execUserId = new Types.ObjectId();
+  it('P0-Strict: isolates peer Sales Heads in the same departmentId and fails closed when Sales Head lacks Employee profile', async () => {
+    const head1UserId = new Types.ObjectId();
+    const head1EmpId = new Types.ObjectId();
+    const head2UserId = new Types.ObjectId();
+    const head1MgrUserId = new Types.ObjectId();
     const roleId = new Types.ObjectId();
 
-    mockRoleModel.find.mockReturnValue({
-      lean: () => ({
-        exec: jest
-          .fn()
-          .mockResolvedValue([{ _id: roleId, key: SystemRole.SALES_HEAD }]),
-      }),
-    });
+    mockRoleModel.find.mockReturnValue(
+      makeFindExec([{ _id: roleId, key: SystemRole.SALES_HEAD }]),
+    );
 
-    mockEmployeeModel.findOne.mockReturnValue({
-      select: () => ({
-        lean: () => ({
-          exec: jest
-            .fn()
-            .mockResolvedValue({ _id: headEmpId, departmentId: salesDeptId }),
-        }),
-      }),
-    });
-
+    mockEmployeeModel.findOne.mockReturnValueOnce(
+      makeFindExec({ _id: head1EmpId } as never),
+    );
     mockEmployeeModel.find
-      .mockReturnValueOnce({
-        select: () => ({
-          lean: () => ({
-            exec: jest.fn().mockResolvedValue([
-              { _id: new Types.ObjectId(), userId: mgrUserId },
-              { _id: new Types.ObjectId(), userId: execUserId },
-            ]),
-          }),
-        }),
-      })
-      .mockReturnValueOnce({
-        select: () => ({
-          lean: () => ({
-            exec: jest.fn().mockResolvedValue([]),
-          }),
-        }),
-      })
-      .mockReturnValueOnce({
-        select: () => ({
-          lean: () => ({
-            exec: jest.fn().mockResolvedValue([]),
-          }),
-        }),
-      })
-      .mockReturnValue({
-        select: () => ({
-          lean: () => ({
-            exec: jest.fn().mockResolvedValue([]),
-          }),
-        }),
-      });
+      .mockReturnValueOnce(
+        makeFindExec([{ _id: new Types.ObjectId(), userId: head1MgrUserId }]),
+      )
+      .mockReturnValueOnce(makeFindExec([]));
+    mockUserModel.find.mockReturnValue(
+      makeFindExec([{ _id: head1UserId }, { _id: head1MgrUserId }]),
+    );
 
-    const caller: AuthenticatedUser = {
-      userId: headUserId,
+    const head1Scope = await service.resolveCallerDataScope({
+      userId: head1UserId,
       roleIds: [roleId],
       sessionId: new Types.ObjectId(),
-    };
+    });
 
-    const scope = await service.resolveCallerDataScope(caller);
+    expect(head1Scope.scopeLevel).toBe('SALES_DEPARTMENT');
+    expect(head1Scope.ownerIds.map((id) => id.toString())).toEqual([
+      head1UserId.toString(),
+      head1MgrUserId.toString(),
+    ]);
+    expect(head1Scope.ownerIds.map((id) => id.toString())).not.toContain(
+      head2UserId.toString(),
+    );
 
-    expect(scope.scopeLevel).toBe('SALES_DEPARTMENT');
-    expect(scope.ownerIds.map((id) => id.toString())).toEqual(
-      expect.arrayContaining([
-        headUserId.toString(),
-        mgrUserId.toString(),
-        execUserId.toString(),
+    // Fail-closed: Sales Head without an Employee record only sees own callerUserId
+    mockEmployeeModel.findOne.mockReturnValueOnce(makeFindExec(null as never));
+    mockUserModel.find.mockReturnValueOnce(
+      makeFindExec([{ _id: head2UserId }]),
+    );
+
+    const unlinkedHeadScope = await service.resolveCallerDataScope({
+      userId: head2UserId,
+      roleIds: [roleId],
+      sessionId: new Types.ObjectId(),
+    });
+    expect(unlinkedHeadScope.scopeLevel).toBe('SALES_DEPARTMENT');
+    expect(unlinkedHeadScope.ownerIds.map((id) => id.toString())).toEqual([
+      head2UserId.toString(),
+    ]);
+  });
+
+  it('P0-Strict: excludes inactive/locked users, handles cycles safely, and supports deep Business Head trees', async () => {
+    const bhUserId = new Types.ObjectId();
+    const bhEmpId = new Types.ObjectId();
+    const bhRoleId = new Types.ObjectId();
+    const hopEmpIds = Array.from({ length: 6 }, () => new Types.ObjectId());
+    const hopUserIds = Array.from({ length: 6 }, () => new Types.ObjectId());
+
+    mockRoleModel.find.mockReturnValueOnce(
+      makeFindExec([{ _id: bhRoleId, key: 'business-head' }]),
+    );
+    mockUserModel.find
+      .mockReturnValueOnce(makeFindExec([{ _id: bhUserId }]))
+      .mockReturnValueOnce(
+        // Hop 5 user is locked/inactive so only hops 0..4 return
+        makeFindExec(hopUserIds.slice(0, 5).map((_id) => ({ _id }))),
+      );
+    mockEmployeeModel.findOne.mockReturnValueOnce(
+      makeFindExec({ _id: bhEmpId } as never),
+    );
+    for (let i = 0; i < 6; i++) {
+      mockEmployeeModel.find.mockReturnValueOnce(
+        makeFindExec([{ _id: hopEmpIds[i], userId: hopUserIds[i] }]),
+      );
+    }
+    mockEmployeeModel.find.mockReturnValueOnce(makeFindExec([]));
+
+    const bhScope = await service.resolveCallerDataScope({
+      userId: bhUserId,
+      roleIds: [bhRoleId],
+      sessionId: new Types.ObjectId(),
+    });
+
+    expect(bhScope.scopeLevel).toBe('SALES_ORGANIZATION');
+    expect(bhScope.ownerIds).toHaveLength(6); // Business Head + hops 0..4
+    expect(bhScope.ownerIds.map((id) => id.toString())).not.toContain(
+      hopUserIds[5].toString(),
+    );
+  });
+
+  it('P0-Strict: mixed HR + Sales Executive user never inherits HR ORGANIZATION ownerIds into CRM scope', async () => {
+    const mixedUserId = new Types.ObjectId();
+    const hrRoleId = new Types.ObjectId();
+    const execRoleId = new Types.ObjectId();
+
+    mockRoleModel.find.mockReturnValueOnce(
+      makeFindExec([
+        { _id: hrRoleId, key: SystemRole.HR },
+        { _id: execRoleId, key: SystemRole.SALES_EXECUTIVE },
       ]),
     );
-    expect(scope.canViewFinancial).toBe(true);
-    expect(scope.canAccessHRData).toBe(false);
+    mockUserModel.find.mockReturnValueOnce(
+      makeFindExec([{ _id: mixedUserId }]),
+    );
+
+    const mixedScope = await service.resolveCallerDataScope({
+      userId: mixedUserId,
+      roleIds: [hrRoleId, execRoleId],
+      sessionId: new Types.ObjectId(),
+    });
+
+    expect(mixedScope.scopeLevel).toBe('SELF');
+    expect(mixedScope.ownerIds.map((id) => id.toString())).toEqual([
+      mixedUserId.toString(),
+    ]);
+    expect(mixedScope.canViewFinancial).toBe(true);
+    expect(mixedScope.canAccessHRData).toBe(true);
   });
 
   it('CRITICAL: empty ownerIds never results in unrestricted access', async () => {
     const callerId = new Types.ObjectId();
     const roleId = new Types.ObjectId();
 
-    mockRoleModel.find.mockReturnValue({
-      lean: () => ({
-        exec: jest
-          .fn()
-          .mockResolvedValue([{ _id: roleId, key: SystemRole.SUPER_ADMIN }]),
-      }),
-    });
+    mockRoleModel.find.mockReturnValue(
+      makeFindExec([{ _id: roleId, key: SystemRole.SUPER_ADMIN }]),
+    );
+    mockUserModel.find.mockReturnValue(makeFindExec([]));
 
-    // DB has no active users
-    mockUserModel.find.mockReturnValue({
-      select: () => ({
-        lean: () => ({
-          exec: jest.fn().mockResolvedValue([]),
-        }),
-      }),
-    });
-
-    const caller: AuthenticatedUser = {
+    const scope = await service.resolveCallerDataScope({
       userId: callerId,
       roleIds: [roleId],
       sessionId: new Types.ObjectId(),
-    };
+    });
 
-    const scope = await service.resolveCallerDataScope(caller);
-
-    // Guaranteed empty array - in MongoDB this evaluates to { $in: [] } yielding 0 records
     expect(scope.ownerIds).toEqual([]);
     expect(scope.ownerIds).toHaveLength(0);
+  });
+
+  it('P0-Security: non-HR custom role without financial permissions NEVER receives canViewFinancial=true in SELF or TEAM scope', async () => {
+    const customUserId = new Types.ObjectId();
+    const customRoleId = new Types.ObjectId();
+    const taskViewPermId = new Types.ObjectId();
+    const taskAssignPermId = new Types.ObjectId();
+
+    // 1. SELF scope custom role with tasks.view only
+    mockRoleModel.find.mockReturnValueOnce(
+      makeFindExec([
+        {
+          _id: customRoleId,
+          key: 'task-viewer',
+          permissionIds: [taskViewPermId],
+        },
+      ]),
+    );
+    mockPermissionModel.find.mockReturnValueOnce(
+      makeFindExec([{ key: 'tasks.view', module: 'tasks' }]),
+    );
+    mockUserModel.find.mockReturnValueOnce(
+      makeFindExec([{ _id: customUserId }]),
+    );
+
+    const selfScope = await service.resolveCallerDataScope({
+      userId: customUserId,
+      roleIds: [customRoleId],
+      sessionId: new Types.ObjectId(),
+    });
+    expect(selfScope.scopeLevel).toBe('SELF');
+    expect(selfScope.canViewFinancial).toBe(false);
+
+    // 2. TEAM scope custom coordinator with tasks.assign only (managerial CRM capability, NO financial module)
+    const coordEmpId = new Types.ObjectId();
+    mockRoleModel.find.mockReturnValueOnce(
+      makeFindExec([
+        {
+          _id: customRoleId,
+          key: 'activity-coordinator',
+          permissionIds: [taskViewPermId, taskAssignPermId],
+        },
+      ]),
+    );
+    mockPermissionModel.find.mockReturnValueOnce(
+      makeFindExec([
+        { key: 'tasks.view', module: 'tasks' },
+        { key: 'tasks.assign', module: 'tasks' },
+      ]),
+    );
+    mockUserModel.find
+      .mockReturnValueOnce(makeFindExec([{ _id: customUserId }]))
+      .mockReturnValueOnce(makeFindExec([{ _id: customUserId }]));
+    mockEmployeeModel.findOne.mockReturnValueOnce(
+      makeFindExec({ _id: coordEmpId } as never),
+    );
+    mockEmployeeModel.find.mockReturnValueOnce(makeFindExec([]));
+
+    const teamScope = await service.resolveCallerDataScope({
+      userId: customUserId,
+      roleIds: [customRoleId],
+      sessionId: new Types.ObjectId(),
+    });
+    expect(teamScope.scopeLevel).toBe('TEAM');
+    expect(teamScope.canViewFinancial).toBe(false);
   });
 });

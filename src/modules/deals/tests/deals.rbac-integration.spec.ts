@@ -17,6 +17,7 @@ import { DashboardCacheService } from '../../dashboard/services/dashboard-cache.
 import { SalesDashboardAnalyticsService } from '../../dashboard/services/sales-dashboard-analytics.service';
 import { LeadsService } from '../../leads/leads.service';
 import { LeadStatus } from '../../leads/constants/lead-status.constant';
+import { EmploymentStatus } from '../../employees/constants/employee.constant';
 import { UserStatus } from '../../users/constants/user-status.constant';
 import { SystemRole } from '../../roles/constants/role.constant';
 import { PermissionKeys } from '../../permissions/constants/permission.constant';
@@ -70,6 +71,7 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
 
   // ── Shared Actors & Hierarchy Fixtures ────────────────────────────────────
   const superAdminId = new Types.ObjectId();
+  const businessHeadId = new Types.ObjectId();
   const salesHeadId = new Types.ObjectId();
   const managerAId = new Types.ObjectId();
   const managerBId = new Types.ObjectId();
@@ -79,6 +81,7 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
   const employeeId = new Types.ObjectId();
 
   const superAdminRoleId = new Types.ObjectId();
+  const businessHeadRoleId = new Types.ObjectId();
   const salesHeadRoleId = new Types.ObjectId();
   const salesManagerRoleId = new Types.ObjectId();
   const salesExecRoleId = new Types.ObjectId();
@@ -87,6 +90,7 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
 
   const salesDeptId = new Types.ObjectId();
 
+  const businessHeadEmpId = new Types.ObjectId();
   const salesHeadEmpId = new Types.ObjectId();
   const managerAEmpId = new Types.ObjectId();
   const managerBEmpId = new Types.ObjectId();
@@ -103,6 +107,7 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
   });
 
   const superAdminCaller = makeCaller(superAdminId, [superAdminRoleId]);
+  const businessHeadCaller = makeCaller(businessHeadId, [businessHeadRoleId]);
   const salesHeadCaller = makeCaller(salesHeadId, [salesHeadRoleId]);
   const managerACaller = makeCaller(managerAId, [salesManagerRoleId]);
   const execA1Caller = makeCaller(execA1Id, [salesExecRoleId]);
@@ -116,6 +121,7 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
 
   const roleRecords = [
     { _id: superAdminRoleId, key: SystemRole.SUPER_ADMIN, isActive: true },
+    { _id: businessHeadRoleId, key: SystemRole.BUSINESS_HEAD, isActive: true },
     { _id: salesHeadRoleId, key: SystemRole.SALES_HEAD, isActive: true },
     { _id: salesManagerRoleId, key: SystemRole.SALES_MANAGER, isActive: true },
     { _id: salesExecRoleId, key: SystemRole.SALES_EXECUTIVE, isActive: true },
@@ -128,6 +134,13 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
       _id: superAdminId,
       email: 'superadmin@test.com',
       roleIds: [superAdminRoleId],
+      status: UserStatus.ACTIVE,
+      deletedAt: null,
+    },
+    {
+      _id: businessHeadId,
+      email: 'bh@test.com',
+      roleIds: [businessHeadRoleId],
       status: UserStatus.ACTIVE,
       deletedAt: null,
     },
@@ -184,13 +197,25 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
 
   const employeeRecords = [
     {
+      _id: businessHeadEmpId,
+      userId: businessHeadId,
+      firstName: 'Vikram',
+      lastName: 'BusinessHead',
+      workEmail: 'bh@test.com',
+      departmentId: salesDeptId,
+      reportingManagerId: null,
+      employmentStatus: EmploymentStatus.ACTIVE,
+      deletedAt: null,
+    },
+    {
       _id: salesHeadEmpId,
       userId: salesHeadId,
       firstName: 'Rahul',
       lastName: 'Head',
       workEmail: 'head@test.com',
       departmentId: salesDeptId,
-      reportingManagerId: null,
+      reportingManagerId: businessHeadEmpId,
+      employmentStatus: EmploymentStatus.ACTIVE,
       deletedAt: null,
     },
     {
@@ -201,6 +226,7 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
       workEmail: 'mgr.a@test.com',
       departmentId: salesDeptId,
       reportingManagerId: salesHeadEmpId,
+      employmentStatus: EmploymentStatus.ACTIVE,
       deletedAt: null,
     },
     {
@@ -211,6 +237,7 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
       workEmail: 'mgr.b@test.com',
       departmentId: salesDeptId,
       reportingManagerId: salesHeadEmpId,
+      employmentStatus: EmploymentStatus.ACTIVE,
       deletedAt: null,
     },
     {
@@ -221,6 +248,7 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
       workEmail: 'exec.a1@test.com',
       departmentId: salesDeptId,
       reportingManagerId: managerAEmpId,
+      employmentStatus: EmploymentStatus.ACTIVE,
       deletedAt: null,
     },
     {
@@ -231,6 +259,7 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
       workEmail: 'exec.b1@test.com',
       departmentId: salesDeptId,
       reportingManagerId: managerBEmpId,
+      employmentStatus: EmploymentStatus.ACTIVE,
       deletedAt: null,
     },
   ];
@@ -345,6 +374,17 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
 
   const rolePermissionsMap: Record<string, string[]> = {
     [SystemRole.SUPER_ADMIN]: Object.values(PermissionKeys),
+    [SystemRole.BUSINESS_HEAD]: Object.values(PermissionKeys).filter(
+      (k) =>
+        k.startsWith('deals.') ||
+        k.startsWith('leads.') ||
+        k.startsWith('contacts.') ||
+        k.startsWith('companies.') ||
+        k.startsWith('quotations.') ||
+        k.startsWith('sales_orders.') ||
+        k.startsWith('sales.') ||
+        k.startsWith('reports.'),
+    ),
     [SystemRole.SALES_HEAD]: [
       PermissionKeys.DEALS_VIEW,
       PermissionKeys.DEALS_CREATE,
@@ -577,7 +617,13 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
             .mockResolvedValue({ _id: execA1Id, status: UserStatus.ACTIVE }),
         } as unknown as UserRepository,
         {
-          findActiveByIds: jest.fn().mockResolvedValue([]),
+          findActiveByIds: jest
+            .fn()
+            .mockImplementation((ids: Types.ObjectId[]) =>
+              Promise.resolve(
+                roleRecords.filter((r) => ids.some((id) => id.equals(r._id))),
+              ),
+            ),
         } as unknown as RoleRepository,
         auditLogsService,
         {
@@ -673,6 +719,74 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
         expect.anything(),
       );
       expect(dashboardCacheService.bumpDealsEpoch).toHaveBeenCalled();
+    });
+
+    it('P2.10: enforces role-tiered monetary approval ceilings on DealsService.approveDeal', async () => {
+      const midTeamDeal = buildDealDoc({
+        ownerId: execA1Id,
+        amount: 450000,
+        approvalStatus: DealApprovalStatus.PENDING_APPROVAL,
+      });
+      const overManagerLimitDeal = buildDealDoc({
+        ownerId: execA1Id,
+        amount: 750000,
+        approvalStatus: DealApprovalStatus.PENDING_APPROVAL,
+      });
+      const megaEnterpriseDeal = buildDealDoc({
+        ownerId: execA1Id,
+        amount: 3500000,
+        approvalStatus: DealApprovalStatus.PENDING_APPROVAL,
+      });
+
+      dealRepository.findById.mockResolvedValueOnce(midTeamDeal);
+      const mgrApproved = await dealsService.approveDeal(
+        midTeamDeal._id,
+        { decision: DealApprovalDecision.APPROVE, note: 'Within Tier 1 limit' },
+        managerACaller,
+        meta,
+      );
+      expect(mgrApproved.approvalStatus).toBe(DealApprovalStatus.APPROVED);
+
+      dealRepository.findById.mockResolvedValueOnce(overManagerLimitDeal);
+      await expect(
+        dealsService.approveDeal(
+          overManagerLimitDeal._id,
+          {
+            decision: DealApprovalDecision.APPROVE,
+            note: 'Exceeds manager tier',
+          },
+          managerACaller,
+          meta,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      dealRepository.findById.mockResolvedValueOnce(megaEnterpriseDeal);
+      await expect(
+        dealsService.approveDeal(
+          megaEnterpriseDeal._id,
+          { decision: DealApprovalDecision.APPROVE, note: 'Exceeds head tier' },
+          salesHeadCaller,
+          meta,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      dealRepository.findById.mockResolvedValueOnce(megaEnterpriseDeal);
+      const bhApproved = await dealsService.approveDeal(
+        megaEnterpriseDeal._id,
+        {
+          decision: DealApprovalDecision.APPROVE,
+          note: 'Business Head unlimited tier approval',
+        },
+        businessHeadCaller,
+        meta,
+      );
+      expect(bhApproved.approvalStatus).toBe(DealApprovalStatus.APPROVED);
     });
 
     it('Sales Head reassigns a team deal across teams with optional reason and blocks out-of-scope target owner', async () => {
@@ -794,11 +908,15 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
 
       const openDeal = buildDealDoc({
         _id: dealId,
+        ownerId: actorId,
+        approvalStatus: DealApprovalStatus.NOT_REQUIRED,
         status: DealStatus.OPEN,
         stage: DealStage.NEGOTIATION,
       });
       const wonDeal = buildDealDoc({
         _id: dealId,
+        ownerId: actorId,
+        approvalStatus: DealApprovalStatus.NOT_REQUIRED,
         status: DealStatus.WON,
         stage: DealStage.CLOSED_WON,
         probability: 100,
@@ -824,6 +942,26 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
       const cacheMock = {
         bumpDealsEpoch: jest.fn().mockResolvedValue(undefined),
       };
+      const adminCaller: AuthenticatedUser = {
+        userId: actorId,
+        sessionId: new Types.ObjectId(),
+        roleIds: [],
+      };
+      const dataScopeMock = {
+        resolveCallerDataScope: jest.fn().mockResolvedValue({
+          scopeLevel: 'ORGANIZATION',
+          ownerIds: [actorId],
+          isGlobal: true,
+          canViewFinancial: true,
+          isHrRestricted: false,
+        }),
+      };
+      const authMock = {
+        hasPermissions: jest.fn().mockResolvedValue(true),
+      };
+      const roleRepoMock = {
+        findActiveByIds: jest.fn().mockResolvedValue([]),
+      };
       const mockSession = createMockSession();
 
       const quotationsService = new QuotationsService(
@@ -840,8 +978,14 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
         {} as never,
         {} as never,
         dealRepoMock as never,
-        {} as never,
+        roleRepoMock as never,
         auditMock as never,
+        { del: jest.fn().mockResolvedValue(0) } as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        dataScopeMock as never,
+        authMock as never,
         {} as never,
         {} as never,
         {} as never,
@@ -850,11 +994,9 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
       );
 
       await quotationsService.updateStatus(
-        companyId,
         quoteId,
         { status: QuotationStatus.ACCEPTED },
-        actorId,
-        true,
+        adminCaller,
       );
 
       expect(dealRepoMock.closeDeal).toHaveBeenCalledWith(
@@ -879,11 +1021,9 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
 
       // Second call hits idempotency guard because deal is already WON
       await quotationsService.updateStatus(
-        companyId,
         quoteId,
         { status: QuotationStatus.ACCEPTED },
-        actorId,
-        true,
+        adminCaller,
       );
       expect(dealRepoMock.closeDeal).toHaveBeenCalledTimes(1);
     });
@@ -1008,7 +1148,9 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
       expect(companyModel.create).toHaveBeenCalledTimes(1);
       expect(contactModel.create).toHaveBeenCalledTimes(1);
       expect(dealModel.create).not.toHaveBeenCalled();
-      expect(cacheService.bumpDealsEpoch).not.toHaveBeenCalled();
+      // Lead conversion updates lead status to WON and creates Contact/Company,
+      // so the shared dashboard cache epoch must advance even without a Deal.
+      expect(cacheService.bumpDealsEpoch).toHaveBeenCalledTimes(1);
     });
 
     it('creates optional Deal when createDeal=true with LEAD_CONVERSION source and bumps cache epoch', async () => {

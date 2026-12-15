@@ -82,9 +82,7 @@ export class LeadRepository {
     }
 
     if (scope.scopeLevel === 'ORGANIZATION') {
-      return {
-        $or: [{ ownerId: { $in: scope.ownerIds } }, { ownerId: null }],
-      };
+      return {};
     }
 
     // SALES_DEPARTMENT, TEAM, and SELF: access own/team/department leads plus
@@ -101,7 +99,9 @@ export class LeadRepository {
     queryDto: ListLeadsQueryDto,
     scope?: DataScope,
   ): Record<string, unknown> {
-    const andConditions: Record<string, unknown>[] = [{ deletedAt: null }];
+    const andConditions: Record<string, unknown>[] = [
+      queryDto.deletedOnly ? { deletedAt: { $ne: null } } : { deletedAt: null },
+    ];
 
     const scopeCondition = this.buildScopeCondition(scope);
     if (Object.keys(scopeCondition).length > 0) {
@@ -205,10 +205,25 @@ export class LeadRepository {
       sortOrder = 'desc',
     } = queryDto;
 
+    const ALLOWED_SORT_FIELDS = new Set([
+      'createdAt',
+      'updatedAt',
+      'firstName',
+      'lastName',
+      'companyName',
+      'status',
+      'source',
+      'priority',
+      'score',
+      'estimatedValue',
+      'nextFollowUpDate',
+    ]);
+    const safeSortBy = ALLOWED_SORT_FIELDS.has(sortBy) ? sortBy : 'createdAt';
+
     const query = this.buildFilterQuery(queryDto, scope);
     const skip = calculateSkip(page, limit);
     const sortDirection = sortOrder === 'asc' ? 1 : -1;
-    const sortOptions: Record<string, 1 | -1> = { [sortBy]: sortDirection };
+    const sortOptions: Record<string, 1 | -1> = { [safeSortBy]: sortDirection };
 
     const [data, total] = await Promise.all([
       this.leadModel
@@ -231,13 +246,27 @@ export class LeadRepository {
     queryDto: ListLeadsQueryDto,
     scope?: DataScope,
   ): Promise<LeadLean[]> {
+    const ALLOWED_SORT_FIELDS = new Set([
+      'createdAt',
+      'updatedAt',
+      'firstName',
+      'lastName',
+      'companyName',
+      'status',
+      'source',
+      'priority',
+      'score',
+      'estimatedValue',
+      'nextFollowUpDate',
+    ]);
     const query = this.buildFilterQuery(queryDto, scope);
     const { sortBy = 'createdAt', sortOrder = 'desc' } = queryDto;
+    const safeSortBy = ALLOWED_SORT_FIELDS.has(sortBy) ? sortBy : 'createdAt';
     const sortDirection = sortOrder === 'asc' ? 1 : -1;
 
     return this.leadModel
       .find(query)
-      .sort({ [sortBy]: sortDirection })
+      .sort({ [safeSortBy]: sortDirection })
       .lean<LeadLean[]>()
       .exec();
   }

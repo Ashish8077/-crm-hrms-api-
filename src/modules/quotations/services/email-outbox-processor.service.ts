@@ -1,5 +1,6 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Cron } from '@nestjs/schedule';
 import { EmailOutboxRepository } from '../repositories/email-outbox.repository';
 import { QuotationRepository } from '../repositories/quotation.repository';
 import { PdfGeneratorService } from './pdf-generator.service';
@@ -70,6 +71,19 @@ export class EmailOutboxProcessorService implements OnModuleInit {
     return {};
   }
 
+  @Cron('*/1 * * * *')
+  async handleOutboxCron(): Promise<void> {
+    try {
+      await this.processPendingOutbox();
+    } catch (err: unknown) {
+      const { message, stack } = this.getErrorDetails(err);
+      this.logger.error(
+        `Email outbox cron execution failed: ${message ?? 'Unknown error'}`,
+        stack,
+      );
+    }
+  }
+
   async processPendingOutbox(batchSize: number = 10): Promise<number> {
     const lockOwner = `worker-${process.pid}-${randomUUID().slice(0, 8)}`;
 
@@ -113,10 +127,10 @@ export class EmailOutboxProcessorService implements OnModuleInit {
 
       // If tied to a quotation, generate PDF attachment
       if (record.quotationId) {
-        const quotation = await this.quotationRepository.findById(
-          record.companyId,
-          record.quotationId,
-        );
+        const quotation =
+          await this.quotationRepository.findByIdForBackgroundJob(
+            record.quotationId,
+          );
         if (quotation) {
           const pdfBuffer =
             await this.pdfGeneratorService.generatePdfBuffer(quotation);

@@ -12,6 +12,7 @@ import {
   Query,
   Req,
   Res,
+  VERSION_NEUTRAL,
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
@@ -59,7 +60,7 @@ import { ProductsService } from './services/products.service';
 
 @ApiTags('CRM - Products & Services')
 @ApiBearerAuth('access-token')
-@Controller('products')
+@Controller({ path: 'products', version: [VERSION_NEUTRAL, '1'] })
 export class ProductsController {
   constructor(
     private readonly productsService: ProductsService,
@@ -497,7 +498,10 @@ export class ProductsController {
   }
 
   @Get(':id/audit-history')
-  @RequirePermissions(PermissionKeys.PRODUCTS_VIEW)
+  @RequirePermissions(
+    PermissionKeys.PRODUCTS_VIEW,
+    PermissionKeys.AUDIT_LOGS_VIEW,
+  )
   @ApiOperation({
     summary: 'Get audit history for a product with field-level masking',
   })
@@ -514,7 +518,11 @@ export class ProductsController {
   }
 
   @Get(':id/usage')
-  @RequirePermissions(PermissionKeys.PRODUCTS_VIEW)
+  @RequirePermissions(
+    PermissionKeys.PRODUCTS_VIEW,
+    PermissionKeys.DEALS_VIEW,
+    PermissionKeys.QUOTES_VIEW,
+  )
   @ApiOperation({
     summary: 'Get DataScope-filtered Deals and Quotations usage for a product',
   })

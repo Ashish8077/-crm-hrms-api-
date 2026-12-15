@@ -1,10 +1,12 @@
-import { ForbiddenException, Injectable } from '@nestjs/common';
+import { ForbiddenException, Injectable, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import type { Response } from 'express';
 import { Model, Types } from 'mongoose';
+import { DataScopeService } from './data-scope.service';
 import { buildCsvDocument } from '../../../common/utils/csv-export.util';
 import { AuthenticatedUser } from '../../auth/types/auth-request.type';
 import { Deal, DealDocumentType } from '../../deals/schemas/deal.schema';
+import { fromMinorUnits } from '../../deals/constants/deal.constant';
 import { DealStatus } from '../../deals/constants/deal-status.constant';
 import {
   Employee,
@@ -43,7 +45,12 @@ import { ProductsDashboardQueryDto } from '../dto/products-dashboard-query.dto';
 import { DataScope, ScopeLevel } from '../types/data-scope.types';
 
 export type ProductsDashboardRoleView =
-  'PERSONAL' | 'TEAM' | 'DEPARTMENT' | 'ORGANIZATION' | 'RESTRICTED';
+  | 'PERSONAL'
+  | 'TEAM'
+  | 'DEPARTMENT'
+  | 'BUSINESS_HEAD'
+  | 'ORGANIZATION'
+  | 'RESTRICTED';
 
 export interface ProductAnalyticsFieldPermissions {
   canViewCost: boolean;
@@ -82,6 +89,15 @@ export interface ProductsDashboardResponse {
     startDate: string | null;
     endDate: string | null;
     currency: string;
+    isMixedCurrency?: boolean;
+    currencies?: string[];
+  };
+  drillDownContext?: {
+    targetUserId: string;
+    targetName: string;
+    targetEmail: string;
+    scopeMode: 'SELF' | 'SUBTREE';
+    effectiveOwnerIdsCount: number;
   };
   kpis: {
     availableActiveProducts: number;
@@ -101,6 +117,14 @@ export interface ProductsDashboardResponse {
     belowFloorAlertsCount: number | null;
     recurringMrrTotal: number | null;
     recurringArrTotal: number | null;
+    currencyBreakdown?: Array<{
+      currency: string;
+      pipelineValue: number | null;
+      wonDealValue: number | null;
+      quotationValue: number | null;
+      recurringMrrTotal: number | null;
+      recurringArrTotal: number | null;
+    }>;
   };
   charts: {
     selectionByCategory: Array<{
@@ -192,7 +216,7 @@ export interface ProductsDashboardResponse {
       productName: string;
       productSku: string;
       requestedDiscountPercent: number;
-      requestedUnitPrice: number;
+      requestedUnitPrice: number | null;
       commercialImpact: number | null;
       floorPriceSnapshot?: number;
       requiredTier: string;
@@ -263,6 +287,8 @@ export class ProductAnalyticsService {
     private readonly roleModel: Model<RoleDocument>,
     @InjectModel(Permission.name)
     private readonly permissionModel: Model<PermissionDocument>,
+    @Optional()
+    private readonly dataScopeService?: DataScopeService,
   ) {}
 
   async resolveFieldPermissions(
@@ -351,6 +377,7 @@ export class ProductAnalyticsService {
   private resolveRoleView(scope: DataScope): ProductsDashboardRoleView {
     if (!scope.canViewFinancial) return 'RESTRICTED';
     if (scope.scopeLevel === 'ORGANIZATION') return 'ORGANIZATION';
+    if (scope.scopeLevel === 'SALES_ORGANIZATION') return 'BUSINESS_HEAD';
     if (scope.scopeLevel === 'SALES_DEPARTMENT') return 'DEPARTMENT';
     if (scope.scopeLevel === 'TEAM') return 'TEAM';
     return 'PERSONAL';
@@ -361,12 +388,12 @@ export class ProductAnalyticsService {
     query: ProductsDashboardQueryDto,
     fieldPermissions: ProductAnalyticsFieldPermissions,
   ): Promise<ProductsDashboardResponse> {
+    const scopeMode: 'SELF' | 'SUBTREE' = query.scopeMode ?? 'SUBTREE';
+    let requestedOwner: Types.ObjectId | null = null;
     if (query.ownerId) {
-      const requestedOwner = new Types.ObjectId(query.ownerId);
-      if (
-        scope.scopeLevel !== 'ORGANIZATION' &&
-        !scope.ownerIds.some((id) => id.equals(requestedOwner))
-      ) {
+      const targetOwnerId = new Types.ObjectId(query.ownerId);
+      requestedOwner = targetOwnerId;
+      if (!scope.ownerIds.some((id) => id.equals(targetOwnerId))) {
         throw new ForbiddenException(
           'Requested ownerId filter is outside your authorized DataScope.',
         );
@@ -429,9 +456,20 @@ export class ProductAnalyticsService {
         : null;
 
     // 2. Determine target DataScope owner filter
-    const effectiveOwnerIds = query.ownerId
-      ? [new Types.ObjectId(query.ownerId)]
-      : scope.ownerIds;
+    let effectiveOwnerIds = scope.ownerIds;
+    if (requestedOwner) {
+      if (scopeMode === 'SUBTREE' && this.dataScopeService) {
+        const subtreeIds =
+          await this.dataScopeService.resolveAuthorizedSubtreeForTarget(
+            scope,
+            requestedOwner,
+          );
+        effectiveOwnerIds =
+          subtreeIds.length > 0 ? subtreeIds : [requestedOwner];
+      } else {
+        effectiveOwnerIds = [requestedOwner];
+      }
+    }
 
     const dealScopeFilter: Record<string, unknown> =
       scope.scopeLevel === 'ORGANIZATION' && !query.ownerId
@@ -492,7 +530,9 @@ export class ProductAnalyticsService {
                 $or: [
                   { ownerId: { $in: effectiveOwnerIds } },
                   { requestedBy: { $in: effectiveOwnerIds } },
-                  { assignedApproverId: scope.callerUserId },
+                  ...(!query.ownerId && fieldPermissions.canApproveDiscount
+                    ? [{ assignedApproverId: scope.callerUserId }]
+                    : []),
                 ],
               }),
           ...dateFilter,
@@ -627,6 +667,49 @@ export class ProductAnalyticsService {
       return rep;
     };
 
+    const detectedCurrenciesSet = new Set<string>();
+    for (const d of deals) {
+      if (d.currency) detectedCurrenciesSet.add(d.currency.toUpperCase());
+    }
+    for (const q of quotes) {
+      if (q.currency) detectedCurrenciesSet.add(q.currency.toUpperCase());
+    }
+    const detectedCurrencies = Array.from(detectedCurrenciesSet).sort();
+    const isMixedCurrency = !currencyUpper && detectedCurrencies.length > 1;
+    const headlineCurrency =
+      currencyUpper ||
+      (detectedCurrencies.length === 1
+        ? detectedCurrencies[0]
+        : detectedCurrencies.includes('INR')
+          ? 'INR'
+          : detectedCurrencies[0] || 'INR');
+
+    const currencyAccum = new Map<
+      string,
+      {
+        pipelineValue: number;
+        wonDealValue: number;
+        quotationValue: number;
+        recurringMrrTotal: number;
+        recurringArrTotal: number;
+      }
+    >();
+    const ensureCurrencyBucket = (curr: string) => {
+      const code = (curr || 'INR').toUpperCase();
+      let bucket = currencyAccum.get(code);
+      if (!bucket) {
+        bucket = {
+          pipelineValue: 0,
+          wonDealValue: 0,
+          quotationValue: 0,
+          recurringMrrTotal: 0,
+          recurringArrTotal: 0,
+        };
+        currencyAccum.set(code, bucket);
+      }
+      return bucket;
+    };
+
     let dealsUsingProductsCount = 0;
     let quotationsUsingProductsCount = 0;
     let openPipelineProductValue = 0;
@@ -698,6 +781,9 @@ export class ProductAnalyticsService {
         const prod = item.productId
           ? productMap.get(item.productId.toString())
           : undefined;
+        const dealCurrency = (deal.currency || 'INR').toUpperCase();
+        const matchesHeadline =
+          !isMixedCurrency || dealCurrency === headlineCurrency;
         const lineTotal = Number(item.total) || 0;
         const disc = Number(item.discount ?? 0);
 
@@ -706,26 +792,35 @@ export class ProductAnalyticsService {
         globalDiscountSum += disc;
         globalDiscountCount += 1;
 
-        if (isOpen) openPipelineProductValue += lineTotal;
+        const cAcc = ensureCurrencyBucket(dealCurrency);
+        if (isOpen) {
+          cAcc.pipelineValue += lineTotal;
+          if (matchesHeadline) openPipelineProductValue += lineTotal;
+        }
         if (isWon) {
-          wonDealProductValue += lineTotal;
-          mBucket.wonValue += lineTotal;
+          cAcc.wonDealValue += lineTotal;
+          if (matchesHeadline) {
+            wonDealProductValue += lineTotal;
+            mBucket.wonValue += lineTotal;
+          }
         }
 
         const pStat = ensureProductStat(
           pid,
           item.name,
           item.sku || 'CUSTOM',
-          deal.currency,
+          dealCurrency,
         );
         pStat.selectionCount += 1;
         pStat.totalQuantity += Number(item.quantity) || 0;
         pStat.dealIds.add(dealIdStr);
-        if (isWon) {
+        if (isWon && pStat.currency.toUpperCase() === dealCurrency) {
           pStat.wonDealIds.add(dealIdStr);
           pStat.wonDealValue += lineTotal;
+        } else if (isWon) {
+          pStat.wonDealIds.add(dealIdStr);
         }
-        if (isOpen) {
+        if (isOpen && pStat.currency.toUpperCase() === dealCurrency) {
           pStat.pipelineValue += lineTotal;
         }
         pStat.discountSum += disc;
@@ -741,13 +836,13 @@ export class ProductAnalyticsService {
             pipelineValue: 0,
           };
           cBucket.selections += 1;
-          if (isWon) cBucket.wonValue += lineTotal;
-          if (isOpen) cBucket.pipelineValue += lineTotal;
+          if (isWon && matchesHeadline) cBucket.wonValue += lineTotal;
+          if (isOpen && matchesHeadline) cBucket.pipelineValue += lineTotal;
           catStats.set(catId, cBucket);
 
           if (prod.type === ProductType.SERVICE) {
             serviceSelectionCount += 1;
-            serviceDealValue += lineTotal;
+            if (matchesHeadline) serviceDealValue += lineTotal;
             estimatedDeliveryHoursTotal +=
               (prod.estimatedDeliveryHours || 0) * (Number(item.quantity) || 1);
             const sm = serviceMonthly.get(monthKey) || {
@@ -755,7 +850,7 @@ export class ProductAnalyticsService {
               value: 0,
             };
             sm.selections += 1;
-            sm.value += lineTotal;
+            if (matchesHeadline) sm.value += lineTotal;
             serviceMonthly.set(monthKey, sm);
           }
         }
@@ -764,7 +859,7 @@ export class ProductAnalyticsService {
           const rep = ensureRepStat(dealOwnerId);
           rep.selectionsCount += 1;
           rep.dealIds.add(dealIdStr);
-          if (isWon) rep.wonProductValue += lineTotal;
+          if (isWon && matchesHeadline) rep.wonProductValue += lineTotal;
           rep.discountSum += disc;
           rep.discountCount += 1;
         }
@@ -805,12 +900,18 @@ export class ProductAnalyticsService {
       if (matchingItems.length === 0) continue;
 
       quotationsUsingProductsCount += 1;
-      recurringMrrTotal += Number(
-        ((quote.totalMrrMinor || 0) / 100).toFixed(2),
-      );
-      recurringArrTotal += Number(
-        ((quote.totalArrMinor || 0) / 100).toFixed(2),
-      );
+      const quoteCurrency = (quote.currency || 'INR').toUpperCase();
+      const matchesHeadlineQuote =
+        !isMixedCurrency || quoteCurrency === headlineCurrency;
+      const qMrr = fromMinorUnits(quote.totalMrrMinor || 0, quoteCurrency);
+      const qArr = fromMinorUnits(quote.totalArrMinor || 0, quoteCurrency);
+      const qCurrencyAcc = ensureCurrencyBucket(quoteCurrency);
+      qCurrencyAcc.recurringMrrTotal += qMrr;
+      qCurrencyAcc.recurringArrTotal += qArr;
+      if (matchesHeadlineQuote) {
+        recurringMrrTotal += qMrr;
+        recurringArrTotal += qArr;
+      }
 
       const qIdStr = quote._id.toString();
       const qOwnerId = quote.ownerId?.toString() || '';
@@ -831,11 +932,9 @@ export class ProductAnalyticsService {
           status: quote.status,
           grandTotal: hideFinancial
             ? null
-            : Number(((quote.grandTotalMinor || 0) / 100).toFixed(2)),
-          totalMrr: hideFinancial
-            ? null
-            : Number(((quote.totalMrrMinor || 0) / 100).toFixed(2)),
-          currency: quote.currency,
+            : fromMinorUnits(quote.grandTotalMinor || 0, quoteCurrency),
+          totalMrr: hideFinancial ? null : qMrr,
+          currency: quoteCurrency,
           itemsCount: matchingItems.length,
         });
       }
@@ -843,15 +942,19 @@ export class ProductAnalyticsService {
       for (const item of matchingItems) {
         const pid = item.productId.toString();
         const prod = productMap.get(pid);
-        const lineTotal = Number(
-          ((item.netLineTotalMinor || 0) / 100).toFixed(2),
+        const lineTotal = fromMinorUnits(
+          item.netLineTotalMinor || 0,
+          quoteCurrency,
         );
         const qty = Number(((item.quantityScaled || 1000) / 1000).toFixed(3));
         const disc = Number(((item.discountBasisPoints || 0) / 100).toFixed(2));
 
         productSelectionCount += 1;
         mBucket.quoteSelections += 1;
-        quotationProductValue += lineTotal;
+        qCurrencyAcc.quotationValue += lineTotal;
+        if (matchesHeadlineQuote) {
+          quotationProductValue += lineTotal;
+        }
         globalDiscountSum += disc;
         globalDiscountCount += 1;
 
@@ -859,31 +962,33 @@ export class ProductAnalyticsService {
           pid,
           item.name,
           item.sku,
-          quote.currency,
+          quoteCurrency,
         );
         pStat.selectionCount += 1;
         pStat.totalQuantity += qty;
         pStat.quotationIds.add(qIdStr);
-        pStat.quotationValue += lineTotal;
+        if (pStat.currency.toUpperCase() === quoteCurrency) {
+          pStat.quotationValue += lineTotal;
+        }
         pStat.discountSum += disc;
         pStat.discountEntries += 1;
 
         if (prod && prod.type === ProductType.SERVICE) {
           serviceSelectionCount += 1;
-          serviceQuotationValue += lineTotal;
+          if (matchesHeadlineQuote) serviceQuotationValue += lineTotal;
           const sm = serviceMonthly.get(monthKey) || {
             selections: 0,
             value: 0,
           };
           sm.selections += 1;
-          sm.value += lineTotal;
+          if (matchesHeadlineQuote) sm.value += lineTotal;
           serviceMonthly.set(monthKey, sm);
         }
 
         if (qOwnerId) {
           const rep = ensureRepStat(qOwnerId);
           rep.selectionsCount += 1;
-          rep.quotationValue += lineTotal;
+          if (matchesHeadlineQuote) rep.quotationValue += lineTotal;
           rep.discountSum += disc;
           rep.discountCount += 1;
         }
@@ -998,9 +1103,10 @@ export class ProductAnalyticsService {
     if (
       scope.scopeLevel === 'TEAM' ||
       scope.scopeLevel === 'SALES_DEPARTMENT' ||
+      scope.scopeLevel === 'SALES_ORGANIZATION' ||
       scope.scopeLevel === 'ORGANIZATION'
     ) {
-      teamMemberPerformance = scope.ownerIds
+      teamMemberPerformance = effectiveOwnerIds
         .map((oid) => {
           const uid = oid.toString();
           const uInfo = userMap.get(uid) || { name: 'Sales Rep', email: '' };
@@ -1028,6 +1134,7 @@ export class ProductAnalyticsService {
       ProductsDashboardResponse['charts']['managerComparison'] | undefined;
     if (
       scope.scopeLevel === 'SALES_DEPARTMENT' ||
+      scope.scopeLevel === 'SALES_ORGANIZATION' ||
       scope.scopeLevel === 'ORGANIZATION'
     ) {
       const mgrRoles = await this.roleModel
@@ -1036,8 +1143,13 @@ export class ProductAnalyticsService {
         .lean()
         .exec();
       const mgrRoleIds = new Set(mgrRoles.map((r) => r._id.toString()));
-      const managers = users.filter((u) =>
-        (u.roleIds || []).some((rid) => mgrRoleIds.has(rid.toString())),
+      const effectiveOwnerSet = new Set(
+        effectiveOwnerIds.map((id) => id.toString()),
+      );
+      const managers = users.filter(
+        (u) =>
+          effectiveOwnerSet.has(u._id.toString()) &&
+          (u.roleIds || []).some((rid) => mgrRoleIds.has(rid.toString())),
       );
 
       if (managers.length > 0) {
@@ -1045,7 +1157,7 @@ export class ProductAnalyticsService {
           .find({
             deletedAt: null,
             employmentStatus: { $ne: EmploymentStatus.TERMINATED },
-            userId: { $in: scope.ownerIds },
+            userId: { $in: effectiveOwnerIds },
           })
           .select('_id userId reportingManagerId')
           .lean()
@@ -1068,11 +1180,24 @@ export class ProductAnalyticsService {
           }
         }
 
+        const collectManagerSubtree = (rootUid: string): string[] => {
+          const visited = new Set<string>([rootUid]);
+          const queue = [rootUid];
+          while (queue.length > 0) {
+            const currentUid = queue.shift()!;
+            for (const childUid of childrenByMgr.get(currentUid) || []) {
+              if (!visited.has(childUid)) {
+                visited.add(childUid);
+                queue.push(childUid);
+              }
+            }
+          }
+          return Array.from(visited);
+        };
+
         managerComparison = managers.map((mgr) => {
           const mgrId = mgr._id.toString();
-          const memberIds = Array.from(
-            new Set([mgrId, ...(childrenByMgr.get(mgrId) || [])]),
-          );
+          const memberIds = collectManagerSubtree(mgrId);
           let selectionsCount = 0;
           let wonProductValue = 0;
           let quotationValue = 0;
@@ -1105,6 +1230,7 @@ export class ProductAnalyticsService {
 
     const underperformingProducts =
       scope.scopeLevel === 'SALES_DEPARTMENT' ||
+      scope.scopeLevel === 'SALES_ORGANIZATION' ||
       scope.scopeLevel === 'ORGANIZATION'
         ? Array.from(productMap.values())
             .filter((p) => p.isActive)
@@ -1134,9 +1260,9 @@ export class ProductAnalyticsService {
         productName: d.productName,
         productSku: d.productSku,
         requestedDiscountPercent: d.requestedDiscountPercent,
-        requestedUnitPrice: d.requestedUnitPrice,
+        requestedUnitPrice: hideFinancial ? null : d.requestedUnitPrice,
         commercialImpact: hideFinancial ? null : d.commercialImpact,
-        ...(fieldPermissions.canViewFloorPrice
+        ...(!hideFinancial && fieldPermissions.canViewFloorPrice
           ? { floorPriceSnapshot: d.floorPriceSnapshot }
           : {}),
         requiredTier: d.requiredTier,
@@ -1146,7 +1272,9 @@ export class ProductAnalyticsService {
       }));
 
     const pricingExceptions =
-      fieldPermissions.canViewFloorPrice || fieldPermissions.canApproveDiscount
+      !hideFinancial &&
+      (fieldPermissions.canViewFloorPrice ||
+        fieldPermissions.canApproveDiscount)
         ? discountApprovals
             .filter(
               (d) =>
@@ -1175,8 +1303,23 @@ export class ProductAnalyticsService {
         preset,
         startDate: startDate ? startDate.toISOString() : null,
         endDate: endDate ? endDate.toISOString() : null,
-        currency: currencyUpper || 'ALL',
+        currency: currencyUpper || headlineCurrency,
+        isMixedCurrency,
+        currencies: detectedCurrencies,
       },
+      ...(requestedOwner
+        ? {
+            drillDownContext: {
+              targetUserId: requestedOwner.toString(),
+              targetName:
+                userMap.get(requestedOwner.toString())?.name ||
+                `User ${requestedOwner.toString().slice(-6)}`,
+              targetEmail: userMap.get(requestedOwner.toString())?.email || '',
+              scopeMode,
+              effectiveOwnerIdsCount: effectiveOwnerIds.length,
+            },
+          }
+        : {}),
       kpis: {
         availableActiveProducts,
         availableServices,
@@ -1196,11 +1339,26 @@ export class ProductAnalyticsService {
         pendingDiscountRequestsCount,
         discountApprovalRate,
         averageDiscountPercent,
-        belowFloorAlertsCount: fieldPermissions.canViewFloorPrice
-          ? belowFloorAlertsCount
-          : null,
+        belowFloorAlertsCount:
+          !hideFinancial && fieldPermissions.canViewFloorPrice
+            ? belowFloorAlertsCount
+            : null,
         recurringMrrTotal: hideFinancial ? null : round2(recurringMrrTotal),
         recurringArrTotal: hideFinancial ? null : round2(recurringArrTotal),
+        currencyBreakdown: Array.from(currencyAccum.entries()).map(
+          ([curr, vals]) => ({
+            currency: curr,
+            pipelineValue: hideFinancial ? null : round2(vals.pipelineValue),
+            wonDealValue: hideFinancial ? null : round2(vals.wonDealValue),
+            quotationValue: hideFinancial ? null : round2(vals.quotationValue),
+            recurringMrrTotal: hideFinancial
+              ? null
+              : round2(vals.recurringMrrTotal),
+            recurringArrTotal: hideFinancial
+              ? null
+              : round2(vals.recurringArrTotal),
+          }),
+        ),
       },
       charts: {
         selectionByCategory: Array.from(catStats.values()).map((c) => ({
@@ -1291,6 +1449,7 @@ export class ProductAnalyticsService {
     ];
     if (!hideFin) {
       headers.push(
+        { key: 'currency', label: 'Currency' },
         { key: 'pipelineValue', label: 'Open Pipeline Value' },
         { key: 'wonDealValue', label: 'Won Deal Value' },
         { key: 'quotationValue', label: 'Quoted Value' },
@@ -1310,6 +1469,7 @@ export class ProductAnalyticsService {
       avgDiscountPercent: p.avgDiscountPercent,
       ...(!hideFin
         ? {
+            currency: p.currency,
             pipelineValue: p.pipelineValue ?? 0,
             wonDealValue: p.wonDealValue ?? 0,
             quotationValue: p.quotationValue ?? 0,

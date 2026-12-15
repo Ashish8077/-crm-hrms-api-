@@ -11,7 +11,6 @@ import {
   Query,
   UseInterceptors,
   UploadedFile,
-  HttpStatus,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import {
@@ -51,16 +50,7 @@ import {
   PermissionKeys,
 } from '../permissions/constants/permission.constant';
 import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
-import { AppError } from '../../common/errors/app-error';
-import { ErrorCode } from '../../common/errors/error-codes';
-
-const ALLOWED_MIME_TYPES = [
-  'application/pdf',
-  'image/jpeg',
-  'image/png',
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-];
-const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
+import { CRM_DOCUMENT_MULTER_OPTIONS } from '../../common/utils/crm-document-upload.util';
 
 @ApiTags('CRM - Contacts')
 @ApiBearerAuth('access-token')
@@ -388,24 +378,7 @@ export class ContactsController {
 
   // 29. Upload Document
   @Post(':id/documents')
-  @UseInterceptors(
-    FileInterceptor('file', {
-      limits: { fileSize: MAX_FILE_SIZE },
-      fileFilter: (_req, file, callback) => {
-        if (!ALLOWED_MIME_TYPES.includes(file.mimetype)) {
-          return callback(
-            new AppError(
-              ErrorCode.VALIDATION_ERROR,
-              `Invalid file type. Allowed: ${ALLOWED_MIME_TYPES.join(', ')}`,
-              HttpStatus.BAD_REQUEST,
-            ),
-            false,
-          );
-        }
-        callback(null, true);
-      },
-    }),
-  )
+  @UseInterceptors(FileInterceptor('file', CRM_DOCUMENT_MULTER_OPTIONS))
   @ApiOperation({ summary: 'Upload a document for the contact' })
   @ApiParam({ name: 'id', description: 'Contact ID', type: String })
   @ApiConsumes('multipart/form-data')

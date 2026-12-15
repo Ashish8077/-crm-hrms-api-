@@ -1,4 +1,8 @@
 /* eslint-disable @typescript-eslint/unbound-method */
+jest.mock('../../app.module', () => ({
+  AppModule: class MockAppModule {},
+}));
+
 import { Model } from 'mongoose';
 import { MigrateSalaryComponentTypesMigration } from './migrate-salary-component-types.migration';
 import { SalaryComponent } from '../../modules/salary-components/schemas/salary-component.schema';

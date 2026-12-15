@@ -27,6 +27,7 @@ import {
 } from '../storage/schemas/failed-storage-operation.schema';
 import { DataScopeService } from '../dashboard/services/data-scope.service';
 import { DataScope } from '../dashboard/types/data-scope.types';
+import { DASHBOARD_DEALS_EPOCH_KEY } from '../dashboard/constants/dashboard-cache.constant';
 import { AuthorizationService } from '../authorization/authorization.service';
 import { PermissionKeys } from '../permissions/constants/permission.constant';
 import type { AuthenticatedUser } from '../auth/types/auth-request.type';
@@ -67,14 +68,12 @@ import { buildCsvDocument } from '../../common/utils/csv-export.util';
 import { escapeRegExp } from '../../common/utils/regex.util';
 import { Lead, LeadDocumentType } from '../leads/schemas/lead.schema';
 import { Deal, DealDocumentType } from '../deals/schemas/deal.schema';
+import {
+  assertValidCrmUploadFile,
+  CRM_DOCUMENT_MAX_BYTES,
+  CRM_DOCUMENT_MIME_TYPES,
+} from '../../common/utils/crm-document-upload.util';
 
-const ALLOWED_DOCUMENT_MIME_TYPES = [
-  'application/pdf',
-  'image/jpeg',
-  'image/png',
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-];
-const MAX_DOCUMENT_FILE_SIZE = 10 * 1024 * 1024; // 10MB
 const MAX_PRIMARY_CONTACT_TX_RETRIES = 3;
 
 interface CachedContactDetail {
@@ -211,8 +210,7 @@ export class ContactsService {
     const createdByStr = record.createdBy ? record.createdBy.toString() : null;
 
     if (scope.scopeLevel === 'ORGANIZATION') {
-      if (!ownerStr) return true;
-      return scope.ownerIds.some((id) => id.toString() === ownerStr);
+      return true;
     }
 
     if (ownerStr) {
@@ -422,6 +420,11 @@ export class ContactsService {
       }
     }
     await Promise.all(Array.from(keys).map((k) => this.redisService.del(k)));
+    if (typeof this.redisService?.incr === 'function') {
+      await this.redisService
+        .incr(DASHBOARD_DEALS_EPOCH_KEY)
+        .catch(() => undefined);
+    }
   }
 
   async getAssignableOwners(actorOrCaller: AuthenticatedUser | Types.ObjectId) {
@@ -564,11 +567,10 @@ export class ContactsService {
       },
     );
 
-    if (targetCompanyId) {
-      await this.invalidateContactAndCompanyCaches(result._id, [
-        targetCompanyId,
-      ]);
-    }
+    await this.invalidateContactAndCompanyCaches(
+      result._id,
+      targetCompanyId ? [targetCompanyId] : [],
+    );
 
     return ContactMapper.toResponse(result);
   }
@@ -616,11 +618,25 @@ export class ContactsService {
     };
   }
 
-  private async resolveCompanyRefForRead(
-    companyId: Types.ObjectId,
+  private isCanonicalCompanyVisible(
+    company: {
+      deletedAt?: Date | null;
+      ownerId?: Types.ObjectId | string | null;
+      createdBy?: Types.ObjectId | string | null;
+    } | null,
     scope: DataScope,
+  ): boolean {
+    if (!company) return false;
+    if (company.deletedAt && !company.ownerId && !company.createdBy) {
+      return true;
+    }
+    return this.isRecordWithinScope(company, scope);
+  }
+
+  private async resolveCanonicalCompanyForCache(
+    companyId: Types.ObjectId,
   ): Promise<{
-    companyRef: ContactCompanyRef | null;
+    companyRef: ContactCompanyRef;
     companyOwnerId: string | null;
     companyCreatedBy: string | null;
   }> {
@@ -644,16 +660,13 @@ export class ContactsService {
       };
     }
 
-    const inScope = this.isRecordWithinScope(companyDoc, scope);
     return {
-      companyRef: inScope
-        ? {
-            _id: companyDoc._id,
-            name: companyDoc.name,
-            domain: companyDoc.domain ?? null,
-            deletedAt: companyDoc.deletedAt ?? null,
-          }
-        : null,
+      companyRef: {
+        _id: companyDoc._id,
+        name: companyDoc.name,
+        domain: companyDoc.domain ?? null,
+        deletedAt: companyDoc.deletedAt ?? null,
+      },
       companyOwnerId: companyDoc.ownerId ? companyDoc.ownerId.toString() : null,
       companyCreatedBy: companyDoc.createdBy
         ? companyDoc.createdBy.toString()
@@ -677,10 +690,12 @@ export class ContactsService {
           CachedContactDetail | ContactResponse;
         if ('_v' in parsed && parsed._v === 2 && parsed.contact) {
           this.assertContactAccess(parsed.contact, scope);
-          const visibleCompany =
-            parsed.company && this.isRecordWithinScope(parsed.company, scope)
-              ? parsed.company
-              : null;
+          const visibleCompany = this.isCanonicalCompanyVisible(
+            parsed.company,
+            scope,
+          )
+            ? parsed.company
+            : null;
           return ContactMapper.toResponse(
             parsed.contact,
             visibleCompany,
@@ -720,7 +735,7 @@ export class ContactsService {
 
     this.assertContactAccess(contact, scope);
 
-    let resolvedCompany: {
+    let canonicalCompany: {
       companyRef: ContactCompanyRef | null;
       companyOwnerId: string | null;
       companyCreatedBy: string | null;
@@ -731,9 +746,8 @@ export class ContactsService {
     };
 
     if (contact.companyId) {
-      resolvedCompany = await this.resolveCompanyRefForRead(
+      canonicalCompany = await this.resolveCanonicalCompanyForCache(
         contact.companyId,
-        scope,
       );
     }
 
@@ -747,11 +761,11 @@ export class ContactsService {
     const cachePayload: CachedContactDetail = {
       _v: 2,
       contact,
-      company: resolvedCompany.companyRef
+      company: canonicalCompany.companyRef
         ? {
-            ...resolvedCompany.companyRef,
-            ownerId: resolvedCompany.companyOwnerId,
-            createdBy: resolvedCompany.companyCreatedBy,
+            ...canonicalCompany.companyRef,
+            ownerId: canonicalCompany.companyOwnerId,
+            createdBy: canonicalCompany.companyCreatedBy,
           }
         : null,
       owner: ownerRef,
@@ -763,11 +777,14 @@ export class ContactsService {
       3600,
     );
 
-    return ContactMapper.toResponse(
-      contact,
-      resolvedCompany.companyRef,
-      ownerRef,
-    );
+    const visibleCompany = this.isCanonicalCompanyVisible(
+      cachePayload.company,
+      scope,
+    )
+      ? canonicalCompany.companyRef
+      : null;
+
+    return ContactMapper.toResponse(contact, visibleCompany, ownerRef);
   }
 
   async getRelatedSummary(
@@ -798,15 +815,30 @@ export class ContactsService {
       ),
     ]);
 
-    const companyResult = contact.companyId
-      ? await this.resolveCompanyRefForRead(contact.companyId, scope)
-      : { companyRef: null };
+    let visibleCompanyRef: ContactCompanyRef | null = null;
+    if (contact.companyId) {
+      const canonical = await this.resolveCanonicalCompanyForCache(
+        contact.companyId,
+      );
+      if (
+        this.isCanonicalCompanyVisible(
+          {
+            deletedAt: canonical.companyRef.deletedAt ?? null,
+            ownerId: canonical.companyOwnerId,
+            createdBy: canonical.companyCreatedBy,
+          },
+          scope,
+        )
+      ) {
+        visibleCompanyRef = canonical.companyRef;
+      }
+    }
 
     const ownerScopeMatch =
       scope.ownerIds.length === 0
         ? { ownerId: { $in: [] } }
         : scope.scopeLevel === 'ORGANIZATION'
-          ? { $or: [{ ownerId: { $in: scope.ownerIds } }, { ownerId: null }] }
+          ? {}
           : {
               $or: [
                 { ownerId: { $in: scope.ownerIds } },
@@ -858,12 +890,12 @@ export class ContactsService {
     ]);
 
     return {
-      company: companyResult.companyRef
+      company: visibleCompanyRef
         ? {
-            id: companyResult.companyRef._id.toString(),
-            name: companyResult.companyRef.name,
-            domain: companyResult.companyRef.domain ?? null,
-            isDeleted: !!companyResult.companyRef.deletedAt,
+            id: visibleCompanyRef._id.toString(),
+            name: visibleCompanyRef.name,
+            domain: visibleCompanyRef.domain ?? null,
+            isDeleted: !!visibleCompanyRef.deletedAt,
           }
         : null,
       leads: leads.map((l) => ({
@@ -1578,11 +1610,14 @@ export class ContactsService {
       );
     }
 
+    const trustedExtension = assertValidCrmUploadFile(file);
+
     const { key: fileKey } = await this.storageService.uploadFile(
       file,
       `crm/contacts/${contactId.toString()}`,
-      ALLOWED_DOCUMENT_MIME_TYPES,
-      MAX_DOCUMENT_FILE_SIZE,
+      [...CRM_DOCUMENT_MIME_TYPES],
+      CRM_DOCUMENT_MAX_BYTES,
+      trustedExtension,
     );
 
     const session = await this.connection.startSession();
@@ -1672,6 +1707,8 @@ export class ContactsService {
     const downloadUrl = await this.storageService.getSignedDownloadUrl(
       doc.fileKey,
       3600,
+      undefined,
+      { originalFileName: doc.fileName, disposition: 'attachment' },
     );
     return { downloadUrl, expiresIn: 3600 };
   }

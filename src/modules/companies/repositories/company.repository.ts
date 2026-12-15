@@ -63,6 +63,18 @@ export class CompanyRepository {
     return query.lean<CompanyLean[]>().exec();
   }
 
+  async findIdsByParentCompanyId(
+    parentCompanyId: Types.ObjectId,
+    session?: ClientSession,
+  ): Promise<Types.ObjectId[]> {
+    const query = this.companyModel
+      .find({ parentCompanyId, deletedAt: null })
+      .select('_id');
+    if (session) query.session(session);
+    const docs = await query.lean<Array<{ _id: Types.ObjectId }>>().exec();
+    return docs.map((d) => d._id);
+  }
+
   private buildScopeCondition(scope?: DataScope): Record<string, unknown> {
     if (!scope) {
       return {};
@@ -74,9 +86,7 @@ export class CompanyRepository {
     }
 
     if (scope.scopeLevel === 'ORGANIZATION') {
-      return {
-        $or: [{ ownerId: { $in: scope.ownerIds } }, { ownerId: null }],
-      };
+      return {};
     }
 
     // SALES_DEPARTMENT, TEAM, and SELF: access own/team/department records plus

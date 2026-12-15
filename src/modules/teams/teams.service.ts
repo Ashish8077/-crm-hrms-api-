@@ -18,6 +18,7 @@ import { TeamMapper, TeamResponse } from './mappers/team.mapper';
 import { PaginatedResult } from '../../common/pagination/types/pagination.types';
 import { ClientMetadata } from '../../common/types/client-metadata.type';
 import { getChangedFields } from '../../common/utils/change-detection.util';
+import { assertNoActiveEmployeesInOrgUnit } from '../../common/utils/org-reference-guard.util';
 
 @Injectable()
 export class TeamsService {
@@ -246,6 +247,14 @@ export class TeamsService {
               HttpStatus.BAD_REQUEST,
             );
           }
+        } else {
+          await assertNoActiveEmployeesInOrgUnit(
+            this.connection,
+            'teamId',
+            id,
+            'Team',
+            ts,
+          );
         }
 
         const updated = await this.teamRepository.updateStatus(
@@ -293,6 +302,14 @@ export class TeamsService {
             HttpStatus.NOT_FOUND,
           );
         }
+
+        await assertNoActiveEmployeesInOrgUnit(
+          this.connection,
+          'teamId',
+          id,
+          'Team',
+          ts,
+        );
 
         const deleted = await this.teamRepository.softDelete(id, actorId, ts);
 
