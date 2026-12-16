@@ -3,6 +3,7 @@ import {
   parseTrustedProxyConfig,
 } from '../common/utils/ip-validation.util';
 import { resolveCorsOriginConfig } from '../common/utils/cors-origin.util';
+import { normalizeFrontendBaseUrl } from '../common/utils/frontend-url.util';
 
 function parseBooleanEnv(raw: string | undefined, fallback: boolean): boolean {
   if (raw === undefined || raw.trim() === '') {
@@ -12,6 +13,17 @@ function parseBooleanEnv(raw: string | undefined, fallback: boolean): boolean {
   if (normalized === 'true' || normalized === '1') return true;
   if (normalized === 'false' || normalized === '0') return false;
   return fallback;
+}
+
+function parsePortEnv(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === '') {
+    return fallback;
+  }
+  const parsed = Number(raw.trim());
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+    return fallback;
+  }
+  return parsed;
 }
 
 export default () => {
@@ -39,6 +51,10 @@ export default () => {
     app: {
       nodeEnv,
       port: Number(process.env.PORT ?? 3000),
+      frontendUrl:
+        normalizeFrontendBaseUrl(process.env.FRONTEND_URL) ??
+        normalizeFrontendBaseUrl(process.env.APP_BASE_URL) ??
+        undefined,
       corsOrigin: corsConfig.primaryOrigin,
       corsAllowedOrigins: corsConfig.allowedOrigins,
       trustProxy: parseTrustedProxyConfig(
@@ -90,11 +106,11 @@ export default () => {
     },
 
     smtp: {
-      host: process.env.SMTP_HOST,
-      port: Number(process.env.SMTP_PORT ?? 587),
-      user: process.env.SMTP_USER,
-      pass: process.env.SMTP_PASS,
-      from: process.env.SMTP_FROM,
+      host: process.env.SMTP_HOST?.trim() || undefined,
+      port: parsePortEnv(process.env.SMTP_PORT, 587),
+      user: process.env.SMTP_USER?.trim() || undefined,
+      pass: process.env.SMTP_PASS?.trim() || undefined,
+      from: process.env.SMTP_FROM?.trim() || undefined,
     },
 
     quotations: {

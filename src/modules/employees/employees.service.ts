@@ -2832,6 +2832,11 @@ export class EmployeesService {
         rawToken,
         expiresAt,
       });
+      if (!emailSent) {
+        this.logger.warn(
+          `Invitation token persisted for employee ${id.toString()} (${email}), but SMTP email delivery was not accepted. Safe to retry via resend.`,
+        );
+      }
     } catch (emailError) {
       this.logger.error(
         `Failed to send invitation email to ${email} for employee ${id.toString()}: ${(emailError as Error).message}`,

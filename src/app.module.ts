@@ -57,7 +57,7 @@ import { RequestAuthContextMiddleware } from './modules/authorization/authorizat
       load: [configuration],
       validationSchema: envValidationSchema,
       cache: true,
-      envFilePath: `.env.${process.env.NODE_ENV}`,
+      envFilePath: [`.env.${process.env.NODE_ENV || 'production'}`, '.env'],
     }),
     ThrottlerModule.forRoot([
       {
