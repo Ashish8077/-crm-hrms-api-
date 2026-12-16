@@ -1827,6 +1827,45 @@ describe('EmployeesService', () => {
       expect(response.message).toContain('could not be delivered');
     });
 
+    it('preserves pending token and returns emailSent: false when sendInvitationEmail returns false (rejected/failed SMTP)', async () => {
+      const warnSpy = jest
+        .spyOn(
+          (service as unknown as { logger: { warn: jest.Mock } }).logger,
+          'warn',
+        )
+        .mockImplementation();
+
+      employeeRepo.findById.mockResolvedValue(validEmployee);
+      invitationTokenRepo.findActivePendingByEmployeeId.mockResolvedValue(null);
+      invitationTokenRepo.create.mockResolvedValue({
+        _id: new Types.ObjectId(),
+        employeeId: empId,
+        email: validEmployee.workEmail,
+        status: InvitationTokenStatus.PENDING,
+        expiresAt: new Date(Date.now() + 86400000),
+      });
+      employeeRepo.updateOnboardingStatusIfEligible.mockResolvedValue({
+        ...validEmployee,
+        onboardingStatus: OnboardingStatus.INVITED,
+      });
+      invitationEmailService.sendInvitationEmail.mockResolvedValueOnce(false);
+
+      const response = await service.inviteEmployee(
+        empId,
+        actorId,
+        clientMetadata,
+      );
+
+      expect(response.emailSent).toBe(false);
+      expect(response.onboardingStatus).toBe(OnboardingStatus.INVITED);
+      expect(response.invitationStatus).toBe(InvitationTokenStatus.PENDING);
+      expect(response.message).toContain('could not be delivered');
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('SMTP email delivery was not accepted'),
+      );
+      warnSpy.mockRestore();
+    });
+
     describe('Concurrency and Race Condition Hardening', () => {
       it('should reject inside transaction if employee becomes offboarded concurrently', async () => {
         // Pre-check passes
@@ -1977,6 +2016,16 @@ describe('EmployeesService', () => {
         expect(
           invitationEmailService.sendInvitationEmail,
         ).toHaveBeenCalledTimes(1);
+        const resendCallArg = (
+          invitationEmailService.sendInvitationEmail as unknown as {
+            mock: { calls: Array<[{ to?: string; rawToken?: string }]> };
+          }
+        ).mock.calls[0]?.[0];
+        expect(resendCallArg?.to).toBe(validEmployee.workEmail);
+        expect(typeof resendCallArg?.rawToken).toBe('string');
+        expect((resendCallArg?.rawToken ?? '').length).toBeGreaterThanOrEqual(
+          32,
+        );
         expect(result.emailSent).toBe(true);
         expect(result.onboardingStatus).toBe(OnboardingStatus.INVITED);
       });

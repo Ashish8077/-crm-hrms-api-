@@ -161,6 +161,57 @@ describe('envValidationSchema', () => {
         envValidationSchema.validate(missingPortalBase).error?.message,
       ).toContain('FRONTEND_URL or APP_BASE_URL');
     });
+
+    it('rejects localhost or loopback FRONTEND_URL/APP_BASE_URL in production while preserving development localhost', () => {
+      const origEnv = { ...process.env };
+      try {
+        for (const badProdUrl of [
+          'http://localhost:3001',
+          'https://127.0.0.1:3001',
+          'http://sub.localhost:3001',
+        ]) {
+          expect(
+            envValidationSchema.validate({
+              ...baseValidEnv,
+              NODE_ENV: 'production',
+              SMTP_HOST: 'mail.webmatictechnology.com',
+              SMTP_PORT: 465,
+              SMTP_USER: 'no-reply@webmatictechnology.com',
+              SMTP_PASS: 'secret-pass',
+              EMAIL_WEBHOOK_SECRET: 'c'.repeat(32),
+              FRONTEND_URL: badProdUrl,
+            }).error?.message,
+          ).toContain('non-localhost');
+        }
+
+        const devWithLocalhost = envValidationSchema.validate({
+          ...baseValidEnv,
+          NODE_ENV: 'development',
+          FRONTEND_URL: 'http://localhost:3001',
+        });
+        expect(devWithLocalhost.error).toBeUndefined();
+
+        process.env = {
+          ...baseValidEnv,
+          NODE_ENV: 'production',
+          FRONTEND_URL: 'https://hrms.webmatictechnology.com///',
+        } as unknown as NodeJS.ProcessEnv;
+        expect(configuration().app.frontendUrl).toBe(
+          'https://hrms.webmatictechnology.com',
+        );
+
+        delete process.env.FRONTEND_URL;
+        process.env.APP_BASE_URL = 'https://portal.webmatictechnology.com/';
+        expect(configuration().app.frontendUrl).toBe(
+          'https://portal.webmatictechnology.com',
+        );
+
+        delete process.env.APP_BASE_URL;
+        expect(configuration().app.frontendUrl).toBeUndefined();
+      } finally {
+        process.env = { ...origEnv };
+      }
+    });
   });
 
   describe('P1-6: Production COOKIE_SECURE, TRUST_PROXY, and SWAGGER_ENABLED consistency', () => {
