@@ -4,6 +4,10 @@ import {
   parseTrustedProxyConfig,
 } from '../common/utils/ip-validation.util';
 import { parseExactOriginList } from '../common/utils/cors-origin.util';
+import {
+  isLoopbackFrontendUrl,
+  normalizeFrontendBaseUrl,
+} from '../common/utils/frontend-url.util';
 
 export const envValidationSchema = Joi.object({
   NODE_ENV: Joi.string()
@@ -91,8 +95,14 @@ export const envValidationSchema = Joi.object({
     otherwise: Joi.optional().allow(''),
   }),
   SMTP_FROM: Joi.string().optional().allow(''),
-  FRONTEND_URL: Joi.string().uri().optional().allow(''),
-  APP_BASE_URL: Joi.string().uri().optional().allow(''),
+  FRONTEND_URL: Joi.string()
+    .uri({ scheme: ['http', 'https'] })
+    .optional()
+    .allow(''),
+  APP_BASE_URL: Joi.string()
+    .uri({ scheme: ['http', 'https'] })
+    .optional()
+    .allow(''),
   EMAIL_WEBHOOK_SECRET: Joi.string().when('NODE_ENV', {
     is: 'production',
     then: Joi.string().min(16).required(),
@@ -126,15 +136,36 @@ export const envValidationSchema = Joi.object({
     },
     helpers,
   ) => {
-    if (
-      value.NODE_ENV === 'production' &&
-      !value.FRONTEND_URL?.trim() &&
-      !value.APP_BASE_URL?.trim()
-    ) {
+    const frontendUrlRaw = value.FRONTEND_URL?.trim() ?? '';
+    const appBaseUrlRaw = value.APP_BASE_URL?.trim() ?? '';
+
+    if (value.NODE_ENV === 'production' && !frontendUrlRaw && !appBaseUrlRaw) {
       return helpers.message({
         custom:
           'Either FRONTEND_URL or APP_BASE_URL must be configured when NODE_ENV=production.',
       });
+    }
+
+    if (value.NODE_ENV === 'production') {
+      if (frontendUrlRaw) {
+        const normalizedFrontend = normalizeFrontendBaseUrl(frontendUrlRaw);
+        if (!normalizedFrontend || isLoopbackFrontendUrl(normalizedFrontend)) {
+          return helpers.message({
+            custom:
+              'FRONTEND_URL must be a non-localhost HTTP/HTTPS base URL when NODE_ENV=production.',
+          });
+        }
+      }
+
+      if (appBaseUrlRaw) {
+        const normalizedAppBase = normalizeFrontendBaseUrl(appBaseUrlRaw);
+        if (!normalizedAppBase || isLoopbackFrontendUrl(normalizedAppBase)) {
+          return helpers.message({
+            custom:
+              'APP_BASE_URL must be a non-localhost HTTP/HTTPS base URL when NODE_ENV=production.',
+          });
+        }
+      }
     }
     try {
       parseTrustedProxyConfig(value.TRUST_PROXY, value.TRUSTED_PROXY_IPS);

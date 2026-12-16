@@ -236,15 +236,20 @@ describe('InvitationEmailService', () => {
       );
       testService.onModuleInit();
 
-      expect(createTransportSpy).toHaveBeenCalledWith({
-        host: 'smtp.sendgrid.net',
-        port: 587,
-        secure: false,
-        auth: {
-          user: 'apikey',
-          pass: 'SG.secret',
-        },
-      });
+      expect(createTransportSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          host: 'smtp.sendgrid.net',
+          port: 587,
+          secure: false,
+          connectionTimeout: 10_000,
+          greetingTimeout: 10_000,
+          socketTimeout: 15_000,
+          auth: {
+            user: 'apikey',
+            pass: 'SG.secret',
+          },
+        }),
+      );
 
       expect(
         (
@@ -274,11 +279,16 @@ describe('InvitationEmailService', () => {
       );
       testService.onModuleInit();
 
-      expect(createTransportSpy).toHaveBeenCalledWith({
-        host: 'localhost',
-        port: 1025,
-        secure: false,
-      });
+      expect(createTransportSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          host: 'localhost',
+          port: 1025,
+          secure: false,
+          connectionTimeout: 10_000,
+          greetingTimeout: 10_000,
+          socketTimeout: 15_000,
+        }),
+      );
 
       const transporter = (
         testService as unknown as {
@@ -311,11 +321,16 @@ describe('InvitationEmailService', () => {
       );
       testService.onModuleInit();
 
-      expect(createTransportSpy).toHaveBeenCalledWith({
-        host: '127.0.0.1',
-        port: 1025,
-        secure: false,
-      });
+      expect(createTransportSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          host: '127.0.0.1',
+          port: 1025,
+          secure: false,
+          connectionTimeout: 10_000,
+          greetingTimeout: 10_000,
+          socketTimeout: 15_000,
+        }),
+      );
     });
 
     it('should set secure: true when SMTP_PORT is 465', () => {
@@ -341,15 +356,24 @@ describe('InvitationEmailService', () => {
       );
       testService.onModuleInit();
 
-      expect(createTransportSpy).toHaveBeenCalledWith({
-        host: 'smtp.gmail.com',
-        port: 465,
-        secure: true,
-        auth: {
-          user: 'test@gmail.com',
-          pass: 'app-password',
-        },
-      });
+      expect(createTransportSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          host: 'smtp.gmail.com',
+          port: 465,
+          secure: true,
+          connectionTimeout: 10_000,
+          greetingTimeout: 10_000,
+          socketTimeout: 15_000,
+          tls: {
+            servername: 'smtp.gmail.com',
+            minVersion: 'TLSv1.2',
+          },
+          auth: {
+            user: 'test@gmail.com',
+            pass: 'app-password',
+          },
+        }),
+      );
     });
 
     it('should disable transporter and return emailSent: false when SMTP_HOST is missing (no jsonTransport fallback)', async () => {
@@ -405,6 +429,307 @@ describe('InvitationEmailService', () => {
         ).transporter,
       ).toBeNull();
       expect(createTransportSpy).not.toHaveBeenCalled();
+    });
+
+    it('trims SMTP credentials, honors smtp.from, and configures port 465 TLS SNI cleanly', async () => {
+      const hostgatorConfig = {
+        get: jest.fn((key: string) => {
+          switch (key) {
+            case 'app.nodeEnv':
+              return 'production';
+            case 'smtp.host':
+              return ' mail.webmatictechnology.com ';
+            case 'smtp.port':
+              return 465;
+            case 'smtp.user':
+              return ' no-reply@webmatictechnology.com ';
+            case 'smtp.pass':
+              return '  smtp-secret-pass\r\n ';
+            case 'smtp.from':
+              return ' "CRM HRMS" <no-reply@webmatictechnology.com> ';
+            case 'FRONTEND_URL':
+              return 'https://portal.webmatictechnology.com/';
+            default:
+              return undefined;
+          }
+        }),
+      };
+
+      const hgService = new InvitationEmailService(
+        hostgatorConfig as unknown as ConfigService,
+      );
+      hgService.onModuleInit();
+
+      expect(createTransportSpy).toHaveBeenCalledWith({
+        host: 'mail.webmatictechnology.com',
+        port: 465,
+        secure: true,
+        connectionTimeout: 10_000,
+        greetingTimeout: 10_000,
+        socketTimeout: 15_000,
+        tls: {
+          servername: 'mail.webmatictechnology.com',
+          minVersion: 'TLSv1.2',
+        },
+        auth: {
+          user: 'no-reply@webmatictechnology.com',
+          pass: 'smtp-secret-pass',
+        },
+      });
+
+      const sendMock = jest.fn().mockResolvedValue({
+        messageId: '<hg-1@webmatictechnology.com>',
+        accepted: ['hire@webmatictechnology.com'],
+        rejected: [],
+        response: '250 OK id=1tAbCd',
+      });
+      (
+        hgService as unknown as {
+          transporter: { sendMail: jest.Mock; verify?: jest.Mock };
+        }
+      ).transporter = {
+        sendMail: sendMock,
+        verify: jest.fn().mockResolvedValue(true),
+      };
+
+      const verified = await hgService.verifyConnection();
+      expect(verified).toBe(true);
+
+      const sent = await hgService.sendInvitationEmail({
+        to: 'hire@webmatictechnology.com',
+        recipientName: 'Disha Tiwari',
+        rawToken: 'raw_token_should_not_be_logged',
+        expiresAt: new Date('2026-12-23T12:00:00.000Z'),
+      });
+      expect(sent).toBe(true);
+      expect(sendMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          from: '"CRM HRMS" <no-reply@webmatictechnology.com>',
+          to: 'hire@webmatictechnology.com',
+        }),
+      );
+    });
+
+    it('returns false and logs error when SMTP rejects recipient or accepts zero recipients', async () => {
+      const errorSpy = jest
+        .spyOn(
+          (service as unknown as { logger: { error: jest.Mock } }).logger,
+          'error',
+        )
+        .mockImplementation();
+
+      mockSendMail.mockResolvedValueOnce({
+        messageId: '<rej-1@mail.com>',
+        accepted: [],
+        rejected: ['bad@recipient.com'],
+        response: '550 5.1.1 User Unknown',
+      });
+
+      const result = await service.sendInvitationEmail({
+        to: 'bad@recipient.com',
+        recipientName: 'Bad Recipient',
+        rawToken: 'secret_invite_token_xyz',
+        expiresAt: new Date(),
+      });
+
+      expect(result).toBe(false);
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining('SMTP rejected invitation email'),
+      );
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining('rejected=bad@recipient.com'),
+      );
+      errorSpy.mockRestore();
+    });
+
+    it('logs sanitized SMTP diagnostic details on auth failure without leaking credentials or raw token', async () => {
+      const errorSpy = jest
+        .spyOn(
+          (service as unknown as { logger: { error: jest.Mock } }).logger,
+          'error',
+        )
+        .mockImplementation();
+
+      const smtpErr = Object.assign(
+        new Error(
+          'Invalid login: 535 Incorrect authentication data (?token=secret_invite_token_999)',
+        ),
+        {
+          code: 'EAUTH',
+          responseCode: 535,
+          command: 'AUTH LOGIN',
+          response: '535 Incorrect authentication data',
+        },
+      );
+      mockSendMail.mockRejectedValueOnce(smtpErr);
+
+      const result = await service.sendInvitationEmail({
+        to: 'user@company.com',
+        recipientName: 'Ravi',
+        rawToken: 'secret_invite_token_999',
+        expiresAt: new Date(),
+      });
+
+      expect(result).toBe(false);
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      const loggedSummary = String(errorSpy.mock.calls[0]?.[0] ?? '');
+      expect(loggedSummary).toContain('code=EAUTH');
+      expect(loggedSummary).toContain('responseCode=535');
+      expect(loggedSummary).toContain('command=AUTH LOGIN');
+      expect(loggedSummary).not.toContain('secret_invite_token_999');
+      expect(loggedSummary).not.toContain('pass');
+
+      errorSpy.mockRestore();
+    });
+  });
+
+  describe('Frontend Invitation URL Resolution', () => {
+    const createServiceWithConfig = (values: Record<string, unknown>) => {
+      const cfg = {
+        get: jest.fn((key: string) => values[key]),
+      };
+      const svc = new InvitationEmailService(cfg as unknown as ConfigService);
+      svc.onModuleInit();
+      const sendMock = jest
+        .fn<Promise<unknown>, [nodemailer.SendMailOptions]>()
+        .mockResolvedValue({
+          messageId: '<url-test@webmatictechnology.com>',
+          accepted: ['new.hire@webmatictechnology.com'],
+          rejected: [],
+          response: '250 OK',
+        });
+      (
+        svc as unknown as {
+          transporter: {
+            sendMail: jest.Mock<Promise<unknown>, [nodemailer.SendMailOptions]>;
+          };
+        }
+      ).transporter = { sendMail: sendMock };
+      return { svc, sendMock };
+    };
+
+    it('generates identical HTTPS production URLs in text and HTML without double slashes and logs portalOrigin only', async () => {
+      const { svc, sendMock } = createServiceWithConfig({
+        'app.nodeEnv': 'production',
+        'app.frontendUrl': 'https://hrms.webmatictechnology.com',
+        FRONTEND_URL: 'https://hrms.webmatictechnology.com///',
+        'app.corsOrigin': 'http://localhost:3001',
+        'smtp.host': 'mail.webmatictechnology.com',
+        'smtp.port': 465,
+        'smtp.user': 'no-reply@webmatictechnology.com',
+        'smtp.pass': 'smtp-pass',
+        'smtp.from': '"CRM HRMS" <no-reply@webmatictechnology.com>',
+      });
+      const logSpy = jest
+        .spyOn(
+          (svc as unknown as { logger: { log: (msg: unknown) => void } })
+            .logger,
+          'log',
+        )
+        .mockImplementation();
+
+      const rawToken = 'abc+123/def==';
+      const sent = await svc.sendInvitationEmail({
+        to: 'new.hire@webmatictechnology.com',
+        recipientName: 'Disha Tiwari',
+        rawToken,
+        expiresAt: new Date('2026-12-23T12:00:00.000Z'),
+      });
+
+      expect(sent).toBe(true);
+      const expectedUrl =
+        'https://hrms.webmatictechnology.com/accept-invitation?token=abc%2B123%2Fdef%3D%3D';
+      const mailArgs = sendMock.mock.calls[0]?.[0];
+      expect(mailArgs?.text).toContain(expectedUrl);
+      expect(mailArgs?.html).toContain(expectedUrl);
+      expect(mailArgs?.text).not.toContain('localhost');
+      expect(mailArgs?.html).not.toContain('localhost');
+      expect(mailArgs?.text).not.toContain('.com//accept-invitation');
+
+      const logMessages = logSpy.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(logMessages).toContain(
+        'portalOrigin=https://hrms.webmatictechnology.com',
+      );
+      expect(logMessages).not.toContain(rawToken);
+      expect(logMessages).not.toContain('abc%2B123');
+      logSpy.mockRestore();
+    });
+
+    it('preserves local development frontend URL when NODE_ENV=development', async () => {
+      const { svc, sendMock } = createServiceWithConfig({
+        'app.nodeEnv': 'development',
+        FRONTEND_URL: 'http://localhost:3001/',
+        'smtp.host': 'localhost',
+        'smtp.port': 1025,
+      });
+
+      const sent = await svc.sendInvitationEmail({
+        to: 'dev.hire@example.com',
+        recipientName: 'Dev User',
+        rawToken: 'devtoken1234567890',
+        expiresAt: new Date('2026-12-23T12:00:00.000Z'),
+      });
+
+      expect(sent).toBe(true);
+      const mailArgs = sendMock.mock.calls[0]?.[0];
+      expect(mailArgs?.text).toContain(
+        'http://localhost:3001/accept-invitation?token=devtoken1234567890',
+      );
+      expect(mailArgs?.html).toContain(
+        'http://localhost:3001/accept-invitation?token=devtoken1234567890',
+      );
+    });
+
+    it('refuses localhost/CORS fallback when production frontend URL is missing or points to localhost', async () => {
+      const origFrontendUrl = process.env.FRONTEND_URL;
+      const origAppBaseUrl = process.env.APP_BASE_URL;
+      delete process.env.FRONTEND_URL;
+      delete process.env.APP_BASE_URL;
+
+      try {
+        const missingProd = createServiceWithConfig({
+          'app.nodeEnv': 'production',
+          'app.corsOrigin': 'http://localhost:3001',
+          'smtp.host': 'mail.webmatictechnology.com',
+          'smtp.port': 465,
+          'smtp.user': 'no-reply@webmatictechnology.com',
+          'smtp.pass': 'smtp-pass',
+        });
+
+        const missingResult = await missingProd.svc.sendInvitationEmail({
+          to: 'user@example.com',
+          recipientName: 'Prod Missing',
+          rawToken: 'tokenprod123456',
+          expiresAt: new Date(),
+        });
+        expect(missingResult).toBe(false);
+        expect(missingProd.sendMock).not.toHaveBeenCalled();
+
+        const localhostProd = createServiceWithConfig({
+          'app.nodeEnv': 'production',
+          FRONTEND_URL: 'http://localhost:3001',
+          'smtp.host': 'mail.webmatictechnology.com',
+          'smtp.port': 465,
+          'smtp.user': 'no-reply@webmatictechnology.com',
+          'smtp.pass': 'smtp-pass',
+        });
+
+        const localhostResult = await localhostProd.svc.sendInvitationEmail({
+          to: 'user@example.com',
+          recipientName: 'Prod Localhost',
+          rawToken: 'tokenprod123456',
+          expiresAt: new Date(),
+        });
+        expect(localhostResult).toBe(false);
+        expect(localhostProd.sendMock).not.toHaveBeenCalled();
+      } finally {
+        if (origFrontendUrl !== undefined) {
+          process.env.FRONTEND_URL = origFrontendUrl;
+        }
+        if (origAppBaseUrl !== undefined) {
+          process.env.APP_BASE_URL = origAppBaseUrl;
+        }
+      }
     });
   });
 });
