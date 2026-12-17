@@ -175,6 +175,12 @@ export class Quotation {
   @Prop({ type: String, trim: true, default: null })
   digitalSignatureIp?: string | null;
 
+  @Prop({ type: String, trim: true, default: null })
+  customerName?: string | null;
+
+  @Prop({ type: String, trim: true, lowercase: true, default: null })
+  customerEmail?: string | null;
+
   @Prop({ type: Date, default: null })
   acceptedAt?: Date | null;
 

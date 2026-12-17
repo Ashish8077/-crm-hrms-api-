@@ -1,4 +1,13 @@
 allowBuilds:
-  '@scarf/scarf': true
-  argon2: set this to true or false
-  unrs-resolver: true
+  '@scarf/scarf': false
+  argon2: true
+  unrs-resolver: false
+
+overrides:
+  multer: ^2.5.0
+  proxy-addr: '>=2.0.8'
+  body-parser: '>=2.4.0'
+  cross-spawn: '>=7.1.1 <8.0.0'
+  brace-expansion@^1: '>=1.1.20 <2.0.0'
+  brace-expansion@^2: '>=2.1.6 <3.0.0'
+  unzipper: '>=0.12.5'

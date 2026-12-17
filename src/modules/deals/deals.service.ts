@@ -1698,6 +1698,14 @@ export class DealsService {
       scope,
     } = await this.verifyDealAccess(id, actorOrCaller);
 
+    if (existing.approvalStatus !== DealApprovalStatus.PENDING_APPROVAL) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Deal is not pending approval (current approval status: ${existing.approvalStatus || DealApprovalStatus.NOT_REQUIRED})`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
     const roles = caller.roleIds?.length
       ? await this.roleRepository.findActiveByIds(caller.roleIds)
       : [];

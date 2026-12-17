@@ -17,7 +17,11 @@ import { TeamRepository } from '../teams/repositories/team.repository';
 import { UserRepository } from '../users/repositories/user.repository';
 import { RoleRepository } from '../roles/repositories/role.repository';
 import { PermissionRepository } from '../permissions/repositories/permission.repository';
-import { AuthorizationService } from '../authorization/authorization.service';
+import {
+  AuthorizationService,
+  evaluateHrDirectoryAccess,
+} from '../authorization/authorization.service';
+import type { AuthenticatedUser } from '../auth/types/auth-request.type';
 import {
   CRM_MODULES,
   HRMS_OFFBOARDING_MODULES,
@@ -83,7 +87,10 @@ import { RedisService } from '../../common/redis/redis.service';
 import { DASHBOARD_DEALS_EPOCH_KEY } from '../dashboard/constants/dashboard-cache.constant';
 import { DataScopeService } from '../dashboard/services/data-scope.service';
 import { DashboardCacheService } from '../dashboard/services/dashboard-cache.service';
-import type { DataScope } from '../dashboard/types/data-scope.types';
+import {
+  type DataScope,
+  isUnrestrictedOrgScope,
+} from '../dashboard/types/data-scope.types';
 import { PayrollPeriodRepository } from '../payroll-periods/repositories/payroll-period.repository';
 import { PayrollPeriodStatus } from '../payroll-periods/constants/payroll-period.constant';
 import { ATTENDANCE_CONSTANTS } from '../attendance/constants/attendance.constant';
@@ -824,7 +831,13 @@ export class EmployeesService {
     };
   }
 
-  async getById(id: Types.ObjectId): Promise<EmployeeResponse> {
+  async getById(
+    id: Types.ObjectId,
+    actor?: AuthenticatedUser,
+  ): Promise<EmployeeResponse> {
+    if (actor) {
+      await this.assertHrDirectoryAccessForActor(actor);
+    }
     const employee = await this.employeeRepository.findById(id);
     if (!employee) {
       throw new AppError(
@@ -838,7 +851,11 @@ export class EmployeesService {
 
   async getBankDetails(
     id: Types.ObjectId,
+    actor?: AuthenticatedUser,
   ): Promise<MaskedBankDetailsResponseDto | null> {
+    if (actor) {
+      await this.assertHrDirectoryAccessForActor(actor);
+    }
     const employee = await this.employeeRepository.findById(id);
     if (!employee) {
       throw new AppError(
@@ -936,7 +953,11 @@ export class EmployeesService {
 
   async list(
     query: ListEmployeesQueryDto,
+    actor?: AuthenticatedUser,
   ): Promise<PaginatedResult<EmployeeResponse>> {
+    if (actor) {
+      await this.assertHrDirectoryAccessForActor(actor);
+    }
     if (query.joiningDateFrom && query.joiningDateTo) {
       const from = new Date(query.joiningDateFrom);
       const to = new Date(query.joiningDateTo);
@@ -969,10 +990,32 @@ export class EmployeesService {
     };
   }
 
+  async assertHrDirectoryAccessForActor(
+    actor: AuthenticatedUser,
+  ): Promise<void> {
+    const access = await this.getActorPermissionSet(
+      actor.userId,
+      actor.roleIds,
+    );
+    if (!access.hasHrDirectoryAccess) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'HR employee directory access is restricted to authorized HR personnel',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+  }
+
   private async getActorPermissionSet(
     actorId: Types.ObjectId,
     roleIds?: Types.ObjectId[],
-  ): Promise<{ isSuperAdmin: boolean; permissions: Set<string> }> {
+  ): Promise<{
+    isSuperAdmin: boolean;
+    permissions: Set<string>;
+    roleKeys: string[];
+    roleIds: Types.ObjectId[];
+    hasHrDirectoryAccess: boolean;
+  }> {
     let effectiveRoleIds = roleIds;
     if (!effectiveRoleIds || effectiveRoleIds.length === 0) {
       const user = await this.userRepository.findById(actorId);
@@ -985,23 +1028,47 @@ export class EmployeesService {
           effectiveRoleIds,
         );
       const isSuperAdmin = ctx.permissions.includes('*');
+      const permissions = new Set(ctx.permissions);
+      const roleKeys = ctx.roles.map((r) => r.key);
       return {
         isSuperAdmin,
-        permissions: new Set(ctx.permissions),
+        permissions,
+        roleKeys,
+        roleIds: effectiveRoleIds,
+        hasHrDirectoryAccess:
+          isSuperAdmin ||
+          evaluateHrDirectoryAccess({
+            roleKeys,
+            permissions,
+            hasCrmAccess: ctx.access.hasCrmAccess,
+          }),
       };
     }
 
     if (!effectiveRoleIds.length) {
-      return { isSuperAdmin: false, permissions: new Set<string>() };
+      return {
+        isSuperAdmin: false,
+        permissions: new Set<string>(),
+        roleKeys: [],
+        roleIds: [],
+        hasHrDirectoryAccess: false,
+      };
     }
 
     const activeRoles =
       await this.roleRepository.findActiveByIds(effectiveRoleIds);
+    const roleKeys = activeRoles.map((r) => r.key);
     const isSuperAdmin = activeRoles.some(
       (role) => role.key === (SystemRole.SUPER_ADMIN as string),
     );
     if (isSuperAdmin) {
-      return { isSuperAdmin: true, permissions: new Set<string>(['*']) };
+      return {
+        isSuperAdmin: true,
+        permissions: new Set<string>(['*']),
+        roleKeys,
+        roleIds: effectiveRoleIds,
+        hasHrDirectoryAccess: true,
+      };
     }
 
     const permissionIds = Array.from(
@@ -1013,18 +1080,35 @@ export class EmployeesService {
     ).map((id) => new Types.ObjectId(id));
 
     if (!permissionIds.length) {
-      return { isSuperAdmin: false, permissions: new Set<string>() };
+      return {
+        isSuperAdmin: false,
+        permissions: new Set<string>(),
+        roleKeys,
+        roleIds: effectiveRoleIds,
+        hasHrDirectoryAccess: false,
+      };
     }
 
     const activePermissions =
       await this.permissionRepository.findActiveByIds(permissionIds);
+    const permissions = new Set(
+      activePermissions
+        .map((p) => p.key)
+        .filter((k): k is string => Boolean(k)),
+    );
+    const hasCrmAccess = activePermissions.some((p) =>
+      CRM_MODULES.has(p.module),
+    );
     return {
       isSuperAdmin: false,
-      permissions: new Set(
-        activePermissions
-          .map((p) => p.key)
-          .filter((k): k is string => Boolean(k)),
-      ),
+      permissions,
+      roleKeys,
+      roleIds: effectiveRoleIds,
+      hasHrDirectoryAccess: evaluateHrDirectoryAccess({
+        roleKeys,
+        permissions,
+        hasCrmAccess,
+      }),
     };
   }
 
@@ -1037,15 +1121,18 @@ export class EmployeesService {
     roleIds: Types.ObjectId[] | undefined,
     query: LookupEmployeesQueryDto,
   ): Promise<PaginatedResult<EmployeeLookupItemDto>> {
-    const { isSuperAdmin, permissions } = await this.getActorPermissionSet(
-      actorId,
-      roleIds,
-    );
+    const {
+      isSuperAdmin,
+      permissions,
+      roleIds: effectiveRoleIds,
+      hasHrDirectoryAccess,
+    } = await this.getActorPermissionSet(actorId, roleIds);
     const has = (key: string) => isSuperAdmin || permissions.has(key);
     const hasAny = (keys: readonly string[]) => keys.some(has);
 
     const purpose = query.purpose ?? EmployeeLookupPurpose.DIRECTORY;
-    const canViewEmployees = has(PermissionKeys.EMPLOYEES_VIEW);
+    const canViewHrEmployees =
+      has(PermissionKeys.EMPLOYEES_VIEW) && hasHrDirectoryAccess;
     const canAssignEmployees = has(PermissionKeys.EMPLOYEES_ASSIGN);
 
     if (query.unlinkedOnly === true && !canAssignEmployees) {
@@ -1056,13 +1143,14 @@ export class EmployeesService {
       );
     }
 
-    let includeWorkEmail = canViewEmployees;
+    let includeWorkEmail = canViewHrEmployees;
     let reportingManagerId: Types.ObjectId | undefined;
+    let allowedUserIds: Types.ObjectId[] | undefined;
     let requiresTeamScope = false;
 
     switch (purpose) {
       case EmployeeLookupPurpose.DIRECTORY: {
-        if (!canViewEmployees) {
+        if (!canViewHrEmployees) {
           throw new AppError(
             ErrorCode.FORBIDDEN,
             'Insufficient permission for directory employee lookup',
@@ -1086,7 +1174,7 @@ export class EmployeesService {
 
       case EmployeeLookupPurpose.ATTENDANCE: {
         const orgAttendancePerms = [
-          PermissionKeys.EMPLOYEES_VIEW,
+          ...(canViewHrEmployees ? [PermissionKeys.EMPLOYEES_VIEW] : []),
           PermissionKeys.ATTENDANCE_VIEW,
           PermissionKeys.ATTENDANCE_EDIT,
         ];
@@ -1105,7 +1193,7 @@ export class EmployeesService {
 
       case EmployeeLookupPurpose.LEAVES: {
         const orgLeavePerms = [
-          PermissionKeys.EMPLOYEES_VIEW,
+          ...(canViewHrEmployees ? [PermissionKeys.EMPLOYEES_VIEW] : []),
           PermissionKeys.LEAVE_BALANCES_ALLOCATE,
           PermissionKeys.LEAVE_BALANCES_ADJUST,
           PermissionKeys.LEAVE_BALANCES_CARRY_FORWARD,
@@ -1136,7 +1224,7 @@ export class EmployeesService {
 
       case EmployeeLookupPurpose.PAYROLL: {
         const payrollPerms = [
-          PermissionKeys.EMPLOYEES_VIEW,
+          ...(canViewHrEmployees ? [PermissionKeys.EMPLOYEES_VIEW] : []),
           PermissionKeys.EMPLOYEE_SALARIES_VIEW,
           PermissionKeys.EMPLOYEE_SALARIES_ASSIGN,
         ];
@@ -1146,6 +1234,29 @@ export class EmployeesService {
             'Insufficient permission for payroll employee lookup',
             HttpStatus.FORBIDDEN,
           );
+        }
+        break;
+      }
+
+      case EmployeeLookupPurpose.SALES_HIERARCHY: {
+        const canTransfer = has(PermissionKeys.EMPLOYEES_TRANSFER);
+        if (!canTransfer && !canViewHrEmployees) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Insufficient permission for sales hierarchy employee lookup',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+        includeWorkEmail = false;
+        if (!canViewHrEmployees && this.dataScopeService) {
+          const scope = await this.resolveHierarchyScope(actorId, {
+            ipAddress: null,
+            userAgent: null,
+            actorRoleIds: effectiveRoleIds,
+          });
+          if (scope && !isUnrestrictedOrgScope(scope)) {
+            allowedUserIds = scope.ownerIds;
+          }
         }
         break;
       }
@@ -1166,6 +1277,7 @@ export class EmployeesService {
     const result = await this.employeeRepository.findLookup(query, {
       includeWorkEmail,
       reportingManagerId,
+      allowedUserIds,
     });
     return {
       data: result.data.map((e) =>
@@ -2441,7 +2553,10 @@ export class EmployeesService {
     };
   }
 
-  async getTransferHistory(employeeId: Types.ObjectId) {
+  async getTransferHistory(
+    employeeId: Types.ObjectId,
+    actor?: AuthenticatedUser,
+  ) {
     const employee = await this.employeeRepository.findById(employeeId);
     if (!employee || employee.deletedAt) {
       throw new AppError(
@@ -2449,6 +2564,43 @@ export class EmployeesService {
         'Employee not found',
         HttpStatus.NOT_FOUND,
       );
+    }
+    if (actor) {
+      const access = await this.getActorPermissionSet(
+        actor.userId,
+        actor.roleIds,
+      );
+      if (!access.hasHrDirectoryAccess) {
+        const canTransfer =
+          access.isSuperAdmin ||
+          access.permissions.has(PermissionKeys.EMPLOYEES_TRANSFER);
+        if (!canTransfer) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Insufficient permission to view employee transfer history',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+        const scope = await this.resolveHierarchyScope(actor.userId, {
+          ipAddress: null,
+          userAgent: null,
+          actorRoleIds: access.roleIds,
+        });
+        if (scope && !isUnrestrictedOrgScope(scope)) {
+          const allowedSet = new Set(scope.ownerIds.map((id) => id.toString()));
+          const inSubtree = await this.isEmployeeReportingUnderScopeUsers(
+            employee,
+            allowedSet,
+          );
+          if (!inSubtree) {
+            throw new AppError(
+              ErrorCode.FORBIDDEN,
+              'Transfer history is restricted to employees within your authorized reporting hierarchy',
+              HttpStatus.FORBIDDEN,
+            );
+          }
+        }
+      }
     }
     if (!this.employeeTransferHistoryRepository) {
       return [];
@@ -2459,7 +2611,11 @@ export class EmployeesService {
   async getStatusHistory(
     employeeId: Types.ObjectId,
     query: GetEmployeeStatusHistoryQueryDto,
+    actor?: AuthenticatedUser,
   ) {
+    if (actor) {
+      await this.assertHrDirectoryAccessForActor(actor);
+    }
     const employee = await this.employeeRepository.findById(employeeId);
     if (!employee) {
       throw new AppError(

@@ -1,5 +1,11 @@
 import { ApiPropertyOptional, ApiProperty } from '@nestjs/swagger';
-import { IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
+import {
+  IsEmail,
+  IsEnum,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+} from 'class-validator';
 import { CustomerResponseAction } from '../constants/quotation-status.constant';
 
 export class CustomerResponseDto {
@@ -11,6 +17,22 @@ export class CustomerResponseDto {
   @IsEnum(CustomerResponseAction)
   @IsNotEmpty()
   action!: CustomerResponseAction;
+
+  @ApiPropertyOptional({
+    description: 'Authorized customer signatory or respondent full name',
+    example: 'Jane Doe',
+  })
+  @IsOptional()
+  @IsString()
+  customerName?: string;
+
+  @ApiPropertyOptional({
+    description: 'Corporate email address of the customer respondent',
+    example: 'jane.doe@acme.com',
+  })
+  @IsOptional()
+  @IsEmail()
+  customerEmail?: string;
 
   @ApiPropertyOptional({
     description: 'Digital signatory full legal name (required if ACCEPT)',

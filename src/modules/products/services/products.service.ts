@@ -29,6 +29,7 @@ import {
   Quotation,
   QuotationDocument,
 } from '../../quotations/schemas/quotation.schema';
+import { fromMinorUnits } from '../../quotations/constants/quotation-financial.constant';
 import { SystemRole } from '../../roles/constants/role.constant';
 import { RoleRepository } from '../../roles/repositories/role.repository';
 import { BillingCycle } from '../constants/billing-cycle.constant';
@@ -275,6 +276,27 @@ export class ProductsService {
     actorId: Types.ObjectId,
     access: boolean | ProductVisibilityContext,
   ): Promise<ProductResponse> {
+    const vis = normalizeProductVisibility(access);
+    if (dto.costPrice !== undefined && !vis.canViewCost && !vis.isSuperAdmin) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Insufficient permission: products.cost.view is required to set cost price',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+    if (
+      dto.floorPrice !== undefined &&
+      !vis.canViewFloorPrice &&
+      !vis.canManagePricing &&
+      !vis.isSuperAdmin
+    ) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Insufficient permission: products.floor_price.view or products.pricing.manage is required to set floor price',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
     const categoryObjectId = new Types.ObjectId(dto.categoryId);
     const category = await this.categoryRepository.findById(categoryObjectId);
     if (!category || !category.isActive) {
@@ -641,6 +663,14 @@ export class ProductsService {
 
     if (dto.tags !== undefined) {
       updateFields.tags = dto.tags;
+    }
+
+    if (dto.pricingType !== undefined) {
+      updateFields.pricingType = dto.pricingType;
+    }
+
+    if (dto.billingCycle !== undefined) {
+      updateFields.billingCycle = dto.billingCycle;
     }
 
     const updated = await this.productRepository.updateById(id, updateFields);
@@ -1186,7 +1216,7 @@ export class ProductsService {
               deletedAt: null,
               isLatestRevision: true,
               'items.productId': id,
-              ...(scope.scopeLevel === 'ORGANIZATION'
+              ...(isUnrestrictedOrgScope(scope)
                 ? {}
                 : { ownerId: { $in: scope.ownerIds } }),
             })
@@ -1216,7 +1246,7 @@ export class ProductsService {
         status: q.status,
         grandTotal: hideFin
           ? null
-          : Number(((q.grandTotalMinor || 0) / 100).toFixed(2)),
+          : fromMinorUnits(q.grandTotalMinor || 0, q.currency || 'INR'),
         currency: q.currency,
       })),
     };

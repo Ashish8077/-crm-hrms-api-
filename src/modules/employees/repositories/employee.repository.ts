@@ -312,6 +312,7 @@ export class EmployeeRepository {
     policyOptions?: {
       includeWorkEmail?: boolean;
       reportingManagerId?: Types.ObjectId;
+      allowedUserIds?: Types.ObjectId[];
     },
   ): Promise<PaginatedResult<EmployeeLookupProjection>> {
     const {
@@ -355,6 +356,12 @@ export class EmployeeRepository {
           { reportingManagerId: policyOptions.reportingManagerId },
           { _id: policyOptions.reportingManagerId },
         ],
+      });
+    }
+
+    if (policyOptions?.allowedUserIds) {
+      andClauses.push({
+        userId: { $in: policyOptions.allowedUserIds },
       });
     }
 

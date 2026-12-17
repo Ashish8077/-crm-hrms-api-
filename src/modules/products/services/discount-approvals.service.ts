@@ -869,4 +869,60 @@ export class DiscountApprovalsService {
       message: guardrail.reason,
     };
   }
+
+  async listEscalationTargets(caller: AuthenticatedUser): Promise<
+    Array<{
+      id: string;
+      email: string;
+      name: string;
+      roleKeys: string[];
+    }>
+  > {
+    const allowedKeys = new Set<string>([
+      SystemRole.SUPER_ADMIN,
+      SystemRole.ADMIN,
+      'business-head',
+      SystemRole.SALES_HEAD,
+      SystemRole.FINANCE,
+    ]);
+    const allRoles = await this.roleRepository.findAll({ isActive: true });
+    const seniorRoles = allRoles.filter((r) => allowedKeys.has(r.key));
+    if (seniorRoles.length === 0 || !this.userRepository) {
+      return [];
+    }
+    const roleKeyById = new Map<string, string>(
+      seniorRoles.map((r) => [r._id.toString(), r.key]),
+    );
+    const users = await this.userRepository.findByRoleIds(
+      seniorRoles.map((r) => r._id),
+    );
+    return users
+      .filter(
+        (u) =>
+          !u.deletedAt &&
+          u.status === UserStatus.ACTIVE &&
+          u._id.toString() !== caller.userId.toString(),
+      )
+      .map((u) => {
+        const uRecord = u as unknown as {
+          _id: Types.ObjectId;
+          email?: string;
+          firstName?: string;
+          lastName?: string;
+          roleIds?: Types.ObjectId[];
+        };
+        const fullName =
+          `${uRecord.firstName ?? ''} ${uRecord.lastName ?? ''}`.trim() ||
+          uRecord.email ||
+          uRecord._id.toString();
+        return {
+          id: uRecord._id.toString(),
+          email: uRecord.email ?? '',
+          name: fullName,
+          roleKeys: (uRecord.roleIds ?? [])
+            .map((rid) => roleKeyById.get(rid.toString()))
+            .filter((k): k is string => Boolean(k)),
+        };
+      });
+  }
 }

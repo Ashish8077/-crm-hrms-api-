@@ -113,8 +113,11 @@ export class EmployeesController {
   @RequirePermissions(
     PermissionKey.of(PermissionModule.EMPLOYEES, PermissionAction.VIEW),
   )
-  async list(@Query() query: ListEmployeesQueryDto) {
-    const result = await this.employeesService.list(query);
+  async list(
+    @Query() query: ListEmployeesQueryDto,
+    @Req() request?: AuthenticatedRequest,
+  ) {
+    const result = await this.employeesService.list(query, request?.user);
     return { success: true, data: result.data, meta: result.meta };
   }
 
@@ -129,6 +132,7 @@ export class EmployeesController {
   @RequireAnyPermission(
     PermissionKeys.EMPLOYEES_VIEW,
     PermissionKeys.EMPLOYEES_ASSIGN,
+    PermissionKeys.EMPLOYEES_TRANSFER,
     PermissionKeys.ATTENDANCE_VIEW,
     PermissionKeys.ATTENDANCE_EDIT,
     PermissionKeys.ATTENDANCE_APPROVE,
@@ -427,8 +431,11 @@ export class EmployeesController {
   @RequirePermissions(
     PermissionKey.of(PermissionModule.EMPLOYEES, PermissionAction.VIEW),
   )
-  async getById(@Param('id', ParseObjectIdPipe) id: Types.ObjectId) {
-    const employee = await this.employeesService.getById(id);
+  async getById(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Req() request?: AuthenticatedRequest,
+  ) {
+    const employee = await this.employeesService.getById(id, request?.user);
     return { success: true, data: employee };
   }
 
@@ -447,7 +454,13 @@ export class EmployeesController {
   )
   async getEmployeeOnboarding(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Req() request?: AuthenticatedRequest,
   ) {
+    if (request?.user) {
+      await this.employeesService.assertHrDirectoryAccessForActor?.(
+        request.user,
+      );
+    }
     const result =
       await this.employeeOnboardingService.getAdminEmployeeOnboarding(id);
     return { success: true, data: result };
@@ -547,8 +560,14 @@ export class EmployeesController {
   @RequirePermissions(
     PermissionKey.of(PermissionModule.EMPLOYEES, PermissionAction.VIEW), // Could be a more restricted permission in the future
   )
-  async getBankDetails(@Param('id', ParseObjectIdPipe) id: Types.ObjectId) {
-    const bankDetails = await this.employeesService.getBankDetails(id);
+  async getBankDetails(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Req() request?: AuthenticatedRequest,
+  ) {
+    const bankDetails = await this.employeesService.getBankDetails(
+      id,
+      request?.user,
+    );
     return { success: true, data: bankDetails };
   }
 
@@ -612,8 +631,13 @@ export class EmployeesController {
   async getStatusHistory(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Query() query: GetEmployeeStatusHistoryQueryDto,
+    @Req() request?: AuthenticatedRequest,
   ) {
-    const result = await this.employeesService.getStatusHistory(id, query);
+    const result = await this.employeesService.getStatusHistory(
+      id,
+      query,
+      request?.user,
+    );
     return { success: true, data: result.data, meta: result.meta };
   }
 
@@ -681,11 +705,18 @@ export class EmployeesController {
   @ApiOperation({ summary: 'Get employee transfer and handover history' })
   @ApiParam({ name: 'id', description: 'Employee ID', type: String })
   @ApiOkResponse({ description: 'The employee transfer history.' })
-  @RequirePermissions(
-    PermissionKey.of(PermissionModule.EMPLOYEES, PermissionAction.VIEW),
+  @RequireAnyPermission(
+    PermissionKeys.EMPLOYEES_VIEW,
+    PermissionKeys.EMPLOYEES_TRANSFER,
   )
-  async getTransferHistory(@Param('id', ParseObjectIdPipe) id: Types.ObjectId) {
-    const history = await this.employeesService.getTransferHistory(id);
+  async getTransferHistory(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Req() request?: AuthenticatedRequest,
+  ) {
+    const history = await this.employeesService.getTransferHistory(
+      id,
+      request?.user,
+    );
     return { success: true, data: history };
   }
 

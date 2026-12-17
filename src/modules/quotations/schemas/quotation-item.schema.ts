@@ -59,6 +59,9 @@ export class QuotationItem {
 
   @Prop({ type: Number, required: true, min: 0 })
   lineGrandTotalMinor!: number;
+
+  @Prop({ type: Types.ObjectId, ref: 'DiscountApproval', default: null })
+  discountApprovalId?: Types.ObjectId | null;
 }
 
 export const QuotationItemSchema = SchemaFactory.createForClass(QuotationItem);

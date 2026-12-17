@@ -25,6 +25,7 @@ export interface QuotationItemResponse {
   igstAmount?: number;
   totalTaxAmount?: number;
   lineGrandTotal?: number;
+  discountApprovalId?: string | null;
 }
 
 export interface QuotationResponse {
@@ -79,6 +80,9 @@ export interface QuotationResponse {
   totalMrr?: number;
   totalArr?: number;
   clientViewedAt?: Date | null;
+  customerName?: string | null;
+  customerEmail?: string | null;
+  digitalSignatureName?: string | null;
   acceptedAt?: Date | null;
   rejectedAt?: Date | null;
   rejectionReason?: string | null;
@@ -112,6 +116,7 @@ export interface SalesOrderItemResponse {
   igstAmount?: number;
   totalTaxAmount?: number;
   lineGrandTotal?: number;
+  discountApprovalId?: string | null;
 }
 
 export interface SalesOrderResponse {
@@ -159,6 +164,7 @@ export interface SalesOrderResponse {
 
 export interface PublicPortalQuotationResponse {
   quoteNumber: string;
+  title?: string | null;
   revisionNumber: number;
   quoteDate: Date;
   expiryDate: Date;
@@ -168,8 +174,12 @@ export interface PublicPortalQuotationResponse {
     quantity: number;
     unitPrice: number;
     discountPercent: number;
+    discountAmount: number;
     netLineTotal: number;
     taxRate: number;
+    cgstAmount: number;
+    sgstAmount: number;
+    igstAmount: number;
     totalTaxAmount: number;
     lineGrandTotal: number;
   }>;
@@ -186,6 +196,9 @@ export interface PublicPortalQuotationResponse {
   buyerState: string;
   isInterState: boolean;
   status: string;
+  customerName?: string | null;
+  customerEmail?: string | null;
+  digitalSignatureName?: string | null;
   termsAndConditions?: string | null;
   notes?: string | null;
 }
@@ -220,6 +233,9 @@ export class QuotationMapper {
         quantity: unscaleQuantity(item.quantityScaled),
         discountPercent: Number((item.discountBasisPoints / 100).toFixed(2)),
         taxRate: Number((item.taxBasisPoints / 100).toFixed(2)),
+        discountApprovalId: item.discountApprovalId
+          ? item.discountApprovalId.toString()
+          : null,
       };
 
       if (canViewFinancial) {
@@ -347,6 +363,9 @@ export class QuotationMapper {
       buyerState: quote.buyerState,
       isInterState: quote.isInterState,
       clientViewedAt: quote.clientViewedAt ?? null,
+      customerName: quote.customerName ?? null,
+      customerEmail: quote.customerEmail ?? null,
+      digitalSignatureName: quote.digitalSignatureName ?? null,
       acceptedAt: quote.acceptedAt ?? null,
       rejectedAt: quote.rejectedAt ?? null,
       rejectionReason: quote.rejectionReason ?? null,
@@ -393,6 +412,7 @@ export class QuotationMapper {
 
     return {
       quoteNumber: quote.quoteNumber,
+      title: quote.title ?? null,
       revisionNumber: quote.revisionNumber,
       quoteDate: quote.quoteDate,
       expiryDate: quote.expiryDate,
@@ -402,8 +422,12 @@ export class QuotationMapper {
         quantity: unscaleQuantity(item.quantityScaled),
         unitPrice: fromMinorUnits(item.unitPriceMinor, currency),
         discountPercent: Number((item.discountBasisPoints / 100).toFixed(2)),
+        discountAmount: fromMinorUnits(item.discountMinor, currency),
         netLineTotal: fromMinorUnits(item.netLineTotalMinor, currency),
         taxRate: Number((item.taxBasisPoints / 100).toFixed(2)),
+        cgstAmount: fromMinorUnits(item.cgstMinor, currency),
+        sgstAmount: fromMinorUnits(item.sgstMinor, currency),
+        igstAmount: fromMinorUnits(item.igstMinor, currency),
         totalTaxAmount: fromMinorUnits(item.totalTaxMinor, currency),
         lineGrandTotal: fromMinorUnits(item.lineGrandTotalMinor, currency),
       })),
@@ -420,6 +444,9 @@ export class QuotationMapper {
       buyerState: quote.buyerState,
       isInterState: quote.isInterState,
       status: quote.status,
+      customerName: quote.customerName ?? null,
+      customerEmail: quote.customerEmail ?? null,
+      digitalSignatureName: quote.digitalSignatureName ?? null,
       termsAndConditions: quote.termsAndConditions ?? null,
       notes: quote.notes ?? null,
     };
@@ -444,6 +471,9 @@ export class QuotationMapper {
         quantity: unscaleQuantity(item.quantityScaled),
         discountPercent: Number((item.discountBasisPoints / 100).toFixed(2)),
         taxRate: Number((item.taxBasisPoints / 100).toFixed(2)),
+        discountApprovalId: item.discountApprovalId
+          ? item.discountApprovalId.toString()
+          : null,
       };
       if (canViewFinancial) {
         mapped.unitPrice = fromMinorUnits(item.unitPriceMinor, currency);

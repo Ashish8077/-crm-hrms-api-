@@ -19,9 +19,10 @@ export class QuoteLineItemDto {
   @IsNotEmpty()
   productId!: string;
 
-  @ApiProperty({ example: 5, minimum: 1 })
-  @IsNumber()
-  @Min(1)
+  @ApiProperty({ example: 5, minimum: 0.001 })
+  @Type(() => Number)
+  @IsNumber({ maxDecimalPlaces: 3 })
+  @Min(0.001)
   quantity!: number;
 
   @ApiPropertyOptional({ example: 10, minimum: 0, maximum: 100, default: 0 })
