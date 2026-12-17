@@ -762,6 +762,30 @@ describe('EmployeeRepository - updateOnboardingStatusIfEligible', () => {
         '_id employeeCode firstName lastName employmentStatus',
       );
     });
+
+    it('includes shiftId in lookup projection when includeShiftId policy option is enabled', async () => {
+      const mockQuery = {
+        select: jest.fn().mockReturnThis(),
+        sort: jest.fn().mockReturnThis(),
+        skip: jest.fn().mockReturnThis(),
+        limit: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue([]),
+      };
+      (mockEmployeeModel.find as jest.Mock).mockReturnValue(mockQuery);
+      (mockEmployeeModel as any).countDocuments = jest.fn().mockReturnValue({
+        exec: jest.fn().mockResolvedValue(0),
+      });
+
+      await repository.findLookup(
+        { page: 1, limit: 25 },
+        { includeWorkEmail: true, includeShiftId: true },
+      );
+
+      expect(mockQuery.select).toHaveBeenCalledWith(
+        '_id employeeCode firstName lastName workEmail employmentStatus shiftId',
+      );
+    });
   });
 
   describe('findSummariesByIds & findSummariesByUserIds', () => {

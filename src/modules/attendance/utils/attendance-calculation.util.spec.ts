@@ -1039,7 +1039,9 @@ describe('AttendanceCalculationUtil', () => {
           breaks: [],
           breakPolicy: 'SHIFT_BASELINE_FLOOR',
         });
-      expect(floorPolicy.totalBreakMinutes).toBe(60);
+      expect(floorPolicy.totalBreakMinutes).toBe(0);
+      expect(floorPolicy.effectiveBreakMinutes).toBe(60);
+      expect(floorPolicy.actualWorkMinutes).toBe(600);
       expect(floorPolicy.totalWorkMinutes).toBe(540);
       expect(floorPolicy.overtimeMinutes).toBe(60);
     });
@@ -1058,7 +1060,7 @@ describe('AttendanceCalculationUtil', () => {
         'Asia/Kolkata',
       );
 
-      // Partial (20m) -> floored to 60m -> 480m work, 0m OT
+      // Partial (20m) -> actual totalBreakMinutes preserved at 20, policy floor 60m deducted -> 480m work, 0m OT
       const partial =
         AttendanceCalculationUtil.evaluateCompletedAttendanceMetrics({
           checkInTime: checkIn,
@@ -1068,7 +1070,9 @@ describe('AttendanceCalculationUtil', () => {
           recordedBreakMinutes: 20,
           breakPolicy: 'SHIFT_BASELINE_FLOOR',
         });
-      expect(partial.totalBreakMinutes).toBe(60);
+      expect(partial.totalBreakMinutes).toBe(20);
+      expect(partial.effectiveBreakMinutes).toBe(60);
+      expect(partial.actualWorkMinutes).toBe(520);
       expect(partial.totalWorkMinutes).toBe(480);
       expect(partial.overtimeMinutes).toBe(0);
 
@@ -1083,8 +1087,26 @@ describe('AttendanceCalculationUtil', () => {
           breakPolicy: 'SHIFT_BASELINE_FLOOR',
         });
       expect(excess.totalBreakMinutes).toBe(90);
+      expect(excess.effectiveBreakMinutes).toBe(90);
+      expect(excess.actualWorkMinutes).toBe(450);
       expect(excess.totalWorkMinutes).toBe(450);
       expect(excess.status).toBe(AttendanceStatus.HALF_DAY);
+
+      // Exact 4h Half-Day without punched break (240m < 300m floor threshold) -> stays HALF_DAY
+      const exactHalfDay =
+        AttendanceCalculationUtil.evaluateCompletedAttendanceMetrics({
+          checkInTime: new Date('2026-10-15T03:30:00.000Z'), // 09:00 IST
+          checkOutTime: new Date('2026-10-15T07:30:00.000Z'), // 13:00 IST (240m)
+          shiftWindow,
+          shiftParams,
+          breaks: [],
+          breakPolicy: 'SHIFT_BASELINE_FLOOR',
+        });
+      expect(exactHalfDay.totalBreakMinutes).toBe(0);
+      expect(exactHalfDay.effectiveBreakMinutes).toBe(0);
+      expect(exactHalfDay.actualWorkMinutes).toBe(240);
+      expect(exactHalfDay.totalWorkMinutes).toBe(240);
+      expect(exactHalfDay.status).toBe(AttendanceStatus.HALF_DAY);
 
       // Expiry cutoffs (day & overnight): 18:00 IST + 6h = 00:00 IST next day; 06:00 IST + 6h = 12:00 IST
       const dayCutoff = AttendanceCalculationUtil.getSessionExpiryCutoff(

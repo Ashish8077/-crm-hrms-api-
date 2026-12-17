@@ -16,6 +16,10 @@ import {
 } from '../../payroll-periods/constants/payroll-period.constant';
 import { PayrollPeriodRepository } from '../../payroll-periods/repositories/payroll-period.repository';
 import { PayrollPeriodLean } from '../../payroll-periods/schemas/payroll-period.schema';
+import {
+  assertPayrollPeriodEnded,
+  hasPayrollPeriodEnded,
+} from '../../payroll-periods/utils/payroll-calendar.util';
 import { SalaryComponentLean } from '../../salary-components/schemas/salary-component.schema';
 import { SalaryStructureLean } from '../../salary-structures/schemas/salary-structure.schema';
 import { AppError } from '../../../common/errors/app-error';
@@ -1107,7 +1111,9 @@ export class PayrollProcessingService {
         period.status === PayrollPeriodStatus.PROCESSING) &&
       (failedCount > 0 || unprocessedCount > 0 || staleCount > 0);
 
+    const { ended: periodEnded } = hasPayrollPeriodEnded(period.endDate);
     const canComplete =
+      periodEnded &&
       !isProcessingActive &&
       period.status === PayrollPeriodStatus.PROCESSING &&
       unprocessedCount === 0 &&
@@ -1212,6 +1218,7 @@ export class PayrollProcessingService {
     period: PayrollPeriodLean,
     options?: { requireAllRecordsApproved?: boolean },
   ): Promise<void> {
+    assertPayrollPeriodEnded(period, 'complete');
     const readiness = await this.inspectPeriodReadiness(period);
 
     if (readiness.isProcessingActive) {

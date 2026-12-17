@@ -14,6 +14,7 @@ import {
   PayrollLeaveAttendanceResolverService,
   PayrollLeaveAttendanceWarningCode,
 } from './payroll-leave-attendance-resolver.service';
+import { assertPayrollPeriodEnded } from '../utils/payroll-calendar.util';
 import { PayrollProcessingService } from '../../payroll-calculations/services/payroll-processing.service';
 import { CreatePayrollPeriodDto } from '../dto/create-payroll-period.dto';
 import { UpdatePayrollPeriodDto } from '../dto/update-payroll-period.dto';
@@ -491,6 +492,7 @@ export class PayrollPeriodsService {
     } | null = null;
 
     if (toStatus === PayrollPeriodStatus.COMPLETED) {
+      assertPayrollPeriodEnded(existing, 'complete');
       await this.payrollProcessingService.verifyPeriodCompletionReadiness(
         existing,
       );
@@ -517,6 +519,8 @@ export class PayrollPeriodsService {
           HttpStatus.CONFLICT,
         );
       }
+
+      assertPayrollPeriodEnded(existing, 'finalize');
 
       await this.payrollProcessingService.verifyPeriodCompletionReadiness(
         existing,

@@ -354,5 +354,74 @@ describe('PayrollPeriodRepository', () => {
         { session: mockSession },
       );
     });
+
+    it('findLockedOverlappingPeriod evaluates inclusive UTC boundaries for PR-2026-12 (2026-12-01..2026-12-31)', async () => {
+      const decPeriod = {
+        ...mockLeanDoc,
+        periodCode: 'PR-2026-12',
+        status: PayrollPeriodStatus.FINALIZED,
+        startDate: new Date('2026-12-01T00:00:00.000Z'),
+        endDate: new Date('2026-12-31T00:00:00.000Z'),
+      };
+
+      const simulateOverlap = (dateStr: string) => {
+        const rangeStart = new Date(`${dateStr}T00:00:00.000Z`);
+        const rangeEnd = new Date(`${dateStr}T23:59:59.999Z`);
+        return decPeriod.startDate <= rangeEnd &&
+          decPeriod.endDate >= rangeStart
+          ? decPeriod
+          : null;
+      };
+
+      (mockModel.findOne as jest.Mock).mockImplementation(
+        (filter: { startDate: { $lte: Date }; endDate: { $gte: Date } }) => {
+          const matched =
+            decPeriod.startDate <= filter.startDate.$lte &&
+            decPeriod.endDate >= filter.endDate.$gte
+              ? decPeriod
+              : null;
+          return createQueryChain(matched);
+        },
+      );
+
+      expect(
+        await repository.findLockedOverlappingPeriod(
+          '2026-11-30',
+          '2026-11-30',
+        ),
+      ).toBeNull();
+      expect(simulateOverlap('2026-11-30')).toBeNull();
+
+      expect(
+        (
+          await repository.findLockedOverlappingPeriod(
+            '2026-12-01',
+            '2026-12-01',
+          )
+        )?.periodCode,
+      ).toBe('PR-2026-12');
+      expect(
+        (
+          await repository.findLockedOverlappingPeriod(
+            '2026-12-16',
+            '2026-12-16',
+          )
+        )?.periodCode,
+      ).toBe('PR-2026-12');
+      expect(
+        (
+          await repository.findLockedOverlappingPeriod(
+            '2026-12-31',
+            '2026-12-31',
+          )
+        )?.periodCode,
+      ).toBe('PR-2026-12');
+      expect(
+        await repository.findLockedOverlappingPeriod(
+          '2027-01-01',
+          '2027-01-01',
+        ),
+      ).toBeNull();
+    });
   });
 });

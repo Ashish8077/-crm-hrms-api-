@@ -97,6 +97,9 @@ export const ATTENDANCE_CONSTANTS = {
   // eligible for normal checkout before expiring into INCOMPLETE (never exceeding midpoint to next shift).
   MAX_POST_SHIFT_CHECKOUT_WINDOW_MINUTES: 360,
 
+  // Maximum elapsed hours between check-in and check-out for a single attendance record.
+  MAX_PUNCH_SPAN_HOURS: 24,
+
   // Attendance Regularization Guards (SLA / Payroll Lockout Window)
   REGULARIZATION_MAX_PAST_DAYS: 7,
 } as const;

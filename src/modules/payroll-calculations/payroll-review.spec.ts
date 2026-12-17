@@ -58,6 +58,7 @@ import { PayrollPeriodRepository } from '../payroll-periods/repositories/payroll
 import { PayrollPeriodLean } from '../payroll-periods/schemas/payroll-period.schema';
 import { PayrollLeaveAttendanceResolverService } from '../payroll-periods/services/payroll-leave-attendance-resolver.service';
 import { PayrollPeriodsService } from '../payroll-periods/services/payroll-periods.service';
+import { PayrollPeriodLifecycleClock } from '../payroll-periods/utils/payroll-calendar.util';
 import { PermissionKeys } from '../permissions/constants/permission.constant';
 import { SalaryComponentType } from '../salary-components/constants/salary-component.constant';
 import {
@@ -1961,5 +1962,92 @@ describe('Step 6 — Payroll Review & Approval Integration Suite', () => {
       [roleId],
     );
     expect(finalized.status).toBe(PayrollPeriodStatus.FINALIZED);
+  });
+
+  it('allows mid-month processing previews while blocking premature completion and approval of PR-2026-12 on 2026-12-16', async () => {
+    const { emp1Id } = await seedCompletedPeriodWithTwoEmployees();
+    const decPeriodId = new Types.ObjectId();
+    periodStore.set(decPeriodId.toHexString(), {
+      _id: decPeriodId,
+      periodName: 'December 2026 Payroll',
+      periodCode: 'PR-2026-12',
+      payrollFrequency: PayrollFrequency.MONTHLY,
+      startDate: new Date('2026-12-01T00:00:00.000Z'),
+      endDate: new Date('2026-12-31T00:00:00.000Z'),
+      paymentDate: new Date('2027-01-05T00:00:00.000Z'),
+      month: 12,
+      year: 2026,
+      status: PayrollPeriodStatus.DRAFT,
+      deletedAt: null,
+      createdBy: actorId,
+      updatedBy: actorId,
+      createdAt: new Date('2026-12-01T00:00:00.000Z'),
+      updatedAt: new Date('2026-12-01T00:00:00.000Z'),
+      __v: 0,
+    });
+    attendanceBuckets.push({
+      employeeId: emp1Id,
+      attendanceDate: '2026-12-15',
+      recordCount: 1,
+      status: AttendanceStatus.PRESENT,
+      statuses: [AttendanceStatus.PRESENT],
+      isLate: false,
+      lateMinutes: 0,
+      isEarlyDeparture: false,
+      earlyDepartureMinutes: 0,
+      totalWorkMinutes: 480,
+      totalBreakMinutes: 60,
+      overtimeMinutes: 0,
+      regularizationId: null,
+      leaveRequestId: null,
+    });
+
+    const clockSpy = jest
+      .spyOn(PayrollPeriodLifecycleClock, 'now')
+      .mockReturnValue(new Date('2026-12-16T11:15:00.000Z'));
+
+    try {
+      const previewRun = await processingController.processPeriod(
+        decPeriodId,
+        { batchSize: 50 },
+        makeReq(),
+      );
+      expect(previewRun.data.periodStatus).toBe(PayrollPeriodStatus.PROCESSING);
+      expect(previewRun.data.canComplete).toBe(false);
+
+      await expect(
+        periodsService.updateStatus(
+          decPeriodId,
+          { status: PayrollPeriodStatus.COMPLETED },
+          actorId,
+          [roleId],
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.CONCURRENT_MODIFICATION,
+        statusCode: HttpStatus.CONFLICT,
+      });
+
+      // Even if a period row is already COMPLETED, approvePeriod refuses premature lock before endDate
+      const storedDec = periodStore.get(decPeriodId.toHexString())!;
+      storedDec.status = PayrollPeriodStatus.COMPLETED;
+      await expect(
+        reviewController.approvePeriod(
+          decPeriodId,
+          {
+            acknowledgeAnomalies: true,
+            reason: 'Premature mid-month approval',
+          },
+          makeReq(),
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.CONCURRENT_MODIFICATION,
+        statusCode: HttpStatus.CONFLICT,
+      });
+      expect(periodStore.get(decPeriodId.toHexString())?.status).toBe(
+        PayrollPeriodStatus.COMPLETED,
+      );
+    } finally {
+      clockSpy.mockRestore();
+    }
   });
 });

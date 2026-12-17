@@ -343,6 +343,29 @@ export class AttendanceService {
     return requestedEmployee;
   }
 
+  private async getActiveDirectReports(
+    managerEmployeeId: Types.ObjectId,
+  ): Promise<EmployeeLean[]> {
+    const directReports =
+      typeof this.employeeRepository.findActiveByReportingManager === 'function'
+        ? await this.employeeRepository.findActiveByReportingManager(
+            managerEmployeeId,
+          )
+        : typeof this.employeeRepository.findByReportingManager === 'function'
+          ? await this.employeeRepository.findByReportingManager(
+              managerEmployeeId,
+            )
+          : [];
+
+    const managerIdStr = managerEmployeeId.toString();
+    return directReports.filter(
+      (emp) =>
+        !emp.deletedAt &&
+        emp._id.toString() !== managerIdStr &&
+        ActiveEmploymentStatuses.includes(emp.employmentStatus),
+    );
+  }
+
   /**
    * Helper to resolve the authenticated user's Employee record.
    */
@@ -358,6 +381,165 @@ export class AttendanceService {
       );
     }
     return employee;
+  }
+
+  /**
+   * Shared punch timestamp validation for shift-bound attendance workflows
+   * (regularization creation and HR manual attendance entry).
+   * Validates timezone trap logging, calendar-date alignment, chronology, max 24h span,
+   * optional non-future restriction, and shift-window buffer boundaries.
+   */
+  private validateShiftWindowPunchTimestamps(params: {
+    employeeId: Types.ObjectId;
+    attendanceDate: string;
+    timeZone: string;
+    shift: {
+      name?: string;
+      code?: string;
+      startTime: string;
+      endTime: string;
+      isOvernight: boolean;
+    };
+    shiftWindow: { shiftStart: Date; shiftEnd: Date };
+    checkInTime: Date;
+    checkOutTime: Date | null;
+    rawCheckInInput?: string | null;
+    rawCheckOutInput?: string | null;
+    checkInFieldName: string;
+    checkOutFieldName: string;
+    disallowFutureTimestamps?: boolean;
+    now?: Date;
+    logPrefix: string;
+    chronologyErrorMessage: string;
+    outOfWindowErrorMessage: string;
+  }): void {
+    const {
+      employeeId,
+      attendanceDate,
+      timeZone,
+      shift,
+      shiftWindow,
+      checkInTime,
+      checkOutTime,
+      rawCheckInInput,
+      rawCheckOutInput,
+      checkInFieldName,
+      checkOutFieldName,
+      disallowFutureTimestamps = false,
+      now = new Date(),
+      logPrefix,
+      chronologyErrorMessage,
+      outOfWindowErrorMessage,
+    } = params;
+
+    if (
+      typeof rawCheckInInput === 'string' &&
+      rawCheckInInput.trim().endsWith('Z')
+    ) {
+      const rawMatch = rawCheckInInput.match(/T(\d{2}):(\d{2})/);
+      if (rawMatch && shift.startTime.startsWith(rawMatch[1])) {
+        this.logger.warn(
+          `[${logPrefix}] Potential timezone trap detected for employee ${employeeId.toString()}: payload timestamp "${rawCheckInInput}" has UTC hour "${rawMatch[1]}" matching shift start "${shift.startTime}", which converts to ${AttendanceCalculationUtil.formatZonedISO(checkInTime, timeZone)} in ${timeZone}. Prefer passing simple time ("${shift.startTime}") or local naive datetime.`,
+        );
+      }
+    }
+
+    if (rawCheckInInput !== undefined && rawCheckInInput !== null) {
+      const checkInLocalDate =
+        AttendanceCalculationUtil.getAttendanceDateString(
+          checkInTime,
+          timeZone,
+        );
+      if (checkInLocalDate !== attendanceDate) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          `${checkInFieldName} falls on ${checkInLocalDate} in ${timeZone}, which does not match attendanceDate (${attendanceDate}).`,
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+    }
+
+    if (
+      checkOutTime &&
+      rawCheckOutInput !== undefined &&
+      rawCheckOutInput !== null
+    ) {
+      const checkOutLocalDate =
+        AttendanceCalculationUtil.getAttendanceDateString(
+          checkOutTime,
+          timeZone,
+        );
+      const nextDateStr =
+        AttendanceCalculationUtil.getNextDateString(attendanceDate);
+      const isAllowedCheckOutDate = shift.isOvernight
+        ? checkOutLocalDate === attendanceDate ||
+          checkOutLocalDate === nextDateStr
+        : checkOutLocalDate === attendanceDate;
+
+      if (!isAllowedCheckOutDate) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          `${checkOutFieldName} falls on ${checkOutLocalDate} in ${timeZone}, which does not match attendanceDate (${attendanceDate})${shift.isOvernight ? ` or overnight next day (${nextDateStr})` : ''}.`,
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+    }
+
+    if (checkOutTime && checkInTime.getTime() >= checkOutTime.getTime()) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        chronologyErrorMessage,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const maxSpanMs =
+      ATTENDANCE_CONSTANTS.MAX_PUNCH_SPAN_HOURS * 60 * 60 * 1000;
+    if (
+      checkOutTime &&
+      checkOutTime.getTime() - checkInTime.getTime() > maxSpanMs
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Total duration between check-in and check-out cannot exceed ${ATTENDANCE_CONSTANTS.MAX_PUNCH_SPAN_HOURS} hours`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (
+      disallowFutureTimestamps &&
+      (checkInTime.getTime() > now.getTime() ||
+        (checkOutTime && checkOutTime.getTime() > now.getTime()))
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Requested punch timestamps cannot be in the future',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const bufferMs =
+      ATTENDANCE_CONSTANTS.MAX_POST_SHIFT_CHECKOUT_WINDOW_MINUTES * 60 * 1000;
+    const allowableWindowStart = new Date(
+      shiftWindow.shiftStart.getTime() - bufferMs,
+    );
+    const allowableWindowEnd = new Date(
+      shiftWindow.shiftEnd.getTime() + bufferMs,
+    );
+
+    if (
+      checkInTime < allowableWindowStart ||
+      checkInTime > allowableWindowEnd ||
+      (checkOutTime &&
+        (checkOutTime < allowableWindowStart ||
+          checkOutTime > allowableWindowEnd))
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        outOfWindowErrorMessage,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
   }
 
   /**
@@ -1680,14 +1862,6 @@ export class AttendanceService {
       );
     }
 
-    if (checkOutTime && checkInTime.getTime() >= checkOutTime.getTime()) {
-      throw new AppError(
-        ErrorCode.VALIDATION_ERROR,
-        'checkInTime must be earlier than checkOutTime',
-        HttpStatus.BAD_REQUEST,
-      );
-    }
-
     const shiftParams: ShiftCalculationParams & {
       breakDurationMinutes?: number;
     } = {
@@ -1706,12 +1880,33 @@ export class AttendanceService {
       shiftParams,
       branchTimezone,
     );
+
+    this.validateShiftWindowPunchTimestamps({
+      employeeId: targetEmployee._id,
+      attendanceDate: dto.attendanceDate,
+      timeZone: branchTimezone,
+      shift,
+      shiftWindow,
+      checkInTime,
+      checkOutTime,
+      rawCheckInInput: dto.checkInTime,
+      rawCheckOutInput: dto.checkOutTime ?? null,
+      checkInFieldName: 'checkInTime',
+      checkOutFieldName: 'checkOutTime',
+      disallowFutureTimestamps: false,
+      logPrefix: 'AdminManualAttendance',
+      chronologyErrorMessage: 'checkInTime must be earlier than checkOutTime',
+      outOfWindowErrorMessage: `Entered punch times do not align with resolved shift ${shift.name} (${shift.code}, ${shift.startTime}–${shift.endTime}). Verify the attendance times or select an explicit Shift Override.`,
+    });
+
     const lateCalc = AttendanceCalculationUtil.calculateLate(
       checkInTime,
       shiftWindow,
     );
 
     let totalBreakMinutes = 0;
+    let effectiveBreakMinutes: number | undefined;
+    let actualWorkMinutes: number | undefined;
     let totalWorkMinutes = 0;
     let overtimeMinutes = 0;
     let earlyCalc = { isEarlyDeparture: false, earlyDepartureMinutes: 0 };
@@ -1729,6 +1924,8 @@ export class AttendanceService {
           breakPolicy: 'SHIFT_BASELINE_FLOOR',
         });
       totalBreakMinutes = completed.totalBreakMinutes;
+      effectiveBreakMinutes = completed.effectiveBreakMinutes;
+      actualWorkMinutes = completed.actualWorkMinutes;
       totalWorkMinutes = completed.totalWorkMinutes;
       overtimeMinutes = completed.overtimeMinutes;
       earlyCalc = {
@@ -1777,11 +1974,17 @@ export class AttendanceService {
           createData.checkOutTime = checkOutTime;
           createData.status = dayStatus;
           createData.totalBreakMinutes = totalBreakMinutes;
+          if (effectiveBreakMinutes !== undefined) {
+            createData.effectiveBreakMinutes = effectiveBreakMinutes;
+          }
+          if (actualWorkMinutes !== undefined) {
+            createData.actualWorkMinutes = actualWorkMinutes;
+          }
           createData.totalWorkMinutes = totalWorkMinutes;
           createData.overtimeMinutes = overtimeMinutes;
           createData.isEarlyDeparture = earlyCalc.isEarlyDeparture;
           createData.earlyDepartureMinutes = earlyCalc.earlyDepartureMinutes;
-          createData.checkOutSource = AttendanceSource.SYSTEM;
+          createData.checkOutSource = AttendanceSource.ADMIN_MANUAL;
         }
 
         saved = await this.attendanceRepository.create(createData, s);
@@ -1797,8 +2000,12 @@ export class AttendanceService {
             details: {
               attendanceDate: dto.attendanceDate,
               isManualEntry: true,
+              isShiftOverride: Boolean(dto.shiftId),
+              assignedShiftId: targetEmployee.shiftId?.toString() ?? null,
               shiftId: shift._id.toString(),
               shiftCode: shift.code,
+              workMode: resolvedWorkMode,
+              ...(dto.notes ? { notes: dto.notes } : {}),
             },
           },
           s,
@@ -2050,6 +2257,8 @@ export class AttendanceService {
           status: finalDayStatus,
           breaks: updatedBreaks,
           totalBreakMinutes,
+          effectiveBreakMinutes: workCalc.effectiveBreakMinutes,
+          actualWorkMinutes: workCalc.actualWorkMinutes,
           totalWorkMinutes: workCalc.totalWorkMinutes,
           overtimeMinutes: workCalc.overtimeMinutes,
           isEarlyDeparture: earlyCalc.isEarlyDeparture,
@@ -2085,6 +2294,9 @@ export class AttendanceService {
             userAgent: metadata.userAgent,
             details: {
               attendanceDate: attendance.attendanceDate,
+              totalBreakMinutes,
+              effectiveBreakMinutes: workCalc.effectiveBreakMinutes,
+              actualWorkMinutes: workCalc.actualWorkMinutes,
               totalWorkMinutes: workCalc.totalWorkMinutes,
               dayStatus,
               checkoutNeedsReview: checkOutVerification.checkoutNeedsReview,
@@ -2822,102 +3034,30 @@ export class AttendanceService {
       );
     }
 
-    // ─── Guard 4: Timestamp to Date Alignment ───
-    if (reqIn) {
-      if (
-        typeof dto.requestedCheckInTime === 'string' &&
-        dto.requestedCheckInTime.trim().endsWith('Z')
-      ) {
-        const rawMatch = dto.requestedCheckInTime.match(/T(\d{2}):(\d{2})/);
-        if (rawMatch && shiftParams.startTime.startsWith(rawMatch[1])) {
-          this.logger.warn(
-            `[AttendanceRegularization] Potential timezone trap detected for employee ${employee._id.toString()}: payload timestamp "${dto.requestedCheckInTime}" has UTC hour "${rawMatch[1]}" matching shift start "${shiftParams.startTime}", which converts to ${AttendanceCalculationUtil.formatZonedISO(reqIn, timeZone)} in ${timeZone}. Prefer passing simple time ("${shiftParams.startTime}") or local naive datetime.`,
-          );
-        }
-      }
-
-      const checkInLocalDate =
-        AttendanceCalculationUtil.getAttendanceDateString(reqIn, timeZone);
-      if (checkInLocalDate !== dto.attendanceDate) {
-        throw new AppError(
-          ErrorCode.VALIDATION_ERROR,
-          `requestedCheckInTime falls on ${checkInLocalDate} in ${timeZone}, which does not match attendanceDate (${dto.attendanceDate}).`,
-          HttpStatus.BAD_REQUEST,
-        );
-      }
-    }
-
-    if (reqOut) {
-      const checkOutLocalDate =
-        AttendanceCalculationUtil.getAttendanceDateString(reqOut, timeZone);
-      const nextDateStr = AttendanceCalculationUtil.getNextDateString(
-        dto.attendanceDate,
-      );
-      const isAllowedCheckOutDate = shiftParams.isOvernight
-        ? checkOutLocalDate === dto.attendanceDate ||
-          checkOutLocalDate === nextDateStr
-        : checkOutLocalDate === dto.attendanceDate;
-
-      if (!isAllowedCheckOutDate) {
-        throw new AppError(
-          ErrorCode.VALIDATION_ERROR,
-          `requestedCheckOutTime falls on ${checkOutLocalDate} in ${timeZone}, which does not match attendanceDate (${dto.attendanceDate})${shiftParams.isOvernight ? ` or overnight next day (${nextDateStr})` : ''}.`,
-          HttpStatus.BAD_REQUEST,
-        );
-      }
-    }
-
-    // ─── Guard 3: Chronology Check (Time Travel Block) ───
-    if (effectiveCheckIn.getTime() >= effectiveCheckOut.getTime()) {
-      throw new AppError(
-        ErrorCode.VALIDATION_ERROR,
+    this.validateShiftWindowPunchTimestamps({
+      employeeId: employee._id,
+      attendanceDate: dto.attendanceDate,
+      timeZone,
+      shift: {
+        startTime: shiftParams.startTime,
+        endTime: shiftParams.endTime,
+        isOvernight: shiftParams.isOvernight,
+      },
+      shiftWindow,
+      checkInTime: effectiveCheckIn,
+      checkOutTime: effectiveCheckOut,
+      rawCheckInInput: reqIn ? dto.requestedCheckInTime : null,
+      rawCheckOutInput: reqOut ? dto.requestedCheckOutTime : null,
+      checkInFieldName: 'requestedCheckInTime',
+      checkOutFieldName: 'requestedCheckOutTime',
+      disallowFutureTimestamps: true,
+      now,
+      logPrefix: 'AttendanceRegularization',
+      chronologyErrorMessage:
         'requestedCheckOutTime must be strictly later than requestedCheckInTime. Check-out time cannot precede or equal check-in time.',
-        HttpStatus.BAD_REQUEST,
-      );
-    }
-
-    if (
-      effectiveCheckOut.getTime() - effectiveCheckIn.getTime() >
-      24 * 60 * 60 * 1000
-    ) {
-      throw new AppError(
-        ErrorCode.VALIDATION_ERROR,
-        'Total duration between check-in and check-out cannot exceed 24 hours',
-        HttpStatus.BAD_REQUEST,
-      );
-    }
-
-    if (
-      effectiveCheckIn.getTime() > now.getTime() ||
-      effectiveCheckOut.getTime() > now.getTime()
-    ) {
-      throw new AppError(
-        ErrorCode.VALIDATION_ERROR,
-        'Requested punch timestamps cannot be in the future',
-        HttpStatus.BAD_REQUEST,
-      );
-    }
-
-    // Shift boundary buffer check (within +/- 6h of shift window)
-    const allowableWindowStart = new Date(
-      shiftWindow.shiftStart.getTime() - 6 * 60 * 60 * 1000,
-    );
-    const allowableWindowEnd = new Date(
-      shiftWindow.shiftEnd.getTime() + 6 * 60 * 60 * 1000,
-    );
-
-    if (
-      effectiveCheckIn < allowableWindowStart ||
-      effectiveCheckIn > allowableWindowEnd ||
-      effectiveCheckOut < allowableWindowStart ||
-      effectiveCheckOut > allowableWindowEnd
-    ) {
-      throw new AppError(
-        ErrorCode.VALIDATION_ERROR,
+      outOfWindowErrorMessage:
         'Requested punch times fall outside the allowable 24-hour shift window for this attendance date',
-        HttpStatus.BAD_REQUEST,
-      );
-    }
+    });
 
     // 8. Database Execution (The Audit Trail)
     const session = await this.connection.startSession();
@@ -3030,7 +3170,29 @@ export class AttendanceService {
     actorId: Types.ObjectId,
     query: ListRegularizationQueryDto,
   ): Promise<PaginatedResult<AttendanceRegularizationResponse>> {
+    if (query.startDate && query.endDate && query.startDate > query.endDate) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'startDate must not be later than endDate',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
     const currentEmployee = await this.employeeRepository.findByUserId(actorId);
+    if (!currentEmployee) {
+      const deletedEmployee =
+        typeof this.employeeRepository.findSoftDeletedByUserId === 'function'
+          ? await this.employeeRepository.findSoftDeletedByUserId(actorId)
+          : null;
+      if (deletedEmployee) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Operational HRMS access is not permitted because your linked employee record has been deleted.',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    }
+
     const hasApprovePermission = await this.authorizationService.hasPermission(
       actorId,
       PermissionKeys.ATTENDANCE_APPROVE,
@@ -3040,10 +3202,80 @@ export class AttendanceService {
       PermissionKeys.ATTENDANCE_VIEW,
     );
     const hasBroadAccess = hasApprovePermission || hasViewPermission;
+    const page = query.page || 1;
+    const limit = query.limit || 20;
 
     const filter: Record<string, unknown> = {};
 
-    if (query.employeeId) {
+    if (query.scope === 'org') {
+      if (!hasBroadAccess) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permission to view organization regularization requests',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+      if (query.employeeId) {
+        filter.employeeId = new Types.ObjectId(query.employeeId);
+      }
+    } else if (query.scope === 'team') {
+      if (
+        !currentEmployee ||
+        !ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus)
+      ) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Active linked employee profile required to view team regularization requests',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      const directReports = await this.getActiveDirectReports(
+        currentEmployee._id,
+      );
+      const directReportIds = directReports.map((emp) => emp._id);
+
+      if (query.employeeId) {
+        const isDirectReport = directReportIds.some(
+          (id) => id.toString() === query.employeeId,
+        );
+        if (!isDirectReport) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Insufficient permission to view employee regularization requests',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+        filter.employeeId = new Types.ObjectId(query.employeeId);
+      } else {
+        if (directReportIds.length === 0) {
+          return {
+            data: [],
+            meta: buildPaginationMeta(0, page, limit),
+          };
+        }
+        filter.employeeId = { $in: directReportIds };
+      }
+    } else if (query.scope === 'me') {
+      if (!currentEmployee) {
+        throw new AppError(
+          ErrorCode.RESOURCE_NOT_FOUND,
+          'Employee profile not found for authenticated user',
+          HttpStatus.NOT_FOUND,
+        );
+      }
+      if (
+        query.employeeId &&
+        query.employeeId !== currentEmployee._id.toString()
+      ) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permission to view employee regularization requests',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+      filter.employeeId = currentEmployee._id;
+    } else if (query.employeeId) {
       const targetEmployeeId = new Types.ObjectId(query.employeeId);
       const isSelf =
         currentEmployee?._id.toString() === targetEmployeeId.toString();
@@ -3061,6 +3293,8 @@ export class AttendanceService {
 
         const isReportingManager = Boolean(
           currentEmployee &&
+          ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus) &&
+          ActiveEmploymentStatuses.includes(targetEmployee.employmentStatus) &&
           targetEmployee.reportingManagerId &&
           targetEmployee.reportingManagerId.toString() ===
             currentEmployee._id.toString(),
@@ -3101,8 +3335,8 @@ export class AttendanceService {
 
     const result = await this.regularizationRepository.findList(
       filter,
-      query.page || 1,
-      query.limit || 20,
+      page,
+      limit,
     );
 
     const employeeMap = await this.fetchEmployeeSummaryMap(result.data);
@@ -3348,6 +3582,8 @@ export class AttendanceService {
             status: calculatedStatus,
             workMode: regularizedWorkMode,
             totalBreakMinutes,
+            effectiveBreakMinutes: workCalc.effectiveBreakMinutes,
+            actualWorkMinutes: workCalc.actualWorkMinutes,
             totalWorkMinutes: workCalc.totalWorkMinutes,
             overtimeMinutes: workCalc.overtimeMinutes,
             isLate: lateCalc.isLate,
@@ -3373,6 +3609,8 @@ export class AttendanceService {
             status: calculatedStatus,
             workMode: regularizedWorkMode,
             totalBreakMinutes,
+            effectiveBreakMinutes: workCalc.effectiveBreakMinutes,
+            actualWorkMinutes: workCalc.actualWorkMinutes,
             totalWorkMinutes: workCalc.totalWorkMinutes,
             overtimeMinutes: workCalc.overtimeMinutes,
             isLate: lateCalc.isLate,

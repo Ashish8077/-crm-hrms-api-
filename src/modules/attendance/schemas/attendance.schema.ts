@@ -168,6 +168,12 @@ export class Attendance {
   @Prop({ type: Number, default: 0, min: 0 })
   totalBreakMinutes!: number;
 
+  @Prop({ type: Number, min: 0 })
+  effectiveBreakMinutes?: number;
+
+  @Prop({ type: Number, min: 0 })
+  actualWorkMinutes?: number;
+
   @Prop({ type: Number, default: 0, min: 0 })
   totalWorkMinutes!: number;
 

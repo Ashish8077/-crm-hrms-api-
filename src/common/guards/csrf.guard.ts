@@ -3,6 +3,7 @@ import {
   ExecutionContext,
   ForbiddenException,
   Injectable,
+  Logger,
   Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -20,6 +21,8 @@ const QUOTATION_EMAIL_WEBHOOK_PATH_REGEX =
 
 @Injectable()
 export class CsrfGuard implements CanActivate {
+  private readonly logger = new Logger(CsrfGuard.name);
+
   constructor(
     private readonly configService: ConfigService,
     @Optional() private readonly reflector?: Reflector,
@@ -48,9 +51,15 @@ export class CsrfGuard implements CanActivate {
     }
 
     const allowedOrigins = this.getAllowedOrigins();
-    const sourceOrigin = this.extractSourceOrigin(request);
+    const sourceOrigin = this.extractSourceOrigin(request, allowedOrigins);
 
     if (!sourceOrigin || !allowedOrigins.includes(sourceOrigin)) {
+      this.logCsrfFailure(
+        request,
+        'origin_not_allowed',
+        allowedOrigins,
+        sourceOrigin,
+      );
       throw new ForbiddenException('CSRF validation failed');
     }
 
@@ -120,13 +129,17 @@ export class CsrfGuard implements CanActivate {
     });
   }
 
-  private extractSourceOrigin(request: Request): string {
+  private extractSourceOrigin(
+    request: Request,
+    allowedOrigins: string[],
+  ): string {
     const originHeader = request.headers.origin;
     const refererHeader = request.headers.referer;
 
     try {
       if (originHeader !== undefined) {
         if (typeof originHeader !== 'string') {
+          this.logCsrfFailure(request, 'invalid_origin_header', allowedOrigins);
           throw new ForbiddenException('CSRF validation failed');
         }
         return parseExactHttpOrigin(originHeader, 'Origin');
@@ -134,15 +147,52 @@ export class CsrfGuard implements CanActivate {
 
       if (refererHeader !== undefined) {
         if (typeof refererHeader !== 'string') {
+          this.logCsrfFailure(
+            request,
+            'invalid_referer_header',
+            allowedOrigins,
+          );
           throw new ForbiddenException('CSRF validation failed');
         }
         const refererUrl = new URL(refererHeader);
         return parseExactHttpOrigin(refererUrl.origin, 'Referer');
       }
-    } catch {
+    } catch (error) {
+      if (!(error instanceof ForbiddenException)) {
+        this.logCsrfFailure(
+          request,
+          originHeader !== undefined
+            ? 'invalid_origin_header'
+            : 'invalid_referer_header',
+          allowedOrigins,
+        );
+      }
       throw new ForbiddenException('CSRF validation failed');
     }
 
+    this.logCsrfFailure(request, 'missing_origin_and_referer', allowedOrigins);
     throw new ForbiddenException('CSRF validation failed');
+  }
+
+  private logCsrfFailure(
+    request: Request,
+    reason:
+      | 'missing_origin_and_referer'
+      | 'invalid_origin_header'
+      | 'invalid_referer_header'
+      | 'origin_not_allowed',
+    allowedOrigins: string[],
+    sourceOrigin?: string,
+  ): void {
+    this.logger.warn({
+      event: 'csrf_validation_failed',
+      reason,
+      method: request.method,
+      path: request.originalUrl || request.url,
+      hasOriginHeader: request.headers.origin !== undefined,
+      hasRefererHeader: request.headers.referer !== undefined,
+      ...(sourceOrigin ? { sourceOrigin } : {}),
+      allowedOrigins,
+    });
   }
 }

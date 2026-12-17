@@ -311,6 +311,7 @@ export class EmployeeRepository {
     queryDto: LookupEmployeesQueryDto,
     policyOptions?: {
       includeWorkEmail?: boolean;
+      includeShiftId?: boolean;
       reportingManagerId?: Types.ObjectId;
     },
   ): Promise<PaginatedResult<EmployeeLookupProjection>> {
@@ -370,9 +371,12 @@ export class EmployeeRepository {
       query.$and = andClauses;
     }
 
-    const projection = includeWorkEmail
+    let projection = includeWorkEmail
       ? '_id employeeCode firstName lastName workEmail employmentStatus'
       : '_id employeeCode firstName lastName employmentStatus';
+    if (policyOptions?.includeShiftId) {
+      projection += ' shiftId';
+    }
 
     const [data, total] = await Promise.all([
       this.employeeModel
