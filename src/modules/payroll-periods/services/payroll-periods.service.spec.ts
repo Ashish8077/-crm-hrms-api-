@@ -15,6 +15,7 @@ import {
 import { PayrollLeaveAttendanceResolverService } from './payroll-leave-attendance-resolver.service';
 import { PayrollProcessingService } from '../../payroll-calculations/services/payroll-processing.service';
 import { PayrollPeriodStatus } from '../constants/payroll-period.constant';
+import { PayrollPeriodLifecycleClock } from '../utils/payroll-calendar.util';
 import { PayrollFrequency } from '../../payroll-configuration/constants/payroll-configuration.constant';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
@@ -1299,6 +1300,115 @@ describe('PayrollPeriodsService', () => {
         processingService.verifyPeriodCompletionReadiness,
       ).toHaveBeenCalledWith(processingPeriod);
       expect(periodRepo.updateStatus).not.toHaveBeenCalled();
+    });
+
+    it('rejects premature COMPLETED and FINALIZED transitions before period endDate concludes (PR-2026-12 on 2026-12-16 and 2026-12-31) and allows after endDate (2027-01-01)', async () => {
+      const decProcessing = createMockPeriod({
+        periodName: 'December 2026 Payroll',
+        periodCode: 'PR-2026-12',
+        startDate: new Date('2026-12-01T00:00:00.000Z'),
+        endDate: new Date('2026-12-31T00:00:00.000Z'),
+        paymentDate: new Date('2027-01-05T00:00:00.000Z'),
+        month: 12,
+        year: 2026,
+        status: PayrollPeriodStatus.PROCESSING,
+      });
+      const decApproved = {
+        ...decProcessing,
+        status: PayrollPeriodStatus.APPROVED,
+        approval: {
+          approvedBy: actorId,
+          approvedAt: new Date('2026-12-16T00:00:00.000Z'),
+          approvedRecordsCount: 1,
+          alreadyApprovedRecordsCount: 0,
+          totalGrossEarnings: '10000.00',
+          totalDeductions: '0.00',
+          totalEmployerContributions: '0.00',
+          totalNetSalary: '10000.00',
+          totalEmployerCost: '10000.00',
+          reason: null,
+          acknowledgeAnomalies: false,
+          acknowledgedAnomalyEmployees: 0,
+          acknowledgedWarningCodes: [],
+        },
+      };
+
+      const clockSpy = jest.spyOn(PayrollPeriodLifecycleClock, 'now');
+      try {
+        // Mid-month (2026-12-16 IST) and closing day (2026-12-31 IST): must block COMPLETED & FINALIZED
+        for (const activeDate of [
+          new Date('2026-12-16T11:15:00.000Z'),
+          new Date('2026-12-31T18:00:00.000Z'), // 23:30 IST on 2026-12-31
+        ]) {
+          clockSpy.mockReturnValue(activeDate);
+
+          periodRepo.findById.mockResolvedValueOnce(decProcessing);
+          await expect(
+            service.updateStatus(
+              periodId,
+              { status: PayrollPeriodStatus.COMPLETED },
+              actorId,
+              [roleId],
+              clientMetadata,
+            ),
+          ).rejects.toMatchObject({
+            code: ErrorCode.CONCURRENT_MODIFICATION,
+            statusCode: HttpStatus.CONFLICT,
+          });
+
+          periodRepo.findById.mockResolvedValueOnce(decApproved);
+          authorizationService.hasPermissions.mockResolvedValueOnce(true);
+          await expect(
+            service.updateStatus(
+              periodId,
+              { status: PayrollPeriodStatus.FINALIZED, reason: 'Early close' },
+              actorId,
+              [roleId],
+              clientMetadata,
+            ),
+          ).rejects.toMatchObject({
+            code: ErrorCode.CONCURRENT_MODIFICATION,
+            statusCode: HttpStatus.CONFLICT,
+          });
+        }
+        expect(periodRepo.updateStatus).not.toHaveBeenCalled();
+
+        // After Dec 31 concludes in Asia/Kolkata (2027-01-01 00:05 IST = 2026-12-31T18:35Z): succeeds
+        clockSpy.mockReturnValue(new Date('2026-12-31T18:35:00.000Z'));
+        periodRepo.findById.mockResolvedValueOnce(decProcessing);
+        periodRepo.updateStatus.mockResolvedValueOnce({
+          ...decProcessing,
+          status: PayrollPeriodStatus.COMPLETED,
+        });
+        const completed = await service.updateStatus(
+          periodId,
+          { status: PayrollPeriodStatus.COMPLETED },
+          actorId,
+          [roleId],
+          clientMetadata,
+        );
+        expect(completed.status).toBe(PayrollPeriodStatus.COMPLETED);
+
+        periodRepo.findById.mockResolvedValueOnce(decApproved);
+        authorizationService.hasPermissions.mockResolvedValueOnce(true);
+        periodRepo.updateStatus.mockResolvedValueOnce({
+          ...decApproved,
+          status: PayrollPeriodStatus.FINALIZED,
+        });
+        const finalized = await service.updateStatus(
+          periodId,
+          {
+            status: PayrollPeriodStatus.FINALIZED,
+            reason: 'Concluded December payroll finalized on Jan 1',
+          },
+          actorId,
+          [roleId],
+          clientMetadata,
+        );
+        expect(finalized.status).toBe(PayrollPeriodStatus.FINALIZED);
+      } finally {
+        clockSpy.mockRestore();
+      }
     });
   });
 });

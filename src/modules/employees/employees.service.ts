@@ -1147,6 +1147,7 @@ export class EmployeesService {
     let reportingManagerId: Types.ObjectId | undefined;
     let allowedUserIds: Types.ObjectId[] | undefined;
     let requiresTeamScope = false;
+    let includeShiftId = false;
 
     switch (purpose) {
       case EmployeeLookupPurpose.DIRECTORY: {
@@ -1188,6 +1189,7 @@ export class EmployeesService {
           );
         }
         requiresTeamScope = !hasAny(orgAttendancePerms);
+        includeShiftId = true;
         break;
       }
 
@@ -1276,12 +1278,16 @@ export class EmployeesService {
 
     const result = await this.employeeRepository.findLookup(query, {
       includeWorkEmail,
+      includeShiftId,
       reportingManagerId,
       allowedUserIds,
     });
     return {
       data: result.data.map((e) =>
-        EmployeeMapper.toLookupResponse(e, { includeWorkEmail }),
+        EmployeeMapper.toLookupResponse(e, {
+          includeWorkEmail,
+          includeShiftId,
+        }),
       ),
       meta: result.meta,
     };
@@ -2988,6 +2994,11 @@ export class EmployeesService {
         rawToken,
         expiresAt,
       });
+      if (!emailSent) {
+        this.logger.warn(
+          `Invitation token persisted for employee ${id.toString()} (${email}), but SMTP email delivery was not accepted. Safe to retry via resend.`,
+        );
+      }
     } catch (emailError) {
       this.logger.error(
         `Failed to send invitation email to ${email} for employee ${id.toString()}: ${(emailError as Error).message}`,

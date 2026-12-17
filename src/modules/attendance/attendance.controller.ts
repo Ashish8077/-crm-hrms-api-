@@ -269,7 +269,10 @@ export class AttendanceController {
     type: String,
   })
   @ApiOkResponse({ description: 'Regularization request approved.' })
-  @RequirePermissions(PermissionKeys.ATTENDANCE_APPROVE)
+  @RequireAnyPermission(
+    PermissionKeys.ATTENDANCE_APPROVE,
+    PermissionKeys.ATTENDANCE_CREATE,
+  )
   async approveRegularization(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Body() dto: ReviewRegularizationDto,
@@ -297,7 +300,10 @@ export class AttendanceController {
     type: String,
   })
   @ApiOkResponse({ description: 'Regularization request rejected.' })
-  @RequirePermissions(PermissionKeys.ATTENDANCE_APPROVE)
+  @RequireAnyPermission(
+    PermissionKeys.ATTENDANCE_APPROVE,
+    PermissionKeys.ATTENDANCE_CREATE,
+  )
   async rejectRegularization(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Body() dto: RejectRegularizationDto,
@@ -327,7 +333,10 @@ export class AttendanceController {
   @ApiOkResponse({
     description: 'Regularization status transitioned successfully.',
   })
-  @RequirePermissions(PermissionKeys.ATTENDANCE_APPROVE)
+  @RequireAnyPermission(
+    PermissionKeys.ATTENDANCE_APPROVE,
+    PermissionKeys.ATTENDANCE_CREATE,
+  )
   async updateRegularizationStatus(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Body() dto: UpdateRegularizationStatusDto,

@@ -81,6 +81,8 @@ export interface CheckOutUpdateInput {
   status: AttendanceStatus;
   breaks: BreakSession[];
   totalBreakMinutes: number;
+  effectiveBreakMinutes?: number;
+  actualWorkMinutes?: number;
   totalWorkMinutes: number;
   overtimeMinutes: number;
   isEarlyDeparture: boolean;
@@ -104,6 +106,8 @@ export interface RegularizedAttendanceCreateInput {
   status?: AttendanceStatus;
   workMode?: WorkMode;
   totalBreakMinutes?: number;
+  effectiveBreakMinutes?: number;
+  actualWorkMinutes?: number;
   totalWorkMinutes: number;
   overtimeMinutes: number;
   isLate: boolean;
@@ -122,6 +126,8 @@ export interface RegularizedAttendanceUpdateInput {
   status: AttendanceStatus;
   workMode?: WorkMode;
   totalBreakMinutes?: number;
+  effectiveBreakMinutes?: number;
+  actualWorkMinutes?: number;
   totalWorkMinutes: number;
   overtimeMinutes: number;
   isLate: boolean;
@@ -167,6 +173,8 @@ export interface AttendanceResponse {
   attendanceType?: string;
   breaks: BreakSessionResponse[];
   totalBreakMinutes: number;
+  effectiveBreakMinutes?: number;
+  actualWorkMinutes?: number;
   totalWorkMinutes: number;
   isLate: boolean;
   lateMinutes: number;
@@ -402,6 +410,14 @@ export class AttendanceMapper {
         input.dto?.source ?? input.checkOutSource ?? AttendanceSource.WEB,
     };
 
+    if (input.effectiveBreakMinutes !== undefined) {
+      data.effectiveBreakMinutes = input.effectiveBreakMinutes;
+    }
+
+    if (input.actualWorkMinutes !== undefined) {
+      data.actualWorkMinutes = input.actualWorkMinutes;
+    }
+
     const ip = input.ipAddress || input.checkOutIp;
     if (ip) data.checkOutIp = ip;
 
@@ -454,6 +470,12 @@ export class AttendanceMapper {
       workMode: input.workMode ?? WorkMode.OFFICE,
       breaks: [],
       totalBreakMinutes: input.totalBreakMinutes ?? 0,
+      ...(input.effectiveBreakMinutes !== undefined
+        ? { effectiveBreakMinutes: input.effectiveBreakMinutes }
+        : {}),
+      ...(input.actualWorkMinutes !== undefined
+        ? { actualWorkMinutes: input.actualWorkMinutes }
+        : {}),
       totalWorkMinutes: input.totalWorkMinutes,
       overtimeMinutes: input.overtimeMinutes,
       isLate: input.isLate,
@@ -493,6 +515,14 @@ export class AttendanceMapper {
 
     if (input.totalBreakMinutes !== undefined) {
       data.totalBreakMinutes = input.totalBreakMinutes;
+    }
+
+    if (input.effectiveBreakMinutes !== undefined) {
+      data.effectiveBreakMinutes = input.effectiveBreakMinutes;
+    }
+
+    if (input.actualWorkMinutes !== undefined) {
+      data.actualWorkMinutes = input.actualWorkMinutes;
     }
 
     if (input.workMode !== undefined) {
@@ -551,6 +581,12 @@ export class AttendanceMapper {
         note: b.note,
       })),
       totalBreakMinutes: doc.totalBreakMinutes ?? 0,
+      ...(typeof doc.effectiveBreakMinutes === 'number'
+        ? { effectiveBreakMinutes: doc.effectiveBreakMinutes }
+        : {}),
+      ...(typeof doc.actualWorkMinutes === 'number'
+        ? { actualWorkMinutes: doc.actualWorkMinutes }
+        : {}),
       totalWorkMinutes: doc.totalWorkMinutes ?? 0,
       isLate: doc.isLate ?? false,
       lateMinutes: doc.lateMinutes ?? 0,

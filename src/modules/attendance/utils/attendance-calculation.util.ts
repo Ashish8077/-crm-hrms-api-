@@ -40,6 +40,10 @@ export interface EvaluatedShiftCompletionMetrics {
   totalGrossSeconds: number;
   totalBreakMinutes: number;
   totalBreakSeconds: number;
+  effectiveBreakMinutes: number;
+  effectiveBreakSeconds: number;
+  actualWorkMinutes: number;
+  actualWorkSeconds: number;
   totalWorkMinutes: number;
   totalWorkSeconds: number;
   overtimeMinutes: number;
@@ -562,10 +566,15 @@ export class AttendanceCalculationUtil {
    * and regularization approval.
    *
    * Break policy semantics:
-   * - ACTUAL_RECORDED_ONLY (live checkOut / manual entry): deducts only explicitly recorded
-   *   break sessions (never auto-deducts shift.breakDurationMinutes when no break was logged).
-   * - SHIFT_BASELINE_FLOOR (regularization): deducts max(recorded breaks, shift break baseline)
-   *   so missed-punch/absent corrections cannot inflate net work hours.
+   * - `totalBreakMinutes` always preserves actual recorded break duration and is never
+   *   overwritten by the shift break allowance.
+   * - `actualWorkMinutes` always reflects gross duration minus actual recorded breaks.
+   * - `ACTUAL_RECORDED_ONLY`: `effectiveBreakMinutes` equals actual recorded break duration.
+   * - `SHIFT_BASELINE_FLOOR`: for qualifying sessions whose gross span reaches at least
+   *   `min(minWorkMinutesForFullDay, minWorkMinutesForHalfDay + shiftBreakMinutes)`,
+   *   `effectiveBreakMinutes` applies `max(recorded breaks, shift break baseline)` when computing
+   *   policy-adjusted `totalWorkMinutes`, `overtimeMinutes`, and `status`. Short/incomplete
+   *   sessions below that shift threshold are not penalized with a full-shift break deduction.
    */
   static evaluateCompletedAttendanceMetrics(
     params: EvaluateShiftCompletionParams,
@@ -578,23 +587,44 @@ export class AttendanceCalculationUtil {
             Math.round(Math.max(0, params.recordedBreakMinutes) * 60),
           )
         : breakDurations.totalBreakSeconds;
+    const actualBreakMinutes = Math.round(recordedBreakSeconds / 60);
+
+    const grossSeconds = this.calculateDurationSeconds(
+      params.checkInTime,
+      params.checkOutTime,
+    );
+    const actualWorkSeconds = Math.max(0, grossSeconds - recordedBreakSeconds);
+    const actualWorkMinutes = Math.round(actualWorkSeconds / 60);
 
     let effectiveBreakDuration:
-      number | { totalBreakSeconds: number; totalBreakMinutes?: number } =
-      typeof params.recordedBreakMinutes === 'number' &&
-      recordedBreakSeconds > breakDurations.totalBreakSeconds
-        ? { totalBreakSeconds: recordedBreakSeconds }
-        : breakDurations;
+      number | { totalBreakSeconds: number; totalBreakMinutes?: number } = {
+      totalBreakSeconds: recordedBreakSeconds,
+      totalBreakMinutes: actualBreakMinutes,
+    };
 
     if (params.breakPolicy === 'SHIFT_BASELINE_FLOOR') {
       const shiftBreakMinutes =
         params.shiftParams.breakDurationMinutes ??
         ATTENDANCE_CONSTANTS.DEFAULT_BREAK_DURATION_MINUTES;
       const shiftBreakSeconds = Math.round(shiftBreakMinutes * 60);
-      effectiveBreakDuration =
-        recordedBreakSeconds > shiftBreakSeconds
-          ? { totalBreakSeconds: recordedBreakSeconds }
-          : shiftBreakMinutes;
+      const floorEligibilityMinutes = Math.min(
+        params.shiftParams.minWorkMinutesForFullDay,
+        params.shiftParams.minWorkMinutesForHalfDay + shiftBreakMinutes,
+      );
+      const floorEligibilitySeconds = Math.max(
+        0,
+        Math.round(floorEligibilityMinutes * 60),
+      );
+
+      if (
+        grossSeconds >= floorEligibilitySeconds &&
+        shiftBreakSeconds > recordedBreakSeconds
+      ) {
+        effectiveBreakDuration = {
+          totalBreakSeconds: shiftBreakSeconds,
+          totalBreakMinutes: shiftBreakMinutes,
+        };
+      }
     }
 
     const earlyCalc = this.calculateEarlyDeparture(
@@ -613,7 +643,17 @@ export class AttendanceCalculationUtil {
     );
 
     return {
-      ...workCalc,
+      totalGrossMinutes: workCalc.totalGrossMinutes,
+      totalGrossSeconds: workCalc.totalGrossSeconds,
+      totalBreakMinutes: actualBreakMinutes,
+      totalBreakSeconds: recordedBreakSeconds,
+      effectiveBreakMinutes: workCalc.totalBreakMinutes,
+      effectiveBreakSeconds: workCalc.totalBreakSeconds,
+      actualWorkMinutes,
+      actualWorkSeconds,
+      totalWorkMinutes: workCalc.totalWorkMinutes,
+      totalWorkSeconds: workCalc.totalWorkSeconds,
+      overtimeMinutes: workCalc.overtimeMinutes,
       isEarlyDeparture: earlyCalc.isEarlyDeparture,
       earlyDepartureMinutes: earlyCalc.earlyDepartureMinutes,
       status,

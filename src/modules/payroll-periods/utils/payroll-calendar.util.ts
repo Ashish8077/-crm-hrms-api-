@@ -1,5 +1,12 @@
+import { HttpStatus } from '@nestjs/common';
 import { Types } from 'mongoose';
-import { RegularizationStatus } from '../../attendance/constants/attendance.constant';
+import { AppError } from '../../../common/errors/app-error';
+import { ErrorCode } from '../../../common/errors/error-codes';
+import {
+  ATTENDANCE_CONSTANTS,
+  RegularizationStatus,
+} from '../../attendance/constants/attendance.constant';
+import { AttendanceCalculationUtil } from '../../attendance/utils/attendance-calculation.util';
 import {
   HolidayType,
   LeaveRequestStatus,
@@ -151,4 +158,80 @@ export function isVerifiedApprovedRegularization(
     reg.employeeId.equals(employeeId) &&
     reg.attendanceDate === attendanceDate
   );
+}
+
+/**
+ * Isolated clock wrapper for payroll period end-date checks so real-DB tests
+ * can simulate concluded future test years without altering global Date timers.
+ */
+export const PayrollPeriodLifecycleClock = {
+  now: (): Date => new Date(),
+};
+
+export function hasPayrollPeriodEnded(
+  periodEndDate: Date,
+  now: Date = PayrollPeriodLifecycleClock.now(),
+  timezones?: Iterable<string>,
+): { ended: boolean; periodEndStr: string; blockingTodayStr: string } {
+  const periodEndStr = periodEndDate.toISOString().slice(0, 10);
+  const tzList = timezones
+    ? Array.from(new Set(timezones)).filter(Boolean)
+    : [];
+  if (tzList.length === 0) {
+    tzList.push(ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE);
+  }
+
+  let blockingTodayStr = AttendanceCalculationUtil.getAttendanceDateString(
+    now,
+    tzList[0],
+  );
+  let ended = true;
+
+  for (const tz of tzList) {
+    const tzTodayStr = AttendanceCalculationUtil.getAttendanceDateString(
+      now,
+      tz,
+    );
+    if (tzTodayStr <= periodEndStr) {
+      ended = false;
+      if (tzTodayStr < blockingTodayStr) {
+        blockingTodayStr = tzTodayStr;
+      }
+    }
+  }
+
+  return {
+    ended,
+    periodEndStr,
+    blockingTodayStr,
+  };
+}
+
+/**
+ * Prevents premature period completion, approval, or finalization before the
+ * payroll period's endDate has concluded in the business timezone.
+ */
+export function assertPayrollPeriodEnded(
+  period: { periodCode: string; endDate: Date },
+  actionLabel: string,
+  now: Date = PayrollPeriodLifecycleClock.now(),
+  timezones?: Iterable<string>,
+): void {
+  const { ended, periodEndStr, blockingTodayStr } = hasPayrollPeriodEnded(
+    period.endDate,
+    now,
+    timezones,
+  );
+  if (!ended) {
+    throw new AppError(
+      ErrorCode.CONCURRENT_MODIFICATION,
+      `Cannot ${actionLabel} payroll period '${period.periodCode}': the period ends on ${periodEndStr} and is still active (current business date: ${blockingTodayStr}). Completing, approving, or finalizing early would lock remaining working days and block employee attendance.`,
+      HttpStatus.CONFLICT,
+      {
+        periodCode: period.periodCode,
+        periodEndDate: periodEndStr,
+        currentBusinessDate: blockingTodayStr,
+      },
+    );
+  }
 }
