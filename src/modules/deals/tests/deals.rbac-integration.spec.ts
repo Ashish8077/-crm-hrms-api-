@@ -512,7 +512,6 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
 
     beforeEach(() => {
       dataScopeService = createRealDataScopeService();
-      const authorizationService = createAuthorizationMock();
       dashboardCacheService = {
         bumpDealsEpoch: jest.fn().mockResolvedValue(undefined),
       };
@@ -636,7 +635,7 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
         } as unknown as CrmActivityRepository,
         connection,
         dataScopeService,
-        authorizationService,
+        createAuthorizationMock(),
         dashboardCacheService as unknown as DashboardCacheService,
       );
     });
@@ -787,6 +786,173 @@ describe('CRM Deals 5.7 — RBAC, DataScope, Approval, Lead Conversion, Quotatio
         meta,
       );
       expect(bhApproved.approvalStatus).toBe(DealApprovalStatus.APPROVED);
+
+      // Exact ceiling boundaries & status transition enforcement
+      const boundaryMgrOk = buildDealDoc({
+        ownerId: execA1Id,
+        amount: 500000,
+        approvalStatus: DealApprovalStatus.PENDING_APPROVAL,
+      });
+      const boundaryMgrOver = buildDealDoc({
+        ownerId: execA1Id,
+        amount: 500001,
+        approvalStatus: DealApprovalStatus.PENDING_APPROVAL,
+      });
+      const boundaryHeadOk = buildDealDoc({
+        ownerId: execA1Id,
+        amount: 2500000,
+        approvalStatus: DealApprovalStatus.PENDING_APPROVAL,
+      });
+      const boundaryHeadOver = buildDealDoc({
+        ownerId: execA1Id,
+        amount: 2500001,
+        approvalStatus: DealApprovalStatus.PENDING_APPROVAL,
+      });
+
+      dealRepository.findById.mockResolvedValueOnce(boundaryMgrOk);
+      await expect(
+        dealsService.approveDeal(
+          boundaryMgrOk._id,
+          { decision: DealApprovalDecision.APPROVE },
+          managerACaller,
+          meta,
+        ),
+      ).resolves.toMatchObject({ approvalStatus: DealApprovalStatus.APPROVED });
+
+      dealRepository.findById.mockResolvedValueOnce(boundaryMgrOver);
+      await expect(
+        dealsService.approveDeal(
+          boundaryMgrOver._id,
+          { decision: DealApprovalDecision.APPROVE },
+          managerACaller,
+          meta,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      dealRepository.findById.mockResolvedValueOnce(boundaryHeadOk);
+      await expect(
+        dealsService.approveDeal(
+          boundaryHeadOk._id,
+          { decision: DealApprovalDecision.APPROVE },
+          salesHeadCaller,
+          meta,
+        ),
+      ).resolves.toMatchObject({ approvalStatus: DealApprovalStatus.APPROVED });
+
+      dealRepository.findById.mockResolvedValueOnce(boundaryHeadOver);
+      await expect(
+        dealsService.approveDeal(
+          boundaryHeadOver._id,
+          { decision: DealApprovalDecision.APPROVE },
+          salesHeadCaller,
+          meta,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      for (const nonPendingStatus of [
+        DealApprovalStatus.APPROVED,
+        DealApprovalStatus.REJECTED,
+        DealApprovalStatus.NOT_REQUIRED,
+      ]) {
+        dealRepository.findById.mockResolvedValueOnce(
+          buildDealDoc({
+            ownerId: execA1Id,
+            amount: 250000,
+            approvalStatus: nonPendingStatus,
+          }),
+        );
+        await expect(
+          dealsService.approveDeal(
+            dealOwnedByExecA1._id,
+            { decision: DealApprovalDecision.APPROVE },
+            managerACaller,
+            meta,
+          ),
+        ).rejects.toMatchObject({ statusCode: HttpStatus.BAD_REQUEST });
+      }
+    });
+
+    it('Scenario 8: deleteActivity blocks non-author Sales Manager on subordinate activity, while allowing author and admin', async () => {
+      const activityId = new Types.ObjectId();
+      const crmActivityRepo = {
+        findByEntity: jest.fn().mockResolvedValue([]),
+        findById: jest.fn().mockResolvedValue({
+          _id: activityId,
+          entityType: 'Deal',
+          entityId: dealOwnedByExecA1._id,
+          performedBy: execA1Id,
+          deletedAt: null,
+        }),
+        softDelete: jest.fn().mockResolvedValue(true),
+      };
+
+      const activityDealsService = new DealsService(
+        dealRepository,
+        { findById: jest.fn() } as unknown as CompanyRepository,
+        { findById: jest.fn() } as unknown as ContactRepository,
+        {
+          findById: jest
+            .fn()
+            .mockResolvedValue({ _id: execA1Id, status: UserStatus.ACTIVE }),
+        } as unknown as UserRepository,
+        {
+          findActiveByIds: jest
+            .fn()
+            .mockImplementation((ids: Types.ObjectId[]) =>
+              Promise.resolve(
+                roleRecords.filter((r) => ids.some((id) => id.equals(r._id))),
+              ),
+            ),
+        } as unknown as RoleRepository,
+        auditLogsService,
+        {
+          del: jest.fn().mockResolvedValue(1),
+          get: jest.fn().mockResolvedValue(null),
+          set: jest.fn().mockResolvedValue('OK'),
+        } as unknown as RedisService,
+        crmActivityRepo as unknown as CrmActivityRepository,
+        {
+          startSession: jest.fn().mockResolvedValue(createMockSession()),
+        } as unknown as Connection,
+        dataScopeService,
+        createAuthorizationMock(),
+        dashboardCacheService as unknown as DashboardCacheService,
+      );
+
+      // Non-author Sales Manager A cannot delete Exec A1's deal activity
+      await expect(
+        activityDealsService.deleteActivity(
+          dealOwnedByExecA1._id,
+          activityId,
+          managerACaller,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+      expect(crmActivityRepo.softDelete).not.toHaveBeenCalled();
+
+      // Author (Exec A1) can delete own activity
+      await activityDealsService.deleteActivity(
+        dealOwnedByExecA1._id,
+        activityId,
+        execA1Caller,
+      );
+      expect(crmActivityRepo.softDelete).toHaveBeenCalledWith(
+        activityId,
+        execA1Id,
+      );
+
+      // Super Admin (ORGANIZATION scope) can delete subordinate activity
+      await activityDealsService.deleteActivity(
+        dealOwnedByExecA1._id,
+        activityId,
+        superAdminCaller,
+      );
+      expect(crmActivityRepo.softDelete).toHaveBeenCalledWith(
+        activityId,
+        superAdminId,
+      );
     });
 
     it('Sales Head reassigns a team deal across teams with optional reason and blocks out-of-scope target owner', async () => {

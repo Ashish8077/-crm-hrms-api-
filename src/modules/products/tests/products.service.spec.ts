@@ -221,7 +221,7 @@ describe('ProductsService', () => {
       }
     });
 
-    it('should mask costPrice, floorPrice, and grossMarginPercent for Sales Reps', async () => {
+    it('should mask costPrice, floorPrice, and grossMarginPercent for Sales Reps and block unauthorized costPrice/floorPrice creation', async () => {
       categoryRepository.findById.mockResolvedValue(mockCategory as never);
       productRepository.findBySku.mockResolvedValue(null);
       productRepository.create.mockResolvedValue(mockProductLean);
@@ -233,16 +233,46 @@ describe('ProductsService', () => {
           type: ProductType.PRODUCT,
           categoryId: categoryId.toString(),
           unitPrice: 1200,
-          costPrice: 400,
-          floorPrice: 800,
         },
         actorId,
-        false, // Sales Rep caller
+        false, // Sales Rep caller without cost/floor permissions
       );
 
       expect(result.costPrice).toBeUndefined();
       expect(result.floorPrice).toBeUndefined();
       expect(result.grossMarginPercent).toBeUndefined();
+
+      await expect(
+        service.create(
+          {
+            name: 'Unauthorized Cost Field',
+            type: ProductType.PRODUCT,
+            categoryId: categoryId.toString(),
+            unitPrice: 1200,
+            costPrice: 400,
+          },
+          actorId,
+          false,
+        ),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      await expect(
+        service.create(
+          {
+            name: 'Unauthorized Floor Field',
+            type: ProductType.PRODUCT,
+            categoryId: categoryId.toString(),
+            unitPrice: 1200,
+            floorPrice: 800,
+          },
+          actorId,
+          false,
+        ),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.FORBIDDEN,
+      });
     });
   });
 

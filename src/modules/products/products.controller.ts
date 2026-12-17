@@ -364,6 +364,16 @@ export class ProductsController {
     return this.requireDiscountService().listRequests(query, req.user, vis);
   }
 
+  @Get('discount-approvals/escalation-targets')
+  @RequirePermissions(PermissionKeys.PRODUCTS_VIEW)
+  @ApiOperation({
+    summary:
+      'List active senior approvers eligible as discount escalation targets',
+  })
+  async listEscalationTargets(@Req() req: AuthenticatedRequest) {
+    return this.requireDiscountService().listEscalationTargets(req.user);
+  }
+
   @Get('discount-approvals/:requestId')
   @RequirePermissions(PermissionKeys.PRODUCTS_VIEW)
   @ApiOperation({

@@ -18,6 +18,11 @@ import {
 import { RoleRepository } from '../../roles/repositories/role.repository';
 import { SystemRole } from '../../roles/constants/role.constant';
 import { ProductRepository } from '../../products/repositories/product.repository';
+import { DiscountApprovalRepository } from '../../products/repositories/discount-approval.repository';
+import {
+  DiscountApprovalRequestStatus,
+  DiscountApprovalTier,
+} from '../../products/schemas/discount-approval.schema';
 import { PriceCalculatorService } from '../../products/services/price-calculator.service';
 import { DiscountApprovalStatus } from '../../products/constants/product.constant';
 import { PricingType } from '../../products/constants/pricing-type.constant';
@@ -42,6 +47,7 @@ import {
   DataScope,
   isCrmRecordInScope,
   isOwnerIdAllowedInScope,
+  isUnrestrictedOrgScope,
 } from '../../dashboard/types/data-scope.types';
 import { isEntityWithinDataScope } from '../../dashboard/services/hierarchy-scope.helper';
 import { VERIFIED_WEBHOOK_PAYLOADS } from '../guards/quotation-webhook.guard';
@@ -111,6 +117,8 @@ interface CallerContext {
   canViewFinancial: boolean;
   canApproveQuotes: boolean;
   canEditDeals: boolean;
+  canOverridePrice: boolean;
+  isSuperAdmin: boolean;
   approvalTierCeiling: number;
 }
 
@@ -170,6 +178,8 @@ export class QuotationsService {
     @Optional() private readonly dashboardCacheService?: DashboardCacheService,
     @Optional()
     private readonly crmNotificationsService?: CrmNotificationsService,
+    @Optional()
+    private readonly discountApprovalRepository?: DiscountApprovalRepository,
   ) {}
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -181,23 +191,32 @@ export class QuotationsService {
     const actorId = new Types.ObjectId(actor.userId);
     const scope = await this.dataScopeService.resolveCallerDataScope(actor);
 
-    const [hasCostView, canApproveQuotes, canEditDeals, activeRoles] =
-      await Promise.all([
-        this.authorizationService.hasPermissions(actor.roleIds, [
-          PermissionKeys.PRODUCTS_COST_VIEW,
-        ]),
-        this.authorizationService.hasPermissions(actor.roleIds, [
-          PermissionKeys.QUOTES_APPROVE,
-        ]),
-        this.authorizationService.hasPermissions(actor.roleIds, [
-          PermissionKeys.DEALS_EDIT,
-        ]),
-        actor.roleIds?.length
-          ? this.roleRepository.findActiveByIds(actor.roleIds)
-          : Promise.resolve([]),
-      ]);
+    const [
+      hasCostView,
+      canApproveQuotes,
+      canEditDeals,
+      canOverridePrice,
+      activeRoles,
+    ] = await Promise.all([
+      this.authorizationService.hasPermissions(actor.roleIds, [
+        PermissionKeys.PRODUCTS_COST_VIEW,
+      ]),
+      this.authorizationService.hasPermissions(actor.roleIds, [
+        PermissionKeys.QUOTES_APPROVE,
+      ]),
+      this.authorizationService.hasPermissions(actor.roleIds, [
+        PermissionKeys.DEALS_EDIT,
+      ]),
+      this.authorizationService.hasPermissions(actor.roleIds, [
+        PermissionKeys.PRODUCTS_PRICE_OVERRIDE,
+      ]),
+      actor.roleIds?.length
+        ? this.roleRepository.findActiveByIds(actor.roleIds)
+        : Promise.resolve([]),
+    ]);
 
     const roleKeys = new Set(activeRoles.map((r) => r.key.toLowerCase()));
+    const isSuperAdmin = roleKeys.has(SystemRole.SUPER_ADMIN);
     let approvalTierCeiling = 0;
     if (
       roleKeys.has(SystemRole.SUPER_ADMIN) ||
@@ -221,6 +240,8 @@ export class QuotationsService {
       canViewFinancial: scope.canViewFinancial,
       canApproveQuotes,
       canEditDeals,
+      canOverridePrice,
+      isSuperAdmin,
       approvalTierCeiling,
     };
   }
@@ -507,6 +528,253 @@ export class QuotationsService {
     return parseDecimalStringToMinor(normalized, code);
   }
 
+  private async validateApprovedDiscountOverride(params: {
+    discountApprovalId: string | Types.ObjectId;
+    productId: Types.ObjectId;
+    productName: string;
+    currency: string;
+    quantity: number;
+    effectiveUnitPrice: number;
+    discountPercent: number;
+    discountedUnitPrice: number;
+    requiresPriceOverrideTier: boolean;
+    ctx: CallerContext;
+    quoteContext?: {
+      allowedQuotationIds?: Types.ObjectId[];
+      quoteOwnerId?: Types.ObjectId;
+      dealId?: Types.ObjectId | null;
+      companyId?: Types.ObjectId | null;
+    };
+  }): Promise<Types.ObjectId> {
+    const rawId =
+      params.discountApprovalId instanceof Types.ObjectId
+        ? params.discountApprovalId.toString()
+        : String(params.discountApprovalId);
+    if (!Types.ObjectId.isValid(rawId)) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Invalid discountApprovalId format for ${params.productName}.`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (!this.discountApprovalRepository) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Discount approval verification service is unavailable.',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const approvalId = new Types.ObjectId(rawId);
+    const approval = await this.discountApprovalRepository.findById(approvalId);
+    if (!approval) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Referenced discount approval request (${rawId}) was not found.`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (approval.status !== DiscountApprovalRequestStatus.APPROVED) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Discount approval request ${approval.requestNumber} is ${approval.status}; only APPROVED requests can be applied.`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (
+      !approval.expiresAt ||
+      new Date(approval.expiresAt).getTime() <= Date.now()
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Discount approval request ${approval.requestNumber} has expired.`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (!approval.productId || !approval.productId.equals(params.productId)) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Discount approval request ${approval.requestNumber} belongs to a different product.`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (
+      (approval.currency || 'INR').toUpperCase() !==
+      params.currency.toUpperCase()
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Discount approval request ${approval.requestNumber} currency (${approval.currency}) does not match quotation currency (${params.currency}).`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (
+      params.discountPercent >
+      Number(approval.requestedDiscountPercent ?? 0) + 0.0001
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Requested discount (${params.discountPercent}%) on ${params.productName} exceeds approved discount (${approval.requestedDiscountPercent}%).`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (
+      params.discountedUnitPrice + 0.000001 <
+      Number(approval.requestedUnitPrice ?? 0)
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Resulting unit price (${params.discountedUnitPrice}) on ${params.productName} is below the approved override unit price (${approval.requestedUnitPrice}).`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (params.requiresPriceOverrideTier) {
+      if (approval.requiredTier !== DiscountApprovalTier.PRICE_OVERRIDE) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          `Discount approval ${approval.requestNumber} (${approval.requiredTier}) does not authorize a PRICE_OVERRIDE below floor/manager limits.`,
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+    }
+
+    const effectiveQuoteOwnerId =
+      params.quoteContext?.quoteOwnerId ?? params.ctx.actorId;
+    const ownerOrRequesterMatches =
+      approval.requestedBy.equals(effectiveQuoteOwnerId) ||
+      approval.ownerId.equals(effectiveQuoteOwnerId) ||
+      approval.requestedBy.equals(params.ctx.actorId);
+    if (!ownerOrRequesterMatches) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        `Discount approval ${approval.requestNumber} belongs to another sales owner/requester.`,
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    if (!isUnrestrictedOrgScope(params.ctx.scope)) {
+      const inCallerScope =
+        isOwnerIdAllowedInScope(approval.ownerId, params.ctx.scope) ||
+        isOwnerIdAllowedInScope(approval.requestedBy, params.ctx.scope);
+      if (!inCallerScope) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          `Discount approval ${approval.requestNumber} is outside your authorized DataScope.`,
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    }
+
+    const scopedQuotationId = approval.quotationId;
+    if (scopedQuotationId) {
+      const allowedIds = params.quoteContext?.allowedQuotationIds ?? [];
+      const matchesQuotationScope = allowedIds.some((qid) =>
+        qid.equals(scopedQuotationId),
+      );
+      if (!matchesQuotationScope) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          `Discount approval ${approval.requestNumber} is scoped to a different quotation.`,
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+    }
+
+    if (approval.dealId) {
+      if (
+        !params.quoteContext?.dealId ||
+        !approval.dealId.equals(params.quoteContext.dealId)
+      ) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          `Discount approval ${approval.requestNumber} is scoped to a different deal.`,
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+    }
+
+    if (approval.companyId) {
+      if (
+        !params.quoteContext?.companyId ||
+        !approval.companyId.equals(params.quoteContext.companyId)
+      ) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          `Discount approval ${approval.requestNumber} is scoped to a different company.`,
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+    }
+
+    if (!approval.reviewedBy) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Discount approval ${approval.requestNumber} is missing a verified approver record.`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const isSelfApprovedDiscount =
+      approval.reviewedBy.equals(approval.requestedBy) ||
+      approval.reviewedBy.equals(effectiveQuoteOwnerId);
+    if (isSelfApprovedDiscount && !params.ctx.isSuperAdmin) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        `Separation of duties: Self-approved discount request ${approval.requestNumber} cannot be applied to a quotation.`,
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const approverUser = await this.userRepository.findById(
+      approval.reviewedBy,
+    );
+    if (approverUser === null) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Approver account for discount request ${approval.requestNumber} no longer exists.`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    if (approverUser !== undefined) {
+      if (approverUser.deletedAt || approverUser.status !== UserStatus.ACTIVE) {
+        throw new AppError(
+          ErrorCode.VALIDATION_ERROR,
+          `Approver for discount request ${approval.requestNumber} is inactive or deleted.`,
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+
+      const requiredPerms =
+        approval.requiredTier === DiscountApprovalTier.PRICE_OVERRIDE
+          ? [
+              PermissionKeys.PRODUCTS_DISCOUNT_APPROVE,
+              PermissionKeys.PRODUCTS_PRICE_OVERRIDE,
+            ]
+          : [PermissionKeys.PRODUCTS_DISCOUNT_APPROVE];
+      const approverAuthorized = await this.authorizationService.hasPermissions(
+        approverUser.roleIds ?? [],
+        requiredPerms,
+      );
+      if (!approverAuthorized) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          `Approver for ${approval.requestNumber} lacks required pricing approval authority.`,
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    }
+
+    return approvalId;
+  }
+
   private async buildPricedItemsAndTotals(
     rawItems: ReadonlyArray<{
       _id?: Types.ObjectId;
@@ -515,6 +783,7 @@ export class QuotationsService {
       quantityScaled?: number;
       discountPercent?: number;
       discountBasisPoints?: number;
+      discountApprovalId?: string | Types.ObjectId | null;
     }>,
     currency: string,
     sellerState: string,
@@ -522,6 +791,12 @@ export class QuotationsService {
     ctx: CallerContext,
     session?: ClientSession,
     preserveExistingItemIds = false,
+    quoteContext?: {
+      allowedQuotationIds?: Types.ObjectId[];
+      quoteOwnerId?: Types.ObjectId;
+      dealId?: Types.ObjectId | null;
+      companyId?: Types.ObjectId | null;
+    },
   ): Promise<{
     processedItems: QuotationItem[];
     subtotalMinor: number;
@@ -536,6 +811,7 @@ export class QuotationsService {
     totalArrMinor: number;
     isInterState: boolean;
     requiresProductManagerApproval: boolean;
+    appliedDiscountApprovalIds: string[];
   }> {
     const code = validateCurrency(currency);
     const precision = CURRENCY_PRECISION_MAP[code] ?? 2;
@@ -547,6 +823,7 @@ export class QuotationsService {
       ctx.canApproveQuotes;
 
     const processedItems: QuotationItem[] = [];
+    const appliedDiscountApprovalIds: string[] = [];
     let subtotalMinor = 0;
     let totalDiscountMinor = 0;
     let taxableAmountMinor = 0;
@@ -611,18 +888,38 @@ export class QuotationsService {
         precision,
       );
 
-      if (guardrail.status === DiscountApprovalStatus.REJECTED_FLOOR_BREACH) {
-        throw new AppError(
-          ErrorCode.VALIDATION_ERROR,
-          guardrail.reason ||
-            `Requested discount (${discountPercent}%) on ${product.name} violates pricing guardrails.`,
-          HttpStatus.BAD_REQUEST,
-        );
-      }
-      if (
-        guardrail.status === DiscountApprovalStatus.MANAGER_APPROVAL_REQUIRED
-      ) {
-        requiresProductManagerApproval = true;
+      let validatedDiscountApprovalId: Types.ObjectId | null = null;
+      if (itemDto.discountApprovalId) {
+        validatedDiscountApprovalId =
+          await this.validateApprovedDiscountOverride({
+            discountApprovalId: itemDto.discountApprovalId,
+            productId,
+            productName: product.name,
+            currency: code,
+            quantity: qty,
+            effectiveUnitPrice,
+            discountPercent,
+            discountedUnitPrice: guardrail.unitPriceAfterDiscount,
+            requiresPriceOverrideTier:
+              guardrail.status === DiscountApprovalStatus.REJECTED_FLOOR_BREACH,
+            ctx,
+            quoteContext,
+          });
+        appliedDiscountApprovalIds.push(validatedDiscountApprovalId.toString());
+      } else {
+        if (guardrail.status === DiscountApprovalStatus.REJECTED_FLOOR_BREACH) {
+          throw new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            guardrail.reason ||
+              `Requested discount (${discountPercent}%) on ${product.name} violates pricing guardrails. An approved PRICE_OVERRIDE request is required.`,
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+        if (
+          guardrail.status === DiscountApprovalStatus.MANAGER_APPROVAL_REQUIRED
+        ) {
+          requiresProductManagerApproval = true;
+        }
       }
 
       const unitPriceMinor = this.toMinorByCurrency(effectiveUnitPrice, code);
@@ -700,6 +997,7 @@ export class QuotationsService {
         igstMinor,
         totalTaxMinor,
         lineGrandTotalMinor,
+        discountApprovalId: validatedDiscountApprovalId,
       });
 
       subtotalMinor += lineSubtotalMinor;
@@ -746,6 +1044,7 @@ export class QuotationsService {
       totalArrMinor,
       isInterState,
       requiresProductManagerApproval,
+      appliedDiscountApprovalIds,
     };
   }
 
@@ -805,12 +1104,21 @@ export class QuotationsService {
       totalArrMinor,
       isInterState,
       requiresProductManagerApproval,
+      appliedDiscountApprovalIds,
     } = await this.buildPricedItemsAndTotals(
       dto.items,
       currency,
       sellerState,
       buyerState,
       ctx,
+      undefined,
+      false,
+      {
+        allowedQuotationIds: [],
+        quoteOwnerId: resolvedOwnerId,
+        dealId: linked.dealId ?? null,
+        companyId: linked.companyId ?? null,
+      },
     );
 
     const requiredApprovalTiers = this.determineApprovalTiers(
@@ -893,7 +1201,14 @@ export class QuotationsService {
       action: AuditAction.QUOTATION_CREATED,
       targetId: quoteId,
       targetModel: AuditTargetModel.QUOTATION,
-      details: { quoteNumber, grandTotalMinor, currency },
+      details: {
+        quoteNumber,
+        grandTotalMinor,
+        currency,
+        ...(appliedDiscountApprovalIds.length > 0
+          ? { appliedDiscountApprovalIds }
+          : {}),
+      },
       ipAddress: metadata?.ipAddress ?? null,
       userAgent: metadata?.userAgent ?? null,
     });
@@ -1079,6 +1394,7 @@ export class QuotationsService {
       updateData.portalTokenExpiresAt = newExpiry;
     }
 
+    let appliedDiscountApprovalIds: string[] = [];
     if (dto.items || dto.buyerState || dto.sellerState || dto.currency) {
       const currency = validateCurrency(
         dto.currency || quote.currency || 'INR',
@@ -1091,6 +1407,16 @@ export class QuotationsService {
         .toUpperCase();
 
       const itemsToProcess = dto.items || quote.items;
+      const effectiveOwnerId =
+        (updateData.ownerId as Types.ObjectId | undefined) ?? quote.ownerId;
+      const effectiveDealId =
+        updateData.dealId !== undefined
+          ? (updateData.dealId as Types.ObjectId | null)
+          : (this.extractRefObjectId(quote.dealId) ?? null);
+      const effectiveCompanyId =
+        updateData.companyId !== undefined
+          ? (updateData.companyId as Types.ObjectId | null)
+          : (this.extractRefObjectId(quote.companyId) ?? null);
       const {
         processedItems,
         subtotalMinor,
@@ -1105,6 +1431,7 @@ export class QuotationsService {
         totalArrMinor,
         isInterState,
         requiresProductManagerApproval,
+        appliedDiscountApprovalIds: resolvedApprovalIds,
       } = await this.buildPricedItemsAndTotals(
         itemsToProcess,
         currency,
@@ -1113,7 +1440,14 @@ export class QuotationsService {
         ctx,
         undefined,
         !dto.items,
+        {
+          allowedQuotationIds: [quote._id],
+          quoteOwnerId: effectiveOwnerId,
+          dealId: effectiveDealId,
+          companyId: effectiveCompanyId,
+        },
       );
+      appliedDiscountApprovalIds = resolvedApprovalIds;
 
       updateData.currency = currency;
       updateData.sellerState = sellerState;
@@ -1176,6 +1510,10 @@ export class QuotationsService {
       action: AuditAction.QUOTATION_UPDATED,
       targetId: id,
       targetModel: AuditTargetModel.QUOTATION,
+      details:
+        appliedDiscountApprovalIds.length > 0
+          ? { appliedDiscountApprovalIds }
+          : undefined,
       ipAddress: metadata?.ipAddress ?? null,
       userAgent: metadata?.userAgent ?? null,
     });
@@ -1205,7 +1543,6 @@ export class QuotationsService {
     const validTransitions: Record<QuotationStatus, QuotationStatus[]> = {
       [QuotationStatus.DRAFT]: [
         QuotationStatus.PENDING_APPROVAL,
-        QuotationStatus.APPROVED,
         QuotationStatus.SENT,
         QuotationStatus.CANCELLED,
       ],
@@ -1253,6 +1590,27 @@ export class QuotationsService {
       updatedBy: ctx.actorId,
     };
 
+    if (targetStatus === QuotationStatus.CANCELLED && quote.convertedToOrder) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Cannot cancel a quotation that has already been converted to a Sales Order.',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (
+      currentStatus === QuotationStatus.EXPIRED &&
+      targetStatus === QuotationStatus.SENT &&
+      quote.expiryDate &&
+      new Date() > new Date(quote.expiryDate)
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Quotation validity has expired. Extend validity before resending.',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
     if (targetStatus === QuotationStatus.APPROVED) {
       if (!ctx.canApproveQuotes) {
         throw new AppError(
@@ -1271,15 +1629,26 @@ export class QuotationsService {
           HttpStatus.FORBIDDEN,
         );
       }
-      this.assertApprovalTierAuthority(quote, ctx);
+      const { nextTier } = this.assertApprovalTierAuthority(quote, ctx);
+      if (nextTier !== undefined) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          `Sequential tier approval required: final APPROVED status cannot be skipped before Tier ${nextTier} review.`,
+          HttpStatus.FORBIDDEN,
+        );
+      }
       updateData.approvalStatus = QuotationApprovalStatus.APPROVED;
     }
 
     if (
       (targetStatus === QuotationStatus.SENT ||
         targetStatus === QuotationStatus.ACCEPTED) &&
-      requiresApproval &&
-      quote.approvalStatus !== QuotationApprovalStatus.APPROVED
+      ((requiresApproval &&
+        quote.approvalStatus !== QuotationApprovalStatus.APPROVED) ||
+        quote.approvalStatus === QuotationApprovalStatus.PENDING_APPROVAL ||
+        quote.approvalStatus === QuotationApprovalStatus.NOT_SUBMITTED ||
+        quote.approvalStatus === QuotationApprovalStatus.REJECTED ||
+        quote.status === QuotationStatus.PENDING_APPROVAL)
     ) {
       throw new AppError(
         ErrorCode.VALIDATION_ERROR,
@@ -1502,8 +1871,12 @@ export class QuotationsService {
     }
 
     if (
-      (quote.requiredApprovalTiers?.length ?? 0) > 0 &&
-      quote.approvalStatus !== QuotationApprovalStatus.APPROVED
+      quote.status === QuotationStatus.PENDING_APPROVAL ||
+      quote.approvalStatus === QuotationApprovalStatus.PENDING_APPROVAL ||
+      quote.approvalStatus === QuotationApprovalStatus.NOT_SUBMITTED ||
+      quote.approvalStatus === QuotationApprovalStatus.REJECTED ||
+      ((quote.requiredApprovalTiers?.length ?? 0) > 0 &&
+        quote.approvalStatus !== QuotationApprovalStatus.APPROVED)
     ) {
       throw new AppError(
         ErrorCode.VALIDATION_ERROR,
@@ -1655,6 +2028,32 @@ export class QuotationsService {
       'Original quotation not found',
     );
 
+    const originalCompanyId = this.extractRefObjectId(original.companyId);
+    const originalContactId = this.extractRefObjectId(original.contactId);
+    const originalDealId = this.extractRefObjectId(original.dealId);
+    const originalLeadId = this.extractRefObjectId(original.leadId);
+    const priced = await this.buildPricedItemsAndTotals(
+      original.items,
+      original.currency || 'INR',
+      original.sellerState || 'DL',
+      original.buyerState || original.sellerState || 'DL',
+      ctx,
+      undefined,
+      false,
+      {
+        allowedQuotationIds: [],
+        quoteOwnerId: ctx.actorId,
+        dealId: originalDealId,
+        companyId: originalCompanyId,
+      },
+    );
+    const requiredTiers = this.determineApprovalTiers(
+      priced.totalDiscountMinor,
+      priced.subtotalMinor,
+      priced.grandTotalMinor,
+      priced.requiresProductManagerApproval,
+    );
+
     const quoteNumber =
       await this.quotationSequenceRepository.getNextSequence();
     const newId = new Types.ObjectId();
@@ -1665,16 +2064,6 @@ export class QuotationsService {
       .update(portalTokenRaw)
       .digest('hex');
 
-    const clonedItems = original.items.map((item) => ({
-      ...item,
-      _id: new Types.ObjectId(),
-    }));
-
-    const originalCompanyId = this.extractRefObjectId(original.companyId);
-    const originalContactId = this.extractRefObjectId(original.contactId);
-    const originalDealId = this.extractRefObjectId(original.dealId);
-    const originalLeadId = this.extractRefObjectId(original.leadId);
-    const requiredTiers = original.requiredApprovalTiers || [];
     const clonedDoc = {
       _id: newId,
       quoteNumber,
@@ -1697,21 +2086,21 @@ export class QuotationsService {
       currentApprovalTier: requiredTiers.length > 0 ? requiredTiers[0] : 1,
       quoteDate: new Date(),
       expiryDate,
-      items: clonedItems,
-      subtotalMinor: original.subtotalMinor,
-      totalDiscountMinor: original.totalDiscountMinor,
-      taxableAmountMinor: original.taxableAmountMinor,
-      cgstAmountMinor: original.cgstAmountMinor,
-      sgstAmountMinor: original.sgstAmountMinor,
-      igstAmountMinor: original.igstAmountMinor,
-      totalTaxAmountMinor: original.totalTaxAmountMinor,
-      grandTotalMinor: original.grandTotalMinor,
+      items: priced.processedItems,
+      subtotalMinor: priced.subtotalMinor,
+      totalDiscountMinor: priced.totalDiscountMinor,
+      taxableAmountMinor: priced.taxableAmountMinor,
+      cgstAmountMinor: priced.cgstAmountMinor,
+      sgstAmountMinor: priced.sgstAmountMinor,
+      igstAmountMinor: priced.igstAmountMinor,
+      totalTaxAmountMinor: priced.totalTaxAmountMinor,
+      grandTotalMinor: priced.grandTotalMinor,
       currency: original.currency,
       sellerState: original.sellerState,
       buyerState: original.buyerState,
-      isInterState: original.isInterState,
-      totalMrrMinor: original.totalMrrMinor,
-      totalArrMinor: original.totalArrMinor,
+      isInterState: priced.isInterState,
+      totalMrrMinor: priced.totalMrrMinor,
+      totalArrMinor: priced.totalArrMinor,
       portalTokenHash,
       portalTokenExpiresAt: expiryDate,
       portalTokenUsed: false,
@@ -1732,6 +2121,23 @@ export class QuotationsService {
       ctx.actorId,
       { sourceQuoteNumber: original.quoteNumber },
     );
+
+    await this.auditLogsService.createAuditLog({
+      actorId: ctx.actorId,
+      action: AuditAction.QUOTATION_CREATED,
+      targetId: newId,
+      targetModel: AuditTargetModel.QUOTATION,
+      details: {
+        quoteNumber,
+        clonedFrom: id.toString(),
+        grandTotalMinor: priced.grandTotalMinor,
+        ...(priced.appliedDiscountApprovalIds.length > 0
+          ? { appliedDiscountApprovalIds: priced.appliedDiscountApprovalIds }
+          : {}),
+      },
+      ipAddress: null,
+      userAgent: null,
+    });
 
     return QuotationMapper.toResponse(
       created,
@@ -1786,6 +2192,34 @@ export class QuotationsService {
           );
         }
 
+        const revCompanyId = this.extractRefObjectId(current.companyId);
+        const revContactId = this.extractRefObjectId(current.contactId);
+        const revOwnerId = this.extractRefObjectId(current.ownerId);
+        const revDealId = this.extractRefObjectId(current.dealId);
+        const revLeadId = this.extractRefObjectId(current.leadId);
+        const revRootQuoteId = this.extractRefObjectId(current.rootQuoteId);
+
+        const revisionSourceItems =
+          dto.items && dto.items.length > 0 ? dto.items : current.items;
+        const priced = await this.buildPricedItemsAndTotals(
+          revisionSourceItems,
+          current.currency || 'INR',
+          current.sellerState || 'DL',
+          current.buyerState || current.sellerState || 'DL',
+          ctx,
+          s,
+          false,
+          {
+            allowedQuotationIds: [
+              current._id,
+              ...(revRootQuoteId ? [revRootQuoteId] : []),
+            ],
+            quoteOwnerId: revOwnerId ?? ctx.actorId,
+            dealId: revDealId,
+            companyId: revCompanyId,
+          },
+        );
+
         await this.quotationRepository.updateById(
           id,
           ctx.scope,
@@ -1806,47 +2240,19 @@ export class QuotationsService {
           .digest('hex');
         const expiryDate = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
 
-        let finalItems: QuotationItem[] = [];
-        let subtotalMinor = current.subtotalMinor;
-        let totalDiscountMinor = current.totalDiscountMinor;
-        let taxableAmountMinor = current.taxableAmountMinor;
-        let cgstAmountMinor = current.cgstAmountMinor;
-        let sgstAmountMinor = current.sgstAmountMinor;
-        let igstAmountMinor = current.igstAmountMinor;
-        let totalTaxAmountMinor = current.totalTaxAmountMinor;
-        let grandTotalMinor = current.grandTotalMinor;
-        let totalMrrMinor = current.totalMrrMinor;
-        let totalArrMinor = current.totalArrMinor;
-        let requiresProductManagerApproval = false;
-
-        if (dto.items && dto.items.length > 0) {
-          const priced = await this.buildPricedItemsAndTotals(
-            dto.items,
-            current.currency || 'INR',
-            current.sellerState || 'DL',
-            current.buyerState || current.sellerState || 'DL',
-            ctx,
-            s,
-          );
-          finalItems = priced.processedItems;
-          subtotalMinor = priced.subtotalMinor;
-          totalDiscountMinor = priced.totalDiscountMinor;
-          taxableAmountMinor = priced.taxableAmountMinor;
-          cgstAmountMinor = priced.cgstAmountMinor;
-          sgstAmountMinor = priced.sgstAmountMinor;
-          igstAmountMinor = priced.igstAmountMinor;
-          totalTaxAmountMinor = priced.totalTaxAmountMinor;
-          grandTotalMinor = priced.grandTotalMinor;
-          totalMrrMinor = priced.totalMrrMinor;
-          totalArrMinor = priced.totalArrMinor;
-          requiresProductManagerApproval =
-            priced.requiresProductManagerApproval;
-        } else {
-          finalItems = current.items.map((item) => ({
-            ...item,
-            _id: new Types.ObjectId(),
-          }));
-        }
+        const finalItems = priced.processedItems;
+        const subtotalMinor = priced.subtotalMinor;
+        const totalDiscountMinor = priced.totalDiscountMinor;
+        const taxableAmountMinor = priced.taxableAmountMinor;
+        const cgstAmountMinor = priced.cgstAmountMinor;
+        const sgstAmountMinor = priced.sgstAmountMinor;
+        const igstAmountMinor = priced.igstAmountMinor;
+        const totalTaxAmountMinor = priced.totalTaxAmountMinor;
+        const grandTotalMinor = priced.grandTotalMinor;
+        const totalMrrMinor = priced.totalMrrMinor;
+        const totalArrMinor = priced.totalArrMinor;
+        const requiresProductManagerApproval =
+          priced.requiresProductManagerApproval;
 
         const requiredApprovalTiers = this.determineApprovalTiers(
           totalDiscountMinor,
@@ -1856,11 +2262,6 @@ export class QuotationsService {
         );
 
         const reasonText = dto.revisionReason || dto.reason || 'None provided';
-        const revCompanyId = this.extractRefObjectId(current.companyId);
-        const revContactId = this.extractRefObjectId(current.contactId);
-        const revOwnerId = this.extractRefObjectId(current.ownerId);
-        const revDealId = this.extractRefObjectId(current.dealId);
-        const revLeadId = this.extractRefObjectId(current.leadId);
 
         const newRevisionDoc = {
           _id: newQuoteId,
@@ -2032,6 +2433,25 @@ export class QuotationsService {
       throw new AppError(
         ErrorCode.VALIDATION_ERROR,
         'Quotation is already approved or accepted.',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (quote.status !== QuotationStatus.DRAFT) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        `Only DRAFT quotations can be submitted for approval (current status: ${quote.status}).`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    if (
+      (quote.requiredApprovalTiers?.length ?? 0) === 0 ||
+      quote.approvalStatus === QuotationApprovalStatus.NOT_REQUIRED
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Quotation does not require approval.',
         HttpStatus.BAD_REQUEST,
       );
     }
@@ -2336,6 +2756,14 @@ export class QuotationsService {
       portalTokenUsed: true,
       digitalSignatureIp: clientIp || null,
     };
+    if (dto.customerName !== undefined && dto.customerName.trim()) {
+      updateData.customerName = dto.customerName.trim();
+    } else if (dto.digitalSignatureName?.trim()) {
+      updateData.customerName = dto.digitalSignatureName.trim();
+    }
+    if (dto.customerEmail !== undefined && dto.customerEmail.trim()) {
+      updateData.customerEmail = dto.customerEmail.trim().toLowerCase();
+    }
 
     const reason = dto.rejectionReason || dto.customerFeedback || null;
 
@@ -2459,6 +2887,9 @@ export class QuotationsService {
       null,
       {
         action,
+        customerName:
+          dto.customerName?.trim() || dto.digitalSignatureName?.trim() || null,
+        customerEmail: dto.customerEmail?.trim().toLowerCase() || null,
         signerName: dto.digitalSignatureName,
         rejectionReason: reason,
         clientIp,
