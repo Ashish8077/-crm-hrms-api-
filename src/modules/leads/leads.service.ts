@@ -172,6 +172,24 @@ export class LeadsService {
     }
   }
 
+  private formatLeadLabel(lead: {
+    firstName?: string | null;
+    lastName?: string | null;
+    companyName?: string | null;
+    email?: string | null;
+    phone?: string | null;
+  }): string {
+    const fullName = [lead.firstName, lead.lastName]
+      .filter((part): part is string => Boolean(part && part.trim()))
+      .map((part) => part.trim())
+      .join(' ');
+    if (fullName) return fullName;
+    if (lead.companyName?.trim()) return lead.companyName.trim();
+    if (lead.email?.trim()) return lead.email.trim();
+    if (lead.phone?.trim()) return lead.phone.trim();
+    return 'Untitled Lead';
+  }
+
   private async assertTargetOwnerAuthorized(
     targetOwnerId: Types.ObjectId,
     scope: DataScope,
@@ -245,10 +263,15 @@ export class LeadsService {
     const actorId = new Types.ObjectId(caller.userId);
     const scope = await this.dataScopeService.resolveCallerDataScope(caller);
 
-    const duplicate = await this.leadRepository.checkDuplicate(
-      dto.email,
-      dto.phone,
+    const hasDuplicateLookupKey = Boolean(
+      dto.email?.trim() || dto.phone?.trim(),
     );
+    const duplicate = hasDuplicateLookupKey
+      ? await this.leadRepository.checkDuplicate(
+          dto.email ?? undefined,
+          dto.phone ?? undefined,
+        )
+      : null;
     if (duplicate) {
       const canSeeDuplicate = this.isRecordAccessibleInScope(
         duplicate.ownerId,
@@ -403,13 +426,21 @@ export class LeadsService {
     }
     this.assertLeadAccess(existing, scope);
 
-    if (
-      (dto.email && dto.email.trim().toLowerCase() !== existing.email) ||
-      (dto.phone && dto.phone.trim() !== existing.phone)
-    ) {
+    const nextEmail =
+      dto.email !== undefined
+        ? dto.email?.trim().toLowerCase() || null
+        : existing.email;
+    const nextPhone =
+      dto.phone !== undefined ? dto.phone?.trim() || null : existing.phone;
+    const emailChanged =
+      dto.email !== undefined && nextEmail !== (existing.email ?? null);
+    const phoneChanged =
+      dto.phone !== undefined && nextPhone !== (existing.phone ?? null);
+
+    if ((emailChanged && nextEmail) || (phoneChanged && nextPhone)) {
       const duplicate = await this.leadRepository.checkDuplicate(
-        dto.email ?? existing.email,
-        dto.phone ?? existing.phone,
+        nextEmail ?? undefined,
+        nextPhone ?? undefined,
         id,
       );
       if (duplicate) {
@@ -709,12 +740,16 @@ export class LeadsService {
     }
 
     await this.bumpAnalyticsEpoch();
+    const assignedLeadLabel = this.formatLeadLabel(existing);
+    const assignedContactDetail = existing.email || existing.phone;
     await this.crmNotificationsService?.notifyUserSafe({
       recipientUserId: ownerId,
       actorUserId: actorId,
       category: NotificationCategory.LEAD_ASSIGNED,
-      title: `Lead Assigned: ${existing.firstName} ${existing.lastName}`,
-      message: `A lead (${existing.email}) has been assigned to you.`,
+      title: `Lead Assigned: ${assignedLeadLabel}`,
+      message: assignedContactDetail
+        ? `A lead (${assignedContactDetail}) has been assigned to you.`
+        : `Lead (${assignedLeadLabel}) has been assigned to you.`,
       entityType: 'Lead',
       entityId: id,
     });
@@ -784,14 +819,18 @@ export class LeadsService {
     }
 
     await this.bumpAnalyticsEpoch();
+    const transferredLeadLabel = this.formatLeadLabel(existing);
+    const transferredContactDetail = existing.email || existing.phone;
     await this.crmNotificationsService?.notifyUserSafe({
       recipientUserId: newOwnerId,
       actorUserId: actorId,
       category: NotificationCategory.LEAD_TRANSFERRED,
-      title: `Lead Transferred: ${existing.firstName} ${existing.lastName}`,
+      title: `Lead Transferred: ${transferredLeadLabel}`,
       message: reason
         ? `Transferred to you (${reason}).`
-        : `Lead (${existing.email}) was transferred to you.`,
+        : transferredContactDetail
+          ? `Lead (${transferredContactDetail}) was transferred to you.`
+          : `Lead (${transferredLeadLabel}) was transferred to you.`,
       entityType: 'Lead',
       entityId: id,
     });
@@ -956,11 +995,14 @@ export class LeadsService {
     }
     this.assertLeadAccess(deletedLead, scope);
 
-    const existingDuplicate = await this.leadRepository.checkDuplicate(
-      deletedLead.email,
-      deletedLead.phone ?? undefined,
-      id,
-    );
+    const existingDuplicate =
+      deletedLead.email || deletedLead.phone
+        ? await this.leadRepository.checkDuplicate(
+            deletedLead.email ?? undefined,
+            deletedLead.phone ?? undefined,
+            id,
+          )
+        : null;
     if (existingDuplicate) {
       throw new AppError(
         ErrorCode.RESOURCE_ALREADY_EXISTS,
@@ -1019,10 +1061,15 @@ export class LeadsService {
     outsideScope?: boolean;
   }> {
     const scope = await this.dataScopeService.resolveCallerDataScope(caller);
-    const duplicate = await this.leadRepository.checkDuplicate(
-      dto.email,
-      dto.phone,
+    const hasDuplicateLookupKey = Boolean(
+      dto.email?.trim() || dto.phone?.trim(),
     );
+    const duplicate = hasDuplicateLookupKey
+      ? await this.leadRepository.checkDuplicate(
+          dto.email ?? undefined,
+          dto.phone ?? undefined,
+        )
+      : null;
     if (!duplicate) {
       return {
         isDuplicate: false,
@@ -1512,20 +1559,20 @@ export class LeadsService {
       const leadDto = dto.leads[i];
 
       try {
-        const normEmail = leadDto.email?.trim().toLowerCase();
-        const normPhone = leadDto.phone?.trim();
+        const normEmail = leadDto.email?.trim().toLowerCase() || undefined;
+        const normPhone = leadDto.phone?.trim() || undefined;
 
-        if (seenEmails.has(normEmail)) {
+        if (normEmail && seenEmails.has(normEmail)) {
           throw new Error(`Duplicate email in import batch: ${normEmail}`);
         }
-        if (seenPhones.has(normPhone)) {
+        if (normPhone && seenPhones.has(normPhone)) {
           throw new Error(`Duplicate phone in import batch: ${normPhone}`);
         }
 
-        const existingDup = await this.leadRepository.checkDuplicate(
-          normEmail,
-          normPhone,
-        );
+        const existingDup =
+          normEmail || normPhone
+            ? await this.leadRepository.checkDuplicate(normEmail, normPhone)
+            : null;
         if (existingDup) {
           throw new Error(`Lead already exists in database with email/phone`);
         }
@@ -1549,8 +1596,8 @@ export class LeadsService {
         const createData = LeadMapper.toCreateData(effectiveLeadDto, actorId);
         const created = await this.leadRepository.create(createData);
 
-        seenEmails.add(normEmail);
-        seenPhones.add(normPhone);
+        if (normEmail) seenEmails.add(normEmail);
+        if (normPhone) seenPhones.add(normPhone);
 
         await this.auditLogsService.createAuditLog({
           action: AuditAction.LEAD_IMPORTED,
@@ -1817,7 +1864,7 @@ export class LeadsService {
         const companyName =
           dto.companyName?.trim() ||
           lead.companyName?.trim() ||
-          `${lead.firstName} ${lead.lastName} Company`;
+          `${this.formatLeadLabel(lead)} Company`;
         const escapedName = companyName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const normalizedDomain =
           dto.companyDomain?.trim().toLowerCase() || null;
@@ -1938,10 +1985,26 @@ export class LeadsService {
           created: false,
         };
       } else if (shouldCreateOrLinkContact) {
-        const normalizedEmail = lead.email.trim().toLowerCase();
+        const contactFirstName = lead.firstName?.trim();
+        const contactLastName = lead.lastName?.trim();
+        const contactEmail = lead.email?.trim().toLowerCase();
+        const contactPhone = lead.phone?.trim();
+        if (
+          !contactFirstName ||
+          !contactLastName ||
+          !contactEmail ||
+          !contactPhone
+        ) {
+          throw new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            'First name, last name, email, and phone are required on the lead to create a contact on conversion, or select an existing contact.',
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+        const normalizedEmail = contactEmail;
         const duplicateContact = await this.contactModel!.findOne({
           deletedAt: null,
-          $or: [{ email: normalizedEmail }, { phone: lead.phone }],
+          $or: [{ email: normalizedEmail }, { phone: contactPhone }],
         })
           .session(session ?? null)
           .lean()
@@ -2017,10 +2080,10 @@ export class LeadsService {
           const createdContacts = await this.contactModel!.create(
             [
               {
-                firstName: lead.firstName,
-                lastName: lead.lastName,
+                firstName: contactFirstName,
+                lastName: contactLastName,
                 email: normalizedEmail,
-                phone: lead.phone,
+                phone: contactPhone,
                 jobTitle: lead.jobTitle ?? null,
                 companyId: resolvedCompanyId,
                 isPrimaryContact:
@@ -2060,7 +2123,7 @@ export class LeadsService {
       if (shouldCreateDeal) {
         const dealTitle =
           dto.dealTitle?.trim() ||
-          `${companySummary ? `${companySummary.name} - ` : ''}${lead.firstName} ${lead.lastName} Opportunity`;
+          `${companySummary ? `${companySummary.name} - ` : ''}${this.formatLeadLabel(lead)} Opportunity`;
         const amount =
           dto.dealAmount !== undefined
             ? dto.dealAmount

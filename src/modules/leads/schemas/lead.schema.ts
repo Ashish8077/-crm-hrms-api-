@@ -20,23 +20,32 @@ export type LeadDocumentType = HydratedDocument<Lead>;
   versionKey: false,
 })
 export class Lead {
-  @Prop({ type: String, required: true, trim: true })
-  firstName!: string;
+  @Prop({ type: String, required: false, trim: true, default: null })
+  firstName?: string | null;
 
-  @Prop({ type: String, required: true, trim: true })
-  lastName!: string;
+  @Prop({ type: String, required: false, trim: true, default: null })
+  lastName?: string | null;
 
   @Prop({
     type: String,
-    required: true,
+    required: false,
     lowercase: true,
     trim: true,
+    default: null,
     index: true,
+    sparse: true,
   })
-  email!: string;
+  email?: string | null;
 
-  @Prop({ type: String, required: true, trim: true, index: true })
-  phone!: string;
+  @Prop({
+    type: String,
+    required: false,
+    trim: true,
+    default: null,
+    index: true,
+    sparse: true,
+  })
+  phone?: string | null;
 
   @Prop({ type: String, trim: true, default: null })
   companyName?: string | null;
@@ -54,6 +63,12 @@ export class Lead {
 
   @Prop({ type: String, trim: true, default: null })
   alternatePhone?: string | null;
+
+  @Prop({ type: String, trim: true, default: null })
+  websiteUrl?: string | null;
+
+  @Prop({ type: String, trim: true, default: null })
+  linkedinUrl?: string | null;
 
   @Prop({
     type: String,
