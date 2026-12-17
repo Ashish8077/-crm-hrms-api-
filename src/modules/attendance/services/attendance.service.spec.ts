@@ -10954,4 +10954,241 @@ describe('AttendanceService', () => {
       );
     });
   });
+
+  describe('HR Manual Attendance Shift Mismatch & Audit Hardening', () => {
+    const adminUserId = new Types.ObjectId();
+    const targetEmpId = new Types.ObjectId();
+    const nightShiftId = new Types.ObjectId();
+    const dayShiftId = new Types.ObjectId();
+
+    const nightShiftConfig: ShiftLean = {
+      ...mockShift,
+      _id: nightShiftId,
+      name: 'Night Shift',
+      code: 'NIGHT',
+      startTime: '22:00',
+      endTime: '07:00',
+      isOvernight: true,
+      gracePeriodMinutes: 15,
+      breakDurationMinutes: 60,
+      minWorkMinutesForFullDay: 480,
+      minWorkMinutesForHalfDay: 240,
+      overtimeThresholdMinutes: 480,
+    };
+
+    const dayShiftConfig: ShiftLean = {
+      ...mockShift,
+      _id: dayShiftId,
+      name: 'General Shift',
+      code: 'GEN',
+      startTime: '09:00',
+      endTime: '18:00',
+      isOvernight: false,
+      gracePeriodMinutes: 15,
+      breakDurationMinutes: 60,
+      minWorkMinutesForFullDay: 480,
+      minWorkMinutesForHalfDay: 240,
+      overtimeThresholdMinutes: 480,
+    };
+
+    it('rejects 09:00-18:00 manual attendance against an assigned Night Shift (22:00-07:00) when no Shift Override is provided', async () => {
+      authorizationService.hasPermission.mockResolvedValue(true);
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        _id: targetEmpId,
+        shiftId: nightShiftId,
+      });
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValue(null);
+      shiftService.resolveShift.mockResolvedValue(nightShiftConfig);
+
+      await expect(
+        service.recordManualAttendance(
+          adminUserId,
+          {
+            employeeId: targetEmpId.toString(),
+            attendanceDate: '2026-12-17',
+            checkInTime: '09:00',
+            checkOutTime: '18:00',
+          },
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.VALIDATION_ERROR,
+        statusCode: HttpStatus.BAD_REQUEST,
+        message: expect.stringContaining(
+          'Night Shift (NIGHT, 22:00–07:00)',
+        ) as string,
+      });
+      expect(attendanceRepo.create).not.toHaveBeenCalled();
+    });
+
+    it('rejects overnight timestamps (22:00 to next-day 07:00) against an assigned Day Shift without override', async () => {
+      authorizationService.hasPermission.mockResolvedValue(true);
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        _id: targetEmpId,
+        shiftId: dayShiftId,
+      });
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValue(null);
+      shiftService.resolveShift.mockResolvedValue(dayShiftConfig);
+
+      await expect(
+        service.recordManualAttendance(
+          adminUserId,
+          {
+            employeeId: targetEmpId.toString(),
+            attendanceDate: '2026-12-17',
+            checkInTime: '22:00',
+            checkOutTime: '2026-12-18T07:00:00+05:30',
+          },
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.VALIDATION_ERROR,
+        statusCode: HttpStatus.BAD_REQUEST,
+      });
+      expect(attendanceRepo.create).not.toHaveBeenCalled();
+    });
+
+    it('allows 09:00-18:00 when HR supplies an explicit Day Shift override on a Night Shift employee, sets checkOutSource=ADMIN_MANUAL, and audits override metadata', async () => {
+      authorizationService.hasPermission.mockResolvedValue(true);
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        _id: targetEmpId,
+        shiftId: nightShiftId,
+      });
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValue(null);
+      shiftService.resolveShift.mockResolvedValue(dayShiftConfig);
+      attendanceRepo.create.mockImplementation((data) =>
+        Promise.resolve({
+          _id: new Types.ObjectId(),
+          ...data,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        } as unknown as AttendanceLean),
+      );
+
+      const res = await service.recordManualAttendance(
+        adminUserId,
+        {
+          employeeId: targetEmpId.toString(),
+          attendanceDate: '2026-12-17',
+          checkInTime: '09:00',
+          checkOutTime: '18:00',
+          shiftId: dayShiftId.toString(),
+          notes: 'Temporary day-shift coverage',
+        },
+        clientMetadata,
+      );
+
+      expect(res.status).toBe(AttendanceStatus.PRESENT);
+      expect(res.isEarlyDeparture).toBe(false);
+      expect(res.earlyDepartureMinutes).toBe(0);
+      expect(res.totalWorkMinutes).toBe(480);
+      expect(res.checkInSource).toBe(AttendanceSource.ADMIN_MANUAL);
+      expect(res.checkOutSource).toBe(AttendanceSource.ADMIN_MANUAL);
+
+      const auditArg = auditLogsService.createAuditLog.mock.calls[0][0];
+      expect(auditArg.details).toEqual(
+        expect.objectContaining({
+          attendanceDate: '2026-12-17',
+          isManualEntry: true,
+          isShiftOverride: true,
+          assignedShiftId: nightShiftId.toString(),
+          shiftId: dayShiftId.toString(),
+          shiftCode: 'GEN',
+          notes: 'Temporary day-shift coverage',
+        }),
+      );
+    });
+
+    it('rejects ISO attendanceDate mismatch, >24h span, checkout <= checkin, and inactive explicit shift overrides', async () => {
+      authorizationService.hasPermission.mockResolvedValue(true);
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        _id: targetEmpId,
+        shiftId: dayShiftId,
+      });
+      attendanceRepo.findByEmployeeAndDate.mockResolvedValue(null);
+      shiftService.resolveShift.mockResolvedValue(dayShiftConfig);
+
+      // 1) ISO date mismatch
+      await expect(
+        service.recordManualAttendance(
+          adminUserId,
+          {
+            employeeId: targetEmpId.toString(),
+            attendanceDate: '2026-12-17',
+            checkInTime: '2026-12-16T09:00:00+05:30',
+            checkOutTime: '18:00',
+          },
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.VALIDATION_ERROR,
+        statusCode: HttpStatus.BAD_REQUEST,
+      });
+
+      // 2) > 24h duration even on overnight shift (ISO span)
+      shiftService.resolveShift.mockResolvedValue(nightShiftConfig);
+      await expect(
+        service.recordManualAttendance(
+          adminUserId,
+          {
+            employeeId: targetEmpId.toString(),
+            attendanceDate: '2026-12-17',
+            checkInTime: '2026-12-17T22:00:00+05:30',
+            checkOutTime: '2026-12-18T23:00:00+05:30',
+          },
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.VALIDATION_ERROR,
+        statusCode: HttpStatus.BAD_REQUEST,
+      });
+
+      // 3) Checkout earlier than check-in on day shift
+      shiftService.resolveShift.mockResolvedValue(dayShiftConfig);
+      await expect(
+        service.recordManualAttendance(
+          adminUserId,
+          {
+            employeeId: targetEmpId.toString(),
+            attendanceDate: '2026-12-17',
+            checkInTime: '18:00',
+            checkOutTime: '09:00',
+          },
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.VALIDATION_ERROR,
+        statusCode: HttpStatus.BAD_REQUEST,
+      });
+
+      // 4) Inactive explicit shift override rejected by ShiftService
+      shiftService.resolveShift.mockRejectedValueOnce(
+        new AppError(
+          ErrorCode.RESOURCE_NOT_FOUND,
+          'Specified shift not found or inactive',
+          HttpStatus.NOT_FOUND,
+        ),
+      );
+      await expect(
+        service.recordManualAttendance(
+          adminUserId,
+          {
+            employeeId: targetEmpId.toString(),
+            attendanceDate: '2026-12-17',
+            checkInTime: '09:00',
+            checkOutTime: '18:00',
+            shiftId: new Types.ObjectId().toString(),
+          },
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.RESOURCE_NOT_FOUND,
+        statusCode: HttpStatus.NOT_FOUND,
+      });
+    });
+  });
 });

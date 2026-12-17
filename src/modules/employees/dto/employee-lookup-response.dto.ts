@@ -33,6 +33,11 @@ export class UserLinkedEmployeeSummaryDto extends EmployeeSummaryDto {
     enum: EmploymentStatus,
   })
   employmentStatus: EmploymentStatus;
+
+  @ApiPropertyOptional({
+    description: 'Assigned shift ID (returned for attendance lookups)',
+  })
+  shiftId?: string | null;
 }
 
 export class EmployeeLookupItemDto {
@@ -62,4 +67,9 @@ export class EmployeeLookupItemDto {
     enum: EmploymentStatus,
   })
   employmentStatus: EmploymentStatus;
+
+  @ApiPropertyOptional({
+    description: 'Assigned shift ID (returned for attendance lookups)',
+  })
+  shiftId?: string | null;
 }
