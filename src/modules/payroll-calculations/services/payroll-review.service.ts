@@ -20,6 +20,7 @@ import {
   PayrollProcessingStatus,
 } from '../../payroll-periods/constants/payroll-period.constant';
 import { PayrollPeriodMapper } from '../../payroll-periods/mappers/payroll-period.mapper';
+import { assertPayrollPeriodEnded } from '../../payroll-periods/utils/payroll-calendar.util';
 import { PayrollPeriodRepository } from '../../payroll-periods/repositories/payroll-period.repository';
 import { PayrollPeriodLean } from '../../payroll-periods/schemas/payroll-period.schema';
 import { PayrollPeriodsService } from '../../payroll-periods/services/payroll-periods.service';
@@ -452,6 +453,8 @@ export class PayrollReviewService {
         HttpStatus.CONFLICT,
       );
     }
+
+    assertPayrollPeriodEnded(period, 'approve');
 
     await this.payrollProcessingService.verifyPeriodCompletionReadiness(period);
 

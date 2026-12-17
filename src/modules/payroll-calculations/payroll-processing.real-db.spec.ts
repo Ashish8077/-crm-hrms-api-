@@ -97,6 +97,7 @@ import {
   PayrollProcessingStatus,
 } from '../payroll-periods/constants/payroll-period.constant';
 import { PayrollPeriodsModule } from '../payroll-periods/payroll-periods.module';
+import { PayrollPeriodLifecycleClock } from '../payroll-periods/utils/payroll-calendar.util';
 import {
   PayrollPeriod,
   PayrollPeriodDocument,
@@ -434,6 +435,9 @@ describe('Step 5 — Payroll Run / Processing Real MongoDB Integration & 1,000-E
     isConnected = true;
 
     testYear = await factory.findUnusedFutureYear(2080, 2099);
+    jest
+      .spyOn(PayrollPeriodLifecycleClock, 'now')
+      .mockImplementation(() => new Date(`${testYear}-12-31T00:00:00.000Z`));
     periodStartStr = `${testYear}-04-01`;
     periodEndStr = `${testYear}-04-30`;
 
@@ -611,6 +615,7 @@ describe('Step 5 — Payroll Run / Processing Real MongoDB Integration & 1,000-E
   }, 300000);
 
   afterAll(async () => {
+    jest.restoreAllMocks();
     benchAborted = true;
     if (pendingBenchWrites.size > 0) {
       await Promise.allSettled([...pendingBenchWrites]);

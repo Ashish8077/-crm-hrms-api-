@@ -341,6 +341,24 @@ describe('AttendanceController', () => {
       ) as string[];
       expect(reportPerms).toEqual([PermissionKeys.ATTENDANCE_VIEW]);
 
+      for (const method of [
+        AttendanceController.prototype.approveRegularization,
+        AttendanceController.prototype.rejectRegularization,
+        AttendanceController.prototype.updateRegularizationStatus,
+      ]) {
+        const anyPerms = Reflect.getMetadata(
+          REQUIRE_ANY_PERMISSION_KEY,
+          method,
+        ) as string[];
+        expect(anyPerms).toEqual([
+          PermissionKeys.ATTENDANCE_APPROVE,
+          PermissionKeys.ATTENDANCE_CREATE,
+        ]);
+        expect(
+          Reflect.getMetadata(REQUIRE_PERMISSIONS_KEY, method),
+        ).toBeUndefined();
+      }
+
       const manualPerms = Reflect.getMetadata(
         REQUIRE_PERMISSIONS_KEY,
         AttendanceController.prototype.recordManualAttendance,
@@ -359,6 +377,33 @@ describe('AttendanceController', () => {
       expect(attendanceService.listReports).toHaveBeenCalledWith(
         userId,
         expect.objectContaining({ page: 1, limit: 20 }),
+      );
+    });
+
+    it('listRegularizations forwards scope=team query cleanly', async () => {
+      (attendanceService.listRegularizations as jest.Mock).mockResolvedValue({
+        data: [],
+        meta: { total: 0, page: 1, limit: 10, totalPages: 0 },
+      });
+
+      await controller.listRegularizations(
+        {
+          scope: 'team',
+          status: RegularizationStatus.PENDING,
+          page: 1,
+          limit: 10,
+        },
+        mockRequest,
+      );
+
+      expect(attendanceService.listRegularizations).toHaveBeenCalledWith(
+        userId,
+        expect.objectContaining({
+          scope: 'team',
+          status: RegularizationStatus.PENDING,
+          page: 1,
+          limit: 10,
+        }),
       );
     });
   });
