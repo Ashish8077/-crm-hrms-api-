@@ -306,6 +306,7 @@ describe('AttendanceService', () => {
           useValue: {
             findById: jest.fn(),
             findByUserId: jest.fn(),
+            findActiveByReportingManager: jest.fn().mockResolvedValue([]),
           },
         },
         {
@@ -2790,12 +2791,14 @@ describe('AttendanceService', () => {
         'Approved',
         expect.anything(),
       );
-      // Status upgraded to PRESENT (9 hours = 540 min - 60 min break = 480 min >= 480 min full day)
+      // Status upgraded to PRESENT (9 hours = 540 min - 60 min break policy floor = 480 min >= 480 min full day; actual breaks remain 0)
       expect(attendanceRepo.updateById).toHaveBeenCalledWith(
         mockAttendance._id,
         expect.objectContaining({
           status: AttendanceStatus.PRESENT,
-          totalBreakMinutes: 60,
+          totalBreakMinutes: 0,
+          effectiveBreakMinutes: 60,
+          actualWorkMinutes: 540,
           totalWorkMinutes: 480,
           isLate: false,
           lateMinutes: 0,
@@ -2842,7 +2845,9 @@ describe('AttendanceService', () => {
         mockAttendance._id,
         expect.objectContaining({
           status: AttendanceStatus.HALF_DAY,
-          totalBreakMinutes: 60,
+          totalBreakMinutes: 0,
+          effectiveBreakMinutes: 60,
+          actualWorkMinutes: 300,
           totalWorkMinutes: 240,
           regularizationId,
         }),
@@ -2872,7 +2877,9 @@ describe('AttendanceService', () => {
       expect(attendanceRepo.create).toHaveBeenCalledWith(
         expect.objectContaining({
           status: AttendanceStatus.PRESENT,
-          totalBreakMinutes: 60,
+          totalBreakMinutes: 0,
+          effectiveBreakMinutes: 60,
+          actualWorkMinutes: 540,
           totalWorkMinutes: 480,
           regularizationId,
           attendanceDate: '2026-10-15',
@@ -3134,7 +3141,9 @@ describe('AttendanceService', () => {
       );
 
       expect(res.status).toBe(AttendanceStatus.PRESENT);
-      expect(res.totalBreakMinutes).toBe(60);
+      expect(res.totalBreakMinutes).toBe(0);
+      expect(res.effectiveBreakMinutes).toBe(60);
+      expect(res.actualWorkMinutes).toBe(480);
       expect(res.totalWorkMinutes).toBe(420);
       const createArg = attendanceRepo.create.mock.calls[0][0];
       expect(createArg.checkInTime).toEqual(
@@ -3816,7 +3825,9 @@ describe('AttendanceService', () => {
       );
       expect(createArg.isLate).toBe(false);
       expect(createArg.status).toBe(AttendanceStatus.PRESENT);
-      expect(createArg.totalBreakMinutes).toBe(60);
+      expect(createArg.totalBreakMinutes).toBe(0);
+      expect(createArg.effectiveBreakMinutes).toBe(60);
+      expect(createArg.actualWorkMinutes).toBe(540);
       expect(createArg.totalWorkMinutes).toBe(480);
     });
 
@@ -4197,9 +4208,10 @@ describe('AttendanceService', () => {
         );
 
         // Assertions for 17:00 Check-Out under unified SHIFT_BASELINE_FLOOR:
-        // 3. Break deduction: No break sessions were recorded (breaks = []).
-        // Configured shift baseline breakDurationMinutes (60 min) is enforced -> totalBreakMinutes = 60
-        expect(checkOutResponse.totalBreakMinutes).toBe(60);
+        // 3. Actual break duration remains 0, while qualifying session (>= 300m) deducts 60m shift break baseline
+        expect(checkOutResponse.totalBreakMinutes).toBe(0);
+        expect(checkOutResponse.effectiveBreakMinutes).toBe(60);
+        expect(checkOutResponse.actualWorkMinutes).toBe(450);
 
         // 4. Total work minutes: Gross duration (09:30 to 17:00 = 450 min) - Shift baseline break (60 min) = 390 min
         expect(checkOutResponse.totalWorkMinutes).toBe(390);
@@ -4220,7 +4232,9 @@ describe('AttendanceService', () => {
           expect.objectContaining({
             checkOutTime: checkOutUtc,
             totalWorkMinutes: 390,
-            totalBreakMinutes: 60,
+            totalBreakMinutes: 0,
+            effectiveBreakMinutes: 60,
+            actualWorkMinutes: 450,
             isEarlyDeparture: true,
             earlyDepartureMinutes: 60,
             overtimeMinutes: 0,
@@ -8757,7 +8771,9 @@ describe('AttendanceService', () => {
           {},
           clientMetadata,
         );
-        expect(checkOutRes.totalBreakMinutes).toBe(60);
+        expect(checkOutRes.totalBreakMinutes).toBe(0);
+        expect(checkOutRes.effectiveBreakMinutes).toBe(60);
+        expect(checkOutRes.actualWorkMinutes).toBe(600);
         expect(checkOutRes.totalWorkMinutes).toBe(540);
         expect(checkOutRes.overtimeMinutes).toBe(60);
 
@@ -8784,7 +8800,9 @@ describe('AttendanceService', () => {
           },
           clientMetadata,
         );
-        expect(manualRes.totalBreakMinutes).toBe(60);
+        expect(manualRes.totalBreakMinutes).toBe(0);
+        expect(manualRes.effectiveBreakMinutes).toBe(60);
+        expect(manualRes.actualWorkMinutes).toBe(600);
         expect(manualRes.totalWorkMinutes).toBe(540);
         expect(manualRes.overtimeMinutes).toBe(60);
 
@@ -8825,7 +8843,9 @@ describe('AttendanceService', () => {
         expect(attendanceRepo.updateById).toHaveBeenCalledWith(
           expect.anything(),
           expect.objectContaining({
-            totalBreakMinutes: 60,
+            totalBreakMinutes: 0,
+            effectiveBreakMinutes: 60,
+            actualWorkMinutes: 600,
             totalWorkMinutes: 540,
             overtimeMinutes: 60,
           }),
@@ -8949,7 +8969,9 @@ describe('AttendanceService', () => {
           },
           clientMetadata,
         );
-        expect(zeroBreakManual.totalBreakMinutes).toBe(60);
+        expect(zeroBreakManual.totalBreakMinutes).toBe(0);
+        expect(zeroBreakManual.effectiveBreakMinutes).toBe(60);
+        expect(zeroBreakManual.actualWorkMinutes).toBe(540);
         expect(zeroBreakManual.totalWorkMinutes).toBe(480);
         expect(zeroBreakManual.overtimeMinutes).toBe(0);
         expect(zeroBreakManual.status).toBe(AttendanceStatus.PRESENT);
@@ -8965,7 +8987,9 @@ describe('AttendanceService', () => {
           },
           clientMetadata,
         );
-        expect(partialBreakManual.totalBreakMinutes).toBe(60);
+        expect(partialBreakManual.totalBreakMinutes).toBe(20);
+        expect(partialBreakManual.effectiveBreakMinutes).toBe(60);
+        expect(partialBreakManual.actualWorkMinutes).toBe(520);
         expect(partialBreakManual.totalWorkMinutes).toBe(480);
         expect(partialBreakManual.overtimeMinutes).toBe(0);
 
@@ -8999,7 +9023,9 @@ describe('AttendanceService', () => {
         );
         expect(withinGraceShortWork.isLate).toBe(false);
         expect(withinGraceShortWork.lateMinutes).toBe(0);
-        expect(withinGraceShortWork.totalBreakMinutes).toBe(30);
+        expect(withinGraceShortWork.totalBreakMinutes).toBe(0);
+        expect(withinGraceShortWork.effectiveBreakMinutes).toBe(30);
+        expect(withinGraceShortWork.actualWorkMinutes).toBe(465);
         expect(withinGraceShortWork.totalWorkMinutes).toBe(435);
         expect(withinGraceShortWork.status).toBe(AttendanceStatus.HALF_DAY);
 
@@ -9356,7 +9382,9 @@ describe('AttendanceService', () => {
           expect.objectContaining({
             shiftId: dayShift._id,
             status: AttendanceStatus.PRESENT,
-            totalBreakMinutes: 30,
+            totalBreakMinutes: 0,
+            effectiveBreakMinutes: 30,
+            actualWorkMinutes: 480,
             totalWorkMinutes: 450,
           }),
           mockSession,
@@ -9776,6 +9804,1154 @@ describe('AttendanceService', () => {
       } finally {
         jest.useRealTimers();
       }
+    });
+  });
+
+  describe('December 2026 PR-2026-12 payroll-lock & Asia/Kolkata shift date resolution coverage', () => {
+    it('allows checkIn on 2026-12-16 IST when PR-2026-12 is OPEN (DRAFT/PROCESSING) and blocks checkIn on 2026-12-16 when PR-2026-12 is FINALIZED', async () => {
+      jest.useFakeTimers();
+      try {
+        // 2026-12-16 09:05 Asia/Kolkata = 2026-12-16T03:35:00.000Z
+        jest.setSystemTime(new Date('2026-12-16T03:35:00.000Z'));
+        employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+        attendanceRepo.findByEmployeeAndDate.mockResolvedValue(null);
+        attendanceRepo.findActiveSessionByEmployee.mockResolvedValue(null);
+        shiftService.resolveShift.mockResolvedValue(mockShift);
+
+        // Open payroll period -> findLockedOverlappingPeriod returns null
+        payrollPeriodRepo.findLockedOverlappingPeriod.mockResolvedValue(null);
+        attendanceRepo.create.mockResolvedValue({
+          ...mockAttendance,
+          attendanceDate: '2026-12-16',
+          status: AttendanceStatus.CHECKED_IN,
+        });
+
+        const openCheckIn = await service.checkIn(
+          actorUserId,
+          {},
+          clientMetadata,
+        );
+        expect(openCheckIn.attendanceDate).toBe('2026-12-16');
+
+        // Prematurely FINALIZED PR-2026-12 -> checkIn is blocked with exact 409 conflict
+        payrollPeriodRepo.findLockedOverlappingPeriod.mockResolvedValue({
+          _id: new Types.ObjectId(),
+          periodCode: 'PR-2026-12',
+          status: PayrollPeriodStatus.FINALIZED,
+        } as unknown as PayrollPeriodLean);
+
+        await expect(
+          service.checkIn(actorUserId, {}, clientMetadata),
+        ).rejects.toMatchObject({
+          code: ErrorCode.CONCURRENT_MODIFICATION,
+          statusCode: HttpStatus.CONFLICT,
+          message:
+            "Cannot check in: attendance date 2026-12-16 falls within FINALIZED payroll period 'PR-2026-12'. Attendance changes are locked once payroll is approved or finalized.",
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('resolves Asia/Kolkata date boundary (2026-12-15T19:00Z -> 2026-12-16 IST) for daytime vs overnight shift and allows dates outside PR-2026-12 (2027-01-01)', async () => {
+      jest.useFakeTimers();
+      try {
+        // 2026-12-15T19:00:00.000Z is 2026-12-16 00:30:00 IST (still Dec 15 in UTC)
+        jest.setSystemTime(new Date('2026-12-15T19:00:00.000Z'));
+        employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+        attendanceRepo.findByEmployeeAndDate.mockResolvedValue(null);
+        attendanceRepo.findActiveSessionByEmployee.mockResolvedValue(null);
+        payrollPeriodRepo.findLockedOverlappingPeriod.mockResolvedValue(null);
+
+        // Daytime shift uses Asia/Kolkata local calendar date -> 2026-12-16
+        shiftService.resolveShift.mockResolvedValueOnce(mockShift);
+        attendanceRepo.create.mockResolvedValueOnce({
+          ...mockAttendance,
+          attendanceDate: '2026-12-16',
+          status: AttendanceStatus.CHECKED_IN,
+        });
+        const istDayRes = await service.checkIn(
+          actorUserId,
+          {},
+          clientMetadata,
+        );
+        expect(istDayRes.attendanceDate).toBe('2026-12-16');
+        expect(
+          payrollPeriodRepo.findLockedOverlappingPeriod,
+        ).toHaveBeenCalledWith('2026-12-16', '2026-12-16', mockSession);
+
+        // Overnight shift (22:00..06:00) at 00:30 IST anchors to yesterday (2026-12-15)
+        shiftService.resolveShift.mockResolvedValueOnce({
+          ...mockShift,
+          startTime: '22:00',
+          endTime: '06:00',
+          isOvernight: true,
+        });
+        attendanceRepo.create.mockResolvedValueOnce({
+          ...mockAttendance,
+          attendanceDate: '2026-12-15',
+          status: AttendanceStatus.CHECKED_IN,
+        });
+        const overnightRes = await service.checkIn(
+          actorUserId,
+          {},
+          clientMetadata,
+        );
+        expect(overnightRes.attendanceDate).toBe('2026-12-15');
+
+        // Date outside finalized PR-2026-12 (2027-01-01 09:05 IST) -> allowed when period lock applies only to 2026-12-01..2026-12-31
+        jest.setSystemTime(new Date('2027-01-01T03:35:00.000Z'));
+        shiftService.resolveShift.mockResolvedValueOnce(mockShift);
+        payrollPeriodRepo.findLockedOverlappingPeriod.mockImplementation(
+          (dateStr: string) =>
+            dateStr >= '2026-12-01' && dateStr <= '2026-12-31'
+              ? Promise.resolve({
+                  _id: new Types.ObjectId(),
+                  periodCode: 'PR-2026-12',
+                  status: PayrollPeriodStatus.FINALIZED,
+                } as unknown as PayrollPeriodLean)
+              : Promise.resolve(null),
+        );
+        attendanceRepo.create.mockResolvedValueOnce({
+          ...mockAttendance,
+          attendanceDate: '2027-01-01',
+          status: AttendanceStatus.CHECKED_IN,
+        });
+
+        const janRes = await service.checkIn(actorUserId, {}, clientMetadata);
+        expect(janRes.attendanceDate).toBe('2027-01-01');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  });
+
+  describe('SHIFT_BASELINE_FLOOR short-session & actual break preservation regression (A-F)', () => {
+    const nightShiftConfig = {
+      ...mockShift,
+      _id: new Types.ObjectId(),
+      name: 'Night Shift',
+      code: 'NIGHT',
+      startTime: '22:00',
+      endTime: '07:00',
+      isOvernight: true,
+      gracePeriodMinutes: 15,
+      breakDurationMinutes: 60,
+      minWorkMinutesForFullDay: 480,
+      minWorkMinutesForHalfDay: 240,
+      overtimeThresholdMinutes: 480,
+    };
+
+    const nightSnapshot = {
+      name: nightShiftConfig.name,
+      code: nightShiftConfig.code,
+      startTime: nightShiftConfig.startTime,
+      endTime: nightShiftConfig.endTime,
+      isOvernight: true,
+      gracePeriodMinutes: 15,
+      breakDurationMinutes: 60,
+      minWorkMinutesForFullDay: 480,
+      minWorkMinutesForHalfDay: 240,
+      overtimeThresholdMinutes: 480,
+    };
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it('A: preserves 3m actual break and ~8m actual work on short Night Shift session (22:11-22:22 IST, status INCOMPLETE)', async () => {
+      jest.useFakeTimers();
+      try {
+        const checkInUtc = new Date('2026-12-16T16:41:31.779Z'); // 22:11:31 IST
+        const breakStartUtc = new Date('2026-12-16T16:47:07.429Z'); // 22:17:07 IST
+        const breakEndUtc = new Date('2026-12-16T16:50:09.690Z'); // 22:20:09 IST (182s -> 3m)
+        const checkOutUtc = new Date('2026-12-16T16:52:06.470Z'); // 22:22:06 IST
+
+        jest.setSystemTime(checkOutUtc);
+        employeeRepo.findByUserId.mockResolvedValue({
+          ...mockEmployee,
+          shiftId: nightShiftConfig._id,
+        });
+        branchRepo.findById.mockResolvedValue(mockBranch);
+        attendanceRepo.findActiveSessionByEmployee.mockResolvedValue({
+          ...mockAttendance,
+          attendanceDate: '2026-12-16',
+          shiftId: nightShiftConfig._id,
+          shiftSnapshot: nightSnapshot,
+          checkInTime: checkInUtc,
+          breaks: [
+            {
+              startTime: breakStartUtc,
+              endTime: breakEndUtc,
+              durationMinutes: 3,
+              type: BreakType.LUNCH,
+            },
+          ],
+          totalBreakMinutes: 3,
+        });
+        attendanceRepo.checkOutSession.mockImplementation((_id, updateData) =>
+          Promise.resolve({
+            ...mockAttendance,
+            attendanceDate: '2026-12-16',
+            shiftId: nightShiftConfig._id,
+            shiftSnapshot: nightSnapshot,
+            checkInTime: checkInUtc,
+            ...updateData,
+          } as unknown as AttendanceLean),
+        );
+
+        const res = await service.checkOut(actorUserId, {}, clientMetadata);
+
+        expect(res.totalBreakMinutes).toBe(3);
+        expect(res.effectiveBreakMinutes).toBe(3);
+        expect(res.actualWorkMinutes).toBe(8);
+        expect(res.totalWorkMinutes).toBe(8);
+        expect(res.breaks[0].durationMinutes).toBe(3);
+        expect(res.isEarlyDeparture).toBe(true);
+        expect(res.earlyDepartureMinutes).toBe(518);
+        expect(res.status).toBe(AttendanceStatus.INCOMPLETE);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('B: handles pre-shift check-in (< 22:00) consistently for both short checkout (~22:00) and qualifying full night shift', async () => {
+      jest.useFakeTimers();
+      try {
+        employeeRepo.findByUserId.mockResolvedValue({
+          ...mockEmployee,
+          shiftId: nightShiftConfig._id,
+        });
+        branchRepo.findById.mockResolvedValue(mockBranch);
+
+        // Short pre-shift check-in (21:46:48 IST -> 22:00:47 IST, 3m break)
+        const shortCheckInUtc = new Date('2026-12-16T16:16:48.082Z');
+        const shortCheckOutUtc = new Date('2026-12-16T16:30:47.621Z');
+        jest.setSystemTime(shortCheckOutUtc);
+        attendanceRepo.findActiveSessionByEmployee.mockResolvedValue({
+          ...mockAttendance,
+          attendanceDate: '2026-12-16',
+          shiftId: nightShiftConfig._id,
+          shiftSnapshot: nightSnapshot,
+          checkInTime: shortCheckInUtc,
+          breaks: [
+            {
+              startTime: new Date('2026-12-16T16:24:03.371Z'),
+              endTime: new Date('2026-12-16T16:27:11.340Z'),
+              durationMinutes: 3,
+              type: BreakType.LUNCH,
+            },
+          ],
+          totalBreakMinutes: 3,
+        });
+        attendanceRepo.checkOutSession.mockImplementation((_id, updateData) =>
+          Promise.resolve({
+            ...mockAttendance,
+            attendanceDate: '2026-12-16',
+            shiftSnapshot: nightSnapshot,
+            checkInTime: shortCheckInUtc,
+            ...updateData,
+          } as unknown as AttendanceLean),
+        );
+
+        const shortRes = await service.checkOut(
+          actorUserId,
+          {},
+          clientMetadata,
+        );
+        expect(shortRes.totalBreakMinutes).toBe(3);
+        expect(shortRes.effectiveBreakMinutes).toBe(3);
+        expect(shortRes.actualWorkMinutes).toBe(11);
+        expect(shortRes.totalWorkMinutes).toBe(11);
+        expect(shortRes.earlyDepartureMinutes).toBe(539);
+        expect(shortRes.status).toBe(AttendanceStatus.INCOMPLETE);
+
+        // Full qualifying pre-shift session (21:45 IST -> 06:45 IST next day, 540m gross, no punched break)
+        const fullCheckInUtc = new Date('2026-12-16T16:15:00.000Z');
+        const fullCheckOutUtc = new Date('2026-12-17T01:15:00.000Z');
+        jest.setSystemTime(fullCheckOutUtc);
+        attendanceRepo.findActiveSessionByEmployee.mockResolvedValue({
+          ...mockAttendance,
+          attendanceDate: '2026-12-16',
+          shiftId: nightShiftConfig._id,
+          shiftSnapshot: nightSnapshot,
+          checkInTime: fullCheckInUtc,
+          breaks: [],
+          totalBreakMinutes: 0,
+        });
+        attendanceRepo.checkOutSession.mockImplementation((_id, updateData) =>
+          Promise.resolve({
+            ...mockAttendance,
+            attendanceDate: '2026-12-16',
+            shiftSnapshot: nightSnapshot,
+            checkInTime: fullCheckInUtc,
+            ...updateData,
+          } as unknown as AttendanceLean),
+        );
+
+        const fullRes = await service.checkOut(actorUserId, {}, clientMetadata);
+        expect(fullRes.totalBreakMinutes).toBe(0);
+        expect(fullRes.effectiveBreakMinutes).toBe(60);
+        expect(fullRes.actualWorkMinutes).toBe(540);
+        expect(fullRes.totalWorkMinutes).toBe(480);
+        expect(fullRes.overtimeMinutes).toBe(0);
+        expect(fullRes.status).toBe(AttendanceStatus.PRESENT);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('C & D: protects against fake OT without punched break while preserving actual break duration with punched break', async () => {
+      jest.useFakeTimers();
+      try {
+        employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+        branchRepo.findById.mockResolvedValue(mockBranch);
+
+        // C: Full shift + extra hour (09:00-19:00 IST = 600m) with no punched break
+        const checkInUtc = new Date('2026-10-15T03:30:00.000Z');
+        const otCheckOutUtc = new Date('2026-10-15T13:30:00.000Z');
+        jest.setSystemTime(otCheckOutUtc);
+        attendanceRepo.findActiveSessionByEmployee.mockResolvedValue({
+          ...mockAttendance,
+          checkInTime: checkInUtc,
+          breaks: [],
+          shiftSnapshot: {
+            ...mockAttendance.shiftSnapshot,
+            breakDurationMinutes: 60,
+          },
+        });
+        attendanceRepo.checkOutSession.mockImplementation((_id, updateData) =>
+          Promise.resolve({
+            ...mockAttendance,
+            checkInTime: checkInUtc,
+            ...updateData,
+          } as unknown as AttendanceLean),
+        );
+
+        const noBreakOt = await service.checkOut(
+          actorUserId,
+          {},
+          clientMetadata,
+        );
+        expect(noBreakOt.totalBreakMinutes).toBe(0);
+        expect(noBreakOt.effectiveBreakMinutes).toBe(60);
+        expect(noBreakOt.actualWorkMinutes).toBe(600);
+        expect(noBreakOt.totalWorkMinutes).toBe(540);
+        expect(noBreakOt.overtimeMinutes).toBe(60);
+        expect(noBreakOt.status).toBe(AttendanceStatus.PRESENT);
+
+        // D: Full shift (09:00-18:00 IST = 540m) with 30m punched break -> actual break = 30, policy floor = 60
+        const regCheckOutUtc = new Date('2026-10-15T12:30:00.000Z');
+        jest.setSystemTime(regCheckOutUtc);
+        attendanceRepo.findActiveSessionByEmployee.mockResolvedValue({
+          ...mockAttendance,
+          checkInTime: checkInUtc,
+          breaks: [
+            {
+              startTime: new Date('2026-10-15T07:30:00.000Z'),
+              endTime: new Date('2026-10-15T08:00:00.000Z'),
+              durationMinutes: 30,
+              type: BreakType.LUNCH,
+            },
+          ],
+          totalBreakMinutes: 30,
+          shiftSnapshot: {
+            ...mockAttendance.shiftSnapshot,
+            breakDurationMinutes: 60,
+          },
+        });
+
+        const withBreak = await service.checkOut(
+          actorUserId,
+          {},
+          clientMetadata,
+        );
+        expect(withBreak.totalBreakMinutes).toBe(30);
+        expect(withBreak.effectiveBreakMinutes).toBe(60);
+        expect(withBreak.actualWorkMinutes).toBe(510);
+        expect(withBreak.totalWorkMinutes).toBe(480);
+        expect(withBreak.overtimeMinutes).toBe(0);
+        expect(withBreak.status).toBe(AttendanceStatus.PRESENT);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('E: evaluates next-day overnight checkout against 07:00 shift end accurately', async () => {
+      jest.useFakeTimers();
+      try {
+        employeeRepo.findByUserId.mockResolvedValue({
+          ...mockEmployee,
+          shiftId: nightShiftConfig._id,
+        });
+        branchRepo.findById.mockResolvedValue(mockBranch);
+
+        const checkInUtc = new Date('2026-12-16T16:30:00.000Z'); // 22:00 IST
+        const nextDayEndUtc = new Date('2026-12-17T01:30:00.000Z'); // 07:00 IST next day
+        jest.setSystemTime(nextDayEndUtc);
+        attendanceRepo.findActiveSessionByEmployee.mockResolvedValue({
+          ...mockAttendance,
+          attendanceDate: '2026-12-16',
+          shiftId: nightShiftConfig._id,
+          shiftSnapshot: nightSnapshot,
+          checkInTime: checkInUtc,
+          breaks: [],
+        });
+        attendanceRepo.checkOutSession.mockImplementation((_id, updateData) =>
+          Promise.resolve({
+            ...mockAttendance,
+            attendanceDate: '2026-12-16',
+            shiftSnapshot: nightSnapshot,
+            checkInTime: checkInUtc,
+            ...updateData,
+          } as unknown as AttendanceLean),
+        );
+
+        const onTimeRes = await service.checkOut(
+          actorUserId,
+          {},
+          clientMetadata,
+        );
+        expect(onTimeRes.isEarlyDeparture).toBe(false);
+        expect(onTimeRes.earlyDepartureMinutes).toBe(0);
+        expect(onTimeRes.totalBreakMinutes).toBe(0);
+        expect(onTimeRes.effectiveBreakMinutes).toBe(60);
+        expect(onTimeRes.totalWorkMinutes).toBe(480);
+        expect(onTimeRes.status).toBe(AttendanceStatus.PRESENT);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('F: keeps short-session & full-shift calculation semantics consistent across manual attendance and regularization approval', async () => {
+      jest.useFakeTimers();
+      try {
+        jest.setSystemTime(new Date('2026-12-17T04:00:00.000Z'));
+        authorizationService.hasPermission.mockResolvedValue(true);
+        employeeRepo.findById.mockResolvedValue({
+          ...mockEmployee,
+          shiftId: nightShiftConfig._id,
+        });
+        attendanceRepo.findByEmployeeAndDate.mockResolvedValue(null);
+        shiftService.resolveShift.mockResolvedValue(nightShiftConfig);
+        attendanceRepo.create.mockImplementation((data) =>
+          Promise.resolve({
+            ...mockAttendance,
+            ...data,
+            _id: new Types.ObjectId(),
+          } as unknown as AttendanceLean),
+        );
+
+        // Short manual Night Shift entry (22:11 -> 22:22 with 3m break)
+        const manualShort = await service.recordManualAttendance(
+          managerUserId,
+          {
+            employeeId: employeeId.toString(),
+            attendanceDate: '2026-12-16',
+            checkInTime: '22:11',
+            checkOutTime: '22:22',
+            breakDurationMinutes: 3,
+          },
+          clientMetadata,
+        );
+        expect(manualShort.totalBreakMinutes).toBe(3);
+        expect(manualShort.effectiveBreakMinutes).toBe(3);
+        expect(manualShort.actualWorkMinutes).toBe(8);
+        expect(manualShort.totalWorkMinutes).toBe(8);
+        expect(manualShort.status).toBe(AttendanceStatus.INCOMPLETE);
+
+        // Regularization approval on short session with 3m recorded break
+        employeeRepo.findByUserId.mockResolvedValue(mockManagerEmployee);
+        regularizationRepo.findById.mockResolvedValue({
+          ...mockRegularization,
+          attendanceDate: '2026-12-16',
+          requestedCheckInTime: new Date('2026-12-16T16:41:31.779Z'),
+          requestedCheckOutTime: new Date('2026-12-16T16:52:06.470Z'),
+        });
+        regularizationRepo.updateStatus.mockResolvedValue({
+          ...mockRegularization,
+          status: RegularizationStatus.APPROVED,
+        });
+        attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+          ...mockAttendance,
+          attendanceDate: '2026-12-16',
+          shiftId: nightShiftConfig._id,
+          shiftSnapshot: nightSnapshot,
+          status: AttendanceStatus.INCOMPLETE,
+          breaks: [
+            {
+              startTime: new Date('2026-12-16T16:47:07.429Z'),
+              endTime: new Date('2026-12-16T16:50:09.690Z'),
+              durationMinutes: 3,
+              type: BreakType.LUNCH,
+            },
+          ],
+          totalBreakMinutes: 3,
+        });
+        attendanceRepo.updateById.mockImplementation((_id, updateData) =>
+          Promise.resolve({
+            ...mockAttendance,
+            attendanceDate: '2026-12-16',
+            shiftSnapshot: nightSnapshot,
+            ...updateData,
+          } as unknown as AttendanceLean),
+        );
+
+        await service.approveRegularization(
+          regularizationId,
+          managerUserId,
+          { reviewRemarks: 'Verified short night visit' },
+          clientMetadata,
+        );
+        expect(attendanceRepo.updateById).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({
+            totalBreakMinutes: 3,
+            effectiveBreakMinutes: 3,
+            actualWorkMinutes: 8,
+            totalWorkMinutes: 8,
+            status: AttendanceStatus.INCOMPLETE,
+          }),
+          expect.anything(),
+        );
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  });
+
+  describe('SHIFT_BASELINE_FLOOR short-session & actual break preservation regression (A-F)', () => {
+    const nightShiftConfig = {
+      ...mockShift,
+      _id: new Types.ObjectId(),
+      name: 'Night Shift',
+      code: 'NIGHT',
+      startTime: '22:00',
+      endTime: '07:00',
+      isOvernight: true,
+      gracePeriodMinutes: 15,
+      breakDurationMinutes: 60,
+      minWorkMinutesForFullDay: 480,
+      minWorkMinutesForHalfDay: 240,
+      overtimeThresholdMinutes: 480,
+    };
+
+    const nightSnapshot = {
+      name: nightShiftConfig.name,
+      code: nightShiftConfig.code,
+      startTime: nightShiftConfig.startTime,
+      endTime: nightShiftConfig.endTime,
+      isOvernight: true,
+      gracePeriodMinutes: 15,
+      breakDurationMinutes: 60,
+      minWorkMinutesForFullDay: 480,
+      minWorkMinutesForHalfDay: 240,
+      overtimeThresholdMinutes: 480,
+    };
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it('A: preserves 3m actual break and ~8m actual work on short Night Shift session (22:11-22:22 IST, status INCOMPLETE)', async () => {
+      jest.useFakeTimers();
+      try {
+        const checkInUtc = new Date('2026-12-16T16:41:31.779Z'); // 22:11:31 IST
+        const breakStartUtc = new Date('2026-12-16T16:47:07.429Z'); // 22:17:07 IST
+        const breakEndUtc = new Date('2026-12-16T16:50:09.690Z'); // 22:20:09 IST (182s -> 3m)
+        const checkOutUtc = new Date('2026-12-16T16:52:06.470Z'); // 22:22:06 IST
+
+        jest.setSystemTime(checkOutUtc);
+        employeeRepo.findByUserId.mockResolvedValue({
+          ...mockEmployee,
+          shiftId: nightShiftConfig._id,
+        });
+        branchRepo.findById.mockResolvedValue(mockBranch);
+        attendanceRepo.findActiveSessionByEmployee.mockResolvedValue({
+          ...mockAttendance,
+          attendanceDate: '2026-12-16',
+          shiftId: nightShiftConfig._id,
+          shiftSnapshot: nightSnapshot,
+          checkInTime: checkInUtc,
+          breaks: [
+            {
+              startTime: breakStartUtc,
+              endTime: breakEndUtc,
+              durationMinutes: 3,
+              type: BreakType.LUNCH,
+            },
+          ],
+          totalBreakMinutes: 3,
+        });
+        attendanceRepo.checkOutSession.mockImplementation((_id, updateData) =>
+          Promise.resolve({
+            ...mockAttendance,
+            attendanceDate: '2026-12-16',
+            shiftId: nightShiftConfig._id,
+            shiftSnapshot: nightSnapshot,
+            checkInTime: checkInUtc,
+            ...updateData,
+          } as unknown as AttendanceLean),
+        );
+
+        const res = await service.checkOut(actorUserId, {}, clientMetadata);
+
+        expect(res.totalBreakMinutes).toBe(3);
+        expect(res.effectiveBreakMinutes).toBe(3);
+        expect(res.actualWorkMinutes).toBe(8);
+        expect(res.totalWorkMinutes).toBe(8);
+        expect(res.breaks[0].durationMinutes).toBe(3);
+        expect(res.isEarlyDeparture).toBe(true);
+        expect(res.earlyDepartureMinutes).toBe(518);
+        expect(res.status).toBe(AttendanceStatus.INCOMPLETE);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('B: handles pre-shift check-in (< 22:00) consistently for both short checkout (~22:00) and qualifying full night shift', async () => {
+      jest.useFakeTimers();
+      try {
+        employeeRepo.findByUserId.mockResolvedValue({
+          ...mockEmployee,
+          shiftId: nightShiftConfig._id,
+        });
+        branchRepo.findById.mockResolvedValue(mockBranch);
+
+        // Short pre-shift check-in (21:46:48 IST -> 22:00:47 IST, 3m break)
+        const shortCheckInUtc = new Date('2026-12-16T16:16:48.082Z');
+        const shortCheckOutUtc = new Date('2026-12-16T16:30:47.621Z');
+        jest.setSystemTime(shortCheckOutUtc);
+        attendanceRepo.findActiveSessionByEmployee.mockResolvedValue({
+          ...mockAttendance,
+          attendanceDate: '2026-12-16',
+          shiftId: nightShiftConfig._id,
+          shiftSnapshot: nightSnapshot,
+          checkInTime: shortCheckInUtc,
+          breaks: [
+            {
+              startTime: new Date('2026-12-16T16:24:03.371Z'),
+              endTime: new Date('2026-12-16T16:27:11.340Z'),
+              durationMinutes: 3,
+              type: BreakType.LUNCH,
+            },
+          ],
+          totalBreakMinutes: 3,
+        });
+        attendanceRepo.checkOutSession.mockImplementation((_id, updateData) =>
+          Promise.resolve({
+            ...mockAttendance,
+            attendanceDate: '2026-12-16',
+            shiftSnapshot: nightSnapshot,
+            checkInTime: shortCheckInUtc,
+            ...updateData,
+          } as unknown as AttendanceLean),
+        );
+
+        const shortRes = await service.checkOut(
+          actorUserId,
+          {},
+          clientMetadata,
+        );
+        expect(shortRes.totalBreakMinutes).toBe(3);
+        expect(shortRes.effectiveBreakMinutes).toBe(3);
+        expect(shortRes.actualWorkMinutes).toBe(11);
+        expect(shortRes.totalWorkMinutes).toBe(11);
+        expect(shortRes.earlyDepartureMinutes).toBe(539);
+        expect(shortRes.status).toBe(AttendanceStatus.INCOMPLETE);
+
+        // Full qualifying pre-shift session (21:45 IST -> 06:45 IST next day, 540m gross, no punched break)
+        const fullCheckInUtc = new Date('2026-12-16T16:15:00.000Z');
+        const fullCheckOutUtc = new Date('2026-12-17T01:15:00.000Z');
+        jest.setSystemTime(fullCheckOutUtc);
+        attendanceRepo.findActiveSessionByEmployee.mockResolvedValue({
+          ...mockAttendance,
+          attendanceDate: '2026-12-16',
+          shiftId: nightShiftConfig._id,
+          shiftSnapshot: nightSnapshot,
+          checkInTime: fullCheckInUtc,
+          breaks: [],
+          totalBreakMinutes: 0,
+        });
+        attendanceRepo.checkOutSession.mockImplementation((_id, updateData) =>
+          Promise.resolve({
+            ...mockAttendance,
+            attendanceDate: '2026-12-16',
+            shiftSnapshot: nightSnapshot,
+            checkInTime: fullCheckInUtc,
+            ...updateData,
+          } as unknown as AttendanceLean),
+        );
+
+        const fullRes = await service.checkOut(actorUserId, {}, clientMetadata);
+        expect(fullRes.totalBreakMinutes).toBe(0);
+        expect(fullRes.effectiveBreakMinutes).toBe(60);
+        expect(fullRes.actualWorkMinutes).toBe(540);
+        expect(fullRes.totalWorkMinutes).toBe(480);
+        expect(fullRes.overtimeMinutes).toBe(0);
+        expect(fullRes.status).toBe(AttendanceStatus.PRESENT);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('C & D: protects against fake OT without punched break while preserving actual break duration with punched break', async () => {
+      jest.useFakeTimers();
+      try {
+        employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+        branchRepo.findById.mockResolvedValue(mockBranch);
+
+        // C: Full shift + extra hour (09:00-19:00 IST = 600m) with no punched break
+        const checkInUtc = new Date('2026-10-15T03:30:00.000Z');
+        const otCheckOutUtc = new Date('2026-10-15T13:30:00.000Z');
+        jest.setSystemTime(otCheckOutUtc);
+        attendanceRepo.findActiveSessionByEmployee.mockResolvedValue({
+          ...mockAttendance,
+          checkInTime: checkInUtc,
+          breaks: [],
+          shiftSnapshot: {
+            ...mockAttendance.shiftSnapshot,
+            breakDurationMinutes: 60,
+          },
+        });
+        attendanceRepo.checkOutSession.mockImplementation((_id, updateData) =>
+          Promise.resolve({
+            ...mockAttendance,
+            checkInTime: checkInUtc,
+            ...updateData,
+          } as unknown as AttendanceLean),
+        );
+
+        const noBreakOt = await service.checkOut(
+          actorUserId,
+          {},
+          clientMetadata,
+        );
+        expect(noBreakOt.totalBreakMinutes).toBe(0);
+        expect(noBreakOt.effectiveBreakMinutes).toBe(60);
+        expect(noBreakOt.actualWorkMinutes).toBe(600);
+        expect(noBreakOt.totalWorkMinutes).toBe(540);
+        expect(noBreakOt.overtimeMinutes).toBe(60);
+        expect(noBreakOt.status).toBe(AttendanceStatus.PRESENT);
+
+        // D: Full shift (09:00-18:00 IST = 540m) with 30m punched break -> actual break = 30, policy floor = 60
+        const regCheckOutUtc = new Date('2026-10-15T12:30:00.000Z');
+        jest.setSystemTime(regCheckOutUtc);
+        attendanceRepo.findActiveSessionByEmployee.mockResolvedValue({
+          ...mockAttendance,
+          checkInTime: checkInUtc,
+          breaks: [
+            {
+              startTime: new Date('2026-10-15T07:30:00.000Z'),
+              endTime: new Date('2026-10-15T08:00:00.000Z'),
+              durationMinutes: 30,
+              type: BreakType.LUNCH,
+            },
+          ],
+          totalBreakMinutes: 30,
+          shiftSnapshot: {
+            ...mockAttendance.shiftSnapshot,
+            breakDurationMinutes: 60,
+          },
+        });
+
+        const withBreak = await service.checkOut(
+          actorUserId,
+          {},
+          clientMetadata,
+        );
+        expect(withBreak.totalBreakMinutes).toBe(30);
+        expect(withBreak.effectiveBreakMinutes).toBe(60);
+        expect(withBreak.actualWorkMinutes).toBe(510);
+        expect(withBreak.totalWorkMinutes).toBe(480);
+        expect(withBreak.overtimeMinutes).toBe(0);
+        expect(withBreak.status).toBe(AttendanceStatus.PRESENT);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('E: evaluates next-day overnight checkout against 07:00 shift end accurately', async () => {
+      jest.useFakeTimers();
+      try {
+        employeeRepo.findByUserId.mockResolvedValue({
+          ...mockEmployee,
+          shiftId: nightShiftConfig._id,
+        });
+        branchRepo.findById.mockResolvedValue(mockBranch);
+
+        const checkInUtc = new Date('2026-12-16T16:30:00.000Z'); // 22:00 IST
+        const nextDayEndUtc = new Date('2026-12-17T01:30:00.000Z'); // 07:00 IST next day
+        jest.setSystemTime(nextDayEndUtc);
+        attendanceRepo.findActiveSessionByEmployee.mockResolvedValue({
+          ...mockAttendance,
+          attendanceDate: '2026-12-16',
+          shiftId: nightShiftConfig._id,
+          shiftSnapshot: nightSnapshot,
+          checkInTime: checkInUtc,
+          breaks: [],
+        });
+        attendanceRepo.checkOutSession.mockImplementation((_id, updateData) =>
+          Promise.resolve({
+            ...mockAttendance,
+            attendanceDate: '2026-12-16',
+            shiftSnapshot: nightSnapshot,
+            checkInTime: checkInUtc,
+            ...updateData,
+          } as unknown as AttendanceLean),
+        );
+
+        const onTimeRes = await service.checkOut(
+          actorUserId,
+          {},
+          clientMetadata,
+        );
+        expect(onTimeRes.isEarlyDeparture).toBe(false);
+        expect(onTimeRes.earlyDepartureMinutes).toBe(0);
+        expect(onTimeRes.totalBreakMinutes).toBe(0);
+        expect(onTimeRes.effectiveBreakMinutes).toBe(60);
+        expect(onTimeRes.totalWorkMinutes).toBe(480);
+        expect(onTimeRes.status).toBe(AttendanceStatus.PRESENT);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('F: keeps short-session & full-shift calculation semantics consistent across manual attendance and regularization approval', async () => {
+      jest.useFakeTimers();
+      try {
+        jest.setSystemTime(new Date('2026-12-17T04:00:00.000Z'));
+        authorizationService.hasPermission.mockResolvedValue(true);
+        employeeRepo.findById.mockResolvedValue({
+          ...mockEmployee,
+          shiftId: nightShiftConfig._id,
+        });
+        attendanceRepo.findByEmployeeAndDate.mockResolvedValue(null);
+        shiftService.resolveShift.mockResolvedValue(nightShiftConfig);
+        attendanceRepo.create.mockImplementation((data) =>
+          Promise.resolve({
+            ...mockAttendance,
+            ...data,
+            _id: new Types.ObjectId(),
+          } as unknown as AttendanceLean),
+        );
+
+        // Short manual Night Shift entry (22:11 -> 22:22 with 3m break)
+        const manualShort = await service.recordManualAttendance(
+          managerUserId,
+          {
+            employeeId: employeeId.toString(),
+            attendanceDate: '2026-12-16',
+            checkInTime: '22:11',
+            checkOutTime: '22:22',
+            breakDurationMinutes: 3,
+          },
+          clientMetadata,
+        );
+        expect(manualShort.totalBreakMinutes).toBe(3);
+        expect(manualShort.effectiveBreakMinutes).toBe(3);
+        expect(manualShort.actualWorkMinutes).toBe(8);
+        expect(manualShort.totalWorkMinutes).toBe(8);
+        expect(manualShort.status).toBe(AttendanceStatus.INCOMPLETE);
+
+        // Regularization approval on short session with 3m recorded break
+        employeeRepo.findByUserId.mockResolvedValue(mockManagerEmployee);
+        regularizationRepo.findById.mockResolvedValue({
+          ...mockRegularization,
+          attendanceDate: '2026-12-16',
+          requestedCheckInTime: new Date('2026-12-16T16:41:31.779Z'),
+          requestedCheckOutTime: new Date('2026-12-16T16:52:06.470Z'),
+        });
+        regularizationRepo.updateStatus.mockResolvedValue({
+          ...mockRegularization,
+          status: RegularizationStatus.APPROVED,
+        });
+        attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+          ...mockAttendance,
+          attendanceDate: '2026-12-16',
+          shiftId: nightShiftConfig._id,
+          shiftSnapshot: nightSnapshot,
+          status: AttendanceStatus.INCOMPLETE,
+          breaks: [
+            {
+              startTime: new Date('2026-12-16T16:47:07.429Z'),
+              endTime: new Date('2026-12-16T16:50:09.690Z'),
+              durationMinutes: 3,
+              type: BreakType.LUNCH,
+            },
+          ],
+          totalBreakMinutes: 3,
+        });
+        attendanceRepo.updateById.mockImplementation((_id, updateData) =>
+          Promise.resolve({
+            ...mockAttendance,
+            attendanceDate: '2026-12-16',
+            shiftSnapshot: nightSnapshot,
+            ...updateData,
+          } as unknown as AttendanceLean),
+        );
+
+        await service.approveRegularization(
+          regularizationId,
+          managerUserId,
+          { reviewRemarks: 'Verified short night visit' },
+          clientMetadata,
+        );
+        expect(attendanceRepo.updateById).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({
+            totalBreakMinutes: 3,
+            effectiveBreakMinutes: 3,
+            actualWorkMinutes: 8,
+            totalWorkMinutes: 8,
+            status: AttendanceStatus.INCOMPLETE,
+          }),
+          expect.anything(),
+        );
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  });
+
+  describe('Manager Regularization Authorization & Team Scope Listing', () => {
+    it('allows an active reporting manager without attendance.approve to reject a direct report regularization', async () => {
+      regularizationRepo.findById.mockResolvedValue(mockRegularization);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManagerEmployee,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManagerEmployee._id,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+      regularizationRepo.updateStatus.mockResolvedValue({
+        ...mockRegularization,
+        status: RegularizationStatus.REJECTED,
+        reviewedBy: managerUserId,
+        reviewedAt: new Date(),
+        reviewRemarks: 'Outside shift window',
+      });
+
+      const result = await service.rejectRegularization(
+        regularizationId,
+        managerUserId,
+        { reason: 'Outside shift window' },
+        clientMetadata,
+      );
+
+      expect(result.status).toBe(RegularizationStatus.REJECTED);
+    });
+
+    it('rejects review by an inactive reporting manager or unrelated employee', async () => {
+      regularizationRepo.findById.mockResolvedValue(mockRegularization);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManagerEmployee,
+        employmentStatus: EmploymentStatus.RESIGNED,
+      });
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: mockManagerEmployee._id,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.rejectRegularization(
+          regularizationId,
+          managerUserId,
+          { reason: 'Should fail for resigned manager' },
+          clientMetadata,
+        ),
+      ).rejects.toThrow(
+        'You are not authorized to reject this employee regularization request',
+      );
+
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManagerEmployee,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        reportingManagerId: new Types.ObjectId(),
+      });
+
+      await expect(
+        service.approveRegularization(
+          regularizationId,
+          managerUserId,
+          { reviewRemarks: 'Unrelated employee' },
+          clientMetadata,
+        ),
+      ).rejects.toThrow(
+        'You are not authorized to approve this employee regularization request',
+      );
+    });
+
+    it('blocks self-approval and self-rejection even for HR managers', async () => {
+      regularizationRepo.findById.mockResolvedValue(mockRegularization);
+      employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+      authorizationService.hasPermission.mockResolvedValue(true);
+
+      await expect(
+        service.approveRegularization(
+          regularizationId,
+          actorUserId,
+          { reviewRemarks: 'Self approve' },
+          clientMetadata,
+        ),
+      ).rejects.toThrow(
+        'Self-approval of regularization requests is strictly prohibited',
+      );
+
+      await expect(
+        service.rejectRegularization(
+          regularizationId,
+          actorUserId,
+          { reason: 'Self reject' },
+          clientMetadata,
+        ),
+      ).rejects.toThrow(
+        'Self-review of regularization requests is strictly prohibited',
+      );
+    });
+
+    it('scopes scope=team strictly to active direct reports excluding self, even for HR+Manager callers', async () => {
+      const inactiveReportId = new Types.ObjectId();
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManagerEmployee,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+      authorizationService.hasPermission.mockResolvedValue(true);
+      employeeRepo.findActiveByReportingManager.mockResolvedValue([
+        mockEmployee,
+        mockManagerEmployee,
+        {
+          ...mockEmployee,
+          _id: inactiveReportId,
+          employmentStatus: EmploymentStatus.RESIGNED,
+        },
+      ]);
+      regularizationRepo.findList.mockResolvedValue({
+        data: [mockRegularization],
+        meta: {
+          total: 1,
+          page: 1,
+          limit: 10,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const res = await service.listRegularizations(managerUserId, {
+        scope: 'team',
+        status: RegularizationStatus.PENDING,
+        page: 1,
+        limit: 10,
+      });
+
+      expect(res.data).toHaveLength(1);
+      expect(regularizationRepo.findList).toHaveBeenCalledWith(
+        expect.objectContaining({
+          employeeId: { $in: [employeeId] },
+          status: RegularizationStatus.PENDING,
+        }),
+        1,
+        10,
+      );
+    });
+
+    it('enforces scope=team restrictions for unrelated employeeId, empty team, and inactive managers', async () => {
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManagerEmployee,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+      authorizationService.hasPermission.mockResolvedValue(true);
+      employeeRepo.findActiveByReportingManager.mockResolvedValue([
+        mockEmployee,
+      ]);
+
+      await expect(
+        service.listRegularizations(managerUserId, {
+          scope: 'team',
+          employeeId: new Types.ObjectId().toString(),
+        }),
+      ).rejects.toThrow(
+        'Insufficient permission to view employee regularization requests',
+      );
+
+      await expect(
+        service.listRegularizations(managerUserId, {
+          scope: 'team',
+          employeeId: mockManagerEmployee._id.toString(),
+        }),
+      ).rejects.toThrow(
+        'Insufficient permission to view employee regularization requests',
+      );
+
+      regularizationRepo.findList.mockClear();
+      employeeRepo.findActiveByReportingManager.mockResolvedValue([]);
+      const emptyRes = await service.listRegularizations(managerUserId, {
+        scope: 'team',
+      });
+      expect(emptyRes.data).toEqual([]);
+      expect(emptyRes.meta.total).toBe(0);
+      expect(regularizationRepo.findList).not.toHaveBeenCalled();
+
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManagerEmployee,
+        employmentStatus: EmploymentStatus.TERMINATED,
+      });
+      await expect(
+        service.listRegularizations(managerUserId, { scope: 'team' }),
+      ).rejects.toThrow(
+        'Active linked employee profile required to view team regularization requests',
+      );
+    });
+
+    it('enforces scope=org, scope=me, and date-range validation', async () => {
+      await expect(
+        service.listRegularizations(actorUserId, {
+          startDate: '2026-12-16',
+          endDate: '2026-12-01',
+        }),
+      ).rejects.toThrow('startDate must not be later than endDate');
+
+      employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+      authorizationService.hasPermission.mockResolvedValue(false);
+      await expect(
+        service.listRegularizations(actorUserId, { scope: 'org' }),
+      ).rejects.toThrow(
+        'Insufficient permission to view organization regularization requests',
+      );
+
+      await expect(
+        service.listRegularizations(actorUserId, {
+          scope: 'me',
+          employeeId: mockManagerEmployee._id.toString(),
+        }),
+      ).rejects.toThrow(
+        'Insufficient permission to view employee regularization requests',
+      );
+
+      regularizationRepo.findList.mockResolvedValue({
+        data: [mockRegularization],
+        meta: {
+          total: 1,
+          page: 1,
+          limit: 20,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+      await service.listRegularizations(actorUserId, { scope: 'me' });
+      expect(regularizationRepo.findList).toHaveBeenLastCalledWith(
+        expect.objectContaining({ employeeId }),
+        1,
+        20,
+      );
     });
   });
 });

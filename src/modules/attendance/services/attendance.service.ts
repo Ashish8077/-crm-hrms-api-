@@ -343,6 +343,29 @@ export class AttendanceService {
     return requestedEmployee;
   }
 
+  private async getActiveDirectReports(
+    managerEmployeeId: Types.ObjectId,
+  ): Promise<EmployeeLean[]> {
+    const directReports =
+      typeof this.employeeRepository.findActiveByReportingManager === 'function'
+        ? await this.employeeRepository.findActiveByReportingManager(
+            managerEmployeeId,
+          )
+        : typeof this.employeeRepository.findByReportingManager === 'function'
+          ? await this.employeeRepository.findByReportingManager(
+              managerEmployeeId,
+            )
+          : [];
+
+    const managerIdStr = managerEmployeeId.toString();
+    return directReports.filter(
+      (emp) =>
+        !emp.deletedAt &&
+        emp._id.toString() !== managerIdStr &&
+        ActiveEmploymentStatuses.includes(emp.employmentStatus),
+    );
+  }
+
   /**
    * Helper to resolve the authenticated user's Employee record.
    */
@@ -1712,6 +1735,8 @@ export class AttendanceService {
     );
 
     let totalBreakMinutes = 0;
+    let effectiveBreakMinutes: number | undefined;
+    let actualWorkMinutes: number | undefined;
     let totalWorkMinutes = 0;
     let overtimeMinutes = 0;
     let earlyCalc = { isEarlyDeparture: false, earlyDepartureMinutes: 0 };
@@ -1729,6 +1754,8 @@ export class AttendanceService {
           breakPolicy: 'SHIFT_BASELINE_FLOOR',
         });
       totalBreakMinutes = completed.totalBreakMinutes;
+      effectiveBreakMinutes = completed.effectiveBreakMinutes;
+      actualWorkMinutes = completed.actualWorkMinutes;
       totalWorkMinutes = completed.totalWorkMinutes;
       overtimeMinutes = completed.overtimeMinutes;
       earlyCalc = {
@@ -1777,6 +1804,12 @@ export class AttendanceService {
           createData.checkOutTime = checkOutTime;
           createData.status = dayStatus;
           createData.totalBreakMinutes = totalBreakMinutes;
+          if (effectiveBreakMinutes !== undefined) {
+            createData.effectiveBreakMinutes = effectiveBreakMinutes;
+          }
+          if (actualWorkMinutes !== undefined) {
+            createData.actualWorkMinutes = actualWorkMinutes;
+          }
           createData.totalWorkMinutes = totalWorkMinutes;
           createData.overtimeMinutes = overtimeMinutes;
           createData.isEarlyDeparture = earlyCalc.isEarlyDeparture;
@@ -2050,6 +2083,8 @@ export class AttendanceService {
           status: finalDayStatus,
           breaks: updatedBreaks,
           totalBreakMinutes,
+          effectiveBreakMinutes: workCalc.effectiveBreakMinutes,
+          actualWorkMinutes: workCalc.actualWorkMinutes,
           totalWorkMinutes: workCalc.totalWorkMinutes,
           overtimeMinutes: workCalc.overtimeMinutes,
           isEarlyDeparture: earlyCalc.isEarlyDeparture,
@@ -2085,6 +2120,9 @@ export class AttendanceService {
             userAgent: metadata.userAgent,
             details: {
               attendanceDate: attendance.attendanceDate,
+              totalBreakMinutes,
+              effectiveBreakMinutes: workCalc.effectiveBreakMinutes,
+              actualWorkMinutes: workCalc.actualWorkMinutes,
               totalWorkMinutes: workCalc.totalWorkMinutes,
               dayStatus,
               checkoutNeedsReview: checkOutVerification.checkoutNeedsReview,
@@ -3030,7 +3068,29 @@ export class AttendanceService {
     actorId: Types.ObjectId,
     query: ListRegularizationQueryDto,
   ): Promise<PaginatedResult<AttendanceRegularizationResponse>> {
+    if (query.startDate && query.endDate && query.startDate > query.endDate) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'startDate must not be later than endDate',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
     const currentEmployee = await this.employeeRepository.findByUserId(actorId);
+    if (!currentEmployee) {
+      const deletedEmployee =
+        typeof this.employeeRepository.findSoftDeletedByUserId === 'function'
+          ? await this.employeeRepository.findSoftDeletedByUserId(actorId)
+          : null;
+      if (deletedEmployee) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Operational HRMS access is not permitted because your linked employee record has been deleted.',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    }
+
     const hasApprovePermission = await this.authorizationService.hasPermission(
       actorId,
       PermissionKeys.ATTENDANCE_APPROVE,
@@ -3040,10 +3100,80 @@ export class AttendanceService {
       PermissionKeys.ATTENDANCE_VIEW,
     );
     const hasBroadAccess = hasApprovePermission || hasViewPermission;
+    const page = query.page || 1;
+    const limit = query.limit || 20;
 
     const filter: Record<string, unknown> = {};
 
-    if (query.employeeId) {
+    if (query.scope === 'org') {
+      if (!hasBroadAccess) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permission to view organization regularization requests',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+      if (query.employeeId) {
+        filter.employeeId = new Types.ObjectId(query.employeeId);
+      }
+    } else if (query.scope === 'team') {
+      if (
+        !currentEmployee ||
+        !ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus)
+      ) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Active linked employee profile required to view team regularization requests',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      const directReports = await this.getActiveDirectReports(
+        currentEmployee._id,
+      );
+      const directReportIds = directReports.map((emp) => emp._id);
+
+      if (query.employeeId) {
+        const isDirectReport = directReportIds.some(
+          (id) => id.toString() === query.employeeId,
+        );
+        if (!isDirectReport) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Insufficient permission to view employee regularization requests',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+        filter.employeeId = new Types.ObjectId(query.employeeId);
+      } else {
+        if (directReportIds.length === 0) {
+          return {
+            data: [],
+            meta: buildPaginationMeta(0, page, limit),
+          };
+        }
+        filter.employeeId = { $in: directReportIds };
+      }
+    } else if (query.scope === 'me') {
+      if (!currentEmployee) {
+        throw new AppError(
+          ErrorCode.RESOURCE_NOT_FOUND,
+          'Employee profile not found for authenticated user',
+          HttpStatus.NOT_FOUND,
+        );
+      }
+      if (
+        query.employeeId &&
+        query.employeeId !== currentEmployee._id.toString()
+      ) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permission to view employee regularization requests',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+      filter.employeeId = currentEmployee._id;
+    } else if (query.employeeId) {
       const targetEmployeeId = new Types.ObjectId(query.employeeId);
       const isSelf =
         currentEmployee?._id.toString() === targetEmployeeId.toString();
@@ -3061,6 +3191,8 @@ export class AttendanceService {
 
         const isReportingManager = Boolean(
           currentEmployee &&
+          ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus) &&
+          ActiveEmploymentStatuses.includes(targetEmployee.employmentStatus) &&
           targetEmployee.reportingManagerId &&
           targetEmployee.reportingManagerId.toString() ===
             currentEmployee._id.toString(),
@@ -3101,8 +3233,8 @@ export class AttendanceService {
 
     const result = await this.regularizationRepository.findList(
       filter,
-      query.page || 1,
-      query.limit || 20,
+      page,
+      limit,
     );
 
     const employeeMap = await this.fetchEmployeeSummaryMap(result.data);
@@ -3348,6 +3480,8 @@ export class AttendanceService {
             status: calculatedStatus,
             workMode: regularizedWorkMode,
             totalBreakMinutes,
+            effectiveBreakMinutes: workCalc.effectiveBreakMinutes,
+            actualWorkMinutes: workCalc.actualWorkMinutes,
             totalWorkMinutes: workCalc.totalWorkMinutes,
             overtimeMinutes: workCalc.overtimeMinutes,
             isLate: lateCalc.isLate,
@@ -3373,6 +3507,8 @@ export class AttendanceService {
             status: calculatedStatus,
             workMode: regularizedWorkMode,
             totalBreakMinutes,
+            effectiveBreakMinutes: workCalc.effectiveBreakMinutes,
+            actualWorkMinutes: workCalc.actualWorkMinutes,
             totalWorkMinutes: workCalc.totalWorkMinutes,
             overtimeMinutes: workCalc.overtimeMinutes,
             isLate: lateCalc.isLate,

@@ -1,4 +1,4 @@
-import { IsEnum, IsMongoId, IsOptional, Matches } from 'class-validator';
+import { IsEnum, IsIn, IsMongoId, IsOptional, Matches } from 'class-validator';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { PaginationQueryDto } from '../../../common/pagination/dto/pagination-query.dto';
 import { RegularizationStatus } from '../constants/attendance.constant';
@@ -36,4 +36,13 @@ export class ListRegularizationQueryDto extends PaginationQueryDto {
     message: 'endDate must be in YYYY-MM-DD format',
   })
   endDate?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Optional query scope: "me" for own requests, "team" for direct reports, "org" for organization-wide',
+    enum: ['me', 'team', 'org'],
+  })
+  @IsOptional()
+  @IsIn(['me', 'team', 'org'])
+  scope?: 'me' | 'team' | 'org';
 }
