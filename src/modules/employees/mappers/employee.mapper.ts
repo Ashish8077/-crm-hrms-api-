@@ -33,6 +33,7 @@ export interface EmployeeLookupProjection {
   lastName: string;
   workEmail?: string;
   employmentStatus: EmploymentStatus;
+  shiftId?: Types.ObjectId | null;
 }
 
 export interface EmergencyContactResponse {
@@ -139,7 +140,7 @@ export class EmployeeMapper {
 
   static toLookupResponse(
     employee: EmployeeLookupProjection,
-    options?: { includeWorkEmail?: boolean },
+    options?: { includeWorkEmail?: boolean; includeShiftId?: boolean },
   ): EmployeeLookupItemDto {
     const employeeId = employee._id.toString();
     const includeWorkEmail = options?.includeWorkEmail ?? true;
@@ -153,6 +154,9 @@ export class EmployeeMapper {
         ? { workEmail: employee.workEmail }
         : {}),
       employmentStatus: employee.employmentStatus,
+      ...(options?.includeShiftId
+        ? { shiftId: employee.shiftId?.toString() ?? null }
+        : {}),
     };
   }
 

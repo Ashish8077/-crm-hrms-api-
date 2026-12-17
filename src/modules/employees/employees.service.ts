@@ -1059,6 +1059,7 @@ export class EmployeesService {
     let includeWorkEmail = canViewEmployees;
     let reportingManagerId: Types.ObjectId | undefined;
     let requiresTeamScope = false;
+    let includeShiftId = false;
 
     switch (purpose) {
       case EmployeeLookupPurpose.DIRECTORY: {
@@ -1100,6 +1101,7 @@ export class EmployeesService {
           );
         }
         requiresTeamScope = !hasAny(orgAttendancePerms);
+        includeShiftId = true;
         break;
       }
 
@@ -1165,11 +1167,15 @@ export class EmployeesService {
 
     const result = await this.employeeRepository.findLookup(query, {
       includeWorkEmail,
+      includeShiftId,
       reportingManagerId,
     });
     return {
       data: result.data.map((e) =>
-        EmployeeMapper.toLookupResponse(e, { includeWorkEmail }),
+        EmployeeMapper.toLookupResponse(e, {
+          includeWorkEmail,
+          includeShiftId,
+        }),
       ),
       meta: result.meta,
     };
