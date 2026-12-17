@@ -98,10 +98,10 @@ export interface ContactRelatedSummary {
   company: ContactResponse['company'];
   leads: Array<{
     id: string;
-    firstName: string;
-    lastName: string;
-    email: string;
-    phone: string;
+    firstName?: string | null;
+    lastName?: string | null;
+    email?: string | null;
+    phone?: string | null;
     status: string;
     source: string;
     priority?: string;
@@ -880,10 +880,10 @@ export class ContactsService {
         : null,
       leads: leads.map((l) => ({
         id: l._id.toString(),
-        firstName: l.firstName,
-        lastName: l.lastName,
-        email: l.email,
-        phone: l.phone,
+        firstName: l.firstName ?? null,
+        lastName: l.lastName ?? null,
+        email: l.email ?? null,
+        phone: l.phone ?? null,
         status: l.status,
         source: l.source,
         priority: l.priority,

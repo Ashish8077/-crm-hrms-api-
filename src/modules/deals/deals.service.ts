@@ -132,10 +132,10 @@ export interface DealRelatedSummary {
   } | null;
   lead: {
     id: string;
-    firstName: string;
-    lastName: string;
-    email: string;
-    phone: string;
+    firstName?: string | null;
+    lastName?: string | null;
+    email?: string | null;
+    phone?: string | null;
     status: string;
     source: string;
   } | null;
@@ -868,10 +868,10 @@ export class DealsService {
       lead: lead
         ? {
             id: lead._id.toString(),
-            firstName: lead.firstName,
-            lastName: lead.lastName,
-            email: lead.email,
-            phone: lead.phone,
+            firstName: lead.firstName ?? null,
+            lastName: lead.lastName ?? null,
+            email: lead.email ?? null,
+            phone: lead.phone ?? null,
             status: lead.status,
             source: lead.source,
           }

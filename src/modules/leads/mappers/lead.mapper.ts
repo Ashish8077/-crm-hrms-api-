@@ -49,15 +49,17 @@ export interface LeadDocumentResponse {
 
 export interface LeadResponse {
   id: string;
-  firstName: string;
-  lastName: string;
-  email: string;
-  phone: string;
+  firstName?: string | null;
+  lastName?: string | null;
+  email?: string | null;
+  phone?: string | null;
   alternatePhone?: string | null;
   companyName?: string | null;
   jobTitle?: string | null;
   industry?: CompanyIndustry | string | null;
   source: string;
+  websiteUrl?: string | null;
+  linkedinUrl?: string | null;
   status: string;
   priority: LeadPriority | string;
   estimatedValue?: number | null;
@@ -107,15 +109,17 @@ export class LeadMapper {
 
     return {
       id: lead._id.toString(),
-      firstName: lead.firstName,
-      lastName: lead.lastName,
-      email: lead.email,
-      phone: lead.phone,
+      firstName: lead.firstName ?? null,
+      lastName: lead.lastName ?? null,
+      email: lead.email ?? null,
+      phone: lead.phone ?? null,
       alternatePhone: lead.alternatePhone ?? null,
       companyName: lead.companyName ?? null,
       jobTitle: lead.jobTitle ?? null,
       industry: lead.industry ?? null,
       source: lead.source,
+      websiteUrl: lead.websiteUrl ?? null,
+      linkedinUrl: lead.linkedinUrl ?? null,
       status: lead.status,
       priority: lead.priority ?? LeadPriority.MEDIUM,
       estimatedValue: canViewFinancial ? (lead.estimatedValue ?? null) : null,
@@ -186,15 +190,17 @@ export class LeadMapper {
     const cleanDescription = dto.description?.trim() || null;
 
     return {
-      firstName: dto.firstName.trim(),
-      lastName: dto.lastName.trim(),
-      email: dto.email.trim().toLowerCase(),
-      phone: dto.phone.trim(),
+      firstName: dto.firstName?.trim() || null,
+      lastName: dto.lastName?.trim() || null,
+      email: dto.email?.trim().toLowerCase() || null,
+      phone: dto.phone?.trim() || null,
       alternatePhone: dto.alternatePhone?.trim() || null,
       companyName: dto.companyName?.trim() || null,
       jobTitle: dto.jobTitle?.trim() || null,
       industry: dto.industry ?? null,
       source: dto.source ?? LeadSource.OTHER,
+      websiteUrl: dto.websiteUrl?.trim() || null,
+      linkedinUrl: dto.linkedinUrl?.trim() || null,
       status: dto.status ?? LeadStatus.NEW,
       priority: dto.priority ?? LeadPriority.MEDIUM,
       estimatedValue: dto.estimatedValue ?? null,
@@ -229,10 +235,13 @@ export class LeadMapper {
   ): Record<string, any> {
     const data: Record<string, any> = {};
 
-    if (dto.firstName !== undefined) data.firstName = dto.firstName.trim();
-    if (dto.lastName !== undefined) data.lastName = dto.lastName.trim();
-    if (dto.email !== undefined) data.email = dto.email.trim().toLowerCase();
-    if (dto.phone !== undefined) data.phone = dto.phone.trim();
+    if (dto.firstName !== undefined)
+      data.firstName = dto.firstName?.trim() || null;
+    if (dto.lastName !== undefined)
+      data.lastName = dto.lastName?.trim() || null;
+    if (dto.email !== undefined)
+      data.email = dto.email?.trim().toLowerCase() || null;
+    if (dto.phone !== undefined) data.phone = dto.phone?.trim() || null;
     if (dto.alternatePhone !== undefined)
       data.alternatePhone = dto.alternatePhone
         ? dto.alternatePhone.trim()
@@ -243,6 +252,10 @@ export class LeadMapper {
       data.jobTitle = dto.jobTitle ? dto.jobTitle.trim() : null;
     if (dto.industry !== undefined) data.industry = dto.industry ?? null;
     if (dto.source !== undefined) data.source = dto.source;
+    if (dto.websiteUrl !== undefined)
+      data.websiteUrl = dto.websiteUrl?.trim() || null;
+    if (dto.linkedinUrl !== undefined)
+      data.linkedinUrl = dto.linkedinUrl?.trim() || null;
     if (dto.status !== undefined) data.status = dto.status;
     if (dto.priority !== undefined) data.priority = dto.priority;
     if (dto.estimatedValue !== undefined)
@@ -298,6 +311,8 @@ export class LeadMapper {
     checkField('jobTitle');
     checkField('industry');
     checkField('source');
+    checkField('websiteUrl');
+    checkField('linkedinUrl');
     checkField('status');
     checkField('priority');
     checkField('estimatedValue');

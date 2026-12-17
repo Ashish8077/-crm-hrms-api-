@@ -4,6 +4,7 @@ export enum LeadSource {
   COLD_CALL = 'cold_call',
   ADVERTISEMENT = 'advertisement',
   LINKEDIN = 'linkedin',
+  NAUKRI = 'naukri',
   EMAIL_CAMPAIGN = 'email_campaign',
   EVENT = 'event',
   OTHER = 'other',

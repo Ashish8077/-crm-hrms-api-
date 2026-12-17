@@ -331,17 +331,17 @@ export class LeadRepository {
   }
 
   async checkDuplicate(
-    email?: string,
-    phone?: string,
+    email?: string | null,
+    phone?: string | null,
     excludeId?: Types.ObjectId,
     session?: ClientSession,
   ): Promise<LeadLean | null> {
     const conditions: Array<Record<string, unknown>> = [];
 
-    if (email) {
+    if (email && email.trim()) {
       conditions.push({ email: email.trim().toLowerCase() });
     }
-    if (phone) {
+    if (phone && phone.trim()) {
       conditions.push({ phone: phone.trim() });
     }
 
