@@ -20,6 +20,7 @@ export interface LeaveRequestResponse {
   isHalfDay: boolean;
   halfDaySession: string | null;
   yearBreakdown: Array<{ year: number; days: number }>;
+  excludedDates: string[];
   reason: string;
   attachmentUrl?: string;
   reportingManagerId: string | null;
@@ -72,6 +73,7 @@ export class LeaveRequestMapper {
         year: y.year,
         days: y.days,
       })),
+      excludedDates: doc.excludedDates ?? [],
       reason: doc.reason,
       attachmentUrl: doc.attachmentUrl,
       reportingManagerId: doc.reportingManagerId

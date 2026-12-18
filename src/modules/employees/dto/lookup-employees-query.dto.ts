@@ -20,6 +20,7 @@ export enum EmployeeLookupPurpose {
   ATTENDANCE = 'attendance',
   LEAVES = 'leaves',
   PAYROLL = 'payroll',
+  SALES_HIERARCHY = 'sales_hierarchy',
 }
 
 export class LookupEmployeesQueryDto extends PaginationQueryDto {

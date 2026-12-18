@@ -584,7 +584,9 @@ export class DataScopeService {
           employmentStatus: { $in: ActiveEmploymentStatuses },
           deletedAt: null,
         })
-        .select('_id userId firstName lastName employeeCode reportingManagerId')
+        .select(
+          '_id userId firstName lastName employeeCode reportingManagerId departmentId teamId branchId designationId employmentStatus',
+        )
         .lean()
         .exec(),
       this.roleModel
@@ -602,6 +604,11 @@ export class DataScopeService {
         lastName: string;
         employeeCode: string;
         reportingManagerId: string | null;
+        departmentId: string | null;
+        teamId: string | null;
+        branchId: string | null;
+        designationId: string | null;
+        employmentStatus: string | null;
       }
     >();
     const empUserByEmpId = new Map<string, string>();
@@ -620,6 +627,13 @@ export class DataScopeService {
           reportingManagerId: emp.reportingManagerId
             ? emp.reportingManagerId.toString()
             : null,
+          departmentId: emp.departmentId ? emp.departmentId.toString() : null,
+          teamId: emp.teamId ? emp.teamId.toString() : null,
+          branchId: emp.branchId ? emp.branchId.toString() : null,
+          designationId: emp.designationId
+            ? emp.designationId.toString()
+            : null,
+          employmentStatus: emp.employmentStatus ?? null,
         });
       }
       if (emp.reportingManagerId) {
@@ -674,10 +688,17 @@ export class DataScopeService {
           id: uid,
           email: u.email,
           name: fullName,
+          firstName: emp?.firstName ?? null,
+          lastName: emp?.lastName ?? null,
           employeeCode: emp?.employeeCode ?? null,
           employeeId: emp?.employeeId ?? null,
           reportingManagerEmployeeId: mgrEmpId,
           reportingManagerUserId: mgrUserId,
+          departmentId: emp?.departmentId ?? null,
+          teamId: emp?.teamId ?? null,
+          branchId: emp?.branchId ?? null,
+          designationId: emp?.designationId ?? null,
+          employmentStatus: emp?.employmentStatus ?? null,
           roles: userRoles,
         };
       })

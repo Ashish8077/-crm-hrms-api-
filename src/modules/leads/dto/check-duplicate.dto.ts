@@ -1,6 +1,16 @@
 import { IsEmail, IsOptional, IsString } from 'class-validator';
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { TrimString } from '../../../common/decorators/trim-string.decorator';
+import { Transform } from 'class-transformer';
+
+function EmptyToUndefined() {
+  return Transform(({ value }: { value: unknown }) => {
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      return trimmed.length > 0 ? trimmed : undefined;
+    }
+    return value;
+  });
+}
 
 export class CheckDuplicateDto {
   @ApiPropertyOptional({
@@ -8,8 +18,8 @@ export class CheckDuplicateDto {
     example: 'lead@example.com',
   })
   @IsOptional()
+  @EmptyToUndefined()
   @IsEmail()
-  @TrimString()
   email?: string;
 
   @ApiPropertyOptional({
@@ -17,7 +27,7 @@ export class CheckDuplicateDto {
     example: '+1234567890',
   })
   @IsOptional()
+  @EmptyToUndefined()
   @IsString()
-  @TrimString()
   phone?: string;
 }

@@ -339,6 +339,11 @@ describe('CRM Enterprise Security, 6-Role Hierarchy, Full O2C E2E & Benchmarks',
         PermissionAction.VIEW,
       ],
       [
+        PermissionKeys.PRODUCTS_FLOOR_PRICE_VIEW,
+        PermissionModule.PRODUCTS_FLOOR_PRICE,
+        PermissionAction.VIEW,
+      ],
+      [
         PermissionKeys.PRODUCTS_DISCOUNT_APPROVE,
         PermissionModule.PRODUCTS_DISCOUNT,
         PermissionAction.APPROVE,
@@ -547,6 +552,7 @@ describe('CRM Enterprise Security, 6-Role Hierarchy, Full O2C E2E & Benchmarks',
       ...managerPerms,
       ...pIds([
         PermissionKeys.PRODUCTS_COST_VIEW,
+        PermissionKeys.PRODUCTS_FLOOR_PRICE_VIEW,
         PermissionKeys.SALES_ORDERS_EXPORT,
         PermissionKeys.REPORTS_EXPORT,
       ]),
@@ -1062,6 +1068,23 @@ describe('CRM Enterprise Security, 6-Role Hierarchy, Full O2C E2E & Benchmarks',
       .send({ decision: 'APPROVE', note: 'Manager approved' })
       .expect(HttpStatus.OK);
 
+    // 4B. Business Head HR Directory Isolation vs Sales Hierarchy Lookup (Scenarios 1 & 2)
+    await request(server)
+      .get('/api/v1/employees')
+      .set('Cookie', businessHeadCookie)
+      .expect(HttpStatus.FORBIDDEN);
+
+    const bhLookupRes = await request(server)
+      .get('/api/v1/employees/lookup?purpose=sales_hierarchy')
+      .set('Cookie', businessHeadCookie)
+      .expect(HttpStatus.OK);
+    const bhLookupBody = bhLookupRes.body as {
+      data?: Array<{ workEmail?: string }>;
+    };
+    const bhLookupData = bhLookupBody.data ?? [];
+    expect(Array.isArray(bhLookupData)).toBe(true);
+    expect(bhLookupData.every((row) => row.workEmail === undefined)).toBe(true);
+
     // 5. Products & Discount Approval Workflow
     const catRes = await request(server)
       .post('/api/v1/products/categories')
@@ -1075,9 +1098,26 @@ describe('CRM Enterprise Security, 6-Role Hierarchy, Full O2C E2E & Benchmarks',
     const categoryId = unwrapData<{ id: string }>(catRes.body).id;
     tracker.categoryIds.push(new Types.ObjectId(categoryId));
 
-    const prodRes = await request(server)
+    // Caller lacking products.cost.view / products.floor_price.view cannot set costPrice/floorPrice on create
+    await request(server)
       .post('/api/v1/products')
       .set('Cookie', salesManager1Cookie)
+      .set('Origin', ORIGIN)
+      .send({
+        name: `${runTag} Blocked Cost Create`,
+        sku: `SKU-BLK-${runTag}`,
+        type: 'PRODUCT',
+        categoryId,
+        unitPrice: 1000,
+        costPrice: 400,
+        floorPrice: 500,
+        currency: 'INR',
+      })
+      .expect(HttpStatus.FORBIDDEN);
+
+    const prodRes = await request(server)
+      .post('/api/v1/products')
+      .set('Cookie', businessHeadCookie)
       .set('Origin', ORIGIN)
       .send({
         name: `${runTag} Core Platform Seat`,
@@ -1268,6 +1308,14 @@ describe('CRM Enterprise Security, 6-Role Hierarchy, Full O2C E2E & Benchmarks',
       .send({ action: 'APPROVE', notes: 'Tier 3 escalation block' })
       .expect(HttpStatus.FORBIDDEN);
 
+    // Pending approval quotation cannot be sent before final Tier 3 sign-off (Scenario 5)
+    await request(server)
+      .post(`/api/v1/quotes/${quoteId}/send`)
+      .set('Cookie', salesExec1Cookie)
+      .set('Origin', ORIGIN)
+      .send({ recipientEmail: `${runTag.toLowerCase()}.blocked@example.com` })
+      .expect(HttpStatus.BAD_REQUEST);
+
     await request(server)
       .patch(`/api/v1/quotes/${quoteId}/approval`)
       .set('Cookie', businessHeadCookie)
@@ -1303,18 +1351,37 @@ describe('CRM Enterprise Security, 6-Role Hierarchy, Full O2C E2E & Benchmarks',
     expect(tokenMatch?.[1]).toBeDefined();
     const portalToken = tokenMatch![1];
 
-    await request(server)
+    const portalViewRes = await request(server)
       .get(`/api/v1/quotes/portal/${portalToken}`)
       .expect(HttpStatus.OK);
+    const portalView = unwrapData<{
+      title?: string | null;
+      items?: Array<{ discountAmount?: number; igstAmount?: number }>;
+    }>(portalViewRes.body);
+    expect(portalView.title).toBe(`${runTag} E2E Enterprise Quote`);
+    expect(portalView.items?.[0]?.discountAmount).toBe(3500);
+    expect(portalView.items?.[0]?.igstAmount).toBe(1170);
 
     // Concurrent customer portal acceptance: exactly one 200 OK, duplicate returns 409 Conflict
     const [acceptA, acceptB] = await Promise.all([
       request(server)
         .post(`/api/v1/quotes/portal/${portalToken}/respond`)
-        .send({ action: 'ACCEPT', digitalSignatureName: 'Jane Buyer CFO' }),
+        .set('Origin', ORIGIN)
+        .send({
+          action: 'ACCEPT',
+          customerName: 'Jane Buyer',
+          customerEmail: 'jane.buyer@enterprise.com',
+          digitalSignatureName: 'Jane Buyer CFO',
+        }),
       request(server)
         .post(`/api/v1/quotes/portal/${portalToken}/respond`)
-        .send({ action: 'ACCEPT', digitalSignatureName: 'Jane Buyer CFO' }),
+        .set('Origin', ORIGIN)
+        .send({
+          action: 'ACCEPT',
+          customerName: 'Jane Buyer',
+          customerEmail: 'jane.buyer@enterprise.com',
+          digitalSignatureName: 'Jane Buyer CFO',
+        }),
     ]);
     const portalStatuses = [acceptA.status, acceptB.status].sort();
     expect(portalStatuses).toEqual([HttpStatus.OK, HttpStatus.CONFLICT]);
@@ -1462,6 +1529,7 @@ describe('CRM Enterprise Security, 6-Role Hierarchy, Full O2C E2E & Benchmarks',
 
     await request(server)
       .post(`/api/v1/quotes/portal/${rev2TokenMatch![1]}/respond`)
+      .set('Origin', ORIGIN)
       .send({
         action: 'REJECT',
         rejectionReason: 'Customer deferred project to next quarter',
@@ -1510,6 +1578,7 @@ describe('CRM Enterprise Security, 6-Role Hierarchy, Full O2C E2E & Benchmarks',
 
     await request(server)
       .post(`/api/v1/quotes/portal/${cancelTokenMatch![1]}/respond`)
+      .set('Origin', ORIGIN)
       .send({ action: 'ACCEPT', digitalSignatureName: 'Jane Buyer CFO' })
       .expect(HttpStatus.OK);
 

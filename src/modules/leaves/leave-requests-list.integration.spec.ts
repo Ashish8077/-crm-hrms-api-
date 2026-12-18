@@ -1611,6 +1611,146 @@ describe('List Leave Requests API Production Integration Suite (GET /api/v1/leav
         message: 'Insufficient permissions to view leave requests',
       });
     });
+
+    it('scope=team returns strictly active direct reports (excluding self, resigned, terminated, deleted) even for dual HR+Manager user', async () => {
+      const resignedReportId = new Types.ObjectId();
+      const deletedReportId = new Types.ObjectId();
+      createEmployee({
+        _id: resignedReportId,
+        userId: new Types.ObjectId(),
+        firstName: 'Resigned',
+        lastName: 'Staff',
+        reportingManagerId: managerEmployeeId,
+        employmentStatus: EmploymentStatus.RESIGNED,
+      });
+      createEmployee({
+        _id: deletedReportId,
+        userId: new Types.ObjectId(),
+        firstName: 'Deleted',
+        lastName: 'Staff',
+        reportingManagerId: managerEmployeeId,
+        deletedAt: new Date(),
+      });
+
+      createLeaveRequest({
+        employeeId: resignedReportId,
+        leaveTypeId: lt._id,
+        reason: 'Resigned report leave',
+      });
+      createLeaveRequest({
+        employeeId: deletedReportId,
+        leaveTypeId: lt._id,
+        reason: 'Deleted report leave',
+      });
+
+      // Dual HR + Manager user holding BOTH view_team AND org-wide view permissions
+      mockAuthorizationService.hasPermission.mockImplementation(
+        (actorId: Types.ObjectId | Types.ObjectId[], perm: string) => {
+          if (Array.isArray(actorId)) return Promise.resolve(false);
+          if (
+            actorId.toString() === managerUserId.toString() &&
+            (perm === PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM ||
+              perm === PermissionKeys.LEAVE_REQUESTS_VIEW ||
+              perm === PermissionKeys.LEAVES_VIEW)
+          ) {
+            return Promise.resolve(true);
+          }
+          return Promise.resolve(false);
+        },
+      );
+
+      // In Manager Workspace (scope=team), MUST see only active direct reports (emp1, emp2), NOT self, NOT unrelated, NOT resigned/deleted
+      const teamRes = await executeListRequestsApi(
+        { scope: 'team' },
+        managerToken,
+      );
+      const teamEmpIds = teamRes.data.map((r) => r.employeeId);
+      expect(teamRes.data).toHaveLength(2);
+      expect(teamEmpIds).toEqual(
+        expect.arrayContaining([emp1Id.toString(), emp2Id.toString()]),
+      );
+      expect(teamEmpIds).not.toContain(managerEmployeeId.toString());
+      expect(teamEmpIds).not.toContain(unrelatedEmpId.toString());
+      expect(teamEmpIds).not.toContain(resignedReportId.toString());
+      expect(teamEmpIds).not.toContain(deletedReportId.toString());
+
+      // In HR Workspace (scope=org), same user sees org-wide requests
+      const orgRes = await executeListRequestsApi(
+        { scope: 'org' },
+        managerToken,
+      );
+      expect(orgRes.data.length).toBeGreaterThanOrEqual(4);
+      expect(orgRes.data.map((r) => r.employeeId)).toContain(
+        unrelatedEmpId.toString(),
+      );
+
+      // scope=team rejects direct query for self or unrelated employee
+      await expect(
+        executeListRequestsApi(
+          { scope: 'team', employeeId: managerEmployeeId.toString() },
+          managerToken,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      await expect(
+        executeListRequestsApi(
+          { scope: 'team', employeeId: unrelatedEmpId.toString() },
+          managerToken,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+    });
+
+    it('scope=team returns empty list for manager with 0 direct reports, and scope=org rejects team-only manager', async () => {
+      const soloManagerUserId = new Types.ObjectId();
+      const soloManagerSessionId = new Types.ObjectId();
+      const soloManagerRoleId = new Types.ObjectId();
+      const soloManagerEmpId = new Types.ObjectId();
+
+      createEmployee({
+        _id: soloManagerEmpId,
+        userId: soloManagerUserId,
+        firstName: 'Solo',
+        lastName: 'Manager',
+        reportingManagerId: null,
+      });
+
+      const soloToken = jwtService.sign({
+        sub: soloManagerUserId.toString(),
+        sid: soloManagerSessionId.toString(),
+        type: 'access',
+      });
+
+      mockSessionRepo.findActiveSessionByIdAndUserId.mockResolvedValue({
+        _id: soloManagerSessionId,
+        userId: soloManagerUserId,
+        isActive: true,
+      } as unknown as SessionDocument);
+
+      mockUserRepo.findById.mockResolvedValue({
+        _id: soloManagerUserId,
+        status: UserStatus.ACTIVE,
+        roleIds: [soloManagerRoleId],
+      } as unknown as UserLean);
+
+      mockAuthorizationService.hasPermissions.mockResolvedValue(true);
+      mockAuthorizationService.hasPermission.mockImplementation(
+        (_actorId, perm) =>
+          Promise.resolve(perm === PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM),
+      );
+
+      const emptyRes = await executeListRequestsApi(
+        { scope: 'team' },
+        soloToken,
+      );
+      expect(emptyRes.data).toEqual([]);
+      expect(emptyRes.meta.total).toBe(0);
+
+      await expect(
+        executeListRequestsApi({ scope: 'org' }, soloToken),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.FORBIDDEN,
+        code: ErrorCode.FORBIDDEN,
+      });
+    });
   });
 
   // ===========================================================================

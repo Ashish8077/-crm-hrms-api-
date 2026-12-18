@@ -59,6 +59,7 @@ export class SalesOrderRepository {
     const query = this.orderModel
       .findOne({
         _id: id,
+        deletedAt: null,
         ...buildOwnerScopeFilter(scope),
       })
       .populate('companyId', 'name')
@@ -77,6 +78,7 @@ export class SalesOrderRepository {
   ): Promise<SalesOrderLean | null> {
     const query = this.orderModel.findOne({
       quotationId,
+      deletedAt: null,
       ...buildOwnerScopeFilter(scope),
     });
     if (session) query.session(session);
@@ -88,6 +90,7 @@ export class SalesOrderRepository {
     query: ListSalesOrdersFilter,
   ): Record<string, unknown> {
     const andClauses: Record<string, unknown>[] = [
+      { deletedAt: null },
       buildOwnerScopeFilter(scope),
     ];
 
@@ -180,7 +183,7 @@ export class SalesOrderRepository {
     session?: ClientSession,
   ): Promise<SalesOrderLean | null> {
     const query = this.orderModel.findOneAndUpdate(
-      { _id: id, ...buildOwnerScopeFilter(scope) },
+      { _id: id, deletedAt: null, ...buildOwnerScopeFilter(scope) },
       { $set: updateData },
       { returnDocument: 'after', runValidators: true },
     );

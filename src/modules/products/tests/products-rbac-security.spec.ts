@@ -138,9 +138,13 @@ describe('Products & CPQ Security, Field Masking & Discount Approvals RBAC', () 
         averageGrossMarginPercent: 60,
       }),
       updatePricing: jest.fn().mockResolvedValue(sampleProduct),
+      updateById: jest.fn().mockResolvedValue(sampleProduct),
       findActiveByIds: jest.fn().mockResolvedValue([sampleProduct]),
     };
-    const mockRoleRepo = { findActiveByIds: jest.fn() };
+    const mockRoleRepo = {
+      findActiveByIds: jest.fn(),
+      findAll: jest.fn().mockResolvedValue([]),
+    };
     const mockPermRepo = {
       findActiveByKeys: jest.fn().mockResolvedValue(allPermDocs),
     };
@@ -167,7 +171,13 @@ describe('Products & CPQ Security, Field Masking & Discount Approvals RBAC', () 
         { provide: AuditLogsService, useValue: { createAuditLog: jest.fn() } },
         { provide: DiscountApprovalRepository, useValue: mockApprovalRepo },
         { provide: DataScopeService, useValue: mockDataScope },
-        { provide: UserRepository, useValue: { findById: jest.fn() } },
+        {
+          provide: UserRepository,
+          useValue: {
+            findById: jest.fn(),
+            findByRoleIds: jest.fn().mockResolvedValue([]),
+          },
+        },
       ],
     }).compile();
 
@@ -750,5 +760,153 @@ describe('Products & CPQ Security, Field Masking & Discount Approvals RBAC', () 
       isLatestRevision: true,
       'items.productId': prodId,
     });
+  });
+
+  it('7. Persists pricingType/billingCycle on update, uses minor-unit precision for JPY/KWD usage, and lists active senior escalation targets', async () => {
+    const actor = {
+      userId: execId,
+      sessionId: new Types.ObjectId(),
+      roleIds: [],
+    };
+    const kwdRoleId = new Types.ObjectId();
+    roleRepo.findActiveByIds.mockResolvedValue([
+      {
+        _id: kwdRoleId,
+        key: SystemRole.SALES_HEAD,
+        isActive: true,
+        permissionIds: [],
+      } as never,
+    ]);
+
+    await productsService.update(
+      prodId,
+      {
+        pricingType: PricingType.RECURRING,
+        billingCycle: BillingCycle.ANNUALLY,
+      },
+      execId,
+      true,
+    );
+    expect(productRepo.updateById).toHaveBeenCalledWith(
+      prodId,
+      expect.objectContaining({
+        pricingType: PricingType.RECURRING,
+        billingCycle: BillingCycle.ANNUALLY,
+      }),
+    );
+
+    const dealFindChain = {
+      select: jest.fn().mockReturnThis(),
+      sort: jest.fn().mockReturnThis(),
+      limit: jest.fn().mockReturnThis(),
+      lean: jest.fn().mockReturnThis(),
+      exec: jest.fn().mockResolvedValue([]),
+    };
+    const quoteFindChain = {
+      select: jest.fn().mockReturnThis(),
+      sort: jest.fn().mockReturnThis(),
+      limit: jest.fn().mockReturnThis(),
+      lean: jest.fn().mockReturnThis(),
+      exec: jest.fn().mockResolvedValue([
+        {
+          _id: new Types.ObjectId(),
+          quoteNumber: 'QT-KWD-1',
+          title: 'Kuwait Rollout',
+          status: 'SENT',
+          currency: 'KWD',
+          grandTotalMinor: 12345, // 12.345 KWD (3 decimals)
+        },
+        {
+          _id: new Types.ObjectId(),
+          quoteNumber: 'QT-JPY-1',
+          title: 'Tokyo Rollout',
+          status: 'SENT',
+          currency: 'JPY',
+          grandTotalMinor: 50000, // 50000 JPY (0 decimals)
+        },
+      ]),
+    };
+    const usageModule: TestingModule = await Test.createTestingModule({
+      providers: [
+        ProductsService,
+        PriceCalculatorService,
+        { provide: ProductRepository, useValue: productRepo },
+        { provide: ProductCategoryRepository, useValue: {} },
+        { provide: RoleRepository, useValue: roleRepo },
+        { provide: PermissionRepository, useValue: permRepo },
+        { provide: AuditLogsService, useValue: { createAuditLog: jest.fn() } },
+        {
+          provide: DataScopeService,
+          useValue: {
+            resolveCallerDataScope: jest.fn().mockResolvedValue({
+              scopeLevel: 'ORGANIZATION',
+              ownerIds: [],
+              isOrganizationUnrestricted: true,
+              callerUserId: headId,
+              canViewFinancial: true,
+              canAccessHRData: true,
+            }),
+          },
+        },
+        {
+          provide: getModelToken(Deal.name),
+          useValue: {
+            find: jest.fn(() => dealFindChain),
+            countDocuments: jest
+              .fn()
+              .mockReturnValue({ exec: jest.fn().mockResolvedValue(0) }),
+          },
+        },
+        {
+          provide: getModelToken(Quotation.name),
+          useValue: {
+            find: jest.fn(() => quoteFindChain),
+            countDocuments: jest
+              .fn()
+              .mockReturnValue({ exec: jest.fn().mockResolvedValue(2) }),
+          },
+        },
+      ],
+    }).compile();
+
+    const usageSvc = usageModule.get(ProductsService);
+    const usage = await usageSvc.getProductUsage(prodId, actor);
+    expect(usage.recentQuotations[0]?.grandTotal).toBe(12.345);
+    expect(usage.recentQuotations[1]?.grandTotal).toBe(50000);
+
+    const salesHeadRoleId = new Types.ObjectId();
+    (roleRepo.findAll as jest.Mock).mockResolvedValueOnce([
+      { _id: salesHeadRoleId, key: SystemRole.SALES_HEAD, isActive: true },
+    ]);
+    (userRepo.findByRoleIds as jest.Mock).mockResolvedValueOnce([
+      {
+        _id: execId,
+        email: 'caller@test.com',
+        firstName: 'Caller',
+        lastName: 'Self',
+        status: UserStatus.ACTIVE,
+        deletedAt: null,
+        roleIds: [salesHeadRoleId],
+      },
+      {
+        _id: headId,
+        email: 'head@test.com',
+        firstName: 'Priya',
+        lastName: 'Rao',
+        status: UserStatus.ACTIVE,
+        deletedAt: null,
+        roleIds: [salesHeadRoleId],
+      },
+    ]);
+
+    const targets = await discountService.listEscalationTargets(actor);
+    expect(targets).toEqual([
+      {
+        id: headId.toString(),
+        email: 'head@test.com',
+        name: 'Priya Rao',
+        roleKeys: [SystemRole.SALES_HEAD],
+      },
+    ]);
   });
 });

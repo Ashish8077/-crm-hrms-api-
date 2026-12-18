@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { HttpStatus, Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { ClientSession, Model, Types } from 'mongoose';
 import {
@@ -9,6 +9,8 @@ import {
 } from '../schemas/attendance.schema';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
+import { AppError } from '../../../common/errors/app-error';
+import { ErrorCode } from '../../../common/errors/error-codes';
 import { AttendanceStatus } from '../constants/attendance.constant';
 
 export type AttendanceLean = Attendance & {
@@ -474,8 +476,21 @@ export class AttendanceRepository implements OnModuleInit {
       session,
     );
     if (existing) {
+      if (existing.checkInTime != null || existing.checkOutTime != null) {
+        throw new AppError(
+          ErrorCode.RESOURCE_ALREADY_EXISTS,
+          `Cannot approve leave request: employee already has punched attendance recorded on ${attendanceDate}.`,
+          HttpStatus.CONFLICT,
+        );
+      }
+
       const query = this.attendanceModel.findOneAndUpdate(
-        { _id: existing._id },
+        {
+          _id: existing._id,
+          checkInTime: null,
+          checkOutTime: null,
+          deletedAt: null,
+        },
         {
           $set: {
             status,
@@ -487,7 +502,15 @@ export class AttendanceRepository implements OnModuleInit {
       if (session) {
         query.session(session);
       }
-      return (await query.lean<AttendanceLean>().exec())!;
+      const updated = await query.lean<AttendanceLean>().exec();
+      if (!updated) {
+        throw new AppError(
+          ErrorCode.RESOURCE_ALREADY_EXISTS,
+          `Cannot approve leave request: employee already has punched attendance recorded on ${attendanceDate}.`,
+          HttpStatus.CONFLICT,
+        );
+      }
+      return updated;
     }
 
     const doc = new this.attendanceModel({
@@ -518,6 +541,9 @@ export class AttendanceRepository implements OnModuleInit {
       {
         leaveRequestId,
         attendanceDate: { $gt: currentDate },
+        status: AttendanceStatus.ON_LEAVE,
+        checkInTime: null,
+        checkOutTime: null,
         deletedAt: null,
       },
       {

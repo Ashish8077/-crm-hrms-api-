@@ -12,7 +12,59 @@ import {
   CRM_MODULES,
   CRM_PERMISSION_KEYS,
   HRMS_MODULES,
+  PermissionKeys,
 } from '../permissions/constants/permission.constant';
+
+export const HR_ADMIN_ROLE_KEYS: ReadonlySet<string> = new Set<string>([
+  'super-admin',
+  'admin',
+  'hr',
+  'hr-manager',
+  'hr_manager',
+  'hr-executive',
+  'hr_executive',
+]);
+
+export const HR_ADMIN_UNAMBIGUOUS_PERMISSIONS: ReadonlySet<string> =
+  new Set<string>([
+    PermissionKeys.EMPLOYEES_CREATE,
+    PermissionKeys.EMPLOYEES_EDIT,
+    PermissionKeys.EMPLOYEES_DELETE,
+    PermissionKeys.USERS_VIEW,
+    PermissionKeys.WORK_SCHEDULES_VIEW,
+    PermissionKeys.SALARY_STRUCTURES_VIEW,
+    PermissionKeys.SALARY_COMPONENTS_VIEW,
+    PermissionKeys.EMPLOYEE_SALARIES_VIEW,
+    PermissionKeys.PAYROLL_PERIODS_VIEW,
+    PermissionKeys.PAYROLL_SETTINGS_VIEW,
+    PermissionKeys.PAYROLL_CALCULATIONS_VIEW,
+    PermissionKeys.PAYROLL_REPORTS_VIEW,
+    PermissionKeys.LEAVE_BALANCES_ALLOCATE,
+    PermissionKeys.LEAVE_TYPES_CREATE,
+  ]);
+
+export function evaluateHrDirectoryAccess(input: {
+  roleKeys: Iterable<string>;
+  permissions: ReadonlySet<string>;
+  hasCrmAccess: boolean;
+}): boolean {
+  if (input.permissions.has('*')) {
+    return true;
+  }
+  for (const key of input.roleKeys) {
+    if (HR_ADMIN_ROLE_KEYS.has(key.toLowerCase())) {
+      return true;
+    }
+  }
+  for (const perm of input.permissions) {
+    if (HR_ADMIN_UNAMBIGUOUS_PERMISSIONS.has(perm)) {
+      return true;
+    }
+  }
+  return (
+    !input.hasCrmAccess && input.permissions.has(PermissionKeys.EMPLOYEES_VIEW)
+  );
+}
 import {
   getRequestAuthStore,
   RequestAuthStore,
@@ -535,7 +587,8 @@ export class AuthorizationService {
     );
 
     let hasCrmAccess = false;
-    let hasHrmsAccess = false;
+    let hasNonEmployeeDirectoryHrmsAccess = false;
+    let hasAnyHrmsModuleAccess = false;
     const permissionKeys = new Set<string>();
 
     for (const perm of activePermissions) {
@@ -548,10 +601,23 @@ export class AuthorizationService {
       ) {
         hasCrmAccess = true;
       }
-      if (!hasHrmsAccess && HRMS_MODULES.has(perm.module)) {
-        hasHrmsAccess = true;
+      if (HRMS_MODULES.has(perm.module)) {
+        hasAnyHrmsModuleAccess = true;
+        if (
+          perm.key !== PermissionKeys.EMPLOYEES_VIEW &&
+          perm.key !== PermissionKeys.EMPLOYEES_TRANSFER
+        ) {
+          hasNonEmployeeDirectoryHrmsAccess = true;
+        }
       }
     }
+
+    const hasHrAdminRoleKey = roles.some((role) =>
+      HR_ADMIN_ROLE_KEYS.has(role.key.toLowerCase()),
+    );
+    const hasHrmsAccess = hasCrmAccess
+      ? hasNonEmployeeDirectoryHrmsAccess || hasHrAdminRoleKey
+      : hasAnyHrmsModuleAccess;
 
     // 5. Determine default route
     let defaultRoute: '/crm' | '/hrms' | null = null;

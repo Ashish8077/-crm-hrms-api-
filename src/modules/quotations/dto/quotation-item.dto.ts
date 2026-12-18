@@ -49,4 +49,12 @@ export class QuotationItemDto {
   @IsOptional()
   @IsString()
   notes?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Approved DiscountApproval request ObjectId authorizing override or tier discount',
+  })
+  @IsOptional()
+  @IsMongoId()
+  discountApprovalId?: string;
 }

@@ -80,6 +80,7 @@ describe('RolesModule — Real MongoDB Safe Add/Remove Permissions & Concurrency
   const createdSessionIds: Types.ObjectId[] = [];
 
   let adminCookie!: string;
+  let restrictedAdminCookie!: string;
   let viewerOnlyCookie!: string;
   let systemRoleId!: Types.ObjectId;
 
@@ -317,8 +318,16 @@ describe('RolesModule — Real MongoDB Safe Add/Remove Permissions & Concurrency
       salaryPerm._id,
       expPerm1._id,
       expPerm2._id,
+      inactivePerm._id,
     ]);
     adminCookie = admin.cookie;
+
+    const restrictedAdmin = await createActor('RESTRICTED_ADMIN', [
+      rolesEditPerm._id,
+      rolesViewPerm._id,
+      leavePerm._id,
+    ]);
+    restrictedAdminCookie = restrictedAdmin.cookie;
 
     const viewer = await createActor('VIEWER', [rolesViewPerm._id]);
     viewerOnlyCookie = viewer.cookie;
@@ -534,6 +543,25 @@ describe('RolesModule — Real MongoDB Safe Add/Remove Permissions & Concurrency
       .patch(`/api/v1/roles/${systemRoleId.toHexString()}/permissions`)
       .set('Cookie', adminCookie)
       .send({ addPermissionIds: [expPerm1._id.toHexString()] })
+      .expect(HttpStatus.FORBIDDEN);
+
+    // 10. Regression: actor missing target role's existing permissions -> 403 before 400 validation
+    await request(server)
+      .patch(`/api/v1/roles/${roleId}/permissions`)
+      .set('Cookie', restrictedAdminCookie)
+      .send({ addPermissionIds: [inactivePerm._id.toHexString()] })
+      .expect(HttpStatus.FORBIDDEN);
+
+    await request(server)
+      .patch(`/api/v1/roles/${roleId}/permissions`)
+      .set('Cookie', restrictedAdminCookie)
+      .send({ removePermissionIds: [leavePerm._id.toHexString()] })
+      .expect(HttpStatus.FORBIDDEN);
+
+    await request(server)
+      .patch(`/api/v1/roles/${roleId}/permissions`)
+      .set('Cookie', adminCookie)
+      .send({ addPermissionIds: [unassignedValidPerm._id.toHexString()] })
       .expect(HttpStatus.FORBIDDEN);
   });
 
