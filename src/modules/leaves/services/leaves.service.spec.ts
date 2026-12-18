@@ -287,6 +287,7 @@ describe('LeavesService', () => {
             debitApprovedBalance: jest.fn(),
             creditCancelledBalance: jest.fn(),
             manualAdjust: jest.fn(),
+            existsByLeaveType: jest.fn().mockResolvedValue(false),
           },
         },
         {
@@ -299,6 +300,7 @@ describe('LeavesService', () => {
             findPendingApprovalsByManager: jest.fn(),
             updateStatus: jest.fn(),
             softDelete: jest.fn(),
+            existsByLeaveType: jest.fn().mockResolvedValue(false),
           },
         },
         {
@@ -307,6 +309,7 @@ describe('LeavesService', () => {
             create: jest.fn(),
             findList: jest.fn(),
             findCarryForwardTransaction: jest.fn(),
+            existsByLeaveType: jest.fn().mockResolvedValue(false),
           },
         },
         {
@@ -2723,6 +2726,83 @@ describe('LeavesService', () => {
         expect.anything(),
       );
     });
+
+    it('Phase 5: allows unlinked HR Admin with LEAVE_REQUESTS_EDIT/LEAVES_EDIT to cancel employee future APPROVED leave and blocks unlinked non-edit or inactive HR', async () => {
+      const hrUserId = new Types.ObjectId();
+      const futureApprovedRequest: LeaveRequestLean = {
+        _id: requestId,
+        employeeId: mockEmployee._id,
+        leaveTypeId,
+        startDate: '2099-11-01',
+        endDate: '2099-11-02',
+        totalDays: 2,
+        yearBreakdown: [{ year: 2099, days: 2 }],
+        status: LeaveRequestStatus.APPROVED,
+      } as unknown as LeaveRequestLean;
+
+      leaveRequestRepo.findById.mockResolvedValue(futureApprovedRequest);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      employeeRepo.findByUserId.mockResolvedValue(null);
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.LEAVE_REQUESTS_EDIT),
+      );
+      leaveRequestRepo.updateStatus.mockResolvedValue({
+        ...futureApprovedRequest,
+        status: LeaveRequestStatus.CANCELLED,
+      });
+      leaveBalanceRepo.creditCancelledBalance.mockResolvedValue({
+        ...mockBalance,
+        year: 2099,
+        usedDays: 0,
+        availableBalance: 12,
+      });
+
+      const result = await service.cancelLeave(hrUserId, requestId, {
+        reason: 'HR administrative leave cancellation',
+      });
+
+      expect(result.status).toBe(LeaveRequestStatus.CANCELLED);
+      expect(leaveBalanceRepo.creditCancelledBalance).toHaveBeenCalledWith(
+        mockEmployee._id,
+        leaveTypeId,
+        2099,
+        2,
+        hrUserId,
+        expect.anything(),
+      );
+      expect(attendanceRepo.removeFutureLeaveAttendance).toHaveBeenCalled();
+
+      // Unlinked user WITHOUT edit permissions stays blocked with 404
+      authorizationService.hasPermission.mockResolvedValue(false);
+      await expect(
+        service.cancelLeave(hrUserId, requestId, {
+          reason: 'Unauthorized unlinked cancel attempt',
+        }),
+      ).rejects.toMatchObject({
+        code: ErrorCode.RESOURCE_NOT_FOUND,
+        statusCode: HttpStatus.NOT_FOUND,
+      });
+
+      // Inactive HR employee profile holding edit permission is blocked with 403
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManager,
+        _id: new Types.ObjectId(),
+        userId: hrUserId,
+        employmentStatus: EmploymentStatus.RESIGNED,
+        deletedAt: null,
+      });
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.LEAVES_EDIT),
+      );
+      await expect(
+        service.cancelLeave(hrUserId, requestId, {
+          reason: 'Inactive HR override attempt',
+        }),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+    });
   });
 
   // ===========================================================================
@@ -3110,15 +3190,23 @@ describe('LeavesService', () => {
       expect(result.totalCarriedForwardDays).toBe(5);
     });
 
-    it('Test 7: should carry forward 0 days when maxCarryForwardDays is 0 (0 means no carry forward allowed, not unlimited)', async () => {
+    it('Test 7: should carry forward all eligible unused days when maxCarryForwardDays is 0 (0 means unlimited carry forward)', async () => {
       leaveTypeRepo.findById.mockResolvedValue({
         ...carryForwardLeaveType,
+        isCarryForwardEnabled: true,
         maxCarryForwardDays: 0,
       });
       employeeRepo.findById.mockResolvedValue(mockEmployee);
       leaveBalanceRepo.findByEmployeeTypeYear.mockResolvedValue({
         ...mockBalance,
         year: 2025,
+        availableBalance: 14,
+      });
+      leaveBalanceRepo.upsertAllocation.mockResolvedValue({
+        ...mockBalance,
+        year: 2026,
+        allocatedDays: 0,
+        carriedForwardDays: 14,
         availableBalance: 14,
       });
 
@@ -3129,9 +3217,100 @@ describe('LeavesService', () => {
         employeeId: employeeId.toString(),
       });
 
-      expect(result.totalCarriedForwardDays).toBe(0);
-      expect(leaveBalanceRepo.upsertAllocation).not.toHaveBeenCalled();
-      expect(leaveTransactionRepo.create).not.toHaveBeenCalled();
+      expect(result.totalCarriedForwardDays).toBe(14);
+      expect(leaveBalanceRepo.upsertAllocation).toHaveBeenCalledWith(
+        mockEmployee._id,
+        leaveTypeId,
+        2026,
+        0,
+        14,
+        actorUserId,
+        expect.anything(),
+      );
+      expect(leaveTransactionRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          transactionType: LeaveTransactionType.CARRY_FORWARD,
+          days: 14,
+          year: 2026,
+        }),
+        expect.anything(),
+      );
+    });
+
+    it('Test 7b: should skip duplicate race in batch carry-forward when concurrent run already committed transaction', async () => {
+      const emp2Id = new Types.ObjectId();
+      leaveTypeRepo.findList.mockResolvedValueOnce({
+        data: [{ ...carryForwardLeaveType, maxCarryForwardDays: 0 }],
+        meta: {
+          total: 1,
+          page: 1,
+          limit: 100,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+      employeeRepo.findList.mockResolvedValueOnce({
+        data: [
+          mockEmployee,
+          { ...mockEmployee, _id: emp2Id, employeeCode: 'EMP002' },
+        ],
+        meta: {
+          total: 2,
+          page: 1,
+          limit: 500,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+      leaveTransactionRepo.findCarryForwardTransaction
+        .mockResolvedValueOnce(null) // emp1 pre-tx
+        .mockResolvedValueOnce(null) // emp1 in-tx
+        .mockResolvedValueOnce({
+          _id: new Types.ObjectId(),
+          employeeId: mockEmployee._id,
+          leaveTypeId,
+          year: 2026,
+          transactionType: LeaveTransactionType.CARRY_FORWARD,
+          days: 8,
+          previousAvailable: 0,
+          newAvailable: 8,
+          referenceId: null,
+          createdAt: new Date(),
+        }) // emp1 post-race check
+        .mockResolvedValueOnce(null) // emp2 pre-tx
+        .mockResolvedValueOnce(null); // emp2 in-tx
+      leaveBalanceRepo.findByEmployeeTypeYear
+        .mockResolvedValueOnce({
+          ...mockBalance,
+          year: 2025,
+          availableBalance: 8,
+        })
+        .mockResolvedValueOnce({
+          ...mockBalance,
+          employeeId: emp2Id,
+          year: 2025,
+          availableBalance: 6,
+        });
+      leaveBalanceRepo.upsertAllocation
+        .mockRejectedValueOnce({ code: 11000 }) // emp1 concurrent duplicate key
+        .mockResolvedValueOnce({
+          ...mockBalance,
+          employeeId: emp2Id,
+          year: 2026,
+          allocatedDays: 0,
+          carriedForwardDays: 6,
+          availableBalance: 6,
+        });
+
+      const result = await service.processYearEndCarryForward(actorUserId, {
+        fromYear: 2025,
+        toYear: 2026,
+      });
+
+      expect(result.processedEmployees).toBe(2);
+      expect(result.totalCarriedForwardDays).toBe(6);
     });
 
     // -------------------------------------------------------------------------
@@ -6562,7 +6741,7 @@ describe('LeavesService', () => {
         expect(leaveBalanceRepo.upsertAllocation).toHaveBeenCalled();
       });
 
-      it('8. Maximum configured as zero → rejects positive carriedForwardDays (0 means 0 carry-forward allowed)', async () => {
+      it('8. Maximum configured as zero (unlimited when enabled) → permits positive carriedForwardDays', async () => {
         leaveTypeRepo.findById.mockResolvedValue({
           ...mockLeaveType,
           isCarryForwardEnabled: true,
@@ -6570,20 +6749,30 @@ describe('LeavesService', () => {
         });
         employeeRepo.findById.mockResolvedValue(mockEmployee);
         leaveBalanceRepo.findByEmployeeTypeYear.mockResolvedValue(null);
-
-        await expect(
-          service.allocateLeave(actorUserId, {
-            employeeId: employeeId.toString(),
-            leaveTypeId: leaveTypeId.toString(),
-            year: 2026,
-            days: 12,
-            carriedForwardDays: 5,
-          }),
-        ).rejects.toMatchObject({
-          code: ErrorCode.VALIDATION_ERROR,
-          statusCode: HttpStatus.BAD_REQUEST,
+        leaveBalanceRepo.upsertAllocation.mockResolvedValue({
+          ...mockBalance,
+          carriedForwardDays: 5,
+          availableBalance: 17,
         });
-        expect(leaveBalanceRepo.upsertAllocation).not.toHaveBeenCalled();
+
+        const result = await service.allocateLeave(actorUserId, {
+          employeeId: employeeId.toString(),
+          leaveTypeId: leaveTypeId.toString(),
+          year: 2026,
+          days: 12,
+          carriedForwardDays: 5,
+        });
+
+        expect(result.length).toBe(1);
+        expect(leaveBalanceRepo.upsertAllocation).toHaveBeenCalledWith(
+          mockEmployee._id,
+          leaveTypeId,
+          2026,
+          12,
+          5,
+          actorUserId,
+          expect.anything(),
+        );
       });
     });
 
@@ -8838,6 +9027,57 @@ describe('LeavesService', () => {
       expect(res.meta.total).toBe(2);
     });
 
+    it('enforces strict active-direct-report isolation on scope=team even when caller also holds org permissions', async () => {
+      authorizationService.hasPermission.mockResolvedValue(true);
+      employeeRepo.findByUserId.mockResolvedValue({
+        _id: teamMgrEmpId,
+        userId: teamMgrUserId,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      } as never);
+      employeeRepo.findByReportingManager.mockResolvedValue([
+        {
+          _id: directReportId,
+          reportingManagerId: teamMgrEmpId,
+          employmentStatus: EmploymentStatus.ACTIVE,
+        } as never,
+      ]);
+      leaveRequestRepo.findList.mockResolvedValue({
+        data: [makeReq(directReportId)] as never,
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 1,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const res = await service.listRequests(teamMgrUserId, {
+        scope: 'team',
+        page: 1,
+        limit: 20,
+      });
+
+      expect(leaveRequestRepo.findList).toHaveBeenCalledWith(
+        { employeeId: { $in: [directReportId] } },
+        1,
+        20,
+        { createdAt: -1 },
+      );
+      expect(res.data).toHaveLength(1);
+
+      await expect(
+        service.listRequests(teamMgrUserId, {
+          scope: 'team',
+          employeeId: teamMgrEmpId.toString(),
+        }),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+    });
+
     it('hydrates employee summaries in 1 batch query across listRequests, getPendingApprovals, and large organization calendars', async () => {
       const empId1 = new Types.ObjectId();
       const empId2 = new Types.ObjectId();
@@ -8956,6 +9196,163 @@ describe('LeavesService', () => {
       expect(orgCal.leaves).toHaveLength(250);
       expect(orgCal.leaves[0].employee?.employeeCode).toBe('EMP-101');
       expect(orgCal.leaves[1].employee?.employeeCode).toBe('EMP-102');
+    });
+
+    it('Phase 4 P2 — getRequestById enforces HR LEAVES_VIEW, active-manager team isolation, and inactive-manager 403', async () => {
+      const reqForReport = makeReq(directReportId);
+      leaveRequestRepo.findById.mockResolvedValue(reqForReport as never);
+      employeeRepo.findById.mockResolvedValue({
+        _id: directReportId,
+        userId: new Types.ObjectId(),
+        reportingManagerId: teamMgrEmpId,
+        employmentStatus: EmploymentStatus.ACTIVE,
+        deletedAt: null,
+      } as never);
+
+      // 1. HR / Read-only HR with LEAVES_VIEW accesses detail without employee profile
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.LEAVES_VIEW),
+      );
+      employeeRepo.findByUserId.mockResolvedValue(null);
+      await expect(
+        service.getRequestById(hrUserId, reqForReport._id),
+      ).resolves.toMatchObject({ _id: reqForReport._id });
+
+      // 2. Active Manager with LEAVE_REQUESTS_VIEW_TEAM accesses active direct report
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM),
+      );
+      employeeRepo.findByUserId.mockResolvedValue({
+        _id: teamMgrEmpId,
+        userId: teamMgrUserId,
+        employmentStatus: EmploymentStatus.ACTIVE,
+        deletedAt: null,
+      } as never);
+      await expect(
+        service.getRequestById(teamMgrUserId, reqForReport._id),
+      ).resolves.toMatchObject({ _id: reqForReport._id });
+
+      // 3. Inactive Manager with LEAVE_REQUESTS_VIEW_TEAM gets 403 for direct report
+      employeeRepo.findByUserId.mockResolvedValue({
+        _id: teamMgrEmpId,
+        userId: teamMgrUserId,
+        employmentStatus: EmploymentStatus.RESIGNED,
+        deletedAt: null,
+      } as never);
+      await expect(
+        service.getRequestById(teamMgrUserId, reqForReport._id),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      // 4. Manager without LEAVE_REQUESTS_VIEW_TEAM cannot access another employee via reportingManagerId alone
+      authorizationService.hasPermission.mockResolvedValue(false);
+      employeeRepo.findByUserId.mockResolvedValue({
+        _id: teamMgrEmpId,
+        userId: teamMgrUserId,
+        employmentStatus: EmploymentStatus.ACTIVE,
+        deletedAt: null,
+      } as never);
+      await expect(
+        service.getRequestById(teamMgrUserId, reqForReport._id),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+    });
+
+    it('Phase 4 P2 — listRequests omitted scope excludes inactive reports and blocks inactive managers from team rows while preserving Dual HR+Manager org default', async () => {
+      const inactiveReportId = new Types.ObjectId();
+      const resignedMgrUserId = new Types.ObjectId();
+      const resignedMgrEmpId = new Types.ObjectId();
+
+      // Inactive manager omitting scope sees self ONLY (zero direct reports)
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM),
+      );
+      employeeRepo.findByUserId.mockResolvedValue({
+        _id: resignedMgrEmpId,
+        userId: resignedMgrUserId,
+        employmentStatus: EmploymentStatus.RESIGNED,
+        deletedAt: null,
+      } as never);
+      leaveRequestRepo.findList.mockResolvedValueOnce({
+        data: [],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 0,
+          totalPages: 0,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+      await service.listRequests(resignedMgrUserId, { page: 1, limit: 20 });
+      expect(leaveRequestRepo.findList).toHaveBeenLastCalledWith(
+        { employeeId: { $in: [resignedMgrEmpId] } },
+        1,
+        20,
+        { createdAt: -1 },
+      );
+
+      // Active manager omitting scope filters out resigned direct reports
+      employeeRepo.findByUserId.mockResolvedValue({
+        _id: teamMgrEmpId,
+        userId: teamMgrUserId,
+        employmentStatus: EmploymentStatus.ACTIVE,
+        deletedAt: null,
+      } as never);
+      employeeRepo.findByReportingManager.mockResolvedValueOnce([
+        {
+          _id: directReportId,
+          reportingManagerId: teamMgrEmpId,
+          employmentStatus: EmploymentStatus.ACTIVE,
+          deletedAt: null,
+        } as never,
+        {
+          _id: inactiveReportId,
+          reportingManagerId: teamMgrEmpId,
+          employmentStatus: EmploymentStatus.RESIGNED,
+          deletedAt: null,
+        } as never,
+      ]);
+      leaveRequestRepo.findList.mockResolvedValueOnce({
+        data: [makeReq(directReportId)] as never,
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 1,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+      await service.listRequests(teamMgrUserId, { page: 1, limit: 20 });
+      expect(leaveRequestRepo.findList).toHaveBeenLastCalledWith(
+        { employeeId: { $in: [teamMgrEmpId, directReportId] } },
+        1,
+        20,
+        { createdAt: -1 },
+      );
+
+      // Dual HR + Manager omitting scope preserves HR org-wide default
+      authorizationService.hasPermission.mockResolvedValue(true);
+      leaveRequestRepo.findList.mockResolvedValueOnce({
+        data: [makeReq(directReportId), makeReq(unrelatedEmpId)] as never,
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 2,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+      await service.listRequests(teamMgrUserId, { page: 1, limit: 20 });
+      expect(leaveRequestRepo.findList).toHaveBeenLastCalledWith({}, 1, 20, {
+        createdAt: -1,
+      });
     });
   });
 
@@ -9883,6 +10280,66 @@ describe('LeavesService', () => {
       }
     });
 
+    it('getLeaveDashboardSummary preserves persisted carriedForwardDays on ESS dashboard balances', async () => {
+      const elTypeId = new Types.ObjectId();
+      const mockElType = {
+        ...mockCompOffType,
+        _id: elTypeId,
+        name: 'Earned Leave',
+        code: 'EL',
+        isCarryForwardEnabled: true,
+        maxCarryForwardDays: 0,
+      };
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      branchRepo.findById.mockResolvedValue({
+        _id: branchId,
+        timezone: 'Asia/Kolkata',
+      } as never);
+      leaveTypeRepo.findAllActive.mockResolvedValue([mockElType] as never);
+      leaveRequestRepo.findList.mockResolvedValue({
+        data: [],
+        meta: {
+          page: 1,
+          limit: 1,
+          total: 0,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+      leaveBalanceRepo.findAllByEmployeeAndYear.mockResolvedValue([
+        {
+          _id: new Types.ObjectId(),
+          employeeId,
+          leaveTypeId: elTypeId,
+          year: 2026,
+          allocatedDays: 15,
+          carriedForwardDays: 5,
+          creditedDays: 0,
+          debitedDays: 0,
+          pendingDays: 1,
+          usedDays: 2,
+          availableBalance: 17,
+          deletedAt: null,
+          updatedBy: null,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      ]);
+
+      const dash = await service.getLeaveDashboardSummary(employeeId, 2026);
+      expect(dash.balances).toHaveLength(1);
+      expect(dash.balances[0]).toMatchObject({
+        leaveTypeId: elTypeId.toString(),
+        leaveTypeName: 'Earned Leave',
+        allocated: 15,
+        carriedForward: 5,
+        used: 2,
+        pending: 1,
+        available: 17,
+      });
+    });
+
     it('allocates applyLeave balanceYearSplits strictly by FIFO CompOffRecord order so un-swept expired prior-year LeaveBalance rows cannot steal capacity', async () => {
       jest.useFakeTimers();
       try {
@@ -10307,6 +10764,116 @@ describe('LeavesService', () => {
       expect(
         leaveRequestRepo.findPendingApprovalsByManager,
       ).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Safe Leave Type Deletion Protection (Batch 4)', () => {
+    it('allows soft deletion when the leave type has no balances, requests, or transactions', async () => {
+      leaveTypeRepo.findById.mockResolvedValue(mockLeaveType);
+      leaveBalanceRepo.existsByLeaveType.mockResolvedValue(false);
+      leaveRequestRepo.existsByLeaveType.mockResolvedValue(false);
+      leaveTransactionRepo.existsByLeaveType.mockResolvedValue(false);
+
+      await service.deleteLeaveType(actorUserId, leaveTypeId);
+
+      expect(leaveTypeRepo.softDelete).toHaveBeenCalledWith(
+        leaveTypeId,
+        actorUserId,
+        expect.anything(),
+      );
+      expect(auditLogsService.createAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: AuditAction.LEAVE_TYPE_DELETED,
+          targetId: leaveTypeId,
+        }),
+        expect.anything(),
+      );
+    });
+
+    it('blocks deletion with 400 VALIDATION_ERROR when leave balances exist', async () => {
+      leaveTypeRepo.findById.mockResolvedValue(mockLeaveType);
+      leaveBalanceRepo.existsByLeaveType.mockResolvedValue(true);
+
+      let caught: AppError | undefined;
+      try {
+        await service.deleteLeaveType(actorUserId, leaveTypeId);
+      } catch (err) {
+        caught = err as AppError;
+      }
+      expect(caught).toMatchObject({
+        code: ErrorCode.VALIDATION_ERROR,
+        statusCode: HttpStatus.BAD_REQUEST,
+      });
+      expect(caught?.message).toContain('leave balances');
+      expect(leaveTypeRepo.softDelete).not.toHaveBeenCalled();
+    });
+
+    it('blocks deletion with 400 VALIDATION_ERROR when leave requests (pending/approved historical) exist', async () => {
+      leaveTypeRepo.findById.mockResolvedValue(mockLeaveType);
+      leaveRequestRepo.existsByLeaveType.mockResolvedValue(true);
+
+      let caught: AppError | undefined;
+      try {
+        await service.deleteLeaveType(actorUserId, leaveTypeId);
+      } catch (err) {
+        caught = err as AppError;
+      }
+      expect(caught).toMatchObject({
+        code: ErrorCode.VALIDATION_ERROR,
+        statusCode: HttpStatus.BAD_REQUEST,
+      });
+      expect(caught?.message).toContain('leave requests');
+      expect(leaveTypeRepo.softDelete).not.toHaveBeenCalled();
+    });
+
+    it('blocks deletion with 400 VALIDATION_ERROR when balance ledger transactions exist', async () => {
+      leaveTypeRepo.findById.mockResolvedValue(mockLeaveType);
+      leaveTransactionRepo.existsByLeaveType.mockResolvedValue(true);
+
+      let caught: AppError | undefined;
+      try {
+        await service.deleteLeaveType(actorUserId, leaveTypeId);
+      } catch (err) {
+        caught = err as AppError;
+      }
+      expect(caught).toMatchObject({
+        code: ErrorCode.VALIDATION_ERROR,
+        statusCode: HttpStatus.BAD_REQUEST,
+      });
+      expect(caught?.message).toContain('balance transactions');
+      expect(leaveTypeRepo.softDelete).not.toHaveBeenCalled();
+    });
+
+    it('blocks deletion of an INACTIVE leave type if it still has historical references, while deactivation succeeds', async () => {
+      leaveTypeRepo.findById.mockResolvedValue({
+        ...mockLeaveType,
+        isActive: false,
+      });
+      leaveTransactionRepo.existsByLeaveType.mockResolvedValue(true);
+
+      await expect(
+        service.deleteLeaveType(actorUserId, leaveTypeId),
+      ).rejects.toMatchObject({
+        code: ErrorCode.VALIDATION_ERROR,
+        statusCode: HttpStatus.BAD_REQUEST,
+      });
+      expect(leaveTypeRepo.softDelete).not.toHaveBeenCalled();
+
+      // Deactivating an active referenced leave type works cleanly
+      leaveTypeRepo.findById.mockResolvedValue({
+        ...mockLeaveType,
+        isActive: true,
+      });
+      leaveTypeRepo.updateById.mockResolvedValue({
+        ...mockLeaveType,
+        isActive: false,
+      });
+      const updated = await service.updateLeaveTypeStatus(
+        actorUserId,
+        leaveTypeId,
+        false,
+      );
+      expect(updated.isActive).toBe(false);
     });
   });
 });

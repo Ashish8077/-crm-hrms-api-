@@ -9,7 +9,11 @@ import { CompOffController } from './comp-off.controller';
 import { LeavesService } from './services/leaves.service';
 import { AuthorizationService } from '../authorization/authorization.service';
 import { SessionRepository } from '../auth/repositories/session.repository';
-import { UserRepository } from '../users/repositories/user.repository';
+import type { SessionDocument } from '../auth/schemas/session.schema';
+import {
+  UserRepository,
+  type UserLean,
+} from '../users/repositories/user.repository';
 import { UserStatus } from '../users/constants/user-status.constant';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../authorization/guards/permissions.guard';
@@ -432,6 +436,7 @@ describe('Leaves Module Granular RBAC Integration Test Suite (29 Leaves APIs + C
         PermissionKeys.LEAVE_REQUESTS_VIEW_OWN,
         PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
         PermissionKeys.LEAVE_REQUESTS_VIEW,
+        PermissionKeys.LEAVES_VIEW,
       ]);
 
       const ctx = createMockContext(employeeToken);
@@ -791,6 +796,176 @@ describe('Leaves Module Granular RBAC Integration Test Suite (29 Leaves APIs + C
           HttpStatus.FORBIDDEN,
         ),
       );
+    });
+  });
+
+  describe('6. Batch 3 Role Matrix, View-Only, Action-Only & Unauthorized Guard Verification', () => {
+    const getHandler = (methodName: keyof LeavesController) =>
+      Object.getOwnPropertyDescriptor(LeavesController.prototype, methodName)
+        ?.value as (...args: unknown[]) => unknown;
+
+    const useHandlerMetadataInReflector = () => {
+      getAllAndOverrideSpy.mockImplementation(
+        (
+          key: string,
+          targets: Array<object | ((...args: unknown[]) => unknown)>,
+        ) => {
+          for (const target of targets) {
+            const val: unknown = Reflect.getMetadata(key, target);
+            if (val !== undefined) return val;
+          }
+          return undefined;
+        },
+      );
+    };
+
+    const runGuardWithPerms = async (
+      granted: Set<string>,
+      methodName: keyof LeavesController,
+    ) => {
+      const uid = new Types.ObjectId();
+      const sid = new Types.ObjectId();
+      const rid = new Types.ObjectId();
+      const tok = jwtService.sign({
+        sub: uid.toString(),
+        sid: sid.toString(),
+        type: 'access',
+      });
+      mockSessionRepo.findActiveSessionByIdAndUserId.mockResolvedValueOnce({
+        _id: sid,
+        userId: uid,
+        isActive: true,
+      } as unknown as SessionDocument);
+      mockUserRepo.findById.mockResolvedValueOnce({
+        _id: uid,
+        status: UserStatus.ACTIVE,
+        roleIds: [rid],
+      } as unknown as UserLean);
+      mockAuthorizationService.hasPermissions.mockImplementation(
+        (_roleIds: Types.ObjectId[], required: string[]) =>
+          Promise.resolve(required.every((p) => granted.has(p))),
+      );
+      mockAuthorizationService.hasAnyPermission.mockImplementation(
+        (_roleIds: Types.ObjectId[], required: string[]) =>
+          Promise.resolve(required.some((p) => granted.has(p))),
+      );
+
+      const req = {
+        headers: { authorization: `Bearer ${tok}` },
+        cookies: { access_token: tok },
+        query: {},
+        user: undefined,
+        ip: '127.0.0.1',
+      } as unknown as AuthenticatedRequest;
+      const handler = getHandler(methodName);
+      const ctx = {
+        switchToHttp: () => ({
+          getRequest: () => req,
+          getResponse: () => ({}),
+        }),
+        getHandler: () => handler,
+        getClass: () => LeavesController,
+      } as unknown as ExecutionContext;
+
+      getAllAndOverrideSpy.mockReturnValue(false);
+      await jwtAuthGuard.canActivate(ctx);
+      useHandlerMetadataInReflector();
+      return permissionsGuard.canActivate(ctx);
+    };
+
+    it('Unauthorized user (empty permissions) is denied on ESS, Manager, and HR Leave endpoints', async () => {
+      const empty = new Set<string>();
+      for (const method of [
+        'getMyBalances',
+        'applyLeave',
+        'getPendingApprovals',
+        'listRequests',
+        'allocateBalance',
+        'processCarryForward',
+      ] as const) {
+        await expect(runGuardWithPerms(empty, method)).rejects.toMatchObject({
+          statusCode: HttpStatus.FORBIDDEN,
+          code: ErrorCode.FORBIDDEN,
+        });
+      }
+    });
+
+    it('View-only HR permission allows listRequests & getLeaveTypeById, rejects approve & allocate', async () => {
+      const viewOnly = new Set<string>([
+        PermissionKeys.LEAVE_REQUESTS_VIEW,
+        PermissionKeys.LEAVE_TYPES_VIEW,
+      ]);
+      await expect(runGuardWithPerms(viewOnly, 'listRequests')).resolves.toBe(
+        true,
+      );
+      await expect(
+        runGuardWithPerms(viewOnly, 'getLeaveTypeById'),
+      ).resolves.toBe(true);
+      await expect(
+        runGuardWithPerms(viewOnly, 'approveLeave'),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      await expect(
+        runGuardWithPerms(viewOnly, 'allocateBalance'),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+    });
+
+    it('Action-only permission (approve without view_own, apply without view_own) enforces exact endpoint boundaries', async () => {
+      const applyOnly = new Set<string>([PermissionKeys.LEAVE_REQUESTS_APPLY]);
+      await expect(runGuardWithPerms(applyOnly, 'applyLeave')).resolves.toBe(
+        true,
+      );
+      await expect(
+        runGuardWithPerms(applyOnly, 'getMyRequests'),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      const approveOnly = new Set<string>([
+        PermissionKeys.LEAVE_REQUESTS_APPROVE,
+      ]);
+      await expect(
+        runGuardWithPerms(approveOnly, 'approveLeave'),
+      ).resolves.toBe(true);
+      await expect(
+        runGuardWithPerms(approveOnly, 'listRequests'),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+    });
+
+    it('Read-only HR holding LEAVES_VIEW passes getRequestById guard; CRM-only permission is denied', async () => {
+      const readOnlyHr = new Set<string>([PermissionKeys.LEAVES_VIEW]);
+      await expect(
+        runGuardWithPerms(readOnlyHr, 'getRequestById'),
+      ).resolves.toBe(true);
+
+      const crmOnly = new Set<string>(['leads.view']);
+      await expect(
+        runGuardWithPerms(crmOnly, 'getRequestById'),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+    });
+
+    it('Phase 5: cancelLeave accepts LEAVE_REQUESTS_CANCEL_OWN, LEAVE_REQUESTS_EDIT, and LEAVES_EDIT while rejecting unauthorized callers', async () => {
+      await expect(
+        runGuardWithPerms(
+          new Set<string>([PermissionKeys.LEAVE_REQUESTS_CANCEL_OWN]),
+          'cancelLeave',
+        ),
+      ).resolves.toBe(true);
+      await expect(
+        runGuardWithPerms(
+          new Set<string>([PermissionKeys.LEAVE_REQUESTS_EDIT]),
+          'cancelLeave',
+        ),
+      ).resolves.toBe(true);
+      await expect(
+        runGuardWithPerms(
+          new Set<string>([PermissionKeys.LEAVES_EDIT]),
+          'cancelLeave',
+        ),
+      ).resolves.toBe(true);
+      await expect(
+        runGuardWithPerms(
+          new Set<string>([PermissionKeys.LEAVES_VIEW]),
+          'cancelLeave',
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
     });
   });
 });

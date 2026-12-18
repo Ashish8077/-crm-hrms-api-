@@ -165,6 +165,7 @@ describe('EmployeeDashboardService', () => {
         leaveTypeId: new Types.ObjectId().toString(),
         leaveTypeName: 'Casual Leave',
         allocated: 12,
+        carriedForward: 4,
         used: 2,
         pending: 1,
         available: 9,
@@ -173,6 +174,7 @@ describe('EmployeeDashboardService', () => {
         leaveTypeId: new Types.ObjectId().toString(),
         leaveTypeName: 'Sick Leave',
         allocated: 6,
+        carriedForward: 0,
         used: 1,
         pending: 0,
         available: 5,
@@ -316,6 +318,8 @@ describe('EmployeeDashboardService', () => {
       expect(employeeRepo.findByUserId).toHaveBeenCalledWith(actorUserId);
       expect(result.employee.profile.id).toBe(employeeId.toString());
       expect(result.employee.employmentStatus).toBe(EmploymentStatus.ACTIVE);
+      expect(result.leave?.balances[0].carriedForward).toBe(4);
+      expect(result.leave?.balances[1].carriedForward).toBe(0);
     });
 
     it('denies CRM-only user (!hasHrmsAccess) from employee dashboard with 403 FORBIDDEN (M2)', async () => {

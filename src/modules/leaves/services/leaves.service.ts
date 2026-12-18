@@ -408,11 +408,43 @@ export class LeavesService {
     id: Types.ObjectId,
     metadata?: ClientMetadata,
   ): Promise<void> {
-    await this.getLeaveTypeById(id);
-
     const session = await this.connection.startSession();
     try {
       await session.withTransaction(async (s: ClientSession) => {
+        const leaveType = await this.leaveTypeRepo.findById(id, s);
+        if (!leaveType) {
+          throw new AppError(
+            ErrorCode.RESOURCE_NOT_FOUND,
+            'Leave type not found',
+            HttpStatus.NOT_FOUND,
+          );
+        }
+
+        const [hasBalances, hasRequests, hasTransactions] = await Promise.all([
+          typeof this.leaveBalanceRepo?.existsByLeaveType === 'function'
+            ? this.leaveBalanceRepo.existsByLeaveType(id, s)
+            : Promise.resolve(false),
+          typeof this.leaveRequestRepo?.existsByLeaveType === 'function'
+            ? this.leaveRequestRepo.existsByLeaveType(id, s)
+            : Promise.resolve(false),
+          typeof this.leaveTransactionRepo?.existsByLeaveType === 'function'
+            ? this.leaveTransactionRepo.existsByLeaveType(id, s)
+            : Promise.resolve(false),
+        ]);
+
+        const dependentRefs: string[] = [];
+        if (hasBalances) dependentRefs.push('leave balances');
+        if (hasRequests) dependentRefs.push('leave requests');
+        if (hasTransactions) dependentRefs.push('balance transactions');
+
+        if (dependentRefs.length > 0) {
+          throw new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            `Cannot delete leave type '${leaveType.name}' because it has existing ${dependentRefs.join(', ')}. Deactivate this leave type instead to preserve historical records.`,
+            HttpStatus.BAD_REQUEST,
+          );
+        }
+
         await this.leaveTypeRepo.softDelete(id, actorId, s);
 
         await this.auditLogsService.createAuditLog(
@@ -423,6 +455,7 @@ export class LeavesService {
             targetModel: AuditTargetModel.LEAVE_TYPE,
             ipAddress: metadata?.ipAddress ?? null,
             userAgent: metadata?.userAgent ?? null,
+            details: { code: leaveType.code, name: leaveType.name },
           },
           s,
         );
@@ -931,6 +964,7 @@ export class LeavesService {
       leaveTypeId: string;
       leaveTypeName: string;
       allocated: number;
+      carriedForward: number;
       used: number;
       pending: number;
       available: number;
@@ -983,6 +1017,7 @@ export class LeavesService {
         leaveTypeId: typeIdStr,
         leaveTypeName: typeMap.get(typeIdStr) ?? 'Unknown',
         allocated: b.allocatedDays ?? 0,
+        carriedForward: b.carriedForwardDays ?? 0,
         used: b.usedDays ?? 0,
         pending: b.pendingDays ?? 0,
         available: b.availableBalance ?? 0,
@@ -1178,6 +1213,7 @@ export class LeavesService {
 
     if (
       leaveType.isCarryForwardEnabled &&
+      leaveType.maxCarryForwardDays > 0 &&
       carriedForwardDays > leaveType.maxCarryForwardDays
     ) {
       throw new AppError(
@@ -2059,6 +2095,8 @@ export class LeavesService {
       );
     }
 
+    const page = query.page || 1;
+    const limit = query.limit || 20;
     const currentEmployee = await this.employeeRepo.findByUserId(actorId);
     const hasOrgViewPermission =
       (await this.authorizationService.hasPermission(
@@ -2072,16 +2110,90 @@ export class LeavesService {
 
     const filter: Record<string, unknown> = {};
 
-    if (query.employeeId) {
+    if (query.scope === 'team') {
+      const hasTeamViewPermission =
+        await this.authorizationService.hasPermission(
+          actorId,
+          PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
+        );
+      if (!hasTeamViewPermission) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permissions to view team leave requests',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      if (
+        !currentEmployee ||
+        currentEmployee.deletedAt ||
+        !ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus)
+      ) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Active employee profile required to view team leave requests',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      const directReports = await this.getActiveDirectReports(
+        currentEmployee._id,
+      );
+      const directReportIds = directReports.map((emp) => emp._id);
+
+      if (query.employeeId) {
+        const isAllowedReport = directReportIds.some(
+          (id) => id.toString() === query.employeeId,
+        );
+        if (!isAllowedReport) {
+          throw new AppError(
+            ErrorCode.FORBIDDEN,
+            'Insufficient permissions to view leave requests for this employee',
+            HttpStatus.FORBIDDEN,
+          );
+        }
+        filter.employeeId = new Types.ObjectId(query.employeeId);
+      } else {
+        if (directReportIds.length === 0) {
+          return {
+            data: [],
+            meta: buildPaginationMeta(0, page, limit),
+          };
+        }
+        filter.employeeId = { $in: directReportIds };
+      }
+    } else if (query.scope === 'org') {
+      if (!hasOrgViewPermission) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Insufficient permissions to view organization leave requests',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+      if (query.employeeId) {
+        filter.employeeId = new Types.ObjectId(query.employeeId);
+      }
+    } else if (query.employeeId) {
       const targetEmpId = new Types.ObjectId(query.employeeId);
       const isSelf = currentEmployee?._id.toString() === targetEmpId.toString();
 
       const targetEmployee = await this.employeeRepo.findById(targetEmpId);
-      const isReportingManager =
+      const isActiveManager = Boolean(
         currentEmployee &&
+        !currentEmployee.deletedAt &&
+        ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus),
+      );
+      const isTargetActive = Boolean(
+        targetEmployee &&
+        !targetEmployee.deletedAt &&
+        ActiveEmploymentStatuses.includes(targetEmployee.employmentStatus),
+      );
+      const isReportingManager =
+        isActiveManager &&
+        isTargetActive &&
         targetEmployee?.reportingManagerId &&
         targetEmployee.reportingManagerId.toString() ===
-          currentEmployee._id.toString();
+          currentEmployee?._id.toString();
 
       if (!isSelf && !isReportingManager && !hasOrgViewPermission) {
         throw new AppError(
@@ -2096,10 +2208,14 @@ export class LeavesService {
       if (hasOrgViewPermission) {
         // HR with organization-wide view permission can view all requests
       } else if (currentEmployee) {
-        // Team manager (or scoped caller) can only see direct reports + self
-        const directReports = await this.employeeRepo.findByReportingManager(
-          currentEmployee._id,
-        );
+        // Team manager (or scoped caller) can only see active direct reports + self;
+        // inactive managers only retain visibility of their own historical requests.
+        const isActiveManager =
+          !currentEmployee.deletedAt &&
+          ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus);
+        const directReports = isActiveManager
+          ? await this.getActiveDirectReports(currentEmployee._id)
+          : [];
         const allowedIds = [
           currentEmployee._id,
           ...directReports.map((r: EmployeeLean) => r._id),
@@ -2127,12 +2243,9 @@ export class LeavesService {
       filter.startDate = { $lte: query.endDate };
     }
 
-    const result = await this.leaveRequestRepo.findList(
-      filter,
-      query.page || 1,
-      query.limit || 20,
-      { createdAt: -1 },
-    );
+    const result = await this.leaveRequestRepo.findList(filter, page, limit, {
+      createdAt: -1,
+    });
 
     return {
       ...result,
@@ -2172,7 +2285,24 @@ export class LeavesService {
       if (currentEmployee) {
         const isSelf =
           currentEmployee._id.toString() === request.employeeId.toString();
+        const isActiveManager =
+          !currentEmployee.deletedAt &&
+          ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus);
+        const hasTeamViewPermission = isActiveManager
+          ? await this.authorizationService.hasPermission(
+              actorId,
+              PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
+            )
+          : false;
+        const isTargetActive = Boolean(
+          targetEmployee &&
+          !targetEmployee.deletedAt &&
+          ActiveEmploymentStatuses.includes(targetEmployee.employmentStatus),
+        );
         const isReportingManager = Boolean(
+          isActiveManager &&
+          hasTeamViewPermission &&
+          isTargetActive &&
           targetEmployee?.reportingManagerId &&
           targetEmployee.reportingManagerId.toString() ===
             currentEmployee._id.toString(),
@@ -2291,7 +2421,7 @@ export class LeavesService {
     }
 
     const targetEmployee = await this.employeeRepo.findById(request.employeeId);
-    if (!targetEmployee) {
+    if (!targetEmployee || targetEmployee.deletedAt) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
         'Employee profile not found',
@@ -2599,7 +2729,7 @@ export class LeavesService {
     }
 
     const targetEmployee = await this.employeeRepo.findById(request.employeeId);
-    if (!targetEmployee) {
+    if (!targetEmployee || targetEmployee.deletedAt) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
         'Employee profile not found',
@@ -2727,9 +2857,11 @@ export class LeavesService {
       );
     }
 
-    const currentEmployee = await this.getEmployeeForUser(userId);
-    const isOwner =
-      request.employeeId.toString() === currentEmployee._id.toString();
+    const currentEmployee = await this.employeeRepo.findByUserId(userId);
+    const isOwner = Boolean(
+      currentEmployee &&
+      request.employeeId.toString() === currentEmployee._id.toString(),
+    );
 
     const hasEditPermission =
       (await this.authorizationService.hasPermission(
@@ -2742,6 +2874,13 @@ export class LeavesService {
       ));
 
     if (!isOwner && !hasEditPermission) {
+      if (!currentEmployee) {
+        throw new AppError(
+          ErrorCode.RESOURCE_NOT_FOUND,
+          'Employee profile not found for authenticated user',
+          HttpStatus.NOT_FOUND,
+        );
+      }
       throw new AppError(
         ErrorCode.FORBIDDEN,
         'You can only cancel your own leave requests unless you possess HR edit permissions',
@@ -2749,8 +2888,22 @@ export class LeavesService {
       );
     }
 
+    if (
+      !isOwner &&
+      hasEditPermission &&
+      currentEmployee &&
+      (currentEmployee.deletedAt ||
+        !ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus))
+    ) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Inactive or deleted HR employee accounts cannot cancel leave requests',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
     const targetEmployee = isOwner
-      ? currentEmployee
+      ? currentEmployee!
       : await this.employeeRepo.findById(request.employeeId);
     const branchTimezone = await this.resolveEmployeeBranchTimezone(
       targetEmployee?.branchId,
@@ -3018,7 +3171,7 @@ export class LeavesService {
 
     // Guard 2: Target employee verification
     const targetEmployee = await this.employeeRepo.findById(request.employeeId);
-    if (!targetEmployee) {
+    if (!targetEmployee || targetEmployee.deletedAt) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
         'Employee profile not found',
@@ -3892,7 +4045,7 @@ export class LeavesService {
 
     for (const emp of employees) {
       for (const lt of leaveTypes) {
-        if (lt.maxCarryForwardDays <= 0) {
+        if (!lt.isCarryForwardEnabled) {
           continue;
         }
 
@@ -3935,10 +4088,11 @@ export class LeavesService {
             }
 
             const remaining = Math.max(0, fromBalance.availableBalance);
-            const cappedCarryForward = Math.min(
-              remaining,
-              lt.maxCarryForwardDays,
-            );
+            // maxCarryForwardDays === 0 when carry-forward is enabled means unlimited carry-forward
+            const cappedCarryForward =
+              lt.maxCarryForwardDays > 0
+                ? Math.min(remaining, lt.maxCarryForwardDays)
+                : remaining;
             if (cappedCarryForward <= 0) {
               return;
             }
@@ -3995,6 +4149,26 @@ export class LeavesService {
           });
 
           totalCarriedDays += carriedInTx;
+        } catch (error: unknown) {
+          if (this.isMongoDuplicateKeyError(error)) {
+            if (dto.employeeId && dto.leaveTypeId) {
+              throw new AppError(
+                ErrorCode.RESOURCE_ALREADY_EXISTS,
+                `Carry forward for leave type '${lt.name}' has already been processed for year ${dto.toYear}`,
+                HttpStatus.CONFLICT,
+              );
+            }
+            const existingAfterRace =
+              await this.leaveTransactionRepo.findCarryForwardTransaction(
+                emp._id,
+                lt._id,
+                dto.toYear,
+              );
+            if (existingAfterRace) {
+              continue;
+            }
+          }
+          throw error;
         } finally {
           await session.endSession();
         }

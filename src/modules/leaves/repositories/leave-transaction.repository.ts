@@ -107,4 +107,23 @@ export class LeaveTransactionRepository implements OnModuleInit {
       meta: buildPaginationMeta(total, page, limit),
     };
   }
+
+  /**
+   * Checks whether any immutable ledger transaction references the given leave type.
+   */
+  async existsByLeaveType(
+    leaveTypeId: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<boolean> {
+    const ltId =
+      typeof leaveTypeId === 'string'
+        ? new Types.ObjectId(leaveTypeId)
+        : leaveTypeId;
+    const query = this.transactionModel.exists({
+      leaveTypeId: ltId,
+    });
+    if (session) query.session(session);
+    const found = await query.exec();
+    return Boolean(found);
+  }
 }

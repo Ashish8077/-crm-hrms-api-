@@ -697,4 +697,38 @@ describe('LeavesController', () => {
       );
     });
   });
+
+  describe('Phase 4 P2 — excludedDates mapping in LeaveRequest responses', () => {
+    it('returns excludedDates when present on a LeaveRequest while preserving all existing fields', async () => {
+      leavesService.getRequestById.mockResolvedValue({
+        ...mockLeaveRequest,
+        excludedDates: ['2026-06-07', '2026-06-08'],
+      });
+
+      const response = await controller.getRequestById(
+        mockLeaveRequest._id,
+        mockRequest,
+      );
+
+      expect(response.success).toBe(true);
+      expect(response.data.excludedDates).toEqual(['2026-06-07', '2026-06-08']);
+      expect(response.data.id).toBe(mockLeaveRequest._id.toString());
+      expect(response.data.totalDays).toBe(mockLeaveRequest.totalDays);
+    });
+
+    it('defaults excludedDates to [] when absent on legacy LeaveRequest records', async () => {
+      leavesService.getRequestById.mockResolvedValue({
+        ...mockLeaveRequest,
+        excludedDates: undefined,
+      });
+
+      const response = await controller.getRequestById(
+        mockLeaveRequest._id,
+        mockRequest,
+      );
+
+      expect(response.success).toBe(true);
+      expect(response.data.excludedDates).toEqual([]);
+    });
+  });
 });

@@ -783,12 +783,12 @@ describe('Leave Balance Allocation API Integration Suite (POST /api/v1/leaves/ba
       expect(response.data[0].availableBalance).toBe(20);
     });
 
-    it('should reject carriedForwardDays > 0 when maxCarryForwardDays is 0 (0 means 0 carry-forward allowed)', async () => {
+    it('should permit positive carriedForwardDays when maxCarryForwardDays is 0 (unlimited when enabled)', async () => {
       const employee = createActiveEmployee();
       const leaveType = createLeaveType({
         annualAllocation: 15,
         isCarryForwardEnabled: true,
-        maxCarryForwardDays: 0, // 0 means 0 carry-forward allowed
+        maxCarryForwardDays: 0, // 0 means unlimited carry-forward when enabled
       });
 
       const payload = {
@@ -799,10 +799,10 @@ describe('Leave Balance Allocation API Integration Suite (POST /api/v1/leaves/ba
         carriedForwardDays: 45,
       };
 
-      await expect(executeAllocateApi(payload)).rejects.toMatchObject({
-        statusCode: HttpStatus.BAD_REQUEST,
-        code: ErrorCode.VALIDATION_ERROR,
-      });
+      const response = await executeAllocateApi(payload);
+      expect(response.success).toBe(true);
+      expect(response.data[0].carriedForwardDays).toBe(45);
+      expect(response.data[0].availableBalance).toBe(60);
     });
 
     it('should allow pro-rata allocation when isProRata is true and days <= annualAllocation', async () => {

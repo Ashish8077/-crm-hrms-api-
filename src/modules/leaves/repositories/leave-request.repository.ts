@@ -316,4 +316,24 @@ export class LeaveRequestRepository implements OnModuleInit {
       rejectedThisMonth,
     };
   }
+
+  /**
+   * Checks whether any non-deleted leave request references the given leave type.
+   */
+  async existsByLeaveType(
+    leaveTypeId: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<boolean> {
+    const ltId =
+      typeof leaveTypeId === 'string'
+        ? new Types.ObjectId(leaveTypeId)
+        : leaveTypeId;
+    const query = this.leaveRequestModel.exists({
+      leaveTypeId: ltId,
+      deletedAt: null,
+    });
+    if (session) query.session(session);
+    const found = await query.exec();
+    return Boolean(found);
+  }
 }
