@@ -167,4 +167,20 @@ describe('ListLeaveRequestsQueryDto Unit Suite', () => {
     expect(errorsExcess.length).toBeGreaterThan(0);
     expect(errorsExcess.some((e) => e.property === 'limit')).toBe(true);
   });
+
+  it('should accept valid scope ("team" | "org") and reject invalid scope values', async () => {
+    for (const scope of ['team', 'org'] as const) {
+      const dto = plainToInstance(ListLeaveRequestsQueryDto, { scope });
+      const errors = await validate(dto);
+      expect(errors).toHaveLength(0);
+      expect(dto.scope).toBe(scope);
+    }
+
+    const badDto = plainToInstance(ListLeaveRequestsQueryDto, {
+      scope: 'department',
+    });
+    const badErrors = await validate(badDto);
+    expect(badErrors.length).toBeGreaterThan(0);
+    expect(badErrors.some((e) => e.property === 'scope')).toBe(true);
+  });
 });

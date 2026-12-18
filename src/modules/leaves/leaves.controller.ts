@@ -605,6 +605,7 @@ export class LeavesController {
     PermissionKeys.LEAVE_REQUESTS_VIEW_OWN,
     PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
     PermissionKeys.LEAVE_REQUESTS_VIEW,
+    PermissionKeys.LEAVES_VIEW,
   )
   async getRequestById(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
@@ -680,7 +681,11 @@ export class LeavesController {
     example: '6650b2f8a123456789abcdef',
   })
   @ApiOkResponse({ description: 'Leave request cancelled.' })
-  @RequirePermissions(PermissionKeys.LEAVE_REQUESTS_CANCEL_OWN)
+  @RequireAnyPermission(
+    PermissionKeys.LEAVE_REQUESTS_CANCEL_OWN,
+    PermissionKeys.LEAVE_REQUESTS_EDIT,
+    PermissionKeys.LEAVES_EDIT,
+  )
   async cancelLeave(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Body() dto: CancelLeaveDto,

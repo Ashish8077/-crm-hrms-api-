@@ -613,4 +613,24 @@ export class LeaveBalanceRepository implements OnModuleInit {
 
     return query.lean<LeaveBalanceLean>().exec();
   }
+
+  /**
+   * Checks whether any non-deleted leave balance record references the given leave type.
+   */
+  async existsByLeaveType(
+    leaveTypeId: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<boolean> {
+    const ltId =
+      typeof leaveTypeId === 'string'
+        ? new Types.ObjectId(leaveTypeId)
+        : leaveTypeId;
+    const query = this.leaveBalanceModel.exists({
+      leaveTypeId: ltId,
+      deletedAt: null,
+    });
+    if (session) query.session(session);
+    const found = await query.exec();
+    return Boolean(found);
+  }
 }

@@ -191,6 +191,7 @@ describe('Employee Dashboard Integration Tests (GET /api/v1/dashboard/employee)'
         leaveTypeId: new Types.ObjectId().toString(),
         leaveTypeName: 'Casual Leave',
         allocated: 12,
+        carriedForward: 3,
         used: 2,
         pending: 1,
         available: 9,

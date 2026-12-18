@@ -1,8 +1,11 @@
 /* eslint-disable @typescript-eslint/unbound-method, @typescript-eslint/no-unsafe-argument */
+import { HttpStatus } from '@nestjs/common';
 import { Model, Types } from 'mongoose';
 import { AttendanceRepository } from './attendance.repository';
 import { Attendance } from '../schemas/attendance.schema';
 import { AttendanceStatus } from '../constants/attendance.constant';
+import { AppError } from '../../../common/errors/app-error';
+import { ErrorCode } from '../../../common/errors/error-codes';
 
 describe('AttendanceRepository - Daily HR Dashboard methods', () => {
   let repository: AttendanceRepository;
@@ -95,6 +98,192 @@ describe('AttendanceRepository - Daily HR Dashboard methods', () => {
       });
       expect(select).toHaveBeenCalledWith('employeeId attendanceDate status');
       expect(result).toEqual(expectedRows);
+    });
+  });
+
+  describe('Phase 4 P1 — syncLeaveAttendance & removeFutureLeaveAttendance protection', () => {
+    const employeeId = new Types.ObjectId();
+    const shiftId = new Types.ObjectId();
+    const leaveRequestId = new Types.ObjectId();
+    const shiftSnapshot = {
+      name: 'General',
+      code: 'GS',
+      startTime: '09:00',
+      endTime: '18:00',
+      isOvernight: false,
+      gracePeriodMinutes: 15,
+      breakDurationMinutes: 60,
+      minWorkMinutesForFullDay: 480,
+      minWorkMinutesForHalfDay: 240,
+      overtimeThresholdMinutes: 480,
+    };
+
+    it('rejects leave sync with 409 CONFLICT and never overwrites when existing attendance has checkInTime', async () => {
+      const existingPunched = {
+        _id: new Types.ObjectId(),
+        employeeId,
+        attendanceDate: '2027-02-22',
+        status: AttendanceStatus.PRESENT,
+        checkInTime: new Date('2027-02-22T03:30:00.000Z'),
+        checkOutTime: new Date('2027-02-22T12:30:00.000Z'),
+        leaveRequestId: null,
+      };
+      mockAttendanceModel.findOne = jest.fn().mockReturnValue({
+        session: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue(existingPunched),
+        }),
+      });
+      mockAttendanceModel.findOneAndUpdate = jest.fn();
+
+      await expect(
+        repository.syncLeaveAttendance(
+          employeeId,
+          '2027-02-22',
+          AttendanceStatus.ON_LEAVE,
+          shiftId,
+          shiftSnapshot,
+          leaveRequestId,
+        ),
+      ).rejects.toThrow(
+        new AppError(
+          ErrorCode.RESOURCE_ALREADY_EXISTS,
+          'Cannot approve leave request: employee already has punched attendance recorded on 2027-02-22.',
+          HttpStatus.CONFLICT,
+        ),
+      );
+      expect(mockAttendanceModel.findOneAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it('rejects leave sync with 409 CONFLICT when existing attendance has checkOutTime even if checkInTime is null', async () => {
+      const existingCheckOutOnly = {
+        _id: new Types.ObjectId(),
+        employeeId,
+        attendanceDate: '2027-02-23',
+        status: AttendanceStatus.INCOMPLETE,
+        checkInTime: null,
+        checkOutTime: new Date('2027-02-23T12:30:00.000Z'),
+        leaveRequestId: null,
+      };
+      mockAttendanceModel.findOne = jest.fn().mockReturnValue({
+        session: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue(existingCheckOutOnly),
+        }),
+      });
+      mockAttendanceModel.findOneAndUpdate = jest.fn();
+
+      await expect(
+        repository.syncLeaveAttendance(
+          employeeId,
+          '2027-02-23',
+          AttendanceStatus.ON_LEAVE,
+          shiftId,
+          shiftSnapshot,
+          leaveRequestId,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.RESOURCE_ALREADY_EXISTS,
+        statusCode: HttpStatus.CONFLICT,
+      });
+      expect(mockAttendanceModel.findOneAndUpdate).not.toHaveBeenCalled();
+    });
+
+    it('allows syncing non-punched ABSENT placeholder using atomic null-punch predicate and throws 409 if concurrently punched', async () => {
+      const existingAbsent = {
+        _id: new Types.ObjectId(),
+        employeeId,
+        attendanceDate: '2027-02-24',
+        status: AttendanceStatus.ABSENT,
+        checkInTime: null,
+        checkOutTime: null,
+        leaveRequestId: null,
+      };
+      mockAttendanceModel.findOne = jest.fn().mockReturnValue({
+        session: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue(existingAbsent),
+        }),
+      });
+
+      const updatedDoc = {
+        ...existingAbsent,
+        status: AttendanceStatus.ON_LEAVE,
+        leaveRequestId,
+      };
+      const execMock = jest.fn().mockResolvedValue(updatedDoc);
+      mockAttendanceModel.findOneAndUpdate = jest.fn().mockReturnValue({
+        session: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnValue({ exec: execMock }),
+      });
+
+      const synced = await repository.syncLeaveAttendance(
+        employeeId,
+        '2027-02-24',
+        AttendanceStatus.ON_LEAVE,
+        shiftId,
+        shiftSnapshot,
+        leaveRequestId,
+      );
+      expect(synced.status).toBe(AttendanceStatus.ON_LEAVE);
+      expect(mockAttendanceModel.findOneAndUpdate).toHaveBeenCalledWith(
+        {
+          _id: existingAbsent._id,
+          checkInTime: null,
+          checkOutTime: null,
+          deletedAt: null,
+        },
+        {
+          $set: {
+            status: AttendanceStatus.ON_LEAVE,
+            leaveRequestId,
+          },
+        },
+        { new: true },
+      );
+
+      execMock.mockResolvedValueOnce(null);
+      await expect(
+        repository.syncLeaveAttendance(
+          employeeId,
+          '2027-02-24',
+          AttendanceStatus.ON_LEAVE,
+          shiftId,
+          shiftSnapshot,
+          leaveRequestId,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.RESOURCE_ALREADY_EXISTS,
+        statusCode: HttpStatus.CONFLICT,
+      });
+    });
+
+    it('removeFutureLeaveAttendance soft-deletes ONLY non-punched ON_LEAVE rows matching leaveRequestId and future date', async () => {
+      const updateManyMock = jest.fn().mockResolvedValue({ modifiedCount: 1 });
+      mockAttendanceModel.updateMany = updateManyMock;
+
+      await repository.removeFutureLeaveAttendance(
+        leaveRequestId,
+        '2026-12-17',
+      );
+
+      expect(updateManyMock).toHaveBeenCalledTimes(1);
+      const [filterArg, updateArg, optionsArg] = updateManyMock.mock
+        .calls[0] as [
+        Record<string, unknown>,
+        { $set: { deletedAt: unknown } },
+        Record<string, unknown>,
+      ];
+      expect(filterArg).toEqual({
+        leaveRequestId,
+        attendanceDate: { $gt: '2026-12-17' },
+        status: AttendanceStatus.ON_LEAVE,
+        checkInTime: null,
+        checkOutTime: null,
+        deletedAt: null,
+      });
+      expect(updateArg.$set.deletedAt).toBeInstanceOf(Date);
+      expect(optionsArg).toEqual({ session: undefined });
     });
   });
 });

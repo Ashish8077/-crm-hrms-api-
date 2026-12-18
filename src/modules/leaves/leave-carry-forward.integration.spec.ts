@@ -915,14 +915,14 @@ describe('Leave Carry Forward API Integration Suite (POST /api/v1/leaves/balance
       expect(leaveTransactionsStore.length).toBe(0);
     });
 
-    it('Test 5: should carry forward 0 days when maxCarryForwardDays is 0 (0 means no carry-forward allowed, not unlimited)', async () => {
+    it('Test 5: should carry forward all eligible unused days when maxCarryForwardDays is 0 (0 means unlimited when enabled)', async () => {
       const activeEmployee = createActiveEmployee();
       const leaveType = createCarryForwardLeaveType({
         isCarryForwardEnabled: true,
         maxCarryForwardDays: 0,
       });
 
-      // Previous year: 8 unused days
+      // Previous year: 12 allocated, 4 used => 8 unused days -> all 8 carried forward
       seedPreviousYearBalance(
         activeEmployee._id,
         leaveType._id,
@@ -940,49 +940,108 @@ describe('Leave Carry Forward API Integration Suite (POST /api/v1/leaves/balance
       });
 
       expect(response.success).toBe(true);
-      expect(response.data.totalCarriedForwardDays).toBe(0);
+      expect(response.data.totalCarriedForwardDays).toBe(8);
 
-      // Target balance should not exist and no ledger transaction created
       const targetBalance = leaveBalancesStore.get(
         balanceKey(activeEmployee._id, leaveType._id, 2026),
       );
-      expect(targetBalance).toBeUndefined();
-      expect(leaveTransactionsStore.length).toBe(0);
+      expect(targetBalance).toBeDefined();
+      expect(targetBalance!.carriedForwardDays).toBe(8);
+      expect(targetBalance!.availableBalance).toBe(8);
+      expect(leaveTransactionsStore.length).toBe(1);
+      expect(leaveTransactionsStore[0].transactionType).toBe(
+        LeaveTransactionType.CARRY_FORWARD,
+      );
+      expect(leaveTransactionsStore[0].days).toBe(8);
     });
 
-    it('Test 5: should carry forward 0 days when maxCarryForwardDays is 0 (0 means no carry-forward allowed, not unlimited)', async () => {
-      const activeEmployee = createActiveEmployee();
+    it('Test 5b: should exclude pending leave reservations and negative balances during unlimited carry-forward', async () => {
+      const empPending = createActiveEmployee();
+      const empNegative = createActiveEmployee();
       const leaveType = createCarryForwardLeaveType({
         isCarryForwardEnabled: true,
         maxCarryForwardDays: 0,
       });
 
-      // Previous year: 8 unused days
-      seedPreviousYearBalance(
-        activeEmployee._id,
-        leaveType._id,
-        2025,
-        12,
-        4,
-        0,
-      );
+      // 12 allocated, 2 used, 3 pending -> only 7 available
+      seedPreviousYearBalance(empPending._id, leaveType._id, 2025, 12, 2, 3);
+      // Negative available balance must not carry forward
+      seedPreviousYearBalance(empNegative._id, leaveType._id, 2025, 2, 5, 0);
 
       const response = await executeCarryForwardApi({
-        employeeId: activeEmployee._id.toString(),
-        leaveTypeId: leaveType._id.toString(),
         fromYear: 2025,
         toYear: 2026,
       });
 
       expect(response.success).toBe(true);
-      expect(response.data.totalCarriedForwardDays).toBe(0);
+      expect(response.data.totalCarriedForwardDays).toBe(7);
 
-      // Target balance should not exist and no ledger transaction created
-      const targetBalance = leaveBalancesStore.get(
-        balanceKey(activeEmployee._id, leaveType._id, 2026),
+      const pendingTarget = leaveBalancesStore.get(
+        balanceKey(empPending._id, leaveType._id, 2026),
       );
-      expect(targetBalance).toBeUndefined();
-      expect(leaveTransactionsStore.length).toBe(0);
+      expect(pendingTarget?.carriedForwardDays).toBe(7);
+      expect(
+        leaveBalancesStore.get(
+          balanceKey(empNegative._id, leaveType._id, 2026),
+        ),
+      ).toBeUndefined();
+    });
+
+    it('Test 5c: partial batch failure can be safely retried without duplicating already processed employees', async () => {
+      const emp1 = createActiveEmployee();
+      const emp2 = createActiveEmployee();
+      const leaveType = createCarryForwardLeaveType({
+        isCarryForwardEnabled: true,
+        maxCarryForwardDays: 0,
+      });
+
+      seedPreviousYearBalance(emp1._id, leaveType._id, 2025, 10, 4, 0); // 6 unused
+      seedPreviousYearBalance(emp2._id, leaveType._id, 2025, 12, 2, 0); // 10 unused
+
+      const originalImpl =
+        mockLeaveBalanceRepo.upsertAllocation.getMockImplementation()!;
+      let calls = 0;
+      mockLeaveBalanceRepo.upsertAllocation.mockImplementation((...args) => {
+        calls += 1;
+        if (calls === 2) {
+          return Promise.reject(new Error('Transient DB write failure'));
+        }
+        return originalImpl(...args);
+      });
+
+      try {
+        await expect(
+          executeCarryForwardApi({
+            fromYear: 2025,
+            toYear: 2026,
+          }),
+        ).rejects.toThrow('Transient DB write failure');
+
+        // emp1 succeeded, emp2 failed before commit
+        expect(
+          leaveBalancesStore.get(balanceKey(emp1._id, leaveType._id, 2026))
+            ?.carriedForwardDays,
+        ).toBe(6);
+        expect(
+          leaveBalancesStore.get(balanceKey(emp2._id, leaveType._id, 2026)),
+        ).toBeUndefined();
+        expect(leaveTransactionsStore).toHaveLength(1);
+      } finally {
+        mockLeaveBalanceRepo.upsertAllocation.mockImplementation(originalImpl);
+      }
+
+      // Retry: skips emp1 and processes emp2 cleanly
+      const retryResponse = await executeCarryForwardApi({
+        fromYear: 2025,
+        toYear: 2026,
+      });
+
+      expect(retryResponse.data.totalCarriedForwardDays).toBe(10);
+      expect(
+        leaveBalancesStore.get(balanceKey(emp2._id, leaveType._id, 2026))
+          ?.carriedForwardDays,
+      ).toBe(10);
+      expect(leaveTransactionsStore).toHaveLength(2);
     });
   });
 

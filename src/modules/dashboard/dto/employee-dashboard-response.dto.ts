@@ -86,6 +86,9 @@ export class DashboardLeaveBalanceItemDto {
   @ApiProperty({ example: 12 })
   allocated!: number;
 
+  @ApiProperty({ example: 2 })
+  carriedForward!: number;
+
   @ApiProperty({ example: 3 })
   used!: number;
 
