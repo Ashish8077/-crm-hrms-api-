@@ -3,7 +3,11 @@ import { IsMongoId, IsOptional, ValidateIf } from 'class-validator';
 import { CreateEmployeeDto } from './create-employee.dto';
 
 export class UpdateEmployeeDto extends PartialType(
-  OmitType(CreateEmployeeDto, ['teamId', 'reportingManagerId'] as const),
+  OmitType(CreateEmployeeDto, [
+    'teamId',
+    'reportingManagerId',
+    'employeeCode',
+  ] as const),
 ) {
   @ApiPropertyOptional({
     description: 'Team ID (pass null to clear assignment)',

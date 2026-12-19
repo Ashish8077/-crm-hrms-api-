@@ -989,4 +989,40 @@ describe('EmployeeRepository - updateOnboardingStatusIfEligible', () => {
       expect(mockQuery.session).toHaveBeenCalledWith(mockSession);
     });
   });
+
+  describe('findByCode', () => {
+    it('findByCode normalizes code, includes soft-deleted records, and uses case-insensitive collation', async () => {
+      const mockQuery = {
+        collation: jest.fn().mockReturnThis(),
+        session: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue({
+          _id: new Types.ObjectId(),
+          employeeCode: 'ENG-001',
+        }),
+      };
+      (mockEmployeeModel as unknown as { findOne: jest.Mock }).findOne = jest
+        .fn()
+        .mockReturnValue(mockQuery);
+
+      const mockSession = {} as ClientSession;
+      const result = await repository.findByCode(
+        '  eng-001  ',
+        undefined,
+        mockSession,
+      );
+
+      expect(result?.employeeCode).toBe('ENG-001');
+      expect(
+        (mockEmployeeModel as unknown as { findOne: jest.Mock }).findOne,
+      ).toHaveBeenCalledWith({
+        employeeCode: 'ENG-001',
+      });
+      expect(mockQuery.collation).toHaveBeenCalledWith({
+        locale: 'en',
+        strength: 2,
+      });
+      expect(mockQuery.session).toHaveBeenCalledWith(mockSession);
+    });
+  });
 });

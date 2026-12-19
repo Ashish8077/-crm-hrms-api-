@@ -47,6 +47,7 @@ describe('EmployeesController', () => {
     getOwnProfile: jest.fn(),
     getBankDetails: jest.fn(),
     updateBankDetails: jest.fn(),
+    assertHrDirectoryAccessForActor: jest.fn().mockResolvedValue(undefined),
   };
 
   const mockEmployeeDocumentsService = {

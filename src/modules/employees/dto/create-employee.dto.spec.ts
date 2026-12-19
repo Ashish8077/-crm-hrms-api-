@@ -13,6 +13,7 @@ describe('CreateEmployeeDto Validation', () => {
   const validMongoId = new Types.ObjectId().toString();
 
   const getValidPayload = () => ({
+    employeeCode: 'EMP-001',
     firstName: 'John',
     lastName: 'Doe',
     workEmail: 'john.doe@company.com',
@@ -50,6 +51,7 @@ describe('CreateEmployeeDto Validation', () => {
     expect(errors.length).toBeGreaterThan(0);
 
     const errorFields = errors.map((e) => e.property);
+    expect(errorFields).toContain('employeeCode');
     expect(errorFields).toContain('firstName');
     expect(errorFields).toContain('lastName');
     expect(errorFields).toContain('workEmail');
@@ -80,6 +82,78 @@ describe('CreateEmployeeDto Validation', () => {
     const deptError = errors.find((e) => e.property === 'departmentId');
     expect(deptError).toBeDefined();
     expect(deptError?.constraints).toHaveProperty('isMongoId');
+  });
+
+  describe('Mandatory manual employeeCode validation and normalization', () => {
+    it('rejects missing, null, empty, or whitespace-only employeeCode', async () => {
+      for (const raw of [undefined, null, '', '   ']) {
+        const payload = {
+          ...getValidPayload(),
+          ...(raw === undefined ? {} : { employeeCode: raw }),
+        };
+        if (raw === undefined) {
+          delete (payload as { employeeCode?: unknown }).employeeCode;
+        }
+        const dto = plainToInstance(CreateEmployeeDto, payload);
+        const errors = await validate(dto, validatorOptions);
+        expect(errors.some((e) => e.property === 'employeeCode')).toBe(true);
+      }
+    });
+
+    it('trims and uppercases valid custom employeeCode across approved company formats', async () => {
+      const validExamples: Array<[string, string]> = [
+        ['  web/2026/06  ', 'WEB/2026/06'],
+        ['web/2026/056', 'WEB/2026/056'],
+        ['sms-001', 'SMS-001'],
+        ['emp001', 'EMP001'],
+        ['noida_hr_001', 'NOIDA_HR_001'],
+        ['staff.001', 'STAFF.001'],
+      ];
+      for (const [inputCode, expectedCode] of validExamples) {
+        const dto = plainToInstance(CreateEmployeeDto, {
+          ...getValidPayload(),
+          employeeCode: inputCode,
+        });
+        const errors = await validate(dto, validatorOptions);
+        expect(errors).toHaveLength(0);
+        expect(dto.employeeCode).toBe(expectedCode);
+      }
+    });
+
+    it('rejects employeeCode with internal whitespace, control chars, invalid chars, leading/trailing separators, non-string, or >30 chars', async () => {
+      const invalidCodes: unknown[] = [
+        'EMP 001',
+        'EMP\t001',
+        'EMP\x001',
+        'EMP@001',
+        '-EMP001',
+        '/WEB/01',
+        'WEB/01/',
+        'A'.repeat(31),
+        12345,
+      ];
+      for (const badCode of invalidCodes) {
+        const dto = plainToInstance(CreateEmployeeDto, {
+          ...getValidPayload(),
+          employeeCode: badCode,
+        });
+        const errors = await validate(dto, validatorOptions);
+        expect(errors.some((e) => e.property === 'employeeCode')).toBe(true);
+      }
+    });
+
+    it('rejects employeeCode on UpdateEmployeeDto so employeeCode cannot be changed on edit', async () => {
+      const dto = plainToInstance(UpdateEmployeeDto, {
+        firstName: 'Updated',
+        employeeCode: 'NEW-CODE-01',
+      });
+      const errors = await validate(dto, validatorOptions);
+      const codeError = errors.find((e) => e.property === 'employeeCode');
+      expect(codeError).toBeDefined();
+      expect(codeError?.constraints?.whitelistValidation).toBe(
+        'property employeeCode should not exist',
+      );
+    });
   });
 
   describe('Reject employee-owned fields on CreateEmployeeDto (whitelist/forbidNonWhitelisted)', () => {
@@ -146,6 +220,7 @@ describe('UpdateEmployeeDto Optional Relationship Validation', () => {
 
   it('allows optional boolean isRemoteAllowed on CreateEmployeeDto and UpdateEmployeeDto and rejects non-boolean values', async () => {
     const createValid = plainToInstance(CreateEmployeeDto, {
+      employeeCode: 'EMP-001',
       firstName: 'John',
       lastName: 'Doe',
       workEmail: 'john.doe@company.com',
