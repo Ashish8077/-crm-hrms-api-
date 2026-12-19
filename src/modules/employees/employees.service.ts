@@ -38,8 +38,12 @@ import {
 } from '../audit-logs/constants/audit-log.constant';
 import {
   ActiveEmploymentStatuses,
+  EMPLOYEE_CODE_MAX_LENGTH,
+  EMPLOYEE_CODE_REGEX,
+  EMPLOYEE_CODE_VALIDATION_MESSAGE,
   EmploymentStatus,
   EssSelfServiceAllowedStatuses,
+  normalizeEmployeeCode,
 } from './constants/employee.constant';
 import { CreateEmployeeDto } from './dto/create-employee.dto';
 import { UpdateEmployeeDto } from './dto/update-employee.dto';
@@ -617,11 +621,110 @@ export class EmployeesService {
     }
   }
 
+  private resolveRequiredEmployeeCode(rawCode: unknown): string {
+    if (rawCode === undefined || rawCode === null) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Employee code is required',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    if (typeof rawCode !== 'string') {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Employee code must be a string',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    const normalized = normalizeEmployeeCode(rawCode);
+    if (normalized === '') {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        'Employee code is required',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    if (
+      normalized.length > EMPLOYEE_CODE_MAX_LENGTH ||
+      !EMPLOYEE_CODE_REGEX.test(normalized)
+    ) {
+      throw new AppError(
+        ErrorCode.VALIDATION_ERROR,
+        EMPLOYEE_CODE_VALIDATION_MESSAGE,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    return normalized;
+  }
+
+  private extractMongoDuplicateKeyField(
+    err: unknown,
+  ): 'employeeCode' | 'workEmail' | null {
+    if (!err || typeof err !== 'object') {
+      return null;
+    }
+    const candidate = err as {
+      code?: unknown;
+      keyPattern?: Record<string, unknown>;
+      keyValue?: Record<string, unknown>;
+      message?: unknown;
+      errorResponse?: {
+        code?: unknown;
+        keyPattern?: Record<string, unknown>;
+        keyValue?: Record<string, unknown>;
+        errmsg?: unknown;
+      };
+      cause?: unknown;
+    };
+    const isDuplicate =
+      candidate.code === 11000 ||
+      candidate.errorResponse?.code === 11000 ||
+      (typeof candidate.message === 'string' &&
+        candidate.message.includes('E11000'));
+
+    if (!isDuplicate) {
+      return candidate.cause
+        ? this.extractMongoDuplicateKeyField(candidate.cause)
+        : null;
+    }
+
+    const keyPattern =
+      candidate.keyPattern ?? candidate.errorResponse?.keyPattern ?? {};
+    const keyValue =
+      candidate.keyValue ?? candidate.errorResponse?.keyValue ?? {};
+    const msg =
+      typeof candidate.message === 'string'
+        ? candidate.message
+        : typeof candidate.errorResponse?.errmsg === 'string'
+          ? candidate.errorResponse.errmsg
+          : '';
+
+    if (
+      'employeeCode' in keyPattern ||
+      'employeeCode' in keyValue ||
+      msg.includes('uq_employees_code') ||
+      msg.includes('employeeCode')
+    ) {
+      return 'employeeCode';
+    }
+    if (
+      'workEmail' in keyPattern ||
+      'workEmail' in keyValue ||
+      msg.includes('uq_employees_work_email_active') ||
+      msg.includes('workEmail')
+    ) {
+      return 'workEmail';
+    }
+    return null;
+  }
+
   async create(
     dto: CreateEmployeeDto,
     actorId: Types.ObjectId,
     metadata: ClientMetadata,
   ): Promise<EmployeeResponse> {
+    const employeeCode = this.resolveRequiredEmployeeCode(dto.employeeCode);
+
     const existingEmail = await this.employeeRepository.findByWorkEmail(
       dto.workEmail,
     );
@@ -633,11 +736,10 @@ export class EmployeesService {
       );
     }
 
+    let result: EmployeeResponse | undefined;
     const session = await this.connection.startSession();
-    let result: EmployeeResponse;
-
     try {
-      await session.withTransaction(async (session: ClientSession) => {
+      await session.withTransaction(async (txSession: ClientSession) => {
         await this.validateRelationships(
           new Types.ObjectId(dto.departmentId),
           new Types.ObjectId(dto.designationId),
@@ -647,18 +749,30 @@ export class EmployeesService {
             ? new Types.ObjectId(dto.reportingManagerId)
             : null,
           undefined,
-          { session },
+          { session: txSession },
         );
 
+        const existingCode = await this.employeeRepository.findByCode(
+          employeeCode,
+          undefined,
+          txSession,
+        );
+        if (existingCode) {
+          throw new AppError(
+            ErrorCode.RESOURCE_ALREADY_EXISTS,
+            'Employee code already exists',
+            HttpStatus.CONFLICT,
+          );
+        }
+
         const createData = EmployeeMapper.toCreateData(dto);
-        createData.employeeCode =
-          await this.employeeRepository.getNextEmployeeCode();
+        createData.employeeCode = employeeCode;
         createData.createdBy = actorId;
         createData.updatedBy = actorId;
 
         const employee = await this.employeeRepository.create(
           createData,
-          session,
+          txSession,
         );
 
         const auditLogData = {
@@ -669,12 +783,29 @@ export class EmployeesService {
           details: { after: EmployeeMapper.toResponse(employee) },
           ipAddress: metadata.ipAddress,
           userAgent: metadata.userAgent,
-        }; // Force IDE re-lint
+        };
 
-        await this.auditLogsService.createAuditLog(auditLogData, session);
+        await this.auditLogsService.createAuditLog(auditLogData, txSession);
 
         result = EmployeeMapper.toResponse(employee);
       });
+    } catch (err: unknown) {
+      const duplicateField = this.extractMongoDuplicateKeyField(err);
+      if (duplicateField === 'workEmail') {
+        throw new AppError(
+          ErrorCode.RESOURCE_ALREADY_EXISTS,
+          'Work email already exists',
+          HttpStatus.CONFLICT,
+        );
+      }
+      if (duplicateField === 'employeeCode') {
+        throw new AppError(
+          ErrorCode.RESOURCE_ALREADY_EXISTS,
+          'Employee code already exists',
+          HttpStatus.CONFLICT,
+        );
+      }
+      throw err;
     } finally {
       await session.endSession();
     }
