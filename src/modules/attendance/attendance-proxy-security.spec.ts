@@ -2,6 +2,7 @@
 /* eslint-disable @typescript-eslint/no-unsafe-call */
 /* eslint-disable @typescript-eslint/no-unsafe-member-access */
 import { HttpStatus, INestApplication, VersioningType } from '@nestjs/common';
+import { ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { Types } from 'mongoose';
 import request from 'supertest';
@@ -9,6 +10,7 @@ import { App } from 'supertest/types';
 import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
 import { GlobalExceptionFilter } from '../../common/filters/global-exception.filter';
+import { mapValidationErrors } from '../../common/validation/validation-error.mapper';
 import {
   ExpressTrustProxySetting,
   isIpAllowed,
@@ -22,11 +24,26 @@ import { AttendanceSource } from './constants/attendance.constant';
 import { AttendanceService } from './services/attendance.service';
 import { ShiftService } from './services/shift.service';
 import { WorkModeRequestService } from './services/work-mode-request.service';
+import { ATTENDANCE_IP_POLICY_MESSAGES } from './utils/attendance-ip-policy.util';
 
 describe('Attendance Strict Trusted Proxy Security (HTTP)', () => {
   const testUserId = new Types.ObjectId();
 
   const createTestApp = async (trustProxySetting: ExpressTrustProxySetting) => {
+    const assertOfficeIp = (ipAddress: string | null) => {
+      const allowed = isIpAllowed(ipAddress, [
+        '192.168.1.0/24',
+        '198.51.100.25',
+      ]);
+      if (!allowed) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          ATTENDANCE_IP_POLICY_MESSAGES.UNAUTHORIZED_NETWORK,
+          HttpStatus.FORBIDDEN,
+        );
+      }
+    };
+
     const attendanceService = {
       checkIn: jest.fn(
         (
@@ -34,17 +51,7 @@ describe('Attendance Strict Trusted Proxy Security (HTTP)', () => {
           _dto: unknown,
           metadata: { ipAddress: string | null; userAgent: string | null },
         ) => {
-          const allowed = isIpAllowed(metadata.ipAddress, [
-            '192.168.1.0/24',
-            '198.51.100.25',
-          ]);
-          if (!allowed) {
-            throw new AppError(
-              ErrorCode.FORBIDDEN,
-              `Office punch-in restricted to office Wi-Fi network. Your IP (${metadata.ipAddress ?? 'unknown'}) is not authorized.`,
-              HttpStatus.FORBIDDEN,
-            );
-          }
+          assertOfficeIp(metadata.ipAddress);
           return {
             id: new Types.ObjectId().toString(),
             checkInIp: metadata.ipAddress,
@@ -56,16 +63,36 @@ describe('Attendance Strict Trusted Proxy Security (HTTP)', () => {
           _userId: Types.ObjectId,
           _dto: unknown,
           metadata: { ipAddress: string | null; userAgent: string | null },
-        ) => ({
-          id: new Types.ObjectId().toString(),
-          checkOutIp: metadata.ipAddress,
-          checkOutLocation: {
-            isIpVerified: isIpAllowed(metadata.ipAddress, [
-              '192.168.1.0/24',
-              '198.51.100.25',
-            ]),
-          },
-        }),
+        ) => {
+          assertOfficeIp(metadata.ipAddress);
+          return {
+            id: new Types.ObjectId().toString(),
+            checkOutIp: metadata.ipAddress,
+            checkOutLocation: {
+              isIpVerified: true,
+            },
+          };
+        },
+      ),
+      startBreak: jest.fn(
+        (
+          _userId: Types.ObjectId,
+          _dto: unknown,
+          metadata: { ipAddress: string | null; userAgent: string | null },
+        ) => {
+          assertOfficeIp(metadata.ipAddress);
+          return { id: new Types.ObjectId().toString(), status: 'ON_BREAK' };
+        },
+      ),
+      endBreak: jest.fn(
+        (
+          _userId: Types.ObjectId,
+          _dto: unknown,
+          metadata: { ipAddress: string | null; userAgent: string | null },
+        ) => {
+          assertOfficeIp(metadata.ipAddress);
+          return { id: new Types.ObjectId().toString(), status: 'CHECKED_IN' };
+        },
       ),
     };
 
@@ -96,6 +123,20 @@ describe('Attendance Strict Trusted Proxy Security (HTTP)', () => {
     const app: INestApplication<App> = moduleRef.createNestApplication();
     app.setGlobalPrefix('api');
     app.enableVersioning({ type: VersioningType.URI });
+    app.useGlobalPipes(
+      new ValidationPipe({
+        whitelist: true,
+        forbidNonWhitelisted: true,
+        transform: true,
+        exceptionFactory: (errors) =>
+          new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            'Request validation failed',
+            HttpStatus.BAD_REQUEST,
+            mapValidationErrors(errors),
+          ),
+      }),
+    );
     app.useGlobalFilters(new GlobalExceptionFilter());
     app.use(
       (
@@ -134,9 +175,28 @@ describe('Attendance Strict Trusted Proxy Security (HTTP)', () => {
       const [, , metadata] = attendanceService.checkIn.mock.calls[0];
       expect(metadata.ipAddress).not.toBe('192.168.1.100');
       expect(['127.0.0.1', '::1']).toContain(metadata.ipAddress);
-      expect(res.body.error.message).toContain(
-        `Your IP (${metadata.ipAddress}) is not authorized`,
+      expect(res.body.error.message).toBe(
+        ATTENDANCE_IP_POLICY_MESSAGES.UNAUTHORIZED_NETWORK,
       );
+      expect(res.body.error.message).not.toContain(metadata.ipAddress);
+
+      await request(app.getHttpServer())
+        .post('/api/v1/attendance/check-out')
+        .set('X-Forwarded-For', '192.168.1.100')
+        .send({})
+        .expect(HttpStatus.FORBIDDEN);
+
+      await request(app.getHttpServer())
+        .post('/api/v1/attendance/break/start')
+        .set('X-Forwarded-For', '192.168.1.100')
+        .send({})
+        .expect(HttpStatus.FORBIDDEN);
+
+      await request(app.getHttpServer())
+        .post('/api/v1/attendance/break/end')
+        .set('X-Forwarded-For', '192.168.1.100')
+        .send({})
+        .expect(HttpStatus.FORBIDDEN);
 
       await request(app.getHttpServer())
         .post('/api/v1/attendance/shifts')
@@ -219,21 +279,43 @@ describe('Attendance Strict Trusted Proxy Security (HTTP)', () => {
         .send({ source: AttendanceSource.WEB })
         .expect(HttpStatus.FORBIDDEN);
 
-      expect(unapprovedRes.body.error.message).toContain('203.0.113.99');
+      expect(unapprovedRes.body.error.message).toBe(
+        ATTENDANCE_IP_POLICY_MESSAGES.UNAUTHORIZED_NETWORK,
+      );
       expect(attendanceService.checkIn.mock.calls[1][2].ipAddress).toBe(
         '203.0.113.99',
       );
 
-      const unapprovedCheckOut = await request(app.getHttpServer())
+      await request(app.getHttpServer())
         .post('/api/v1/attendance/check-out')
         .set('X-Forwarded-For', '203.0.113.99')
         .send({})
-        .expect(HttpStatus.OK);
+        .expect(HttpStatus.FORBIDDEN);
 
-      expect(unapprovedCheckOut.body.data.checkOutIp).toBe('203.0.113.99');
-      expect(unapprovedCheckOut.body.data.checkOutLocation.isIpVerified).toBe(
-        false,
-      );
+      await request(app.getHttpServer())
+        .post('/api/v1/attendance/break/start')
+        .set('X-Forwarded-For', '203.0.113.99')
+        .send({})
+        .expect(HttpStatus.FORBIDDEN);
+
+      await request(app.getHttpServer())
+        .post('/api/v1/attendance/break/end')
+        .set('X-Forwarded-For', '203.0.113.99')
+        .send({})
+        .expect(HttpStatus.FORBIDDEN);
+
+      // ValidationPipe forbids clients from smuggled workMode/isRemote flags on checkout or breaks
+      await request(app.getHttpServer())
+        .post('/api/v1/attendance/check-out')
+        .set('X-Forwarded-For', '203.0.113.99')
+        .send({ workMode: 'WORK_FROM_HOME' })
+        .expect(HttpStatus.BAD_REQUEST);
+
+      await request(app.getHttpServer())
+        .post('/api/v1/attendance/break/start')
+        .set('X-Forwarded-For', '203.0.113.99')
+        .send({ workMode: 'ON_DUTY' })
+        .expect(HttpStatus.BAD_REQUEST);
     } finally {
       await app.close();
     }
@@ -266,7 +348,9 @@ describe('Attendance Strict Trusted Proxy Security (HTTP)', () => {
 
       const [, , spoofMeta] = attendanceService.checkIn.mock.calls[1];
       expect(spoofMeta.ipAddress).toBe('198.51.100.77');
-      expect(spoofedRes.body.error.message).toContain('198.51.100.77');
+      expect(spoofedRes.body.error.message).toBe(
+        ATTENDANCE_IP_POLICY_MESSAGES.UNAUTHORIZED_NETWORK,
+      );
     } finally {
       await app.close();
     }

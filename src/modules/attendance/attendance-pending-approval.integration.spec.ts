@@ -48,6 +48,7 @@ import { AuditLogsModule } from '../audit-logs/audit-logs.module';
 import { AuthorizationModule } from '../authorization/authorization.module';
 import { PermissionsGuard } from '../authorization/guards/permissions.guard';
 import { BranchesModule } from '../branches/branches.module';
+import { OfficeVerificationMode } from '../branches/constants/branch.constant';
 import { Branch, BranchDocument } from '../branches/schemas/branch.schema';
 import { EmployeesModule } from '../employees/employees.module';
 import {
@@ -284,6 +285,7 @@ describe('Attendance Module Integration — PENDING_APPROVAL Lifecycle Enforceme
       latitude: 12.9716,
       longitude: 77.5946,
       radiusMeters: 500,
+      verificationMode: OfficeVerificationMode.GPS_ONLY,
       enforceIpCheck: false,
       isActive: true,
     });
