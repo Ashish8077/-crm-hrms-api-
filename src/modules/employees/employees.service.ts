@@ -1448,9 +1448,13 @@ export class EmployeesService {
           );
         }
 
-        if (dto.workEmail && dto.workEmail !== employeeBefore.workEmail) {
+        const normalizedWorkEmail = dto.workEmail?.trim().toLowerCase();
+        const existingWorkEmail = employeeBefore.workEmail
+          ?.trim()
+          .toLowerCase();
+        if (normalizedWorkEmail && normalizedWorkEmail !== existingWorkEmail) {
           const existingEmail = await this.employeeRepository.findByWorkEmail(
-            dto.workEmail,
+            normalizedWorkEmail,
             id,
             session,
           );
@@ -1463,7 +1467,10 @@ export class EmployeesService {
           }
         }
 
-        const updateData = EmployeeMapper.toUpdateData(dto);
+        const normalizedDto = normalizedWorkEmail
+          ? { ...dto, workEmail: normalizedWorkEmail }
+          : dto;
+        const updateData = EmployeeMapper.toUpdateData(normalizedDto);
         const changedFields = getChangedFields(
           updateData,
           employeeBefore as unknown as Record<string, unknown>,
@@ -1607,6 +1614,16 @@ export class EmployeesService {
           changedFields.reportingManagerId !== undefined ||
           changedFields.employmentStatus !== undefined;
       });
+    } catch (err: unknown) {
+      const duplicateField = this.extractMongoDuplicateKeyField(err);
+      if (duplicateField === 'workEmail') {
+        throw new AppError(
+          ErrorCode.RESOURCE_ALREADY_EXISTS,
+          'Work email already exists',
+          HttpStatus.CONFLICT,
+        );
+      }
+      throw err;
     } finally {
       await session.endSession();
     }

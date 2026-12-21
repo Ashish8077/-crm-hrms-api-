@@ -54,7 +54,10 @@ import { UserRepository } from '../../users/repositories/user.repository';
 import { RoleRepository } from '../../roles/repositories/role.repository';
 import { PermissionRepository } from '../../permissions/repositories/permission.repository';
 import { InvitationEmailService } from '../services/invitation-email.service';
-import { EmploymentType } from '../constants/employee.constant';
+import {
+  EmploymentStatus,
+  EmploymentType,
+} from '../constants/employee.constant';
 import { OnboardingStatus } from '../constants/onboarding.constant';
 import { ErrorCode } from '../../../common/errors/error-codes';
 import { CreateEmployeeDto } from '../dto/create-employee.dto';
@@ -492,5 +495,137 @@ describe('EmployeeCode (Mandatory Manual) - Real MongoDB Replica Set Integration
         statusCode: HttpStatus.CONFLICT,
       });
     }
+  });
+
+  it('persists full Edit Employee update payload, preserves immutable employeeCode, enforces workEmail uniqueness, and keeps directory/detail consistent', async () => {
+    if (!connection) return;
+
+    const teamDoc = await teamModel.create({
+      name: `${runPrefix}_EditTeam`,
+      departmentId: deptBId,
+      isActive: true,
+      deletedAt: null,
+    });
+    createdTeamIds.push(teamDoc._id);
+
+    const manager = await service.create(
+      {
+        employeeCode: `${runPrefix}/MGR/01`,
+        firstName: 'Ashish',
+        lastName: 'Manager',
+        workEmail: `${runPrefix.toLowerCase()}.manager@qa.local`,
+        dateOfJoining: new Date('2026-01-10'),
+        departmentId: deptAId.toString(),
+        designationId: desigId.toString(),
+        branchId: branchAId.toString(),
+        employmentType: EmploymentType.FULL_TIME,
+      },
+      actorId,
+      metadata,
+    );
+    createdEmployeeIds.push(new Types.ObjectId(manager.id));
+    await employeeModel.updateOne(
+      { _id: new Types.ObjectId(manager.id) },
+      { $set: { employmentStatus: EmploymentStatus.ACTIVE } },
+    );
+
+    const target = await service.create(
+      {
+        employeeCode: `${runPrefix}/2026/08`,
+        firstName: 'Disha',
+        lastName: 'Tiwari',
+        workEmail: `${runPrefix.toLowerCase()}.disha@qa.local`,
+        dateOfJoining: new Date('2026-02-01'),
+        departmentId: deptAId.toString(),
+        designationId: desigId.toString(),
+        branchId: branchAId.toString(),
+        employmentType: EmploymentType.FULL_TIME,
+        isRemoteAllowed: false,
+      },
+      actorId,
+      metadata,
+    );
+    createdEmployeeIds.push(new Types.ObjectId(target.id));
+
+    const invite = await service.inviteEmployee(
+      new Types.ObjectId(target.id),
+      actorId,
+      metadata,
+    );
+    expect(invite.email).toBe(target.workEmail);
+
+    // Update using exact frontend Edit Employee payload (no employeeCode)
+    const updatedEmail = `${runPrefix.toLowerCase()}.disha.updated@qa.local`;
+    const updated = await service.update(
+      new Types.ObjectId(target.id),
+      {
+        firstName: 'Disha',
+        lastName: 'Sharma',
+        workEmail: updatedEmail,
+        dateOfJoining: new Date('2026-02-15'),
+        departmentId: deptBId.toString(),
+        designationId: desigId.toString(),
+        branchId: branchBId.toString(),
+        teamId: teamDoc._id.toString(),
+        reportingManagerId: manager.id,
+        employmentType: EmploymentType.CONTRACT,
+        isRemoteAllowed: true,
+      },
+      actorId,
+      metadata,
+    );
+
+    expect(updated.employeeCode).toBe(`${runPrefix}/2026/08`);
+    expect(updated.lastName).toBe('Sharma');
+    expect(updated.workEmail).toBe(updatedEmail);
+    expect(updated.departmentId).toBe(deptBId.toString());
+    expect(updated.branchId).toBe(branchBId.toString());
+    expect(updated.teamId).toBe(teamDoc._id.toString());
+    expect(updated.reportingManagerId).toBe(manager.id);
+    expect(updated.employmentType).toBe(EmploymentType.CONTRACT);
+    expect(updated.isRemoteAllowed).toBe(true);
+
+    // Verify fresh MongoDB persistence and directory/detail consistency
+    const persistedDoc = await employeeModel.findById(target.id).lean();
+    expect(persistedDoc?.employeeCode).toBe(`${runPrefix}/2026/08`);
+    expect(persistedDoc?.lastName).toBe('Sharma');
+    expect(persistedDoc?.workEmail).toBe(updatedEmail);
+    expect(persistedDoc?.isRemoteAllowed).toBe(true);
+
+    const detail = await service.getById(new Types.ObjectId(target.id));
+    expect(detail.lastName).toBe('Sharma');
+    expect(detail.employeeCode).toBe(`${runPrefix}/2026/08`);
+
+    const directory = await service.list({
+      search: `${runPrefix}/2026/08`,
+      page: 1,
+      limit: 10,
+    });
+    expect(directory.data).toHaveLength(1);
+    expect(directory.data[0].lastName).toBe('Sharma');
+    expect(directory.data[0].workEmail).toBe(updatedEmail);
+
+    // Duplicate workEmail conflict rejected with 409 and preserves existing record
+    await expect(
+      service.update(
+        new Types.ObjectId(target.id),
+        { workEmail: manager.workEmail },
+        actorId,
+        metadata,
+      ),
+    ).rejects.toMatchObject({
+      code: ErrorCode.RESOURCE_ALREADY_EXISTS,
+      statusCode: HttpStatus.CONFLICT,
+    });
+
+    // Clearing optional teamId and reportingManagerId with null persists cleanly
+    const cleared = await service.update(
+      new Types.ObjectId(target.id),
+      { teamId: null, reportingManagerId: null },
+      actorId,
+      metadata,
+    );
+    expect(cleared.teamId).toBeNull();
+    expect(cleared.reportingManagerId).toBeNull();
   });
 });
