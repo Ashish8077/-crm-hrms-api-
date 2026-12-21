@@ -275,6 +275,34 @@ describe('UpdateEmployeeDto Optional Relationship Validation', () => {
     expect(props).toContain('teamId');
     expect(props).toContain('reportingManagerId');
   });
+
+  it('accepts full frontend Edit Employee payload without employeeCode and rejects employeeCode in update payload', async () => {
+    const editDto = plainToInstance(UpdateEmployeeDto, {
+      firstName: 'Disha',
+      lastName: 'Tiwari Updated',
+      workEmail: 'Disha.Updated@Company.com',
+      dateOfJoining: '2026-04-15',
+      departmentId: validMongoId,
+      designationId: validMongoId,
+      branchId: validMongoId,
+      teamId: validMongoId,
+      reportingManagerId: validMongoId,
+      employmentType: EmploymentType.FULL_TIME,
+      isRemoteAllowed: true,
+    });
+    const editErrors = await validate(editDto, validatorOptions);
+    expect(editErrors).toHaveLength(0);
+    expect(editDto.workEmail).toBe('Disha.Updated@Company.com');
+
+    const withCodeDto = plainToInstance(UpdateEmployeeDto, {
+      firstName: 'Disha',
+      employeeCode: 'SMS/2026/08',
+    });
+    const withCodeErrors = await validate(withCodeDto, validatorOptions);
+    expect(withCodeErrors.some((e) => e.property === 'employeeCode')).toBe(
+      true,
+    );
+  });
 });
 
 describe('LookupEmployeesQueryDto Validation', () => {
