@@ -324,13 +324,21 @@ export class TaskAutomationService implements OnModuleInit {
   // Notification Preferences
   // ─────────────────────────────────────────────────────────────────
 
+  private resolveActorObjectId(user: AuthenticatedUser): Types.ObjectId {
+    if (user.userId instanceof Types.ObjectId) {
+      return user.userId;
+    }
+    return new Types.ObjectId(String(user.userId));
+  }
+
   async getNotificationPreferences(user: AuthenticatedUser) {
+    const actorId = this.resolveActorObjectId(user);
     const pref = await this.prefModel
       .findOneAndUpdate(
-        { userId: user.userId },
+        { userId: actorId },
         {
           $setOnInsert: {
-            userId: user.userId,
+            userId: actorId,
             inAppEnabled: true,
             emailEnabled: false,
             pushEnabled: false,
@@ -363,6 +371,7 @@ export class TaskAutomationService implements OnModuleInit {
     dto: UpdateNotificationPreferenceDto,
     user: AuthenticatedUser,
   ) {
+    const actorId = this.resolveActorObjectId(user);
     const update: Record<string, unknown> = {};
     if (dto.inAppEnabled !== undefined) update.inAppEnabled = dto.inAppEnabled;
     if (dto.emailEnabled !== undefined) update.emailEnabled = dto.emailEnabled;
@@ -379,8 +388,8 @@ export class TaskAutomationService implements OnModuleInit {
 
     const pref = await this.prefModel
       .findOneAndUpdate(
-        { userId: user.userId },
-        { $set: update, $setOnInsert: { userId: user.userId } },
+        { userId: actorId },
+        { $set: update, $setOnInsert: { userId: actorId } },
         { upsert: true, new: true, runValidators: true },
       )
       .lean<NotificationPreference & { _id: Types.ObjectId }>()
@@ -404,31 +413,38 @@ export class TaskAutomationService implements OnModuleInit {
   // ─────────────────────────────────────────────────────────────────
 
   async listMyNotifications(user: AuthenticatedUser, limit = 30) {
+    const actorId = this.resolveActorObjectId(user);
     const safeLimit = Math.min(Math.max(1, limit), 100);
-    const items = await this.notificationModel
-      .find({
-        userId: user.userId,
-        deletedAt: null,
-        status: { $ne: NotificationDeliveryStatus.DISMISSED },
-      })
-      .sort({ createdAt: -1 })
-      .limit(safeLimit)
-      .lean<Array<ActivityNotification & { _id: Types.ObjectId }>>()
-      .exec();
-
-    const unreadCount = await this.notificationModel
-      .countDocuments({
-        userId: user.userId,
-        deletedAt: null,
-        readAt: null,
-        status: {
-          $in: [
-            NotificationDeliveryStatus.DELIVERED,
-            NotificationDeliveryStatus.PENDING,
-          ],
-        },
-      })
-      .exec();
+    const [items, unreadCount] = await Promise.all([
+      this.notificationModel
+        .find({
+          userId: actorId,
+          deletedAt: null,
+          status: {
+            $nin: [
+              NotificationDeliveryStatus.DISMISSED,
+              NotificationDeliveryStatus.PROVIDER_NOT_CONFIGURED,
+            ],
+          },
+        })
+        .sort({ createdAt: -1 })
+        .limit(safeLimit)
+        .lean<Array<ActivityNotification & { _id: Types.ObjectId }>>()
+        .exec(),
+      this.notificationModel
+        .countDocuments({
+          userId: actorId,
+          deletedAt: null,
+          readAt: null,
+          status: {
+            $in: [
+              NotificationDeliveryStatus.DELIVERED,
+              NotificationDeliveryStatus.PENDING,
+            ],
+          },
+        })
+        .exec(),
+    ]);
 
     return {
       unreadCount,
@@ -458,11 +474,12 @@ export class TaskAutomationService implements OnModuleInit {
         HttpStatus.BAD_REQUEST,
       );
     }
+    const actorId = this.resolveActorObjectId(user);
     const updated = await this.notificationModel
       .findOneAndUpdate(
         {
           _id: new Types.ObjectId(id),
-          userId: user.userId,
+          userId: actorId,
           deletedAt: null,
         },
         {
@@ -492,9 +509,20 @@ export class TaskAutomationService implements OnModuleInit {
   }
 
   async markAllNotificationsRead(user: AuthenticatedUser) {
+    const actorId = this.resolveActorObjectId(user);
     const res = await this.notificationModel
       .updateMany(
-        { userId: user.userId, deletedAt: null, readAt: null },
+        {
+          userId: actorId,
+          deletedAt: null,
+          readAt: null,
+          status: {
+            $in: [
+              NotificationDeliveryStatus.DELIVERED,
+              NotificationDeliveryStatus.PENDING,
+            ],
+          },
+        },
         {
           $set: {
             readAt: new Date(),
@@ -514,11 +542,12 @@ export class TaskAutomationService implements OnModuleInit {
         HttpStatus.BAD_REQUEST,
       );
     }
+    const actorId = this.resolveActorObjectId(user);
     const updated = await this.notificationModel
       .findOneAndUpdate(
         {
           _id: new Types.ObjectId(id),
-          userId: user.userId,
+          userId: actorId,
           deletedAt: null,
         },
         {

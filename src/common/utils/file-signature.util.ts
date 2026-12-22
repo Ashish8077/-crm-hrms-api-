@@ -1,10 +1,12 @@
 export const DOCX_MIME_TYPE =
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+export const DOC_MIME_TYPE = 'application/msword';
 
 export const MIME_TO_EXTENSION: Record<string, string> = {
   'application/pdf': '.pdf',
   'image/jpeg': '.jpg',
   'image/png': '.png',
+  [DOC_MIME_TYPE]: '.doc',
   [DOCX_MIME_TYPE]: '.docx',
 };
 
@@ -12,6 +14,7 @@ const ALLOWED_EXTENSIONS_BY_MIME: Record<string, readonly string[]> = {
   'application/pdf': ['.pdf'],
   'image/jpeg': ['.jpg', '.jpeg'],
   'image/png': ['.png'],
+  [DOC_MIME_TYPE]: ['.doc'],
   [DOCX_MIME_TYPE]: ['.docx'],
 };
 
@@ -170,6 +173,21 @@ export function detectMimeTypeFromBuffer(buffer: Buffer): string | null {
     buffer[4] === 0x2d
   ) {
     return 'application/pdf';
+  }
+
+  // Legacy DOC (OLE2 Compound Document magic bytes: D0 CF 11 E0 A1 B1 1A E1)
+  if (
+    buffer.length >= 8 &&
+    buffer[0] === 0xd0 &&
+    buffer[1] === 0xcf &&
+    buffer[2] === 0x11 &&
+    buffer[3] === 0xe0 &&
+    buffer[4] === 0xa1 &&
+    buffer[5] === 0xb1 &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0xe1
+  ) {
+    return DOC_MIME_TYPE;
   }
 
   // OOXML DOCX: ZIP archive with verified Central Directory containing [Content_Types].xml & word/document.xml

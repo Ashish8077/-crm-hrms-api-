@@ -99,6 +99,8 @@ import { PaginatedResult } from '../../../common/pagination/types/pagination.typ
 import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
 import { AuthorizationService } from '../../authorization/authorization.service';
 import { PermissionKeys } from '../../permissions/constants/permission.constant';
+import { CrmNotificationsService } from '../../dashboard/services/crm-notifications.service';
+import { NotificationCategory } from '../../tasks/schemas/activity-notification.schema';
 
 @Injectable()
 export class AttendanceService {
@@ -127,6 +129,8 @@ export class AttendanceService {
     @Optional()
     @Inject(forwardRef(() => PayrollPeriodRepository))
     private readonly payrollPeriodRepository?: PayrollPeriodRepository,
+    @Optional()
+    private readonly crmNotificationsService?: CrmNotificationsService,
   ) {}
 
   private async assertAttendanceDateNotInLockedPayroll(
@@ -1761,6 +1765,22 @@ export class AttendanceService {
       await session.endSession();
     }
 
+    if (isLate && this.crmNotificationsService && employee.reportingManagerId) {
+      const recipients =
+        await this.crmNotificationsService.resolveManagerAndApproverUserIds({
+          reportingManagerEmployeeId: employee.reportingManagerId,
+        });
+      await this.crmNotificationsService.notifyManyUsersSafe(recipients, {
+        actorUserId: actorId,
+        category: NotificationCategory.ATTENDANCE_UPDATED,
+        title: `Late Check-In (${attendanceDate})`,
+        message: `An employee recorded a late check-in (${lateMinutes} min) on ${attendanceDate}.`,
+        entityType: 'Attendance',
+        entityId: saved!._id,
+        idempotencyKey: `att:late:${saved!._id.toString()}`,
+      });
+    }
+
     return AttendanceMapper.toResponse(saved!);
   }
 
@@ -2039,6 +2059,23 @@ export class AttendanceService {
       throw error;
     } finally {
       await session.endSession();
+    }
+
+    if (
+      this.crmNotificationsService &&
+      targetEmployee.userId &&
+      !new Types.ObjectId(targetEmployee.userId).equals(actorId)
+    ) {
+      await this.crmNotificationsService.notifyUserSafe({
+        recipientUserId: targetEmployee.userId,
+        actorUserId: actorId,
+        category: NotificationCategory.ATTENDANCE_UPDATED,
+        title: `Attendance Recorded (${dto.attendanceDate})`,
+        message: `HR/Admin recorded attendance entry for ${dto.attendanceDate}.`,
+        entityType: 'Attendance',
+        entityId: saved!._id,
+        idempotencyKey: `att:manual:${saved!._id.toString()}`,
+      });
     }
 
     return AttendanceMapper.toResponse(saved!);
@@ -2336,6 +2373,27 @@ export class AttendanceService {
       });
     } finally {
       await session.endSession();
+    }
+
+    if (
+      checkOutVerification.checkoutNeedsReview &&
+      this.crmNotificationsService &&
+      employee.reportingManagerId
+    ) {
+      const recipients =
+        await this.crmNotificationsService.resolveManagerAndApproverUserIds({
+          reportingManagerEmployeeId: employee.reportingManagerId,
+          alwaysIncludePermissionKeys: [PermissionKeys.ATTENDANCE_APPROVE],
+        });
+      await this.crmNotificationsService.notifyManyUsersSafe(recipients, {
+        actorUserId: actorId,
+        category: NotificationCategory.ATTENDANCE_UPDATED,
+        title: `Check-Out Requires Review (${attendance.attendanceDate})`,
+        message: `Employee check-out on ${attendance.attendanceDate} was flagged for attendance review.`,
+        entityType: 'Attendance',
+        entityId: updated!._id,
+        idempotencyKey: `att:checkout-review:${updated!._id.toString()}`,
+      });
     }
 
     return AttendanceMapper.toResponse(updated!);
@@ -3175,46 +3233,22 @@ export class AttendanceService {
       await session.endSession();
     }
 
-    // =========================================================================
-    // TODO: [Notification / Queue Integration] - Regularization Request Submitted
-    // =========================================================================
-    // Place notification dispatch here (outside the DB transaction to prevent
-    // holding open MongoDB connections or sending emails on rolled-back transactions).
-    //
-    // Implementation Blueprint for next AI / Developer:
-    // 1. Target Recipients:
-    //    - Employee's Reporting Manager: employee.reportingManagerId (via EmployeeRepository)
-    //    - HR Department / Attendance Admins: Users with ATTENDANCE_APPROVE permission
-    // 2. Notification Channels:
-    //    - Email: Manager action request with employee name, date, requested times, and direct action links
-    //    - Push Notification: FCM / WebPush notification to manager mobile & web dashboard
-    // 3. Recommended Dispatch Pattern:
-    //    await this.eventEmitter.emitAsync('attendance.regularization.created', {
-    //      eventId: uuidv4(),
-    //      eventType: 'ATTENDANCE_REGULARIZATION_CREATED',
-    //      timestamp: new Date().toISOString(),
-    //      recipientIds: [
-    //        ...(employee.reportingManagerId ? [employee.reportingManagerId.toString()] : []),
-    //      ],
-    //      data: {
-    //        regularizationId: created!._id.toString(),
-    //        employeeId: employee._id.toString(),
-    //        employeeName: `${employee.firstName} ${employee.lastName}`,
-    //        attendanceDate: dto.attendanceDate,
-    //        type: created!.type,
-    //        reason: created!.reason,
-    //        requestedCheckInTime: effectiveCheckIn.toISOString(),
-    //        requestedCheckOutTime: effectiveCheckOut.toISOString(),
-    //        originalCheckInTime: originalCheckInTime ? originalCheckInTime.toISOString() : null,
-    //        originalCheckOutTime: originalCheckOutTime ? originalCheckOutTime.toISOString() : null,
-    //      },
-    //      actionUrls: {
-    //        approveUrl: `/api/v1/attendance/regularizations/${created!._id}/approve`,
-    //        rejectUrl: `/api/v1/attendance/regularizations/${created!._id}/reject`,
-    //        webDashboardUrl: `/dashboard/attendance/regularizations/${created!._id}`,
-    //      },
-    //    });
-    // =========================================================================
+    if (this.crmNotificationsService) {
+      const approvers =
+        await this.crmNotificationsService.resolveManagerAndApproverUserIds({
+          reportingManagerEmployeeId: employee.reportingManagerId,
+          alwaysIncludePermissionKeys: [PermissionKeys.ATTENDANCE_APPROVE],
+        });
+      await this.crmNotificationsService.notifyManyUsersSafe(approvers, {
+        actorUserId: actorId,
+        category: NotificationCategory.ATTENDANCE_REGULARIZATION,
+        title: `Regularization Request (${dto.attendanceDate})`,
+        message: `Attendance regularization (${created!.type}) submitted for ${dto.attendanceDate}.`,
+        entityType: 'AttendanceRegularization',
+        entityId: created!._id,
+        idempotencyKey: `att:reg:req:${created!._id.toString()}`,
+      });
+    }
 
     return AttendanceRegularizationMapper.toResponse(created!);
   }
@@ -3702,37 +3736,16 @@ export class AttendanceService {
       await session.endSession();
     }
 
-    // =========================================================================
-    // TODO: [Notification / Queue Integration] - Regularization Request Approved
-    // =========================================================================
-    // Place notification dispatch here (outside DB transaction).
-    //
-    // Implementation Blueprint for next AI / Developer:
-    // 1. Target Recipients:
-    //    - Requesting Employee: regularization.employeeId
-    // 2. Notification Channels:
-    //    - Email: Regularization approval notice with updated attendance card & work hours
-    //    - Push Notification: FCM notification: "Your attendance regularization for {date} was approved"
-    // 3. Recommended Dispatch Pattern:
-    //    await this.eventEmitter.emitAsync('attendance.regularization.approved', {
-    //      eventId: uuidv4(),
-    //      eventType: 'ATTENDANCE_REGULARIZATION_APPROVED',
-    //      timestamp: new Date().toISOString(),
-    //      recipientIds: [regularization.employeeId.toString()],
-    //      data: {
-    //        regularizationId: id.toString(),
-    //        attendanceDate: regularization.attendanceDate,
-    //        reviewedBy: approverEmployee._id.toString(),
-    //        approverName: `${approverEmployee.firstName} ${approverEmployee.lastName}`,
-    //        reviewRemarks: effectiveRemarks ?? null,
-    //      },
-    //      metadata: {
-    //        notificationTitle: 'Attendance Regularization Approved',
-    //        notificationBody: `Your attendance for ${regularization.attendanceDate} has been regularized and approved.`,
-    //        webDashboardUrl: `/dashboard/attendance?date=${regularization.attendanceDate}`,
-    //      },
-    //    });
-    // =========================================================================
+    await this.crmNotificationsService?.notifyUserSafe({
+      recipientUserId: requestedEmployee.userId,
+      actorUserId: actorId,
+      category: NotificationCategory.ATTENDANCE_REGULARIZATION,
+      title: `Attendance Regularization Approved (${regularization.attendanceDate})`,
+      message: `Your attendance regularization for ${regularization.attendanceDate} was approved.`,
+      entityType: 'AttendanceRegularization',
+      entityId: updatedReg!._id,
+      idempotencyKey: `att:reg:app:${updatedReg!._id.toString()}`,
+    });
 
     return AttendanceRegularizationMapper.toResponse(updatedReg!);
   }
@@ -3776,7 +3789,7 @@ export class AttendanceService {
       );
     }
 
-    await this.authorizeRegularizationDecision(
+    const requestedEmployee = await this.authorizeRegularizationDecision(
       actorId,
       regularization.employeeId,
       'reject',
@@ -3825,37 +3838,16 @@ export class AttendanceService {
       await session.endSession();
     }
 
-    // =========================================================================
-    // TODO: [Notification / Queue Integration] - Regularization Request Rejected
-    // =========================================================================
-    // Place notification dispatch here (outside DB transaction).
-    //
-    // Implementation Blueprint for next AI / Developer:
-    // 1. Target Recipients:
-    //    - Requesting Employee: regularization.employeeId
-    // 2. Notification Channels:
-    //    - Email: Regularization rejection notice with manager's required reason & resubmission guidance
-    //    - Push Notification: FCM alert: "Your regularization request for {date} was rejected: {reason}"
-    // 3. Recommended Dispatch Pattern:
-    //    await this.eventEmitter.emitAsync('attendance.regularization.rejected', {
-    //      eventId: uuidv4(),
-    //      eventType: 'ATTENDANCE_REGULARIZATION_REJECTED',
-    //      timestamp: new Date().toISOString(),
-    //      recipientIds: [regularization.employeeId.toString()],
-    //      data: {
-    //        regularizationId: id.toString(),
-    //        attendanceDate: regularization.attendanceDate,
-    //        reviewedBy: approverEmployee._id.toString(),
-    //        approverName: `${approverEmployee.firstName} ${approverEmployee.lastName}`,
-    //        rejectionReason: effectiveRemarks,
-    //      },
-    //      metadata: {
-    //        notificationTitle: 'Attendance Regularization Rejected',
-    //        notificationBody: `Your attendance regularization for ${regularization.attendanceDate} was rejected. Reason: ${effectiveRemarks}`,
-    //        webDashboardUrl: `/dashboard/attendance/regularizations/${id}`,
-    //      },
-    //    });
-    // =========================================================================
+    await this.crmNotificationsService?.notifyUserSafe({
+      recipientUserId: requestedEmployee.userId,
+      actorUserId: actorId,
+      category: NotificationCategory.ATTENDANCE_REGULARIZATION,
+      title: `Attendance Regularization Rejected (${regularization.attendanceDate})`,
+      message: `Your attendance regularization for ${regularization.attendanceDate} was rejected.`,
+      entityType: 'AttendanceRegularization',
+      entityId: updatedReg!._id,
+      idempotencyKey: `att:reg:rej:${updatedReg!._id.toString()}`,
+    });
 
     return AttendanceRegularizationMapper.toResponse(updatedReg!);
   }

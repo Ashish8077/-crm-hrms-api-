@@ -87,6 +87,8 @@ import { CalendarQueryDto } from '../dto/calendar-query.dto';
 import { OrganizationCalendarQueryDto } from '../dto/organization-calendar-query.dto';
 import { PayrollPeriodRepository } from '../../payroll-periods/repositories/payroll-period.repository';
 import { ProcessCarryForwardDto } from '../dto/process-carry-forward.dto';
+import { CrmNotificationsService } from '../../dashboard/services/crm-notifications.service';
+import { NotificationCategory } from '../../tasks/schemas/activity-notification.schema';
 
 export interface ClientMetadata {
   ipAddress: string | null;
@@ -113,6 +115,8 @@ export class LeavesService {
     @InjectConnection() private readonly connection: Connection,
     @Optional() private readonly weeklyOffService?: WeeklyOffService,
     @Optional() private readonly payrollPeriodRepo?: PayrollPeriodRepository,
+    @Optional()
+    private readonly crmNotificationsService?: CrmNotificationsService,
   ) {}
 
   // ===========================================================================
@@ -1326,6 +1330,18 @@ export class LeavesService {
           s,
         );
       });
+
+      await this.crmNotificationsService?.notifyUserSafe({
+        recipientUserId: employee.userId,
+        actorUserId: actorId,
+        category: NotificationCategory.LEAVE_BALANCE_UPDATED,
+        title: `Leave Allocated (${dto.year})`,
+        message: `${dto.days} day(s) of ${leaveType.name} allocated for ${dto.year}.`,
+        entityType: 'LeaveBalance',
+        entityId: balance._id,
+        idempotencyKey: `leave:alloc:${balance._id.toString()}`,
+      });
+
       return [balance];
     } catch (error: unknown) {
       if (this.isMongoDuplicateKeyError(error)) {
@@ -1521,6 +1537,18 @@ export class LeavesService {
           s,
         );
       });
+
+      await this.crmNotificationsService?.notifyUserSafe({
+        recipientUserId: employee.userId,
+        actorUserId: actorId,
+        category: NotificationCategory.LEAVE_BALANCE_UPDATED,
+        title: `Leave Balance Updated (${dto.year})`,
+        message: `Your ${leaveType.name} balance for ${dto.year} was ${dto.adjustmentType === 'CREDIT' ? 'credited' : 'debited'} by ${dto.days} day(s).`,
+        entityType: 'LeaveBalance',
+        entityId: updatedBalance._id,
+        idempotencyKey: `leave:adj:${updatedBalance._id.toString()}:${updatedBalance.updatedAt?.getTime() ?? Date.now()}`,
+      });
+
       return updatedBalance;
     } finally {
       await session.endSession();
@@ -2035,6 +2063,23 @@ export class LeavesService {
           s,
         );
       });
+
+      if (this.crmNotificationsService) {
+        const approvers =
+          await this.crmNotificationsService.resolveManagerAndApproverUserIds({
+            reportingManagerEmployeeId: employee.reportingManagerId,
+            fallbackPermissionKeys: [PermissionKeys.LEAVE_REQUESTS_APPROVE],
+          });
+        await this.crmNotificationsService.notifyManyUsersSafe(approvers, {
+          actorUserId: userId,
+          category: NotificationCategory.LEAVE_REQUEST,
+          title: `Leave Request (${dto.startDate} to ${dto.endDate})`,
+          message: `New leave request (${calcResult.totalDays} day(s)) awaiting review.`,
+          entityType: 'LeaveRequest',
+          entityId: createdRequest._id,
+          idempotencyKey: `leave:req:${createdRequest._id.toString()}`,
+        });
+      }
 
       return createdRequest;
     } finally {
@@ -2693,6 +2738,18 @@ export class LeavesService {
           s,
         );
       });
+
+      await this.crmNotificationsService?.notifyUserSafe({
+        recipientUserId: targetEmployee.userId,
+        actorUserId: actorId,
+        category: NotificationCategory.LEAVE_REQUEST,
+        title: `Leave Approved (${request.startDate} to ${request.endDate})`,
+        message: `Your leave request (${request.startDate} to ${request.endDate}) has been approved.`,
+        entityType: 'LeaveRequest',
+        entityId: updatedRequest._id,
+        idempotencyKey: `leave:app:${updatedRequest._id.toString()}`,
+      });
+
       return updatedRequest;
     } finally {
       await session.endSession();
@@ -2836,6 +2893,18 @@ export class LeavesService {
           s,
         );
       });
+
+      await this.crmNotificationsService?.notifyUserSafe({
+        recipientUserId: targetEmployee.userId,
+        actorUserId: actorId,
+        category: NotificationCategory.LEAVE_REQUEST,
+        title: `Leave Rejected (${request.startDate} to ${request.endDate})`,
+        message: `Your leave request (${request.startDate} to ${request.endDate}) was rejected.`,
+        entityType: 'LeaveRequest',
+        entityId: updatedRequest._id,
+        idempotencyKey: `leave:rej:${updatedRequest._id.toString()}`,
+      });
+
       return updatedRequest;
     } finally {
       await session.endSession();
@@ -2976,6 +3045,35 @@ export class LeavesService {
             s,
           );
         });
+
+        if (this.crmNotificationsService) {
+          const approvers =
+            await this.crmNotificationsService.resolveManagerAndApproverUserIds(
+              {
+                reportingManagerEmployeeId: request.reportingManagerId,
+                fallbackPermissionKeys: [PermissionKeys.LEAVE_REQUESTS_APPROVE],
+              },
+            );
+          const notifyIds = [...approvers];
+          if (!isOwner) {
+            const empMap =
+              await this.crmNotificationsService.resolveEmployeeUserIds([
+                request.employeeId,
+              ]);
+            const empUserId = empMap.get(request.employeeId.toString());
+            if (empUserId) notifyIds.push(empUserId);
+          }
+          await this.crmNotificationsService.notifyManyUsersSafe(notifyIds, {
+            actorUserId: userId,
+            category: NotificationCategory.LEAVE_REQUEST,
+            title: `Leave Request Cancelled (${request.startDate} to ${request.endDate})`,
+            message: `Pending leave request (${request.startDate} to ${request.endDate}) was cancelled.`,
+            entityType: 'LeaveRequest',
+            entityId: cancelled._id,
+            idempotencyKey: `leave:cancel:pending:${cancelled._id.toString()}`,
+          });
+        }
+
         return cancelled;
       } finally {
         await session.endSession();
@@ -3061,6 +3159,35 @@ export class LeavesService {
             s,
           );
         });
+
+        if (this.crmNotificationsService) {
+          const approvers =
+            await this.crmNotificationsService.resolveManagerAndApproverUserIds(
+              {
+                reportingManagerEmployeeId: request.reportingManagerId,
+                fallbackPermissionKeys: [PermissionKeys.LEAVE_REQUESTS_APPROVE],
+              },
+            );
+          const notifyIds = [...approvers];
+          if (!isOwner) {
+            const empMap =
+              await this.crmNotificationsService.resolveEmployeeUserIds([
+                request.employeeId,
+              ]);
+            const empUserId = empMap.get(request.employeeId.toString());
+            if (empUserId) notifyIds.push(empUserId);
+          }
+          await this.crmNotificationsService.notifyManyUsersSafe(notifyIds, {
+            actorUserId: userId,
+            category: NotificationCategory.LEAVE_REQUEST,
+            title: `Approved Leave Cancelled (${request.startDate} to ${request.endDate})`,
+            message: `Approved leave (${request.startDate} to ${request.endDate}) was cancelled.`,
+            entityType: 'LeaveRequest',
+            entityId: cancelled._id,
+            idempotencyKey: `leave:cancel:approved:${cancelled._id.toString()}`,
+          });
+        }
+
         return cancelled;
       } finally {
         await session.endSession();
@@ -3128,6 +3255,29 @@ export class LeavesService {
             s,
           );
         });
+
+        if (this.crmNotificationsService) {
+          const approvers =
+            await this.crmNotificationsService.resolveManagerAndApproverUserIds(
+              {
+                reportingManagerEmployeeId: request.reportingManagerId,
+                alwaysIncludePermissionKeys: [
+                  PermissionKeys.LEAVE_BALANCES_ADJUST,
+                  PermissionKeys.LEAVE_REQUESTS_APPROVE,
+                ],
+              },
+            );
+          await this.crmNotificationsService.notifyManyUsersSafe(approvers, {
+            actorUserId: userId,
+            category: NotificationCategory.LEAVE_REQUEST,
+            title: `Leave Cancellation Reconciliation Required`,
+            message: `Leave cancellation requested (${request.startDate} to ${request.endDate}) requires HR reconciliation.`,
+            entityType: 'LeaveRequest',
+            entityId: requested._id,
+            idempotencyKey: `leave:cancel-req:${requested._id.toString()}`,
+          });
+        }
+
         return requested;
       } finally {
         await session.endSession();
@@ -3318,6 +3468,18 @@ export class LeavesService {
             s,
           );
         });
+
+        await this.crmNotificationsService?.notifyUserSafe({
+          recipientUserId: targetEmployee.userId,
+          actorUserId: actorId,
+          category: NotificationCategory.LEAVE_REQUEST,
+          title: `Leave Cancellation Rejected (${request.startDate} to ${request.endDate})`,
+          message: `Your leave cancellation request (${request.startDate} to ${request.endDate}) was rejected.`,
+          entityType: 'LeaveRequest',
+          entityId: rejected._id,
+          idempotencyKey: `leave:reconcile:reject:${rejected._id.toString()}`,
+        });
+
         return rejected;
       } finally {
         await session.endSession();
@@ -3867,6 +4029,18 @@ export class LeavesService {
           s,
         );
       });
+
+      await this.crmNotificationsService?.notifyUserSafe({
+        recipientUserId: targetEmployee.userId,
+        actorUserId: actorId,
+        category: NotificationCategory.LEAVE_REQUEST,
+        title: `Leave Cancellation Reconciled (${request.startDate} to ${request.endDate})`,
+        message: `Your leave cancellation request (${request.startDate} to ${request.endDate}) was reconciled (${totalRefundedDays} day(s) refunded).`,
+        entityType: 'LeaveRequest',
+        entityId: reconciledRequest._id,
+        idempotencyKey: `leave:reconcile:approve:${reconciledRequest._id.toString()}`,
+      });
+
       return reconciledRequest;
     } finally {
       await session.endSession();

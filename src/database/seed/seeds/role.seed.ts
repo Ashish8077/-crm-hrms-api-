@@ -303,6 +303,105 @@ export const DEFAULT_SALES_ROLES: SystemRoleDefinition[] = [
   },
 ];
 
+export const DEFAULT_RECRUITMENT_ROLES: SystemRoleDefinition[] = [
+  {
+    key: SystemRole.HR_MANAGER,
+    name: 'HR Manager',
+    description:
+      'Team and client-scoped HR Manager overseeing recruitment tasks, candidates, shortlisting, interviews, internal requests, and team follow-ups',
+    permissionKeys: [
+      ...DEFAULT_EMPLOYEE_PERMISSION_KEYS,
+      PermissionKeys.EMPLOYEES_VIEW,
+      'departments.view',
+      'designations.view',
+      'branches.view',
+      'teams.view',
+      PermissionKeys.RECRUITMENT_CLIENTS_VIEW,
+      PermissionKeys.RECRUITMENT_CLIENTS_CREATE,
+      PermissionKeys.RECRUITMENT_CLIENTS_UPDATE,
+      PermissionKeys.RECRUITMENT_CLIENTS_MANAGE,
+      PermissionKeys.RECRUITMENT_JOBS_VIEW,
+      PermissionKeys.RECRUITMENT_JOBS_CREATE,
+      PermissionKeys.RECRUITMENT_JOBS_UPDATE,
+      PermissionKeys.RECRUITMENT_JOBS_CLOSE,
+      PermissionKeys.RECRUITMENT_TASKS_VIEW,
+      PermissionKeys.RECRUITMENT_TASKS_CREATE,
+      PermissionKeys.RECRUITMENT_TASKS_UPDATE,
+      PermissionKeys.RECRUITMENT_TASKS_ASSIGN,
+      PermissionKeys.RECRUITMENT_TASKS_REASSIGN,
+      PermissionKeys.RECRUITMENT_TASKS_CANCEL,
+      PermissionKeys.RECRUITMENT_TASKS_MONITOR,
+      PermissionKeys.RECRUITMENT_CANDIDATES_VIEW,
+      PermissionKeys.RECRUITMENT_CANDIDATES_CREATE,
+      PermissionKeys.RECRUITMENT_CANDIDATES_UPDATE,
+      PermissionKeys.RECRUITMENT_CANDIDATES_IMPORT,
+      PermissionKeys.RECRUITMENT_CANDIDATES_EXPORT,
+      PermissionKeys.RECRUITMENT_ASSIGNMENTS_VIEW,
+      PermissionKeys.RECRUITMENT_ASSIGNMENTS_CREATE,
+      PermissionKeys.RECRUITMENT_ASSIGNMENTS_BULK,
+      PermissionKeys.RECRUITMENT_ASSIGNMENTS_REASSIGN,
+      PermissionKeys.RECRUITMENT_CALLING_VIEW,
+      PermissionKeys.RECRUITMENT_SCREENING_VIEW,
+      PermissionKeys.RECRUITMENT_SCREENING_REVIEW,
+      PermissionKeys.RECRUITMENT_RESUME_VIEW,
+      PermissionKeys.RECRUITMENT_RESUME_UPLOAD,
+      PermissionKeys.RECRUITMENT_RESUME_DOWNLOAD,
+      PermissionKeys.RECRUITMENT_INTERVIEWS_VIEW,
+      PermissionKeys.RECRUITMENT_INTERVIEWS_CREATE,
+      PermissionKeys.RECRUITMENT_INTERVIEWS_UPDATE,
+      PermissionKeys.RECRUITMENT_INTERVIEWS_FEEDBACK,
+      PermissionKeys.RECRUITMENT_FOLLOWUPS_VIEW,
+      PermissionKeys.RECRUITMENT_FOLLOWUPS_CREATE,
+      PermissionKeys.RECRUITMENT_FOLLOWUPS_UPDATE,
+      PermissionKeys.RECRUITMENT_FOLLOWUPS_ASSIGN,
+      PermissionKeys.RECRUITMENT_FOLLOWUPS_REASSIGN,
+      PermissionKeys.RECRUITMENT_INTERNAL_FOLLOWUPS_VIEW,
+      PermissionKeys.RECRUITMENT_INTERNAL_FOLLOWUPS_RESPOND,
+      PermissionKeys.RECRUITMENT_INTERNAL_FOLLOWUPS_REASSIGN,
+      PermissionKeys.RECRUITMENT_INTERNAL_FOLLOWUPS_CLOSE,
+      PermissionKeys.RECRUITMENT_INTERNAL_FOLLOWUPS_REOPEN,
+      PermissionKeys.RECRUITMENT_REPORTS_VIEW,
+      PermissionKeys.RECRUITMENT_AUDIT_VIEW,
+    ],
+  },
+  {
+    key: SystemRole.HR_EXECUTIVE,
+    name: 'HR Executive',
+    description:
+      'Assigned recruitment executive handling independent sourcing, phone calling, screening, resume uploads, shortlist recommendations, and two-way follow-ups',
+    permissionKeys: [
+      ...DEFAULT_EMPLOYEE_PERMISSION_KEYS,
+      PermissionKeys.RECRUITMENT_CLIENTS_VIEW,
+      PermissionKeys.RECRUITMENT_JOBS_VIEW,
+      PermissionKeys.RECRUITMENT_TASKS_VIEW,
+      PermissionKeys.RECRUITMENT_TASKS_UPDATE,
+      PermissionKeys.RECRUITMENT_CANDIDATES_VIEW,
+      PermissionKeys.RECRUITMENT_CANDIDATES_CREATE,
+      PermissionKeys.RECRUITMENT_CANDIDATES_UPDATE,
+      PermissionKeys.RECRUITMENT_ASSIGNMENTS_VIEW,
+      PermissionKeys.RECRUITMENT_CALLING_VIEW,
+      PermissionKeys.RECRUITMENT_CALLING_SUBMIT,
+      PermissionKeys.RECRUITMENT_SCREENING_VIEW,
+      PermissionKeys.RECRUITMENT_SCREENING_CREATE,
+      PermissionKeys.RECRUITMENT_SCREENING_UPDATE,
+      PermissionKeys.RECRUITMENT_RESUME_VIEW,
+      PermissionKeys.RECRUITMENT_RESUME_UPLOAD,
+      PermissionKeys.RECRUITMENT_RESUME_DOWNLOAD,
+      PermissionKeys.RECRUITMENT_INTERVIEWS_VIEW,
+      PermissionKeys.RECRUITMENT_INTERVIEWS_CREATE,
+      PermissionKeys.RECRUITMENT_INTERVIEWS_UPDATE,
+      PermissionKeys.RECRUITMENT_FOLLOWUPS_VIEW,
+      PermissionKeys.RECRUITMENT_FOLLOWUPS_CREATE,
+      PermissionKeys.RECRUITMENT_FOLLOWUPS_UPDATE,
+      PermissionKeys.RECRUITMENT_FOLLOWUPS_COMPLETE,
+      PermissionKeys.RECRUITMENT_INTERNAL_FOLLOWUPS_VIEW,
+      PermissionKeys.RECRUITMENT_INTERNAL_FOLLOWUPS_CREATE,
+      PermissionKeys.RECRUITMENT_INTERNAL_FOLLOWUPS_REOPEN,
+      PermissionKeys.RECRUITMENT_AUDIT_VIEW,
+    ],
+  },
+];
+
 export class RoleSeed {
   private readonly logger = new Logger(RoleSeed.name);
 
@@ -397,7 +496,10 @@ export class RoleSeed {
     // 5. Seed baseline customizable Sales hierarchy roles only when their catalog exists
     // Uses $setOnInsert so Super Admin runtime edits are never overwritten by seeds.
     const salesOps: AnyBulkWriteOperation<Role>[] = [];
-    for (const roleDef of DEFAULT_SALES_ROLES) {
+    for (const roleDef of [
+      ...DEFAULT_SALES_ROLES,
+      ...DEFAULT_RECRUITMENT_ROLES,
+    ]) {
       const keys =
         roleDef.permissionKeys === 'ALL' ? [] : roleDef.permissionKeys;
       const resolvedIds: Types.ObjectId[] = [];

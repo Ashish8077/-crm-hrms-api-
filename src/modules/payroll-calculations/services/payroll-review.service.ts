@@ -1,4 +1,10 @@
-import { HttpStatus, Inject, Injectable, forwardRef } from '@nestjs/common';
+import {
+  HttpStatus,
+  Inject,
+  Injectable,
+  Optional,
+  forwardRef,
+} from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { ClientSession, Connection, Types } from 'mongoose';
 import { AppError } from '../../../common/errors/app-error';
@@ -12,6 +18,9 @@ import {
   AuditAction,
   AuditTargetModel,
 } from '../../audit-logs/constants/audit-log.constant';
+import { CrmNotificationsService } from '../../dashboard/services/crm-notifications.service';
+import { NotificationCategory } from '../../tasks/schemas/activity-notification.schema';
+import { PermissionKeys } from '../../permissions/constants/permission.constant';
 import { PAYROLL_CONFIGURATION_DEFAULTS } from '../../payroll-configuration/constants/payroll-configuration.constant';
 import { PayrollCalculationRuleRepository } from '../../payroll-configuration/repositories/payroll-calculation-rule.repository';
 import { PayrollSettingsRepository } from '../../payroll-configuration/repositories/payroll-settings.repository';
@@ -57,6 +66,8 @@ export class PayrollReviewService {
     @Inject(forwardRef(() => PayrollPeriodsService))
     private readonly payrollPeriodsService: PayrollPeriodsService,
     private readonly auditLogsService: AuditLogsService,
+    @Optional()
+    private readonly crmNotificationsService?: CrmNotificationsService,
   ) {}
 
   async getReviewSummary(
@@ -680,6 +691,23 @@ export class PayrollReviewService {
         calculationVersionsApproved: aggregated.versionCounts,
       };
     });
+
+    if (this.crmNotificationsService) {
+      const recipients =
+        await this.crmNotificationsService.resolveActiveUserIdsByPermissions([
+          PermissionKeys.PAYROLL_PERIODS_EDIT,
+          PermissionKeys.PAYSLIPS_CREATE,
+        ]);
+      await this.crmNotificationsService.notifyManyUsersSafe(recipients, {
+        actorUserId: actorId,
+        category: NotificationCategory.PAYROLL_PERIOD_UPDATED,
+        title: `Payroll Approved (${txOutcome.approvedPeriod.periodCode})`,
+        message: `Payroll period ${txOutcome.approvedPeriod.periodCode} was approved (${txOutcome.approvedRecordsCount + txOutcome.alreadyApprovedRecordsCount} record(s)) and is ready for finalization.`,
+        entityType: 'PayrollPeriod',
+        entityId: txOutcome.approvedPeriod._id,
+        idempotencyKey: `payroll:approved:${txOutcome.approvedPeriod._id.toString()}:v${txOutcome.approvedPeriod.__v ?? 0}`,
+      });
+    }
 
     return {
       payrollPeriodId: txOutcome.approvedPeriod._id.toHexString(),

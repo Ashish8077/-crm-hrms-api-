@@ -48,6 +48,8 @@ import { UpdateCompOffConfigDto } from '../dto/update-comp-off-config.dto';
 import { CompOffConfigurationRepository } from '../repositories/comp-off-configuration.repository';
 import { BranchRepository } from '../../branches/repositories/branch.repository';
 import { ATTENDANCE_CONSTANTS } from '../../attendance/constants/attendance.constant';
+import { CrmNotificationsService } from '../../dashboard/services/crm-notifications.service';
+import { NotificationCategory } from '../../tasks/schemas/activity-notification.schema';
 
 export interface CompOffConfigurationResponse {
   id: string | null;
@@ -87,6 +89,8 @@ export class CompOffService {
     private readonly compOffConfigRepo?: CompOffConfigurationRepository,
     @Optional()
     private readonly branchRepo?: BranchRepository,
+    @Optional()
+    private readonly crmNotificationsService?: CrmNotificationsService,
   ) {}
 
   private getDefaultConfigurationValues() {
@@ -431,6 +435,23 @@ export class CompOffService {
       },
     });
 
+    if (this.crmNotificationsService) {
+      const approvers =
+        await this.crmNotificationsService.resolveManagerAndApproverUserIds({
+          reportingManagerEmployeeId: employee.reportingManagerId,
+          fallbackPermissionKeys: [PermissionKeys.COMP_OFF_REVIEW],
+        });
+      await this.crmNotificationsService.notifyManyUsersSafe(approvers, {
+        actorUserId: userId,
+        category: NotificationCategory.COMP_OFF_CLAIM,
+        title: `Comp-Off Claim Submitted (${dto.attendanceDate})`,
+        message: `Comp-off claim for ${earnedDays} day(s) on ${dto.attendanceDate} awaiting review.`,
+        entityType: 'CompOffRecord',
+        entityId: compOff._id,
+        idempotencyKey: `compoff:req:${compOff._id.toString()}`,
+      });
+    }
+
     return compOff;
   }
 
@@ -686,6 +707,26 @@ export class CompOffService {
           );
         }
       });
+
+      if (this.crmNotificationsService) {
+        const empMap =
+          await this.crmNotificationsService.resolveEmployeeUserIds([
+            compOff.employeeId,
+          ]);
+        const empUserId = empMap.get(compOff.employeeId.toString());
+        if (empUserId) {
+          await this.crmNotificationsService.notifyUserSafe({
+            recipientUserId: empUserId,
+            actorUserId: actorId,
+            category: NotificationCategory.COMP_OFF_CLAIM,
+            title: `Comp-Off Claim ${dto.status === 'APPROVED' ? 'Approved' : 'Rejected'}`,
+            message: `Your comp-off claim for ${compOff.attendanceDate} was ${dto.status === 'APPROVED' ? 'approved' : 'rejected'}.`,
+            entityType: 'CompOffRecord',
+            entityId: reviewedRecord._id,
+            idempotencyKey: `compoff:${dto.status.toLowerCase()}:${reviewedRecord._id.toString()}`,
+          });
+        }
+      }
 
       return reviewedRecord;
     } finally {

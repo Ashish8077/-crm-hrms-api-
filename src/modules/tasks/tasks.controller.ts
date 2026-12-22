@@ -59,6 +59,55 @@ import { TasksService } from './tasks.service';
 import { TaskCollaborationService } from './services/task-collaboration.service';
 import { TaskAutomationService } from './services/task-automation.service';
 
+const NOTIFICATION_ACCESS_PERMISSIONS = [
+  PermissionKeys.TASKS_VIEW,
+  PermissionKeys.LEADS_VIEW,
+  PermissionKeys.DEALS_VIEW,
+  PermissionKeys.QUOTES_VIEW,
+  PermissionKeys.PRODUCTS_VIEW,
+  PermissionKeys.SALES_ORDERS_VIEW,
+  PermissionKeys.RECRUITMENT_CLIENTS_VIEW,
+  PermissionKeys.RECRUITMENT_JOBS_VIEW,
+  PermissionKeys.RECRUITMENT_TASKS_VIEW,
+  PermissionKeys.RECRUITMENT_CANDIDATES_VIEW,
+  PermissionKeys.RECRUITMENT_ASSIGNMENTS_VIEW,
+  PermissionKeys.RECRUITMENT_CALLING_VIEW,
+  PermissionKeys.RECRUITMENT_SCREENING_VIEW,
+  PermissionKeys.RECRUITMENT_INTERVIEWS_VIEW,
+  PermissionKeys.RECRUITMENT_FOLLOWUPS_VIEW,
+  PermissionKeys.RECRUITMENT_INTERNAL_FOLLOWUPS_VIEW,
+  PermissionKeys.RECRUITMENT_REPORTS_VIEW,
+  PermissionKeys.USERS_VIEW,
+  PermissionKeys.EMPLOYEES_VIEW,
+  PermissionKeys.AUDIT_LOGS_VIEW,
+  PermissionKeys.ATTENDANCE_VIEW,
+  PermissionKeys.ATTENDANCE_APPROVE,
+  PermissionKeys.ATTENDANCE_CREATE,
+  PermissionKeys.LEAVE_REQUESTS_APPLY,
+  PermissionKeys.LEAVE_REQUESTS_APPROVE,
+  PermissionKeys.LEAVE_REQUESTS_VIEW_PENDING_APPROVALS,
+  PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
+  PermissionKeys.LEAVE_REQUESTS_VIEW,
+  PermissionKeys.LEAVE_REQUESTS_VIEW_OWN,
+  PermissionKeys.LEAVE_BALANCES_ALLOCATE,
+  PermissionKeys.LEAVE_BALANCES_ADJUST,
+  PermissionKeys.COMP_OFF_VIEW,
+  PermissionKeys.COMP_OFF_VIEW_OWN,
+  PermissionKeys.COMP_OFF_CLAIM,
+  PermissionKeys.COMP_OFF_REVIEW,
+  PermissionKeys.EXPENSES_VIEW,
+  PermissionKeys.EXPENSES_CREATE,
+  PermissionKeys.EXPENSES_MANAGER_APPROVE,
+  PermissionKeys.EXPENSES_HR_APPROVE,
+  PermissionKeys.EXPENSES_REIMBURSE,
+  PermissionKeys.EXPENSES_VIEW_OWN,
+  PermissionKeys.PAYROLL_PERIODS_VIEW,
+  PermissionKeys.PAYROLL_PERIODS_APPROVE,
+  PermissionKeys.PAYROLL_CALCULATIONS_VIEW,
+  PermissionKeys.PAYSLIPS_VIEW,
+  PermissionKeys.PAYSLIPS_VIEW_OWN,
+] as const;
+
 @ApiTags('CRM - Tasks')
 @ApiBearerAuth('access-token')
 @Controller({ path: 'tasks', version: [VERSION_NEUTRAL, '1'] })
@@ -305,14 +354,7 @@ export class TasksController {
   // ── Notifications & Preferences ───────────────────────────────────────────
 
   @Get('notifications')
-  @RequireAnyPermission(
-    PermissionKeys.TASKS_VIEW,
-    PermissionKeys.LEADS_VIEW,
-    PermissionKeys.DEALS_VIEW,
-    PermissionKeys.QUOTES_VIEW,
-    PermissionKeys.PRODUCTS_VIEW,
-    PermissionKeys.SALES_ORDERS_VIEW,
-  )
+  @RequireAnyPermission(...NOTIFICATION_ACCESS_PERMISSIONS)
   @ApiOperation({
     summary: 'Get current user activity & reminder notifications',
   })
@@ -331,14 +373,7 @@ export class TasksController {
   }
 
   @Patch('notifications/read-all')
-  @RequireAnyPermission(
-    PermissionKeys.TASKS_VIEW,
-    PermissionKeys.LEADS_VIEW,
-    PermissionKeys.DEALS_VIEW,
-    PermissionKeys.QUOTES_VIEW,
-    PermissionKeys.PRODUCTS_VIEW,
-    PermissionKeys.SALES_ORDERS_VIEW,
-  )
+  @RequireAnyPermission(...NOTIFICATION_ACCESS_PERMISSIONS)
   @ApiOperation({ summary: 'Mark all notifications as read' })
   async markAllNotificationsRead(@Req() req: AuthenticatedRequest) {
     if (!this.taskAutomationService) return { updatedCount: 0 };
@@ -346,14 +381,7 @@ export class TasksController {
   }
 
   @Patch('notifications/:id/read')
-  @RequireAnyPermission(
-    PermissionKeys.TASKS_VIEW,
-    PermissionKeys.LEADS_VIEW,
-    PermissionKeys.DEALS_VIEW,
-    PermissionKeys.QUOTES_VIEW,
-    PermissionKeys.PRODUCTS_VIEW,
-    PermissionKeys.SALES_ORDERS_VIEW,
-  )
+  @RequireAnyPermission(...NOTIFICATION_ACCESS_PERMISSIONS)
   @ApiOperation({ summary: 'Mark single notification read' })
   async markNotificationRead(
     @Param('id') id: string,
@@ -370,14 +398,7 @@ export class TasksController {
   }
 
   @Patch('notifications/:id/dismiss')
-  @RequireAnyPermission(
-    PermissionKeys.TASKS_VIEW,
-    PermissionKeys.LEADS_VIEW,
-    PermissionKeys.DEALS_VIEW,
-    PermissionKeys.QUOTES_VIEW,
-    PermissionKeys.PRODUCTS_VIEW,
-    PermissionKeys.SALES_ORDERS_VIEW,
-  )
+  @RequireAnyPermission(...NOTIFICATION_ACCESS_PERMISSIONS)
   @ApiOperation({ summary: 'Dismiss notification' })
   async dismissNotification(
     @Param('id') id: string,
@@ -394,7 +415,7 @@ export class TasksController {
   }
 
   @Get('notification-preferences')
-  @RequirePermissions(PermissionKeys.TASKS_VIEW)
+  @RequireAnyPermission(...NOTIFICATION_ACCESS_PERMISSIONS)
   @ApiOperation({ summary: 'Get caller reminder notification preferences' })
   async getNotificationPreferences(@Req() req: AuthenticatedRequest) {
     if (!this.taskAutomationService) {
@@ -408,7 +429,7 @@ export class TasksController {
   }
 
   @Patch('notification-preferences')
-  @RequirePermissions(PermissionKeys.TASKS_VIEW)
+  @RequireAnyPermission(...NOTIFICATION_ACCESS_PERMISSIONS)
   @ApiOperation({ summary: 'Update caller reminder notification preferences' })
   async updateNotificationPreferences(
     @Body() dto: UpdateNotificationPreferenceDto,

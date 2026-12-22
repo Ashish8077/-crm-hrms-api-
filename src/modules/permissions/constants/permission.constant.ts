@@ -35,6 +35,20 @@ export enum PermissionAction {
   MANAGE = 'manage',
   /** Override guarded pricing limits (floor / maximum discount thresholds) */
   OVERRIDE = 'override',
+  /** Recruitment & workflow granular actions */
+  UPDATE = 'update',
+  REASSIGN = 'reassign',
+  CANCEL = 'cancel',
+  MONITOR = 'monitor',
+  CLOSE = 'close',
+  BULK = 'bulk',
+  SUBMIT = 'submit',
+  UPLOAD = 'upload',
+  DOWNLOAD = 'download',
+  FEEDBACK = 'feedback',
+  COMPLETE = 'complete',
+  RESPOND = 'respond',
+  REOPEN = 'reopen',
 }
 
 export enum PermissionModule {
@@ -101,6 +115,20 @@ export enum PermissionModule {
 
   // Recruitment / HR Operations
   RECRUITMENT = 'recruitment',
+  RECRUITMENT_TASKS = 'recruitment.tasks',
+  RECRUITMENT_CLIENTS = 'recruitment.clients',
+  RECRUITMENT_JOBS = 'recruitment.jobs',
+  RECRUITMENT_CANDIDATES = 'recruitment.candidates',
+  RECRUITMENT_ASSIGNMENTS = 'recruitment.assignments',
+  RECRUITMENT_CALLING = 'recruitment.calling',
+  RECRUITMENT_SCREENING = 'recruitment.screening',
+  RECRUITMENT_RESUME = 'recruitment.resume',
+  RECRUITMENT_INTERVIEWS = 'recruitment.interviews',
+  RECRUITMENT_FOLLOWUPS = 'recruitment.followups',
+  RECRUITMENT_INTERNAL_FOLLOWUPS = 'recruitment.internal-followups',
+  RECRUITMENT_REPORTS = 'recruitment.reports',
+  RECRUITMENT_AUDIT = 'recruitment.audit',
+  RECRUITMENT_SETTINGS = 'recruitment.settings',
   ONBOARDING = 'onboarding',
   OFFBOARDING = 'offboarding',
   ASSETS = 'assets',
@@ -173,6 +201,20 @@ export const HRMS_MODULES: ReadonlySet<string> = new Set<string>([
   PermissionModule.PAYSLIPS,
   PermissionModule.TAX,
   PermissionModule.RECRUITMENT,
+  PermissionModule.RECRUITMENT_TASKS,
+  PermissionModule.RECRUITMENT_CLIENTS,
+  PermissionModule.RECRUITMENT_JOBS,
+  PermissionModule.RECRUITMENT_CANDIDATES,
+  PermissionModule.RECRUITMENT_ASSIGNMENTS,
+  PermissionModule.RECRUITMENT_CALLING,
+  PermissionModule.RECRUITMENT_SCREENING,
+  PermissionModule.RECRUITMENT_RESUME,
+  PermissionModule.RECRUITMENT_INTERVIEWS,
+  PermissionModule.RECRUITMENT_FOLLOWUPS,
+  PermissionModule.RECRUITMENT_INTERNAL_FOLLOWUPS,
+  PermissionModule.RECRUITMENT_REPORTS,
+  PermissionModule.RECRUITMENT_AUDIT,
+  PermissionModule.RECRUITMENT_SETTINGS,
   PermissionModule.ONBOARDING,
   PermissionModule.OFFBOARDING,
   PermissionModule.ASSETS,
@@ -908,6 +950,216 @@ export const PermissionKeys = {
   EXPENSES_REIMBURSE: PermissionKey.of(
     PermissionModule.EXPENSES,
     PermissionAction.REIMBURSE,
+  ),
+
+  // Recruitment Management System (RMS)
+  RECRUITMENT_TASKS_VIEW: PermissionKey.of(
+    PermissionModule.RECRUITMENT_TASKS,
+    PermissionAction.VIEW,
+  ),
+  RECRUITMENT_TASKS_CREATE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_TASKS,
+    PermissionAction.CREATE,
+  ),
+  RECRUITMENT_TASKS_UPDATE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_TASKS,
+    PermissionAction.UPDATE,
+  ),
+  RECRUITMENT_TASKS_ASSIGN: PermissionKey.of(
+    PermissionModule.RECRUITMENT_TASKS,
+    PermissionAction.ASSIGN,
+  ),
+  RECRUITMENT_TASKS_REASSIGN: PermissionKey.of(
+    PermissionModule.RECRUITMENT_TASKS,
+    PermissionAction.REASSIGN,
+  ),
+  RECRUITMENT_TASKS_CANCEL: PermissionKey.of(
+    PermissionModule.RECRUITMENT_TASKS,
+    PermissionAction.CANCEL,
+  ),
+  RECRUITMENT_TASKS_MONITOR: PermissionKey.of(
+    PermissionModule.RECRUITMENT_TASKS,
+    PermissionAction.MONITOR,
+  ),
+  RECRUITMENT_CLIENTS_VIEW: PermissionKey.of(
+    PermissionModule.RECRUITMENT_CLIENTS,
+    PermissionAction.VIEW,
+  ),
+  RECRUITMENT_CLIENTS_CREATE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_CLIENTS,
+    PermissionAction.CREATE,
+  ),
+  RECRUITMENT_CLIENTS_UPDATE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_CLIENTS,
+    PermissionAction.UPDATE,
+  ),
+  RECRUITMENT_CLIENTS_MANAGE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_CLIENTS,
+    PermissionAction.MANAGE,
+  ),
+  RECRUITMENT_JOBS_VIEW: PermissionKey.of(
+    PermissionModule.RECRUITMENT_JOBS,
+    PermissionAction.VIEW,
+  ),
+  RECRUITMENT_JOBS_CREATE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_JOBS,
+    PermissionAction.CREATE,
+  ),
+  RECRUITMENT_JOBS_UPDATE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_JOBS,
+    PermissionAction.UPDATE,
+  ),
+  RECRUITMENT_JOBS_CLOSE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_JOBS,
+    PermissionAction.CLOSE,
+  ),
+  RECRUITMENT_CANDIDATES_VIEW: PermissionKey.of(
+    PermissionModule.RECRUITMENT_CANDIDATES,
+    PermissionAction.VIEW,
+  ),
+  RECRUITMENT_CANDIDATES_CREATE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_CANDIDATES,
+    PermissionAction.CREATE,
+  ),
+  RECRUITMENT_CANDIDATES_UPDATE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_CANDIDATES,
+    PermissionAction.UPDATE,
+  ),
+  RECRUITMENT_CANDIDATES_IMPORT: PermissionKey.of(
+    PermissionModule.RECRUITMENT_CANDIDATES,
+    PermissionAction.IMPORT,
+  ),
+  RECRUITMENT_CANDIDATES_EXPORT: PermissionKey.of(
+    PermissionModule.RECRUITMENT_CANDIDATES,
+    PermissionAction.EXPORT,
+  ),
+  RECRUITMENT_ASSIGNMENTS_VIEW: PermissionKey.of(
+    PermissionModule.RECRUITMENT_ASSIGNMENTS,
+    PermissionAction.VIEW,
+  ),
+  RECRUITMENT_ASSIGNMENTS_CREATE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_ASSIGNMENTS,
+    PermissionAction.CREATE,
+  ),
+  RECRUITMENT_ASSIGNMENTS_BULK: PermissionKey.of(
+    PermissionModule.RECRUITMENT_ASSIGNMENTS,
+    PermissionAction.BULK,
+  ),
+  RECRUITMENT_ASSIGNMENTS_REASSIGN: PermissionKey.of(
+    PermissionModule.RECRUITMENT_ASSIGNMENTS,
+    PermissionAction.REASSIGN,
+  ),
+  RECRUITMENT_CALLING_VIEW: PermissionKey.of(
+    PermissionModule.RECRUITMENT_CALLING,
+    PermissionAction.VIEW,
+  ),
+  RECRUITMENT_CALLING_SUBMIT: PermissionKey.of(
+    PermissionModule.RECRUITMENT_CALLING,
+    PermissionAction.SUBMIT,
+  ),
+  RECRUITMENT_SCREENING_VIEW: PermissionKey.of(
+    PermissionModule.RECRUITMENT_SCREENING,
+    PermissionAction.VIEW,
+  ),
+  RECRUITMENT_SCREENING_CREATE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_SCREENING,
+    PermissionAction.CREATE,
+  ),
+  RECRUITMENT_SCREENING_UPDATE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_SCREENING,
+    PermissionAction.UPDATE,
+  ),
+  RECRUITMENT_SCREENING_REVIEW: PermissionKey.of(
+    PermissionModule.RECRUITMENT_SCREENING,
+    PermissionAction.REVIEW,
+  ),
+  RECRUITMENT_RESUME_VIEW: PermissionKey.of(
+    PermissionModule.RECRUITMENT_RESUME,
+    PermissionAction.VIEW,
+  ),
+  RECRUITMENT_RESUME_UPLOAD: PermissionKey.of(
+    PermissionModule.RECRUITMENT_RESUME,
+    PermissionAction.UPLOAD,
+  ),
+  RECRUITMENT_RESUME_DOWNLOAD: PermissionKey.of(
+    PermissionModule.RECRUITMENT_RESUME,
+    PermissionAction.DOWNLOAD,
+  ),
+  RECRUITMENT_INTERVIEWS_VIEW: PermissionKey.of(
+    PermissionModule.RECRUITMENT_INTERVIEWS,
+    PermissionAction.VIEW,
+  ),
+  RECRUITMENT_INTERVIEWS_CREATE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_INTERVIEWS,
+    PermissionAction.CREATE,
+  ),
+  RECRUITMENT_INTERVIEWS_UPDATE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_INTERVIEWS,
+    PermissionAction.UPDATE,
+  ),
+  RECRUITMENT_INTERVIEWS_FEEDBACK: PermissionKey.of(
+    PermissionModule.RECRUITMENT_INTERVIEWS,
+    PermissionAction.FEEDBACK,
+  ),
+  RECRUITMENT_FOLLOWUPS_VIEW: PermissionKey.of(
+    PermissionModule.RECRUITMENT_FOLLOWUPS,
+    PermissionAction.VIEW,
+  ),
+  RECRUITMENT_FOLLOWUPS_CREATE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_FOLLOWUPS,
+    PermissionAction.CREATE,
+  ),
+  RECRUITMENT_FOLLOWUPS_UPDATE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_FOLLOWUPS,
+    PermissionAction.UPDATE,
+  ),
+  RECRUITMENT_FOLLOWUPS_ASSIGN: PermissionKey.of(
+    PermissionModule.RECRUITMENT_FOLLOWUPS,
+    PermissionAction.ASSIGN,
+  ),
+  RECRUITMENT_FOLLOWUPS_COMPLETE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_FOLLOWUPS,
+    PermissionAction.COMPLETE,
+  ),
+  RECRUITMENT_FOLLOWUPS_REASSIGN: PermissionKey.of(
+    PermissionModule.RECRUITMENT_FOLLOWUPS,
+    PermissionAction.REASSIGN,
+  ),
+  RECRUITMENT_INTERNAL_FOLLOWUPS_VIEW: PermissionKey.of(
+    PermissionModule.RECRUITMENT_INTERNAL_FOLLOWUPS,
+    PermissionAction.VIEW,
+  ),
+  RECRUITMENT_INTERNAL_FOLLOWUPS_CREATE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_INTERNAL_FOLLOWUPS,
+    PermissionAction.CREATE,
+  ),
+  RECRUITMENT_INTERNAL_FOLLOWUPS_RESPOND: PermissionKey.of(
+    PermissionModule.RECRUITMENT_INTERNAL_FOLLOWUPS,
+    PermissionAction.RESPOND,
+  ),
+  RECRUITMENT_INTERNAL_FOLLOWUPS_REASSIGN: PermissionKey.of(
+    PermissionModule.RECRUITMENT_INTERNAL_FOLLOWUPS,
+    PermissionAction.REASSIGN,
+  ),
+  RECRUITMENT_INTERNAL_FOLLOWUPS_CLOSE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_INTERNAL_FOLLOWUPS,
+    PermissionAction.CLOSE,
+  ),
+  RECRUITMENT_INTERNAL_FOLLOWUPS_REOPEN: PermissionKey.of(
+    PermissionModule.RECRUITMENT_INTERNAL_FOLLOWUPS,
+    PermissionAction.REOPEN,
+  ),
+  RECRUITMENT_REPORTS_VIEW: PermissionKey.of(
+    PermissionModule.RECRUITMENT_REPORTS,
+    PermissionAction.VIEW,
+  ),
+  RECRUITMENT_AUDIT_VIEW: PermissionKey.of(
+    PermissionModule.RECRUITMENT_AUDIT,
+    PermissionAction.VIEW,
+  ),
+  RECRUITMENT_SETTINGS_MANAGE: PermissionKey.of(
+    PermissionModule.RECRUITMENT_SETTINGS,
+    PermissionAction.MANAGE,
   ),
 } as const;
 

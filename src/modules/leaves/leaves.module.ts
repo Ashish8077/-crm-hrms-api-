@@ -45,6 +45,7 @@ import { WorkSchedulesModule } from '../work-schedules/work-schedules.module';
 import { AuditLogsModule } from '../audit-logs/audit-logs.module';
 import { AuthorizationModule } from '../authorization/authorization.module';
 import { PayrollPeriodsModule } from '../payroll-periods/payroll-periods.module';
+import { DashboardCoreModule } from '../dashboard/dashboard-core.module';
 
 @Module({
   imports: [
@@ -64,6 +65,7 @@ import { PayrollPeriodsModule } from '../payroll-periods/payroll-periods.module'
     AuditLogsModule,
     forwardRef(() => AuthorizationModule),
     forwardRef(() => PayrollPeriodsModule),
+    DashboardCoreModule,
   ],
   controllers: [LeavesController, CompOffController],
   providers: [

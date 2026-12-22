@@ -1,4 +1,4 @@
-import { HttpStatus, Injectable } from '@nestjs/common';
+import { HttpStatus, Injectable, Optional } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { ClientSession, Connection, Types } from 'mongoose';
 import { AttendanceCalculationUtil } from '../utils/attendance-calculation.util';
@@ -45,6 +45,8 @@ import { ErrorCode } from '../../../common/errors/error-codes';
 import { ClientMetadata } from '../../../common/types/client-metadata.type';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
+import { CrmNotificationsService } from '../../dashboard/services/crm-notifications.service';
+import { NotificationCategory } from '../../tasks/schemas/activity-notification.schema';
 
 const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -71,6 +73,8 @@ export class WorkModeRequestService {
     private readonly authorizationService: AuthorizationService,
     private readonly auditLogsService: AuditLogsService,
     @InjectConnection() private readonly connection: Connection,
+    @Optional()
+    private readonly crmNotificationsService?: CrmNotificationsService,
   ) {}
 
   private async resolveEmployeeTimezone(
@@ -485,6 +489,23 @@ export class WorkModeRequestService {
       });
     } finally {
       await session.endSession();
+    }
+
+    if (this.crmNotificationsService) {
+      const approvers =
+        await this.crmNotificationsService.resolveManagerAndApproverUserIds({
+          reportingManagerEmployeeId: employee.reportingManagerId,
+          fallbackPermissionKeys: [PermissionKeys.ATTENDANCE_APPROVE],
+        });
+      await this.crmNotificationsService.notifyManyUsersSafe(approvers, {
+        actorUserId: actorId,
+        category: NotificationCategory.ATTENDANCE_WORK_MODE,
+        title: `${dto.requestType} Request (${startDate} to ${endDate})`,
+        message: `${dto.requestType} request (${totalDays} day(s)) submitted for approval.`,
+        entityType: 'WorkModeRequest',
+        entityId: created._id,
+        idempotencyKey: `att:wm:req:${created._id.toString()}`,
+      });
     }
 
     const empMap = await this.fetchEmployeeSummaryMap([created]);
@@ -972,6 +993,26 @@ export class WorkModeRequestService {
       await session.endSession();
     }
 
+    if (this.crmNotificationsService) {
+      const empUsers =
+        await this.crmNotificationsService.resolveEmployeeUserIds([
+          existing.employeeId,
+        ]);
+      const empUserId = empUsers.get(existing.employeeId.toString());
+      if (empUserId) {
+        await this.crmNotificationsService.notifyUserSafe({
+          recipientUserId: empUserId,
+          actorUserId: actorId,
+          category: NotificationCategory.ATTENDANCE_WORK_MODE,
+          title: `${existing.requestType} Request Approved`,
+          message: `Your ${existing.requestType} request (${existing.startDate} to ${existing.endDate}) was approved.`,
+          entityType: 'WorkModeRequest',
+          entityId: updated!._id,
+          idempotencyKey: `att:wm:app:${updated!._id.toString()}`,
+        });
+      }
+    }
+
     const empMap = await this.fetchEmployeeSummaryMap([updated!]);
     return WorkModeRequestMapper.toResponse(
       updated!,
@@ -1079,6 +1120,26 @@ export class WorkModeRequestService {
       await session.endSession();
     }
 
+    if (this.crmNotificationsService) {
+      const empUsers =
+        await this.crmNotificationsService.resolveEmployeeUserIds([
+          existing.employeeId,
+        ]);
+      const empUserId = empUsers.get(existing.employeeId.toString());
+      if (empUserId) {
+        await this.crmNotificationsService.notifyUserSafe({
+          recipientUserId: empUserId,
+          actorUserId: actorId,
+          category: NotificationCategory.ATTENDANCE_WORK_MODE,
+          title: `${existing.requestType} Request Rejected`,
+          message: `Your ${existing.requestType} request (${existing.startDate} to ${existing.endDate}) was rejected.`,
+          entityType: 'WorkModeRequest',
+          entityId: updated!._id,
+          idempotencyKey: `att:wm:rej:${updated!._id.toString()}`,
+        });
+      }
+    }
+
     const empMap = await this.fetchEmployeeSummaryMap([updated!]);
     return WorkModeRequestMapper.toResponse(
       updated!,
@@ -1177,6 +1238,22 @@ export class WorkModeRequestService {
       });
     } finally {
       await session.endSession();
+    }
+
+    if (this.crmNotificationsService && existing.reportingManagerId) {
+      const recipients =
+        await this.crmNotificationsService.resolveManagerAndApproverUserIds({
+          reportingManagerEmployeeId: existing.reportingManagerId,
+        });
+      await this.crmNotificationsService.notifyManyUsersSafe(recipients, {
+        actorUserId: actorId,
+        category: NotificationCategory.ATTENDANCE_WORK_MODE,
+        title: `${existing.requestType} Request Cancelled`,
+        message: `A pending ${existing.requestType} request (${existing.startDate} to ${existing.endDate}) was cancelled.`,
+        entityType: 'WorkModeRequest',
+        entityId: updated!._id,
+        idempotencyKey: `att:wm:cancel:${updated!._id.toString()}`,
+      });
     }
 
     const empMap = await this.fetchEmployeeSummaryMap([updated!]);
