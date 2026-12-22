@@ -7,13 +7,38 @@ import {
   IsNotEmpty,
   IsOptional,
   IsString,
+  Matches,
+  MaxLength,
 } from 'class-validator';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { TrimString } from '../../../common/decorators/trim-string.decorator';
-import { EmploymentType } from '../constants/employee.constant';
+import {
+  EMPLOYEE_CODE_MAX_LENGTH,
+  EMPLOYEE_CODE_REGEX,
+  EMPLOYEE_CODE_VALIDATION_MESSAGE,
+  EmploymentType,
+  normalizeEmployeeCode,
+} from '../constants/employee.constant';
 
 export class CreateEmployeeDto {
+  @ApiProperty({
+    description: 'Unique employee code assigned by your organization',
+    example: 'WEB/2026/056',
+    maxLength: EMPLOYEE_CODE_MAX_LENGTH,
+  })
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? normalizeEmployeeCode(value) : value,
+  )
+  @IsNotEmpty({ message: 'Employee code is required' })
+  @IsString({ message: 'Employee code must be a string' })
+  @MaxLength(EMPLOYEE_CODE_MAX_LENGTH, {
+    message: `Employee code must be at most ${EMPLOYEE_CODE_MAX_LENGTH} characters`,
+  })
+  @Matches(EMPLOYEE_CODE_REGEX, {
+    message: EMPLOYEE_CODE_VALIDATION_MESSAGE,
+  })
+  employeeCode!: string;
   @ApiProperty({ description: 'First Name', example: 'John' })
   @IsNotEmpty()
   @IsString()

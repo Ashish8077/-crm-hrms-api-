@@ -47,6 +47,7 @@ describe('EmployeesController', () => {
     getOwnProfile: jest.fn(),
     getBankDetails: jest.fn(),
     updateBankDetails: jest.fn(),
+    assertHrDirectoryAccessForActor: jest.fn().mockResolvedValue(undefined),
   };
 
   const mockEmployeeDocumentsService = {
@@ -830,6 +831,55 @@ describe('EmployeesController', () => {
         data: lookupResult.data,
         meta: lookupResult.meta,
       });
+    });
+  });
+
+  describe('PATCH /employees/:id', () => {
+    it('requires employees.edit permission and delegates Edit Employee payload to employeesService.update', async () => {
+      const handler = Object.getOwnPropertyDescriptor(
+        EmployeesController.prototype,
+        'update',
+      )?.value as (...args: unknown[]) => unknown;
+      const permissions = reflector.get<string[]>(
+        REQUIRE_PERMISSIONS_KEY,
+        handler,
+      );
+      expect(permissions).toContain('employees.edit');
+
+      const empId = new Types.ObjectId();
+      const actorId = new Types.ObjectId();
+      const dto = {
+        firstName: 'Disha',
+        lastName: 'Updated',
+        workEmail: 'disha.updated@company.com',
+        dateOfJoining: new Date('2026-04-15'),
+        isRemoteAllowed: true,
+      };
+      const updated = {
+        id: empId.toString(),
+        employeeCode: 'SMS/2026/08',
+        ...dto,
+      };
+      mockEmployeesService.update.mockResolvedValue(updated);
+
+      const req = {
+        user: { userId: actorId },
+        ip: '127.0.0.1',
+        headers: { 'user-agent': 'Jest' },
+      } as unknown as AuthenticatedRequest;
+
+      const response = await controller.update(empId, dto, req);
+
+      expect(mockEmployeesService.update).toHaveBeenCalledWith(
+        empId,
+        dto,
+        actorId,
+        {
+          ipAddress: '127.0.0.1',
+          userAgent: 'Jest',
+        },
+      );
+      expect(response).toEqual({ success: true, data: updated });
     });
   });
 });

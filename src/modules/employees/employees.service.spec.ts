@@ -76,7 +76,6 @@ interface MockEmployeeRepository {
   hasActiveDirectReports: jest.Mock;
   clearReportingManagerForDirectReports: jest.Mock;
   updateOnboardingStatusIfEligible: jest.Mock;
-  getNextEmployeeCode?: jest.Mock;
 }
 
 interface MockEmployeeStatusHistoryRepository {
@@ -398,12 +397,10 @@ describe('EmployeesService', () => {
 
     it('should create employee with PENDING_APPROVAL status, PENDING_INVITE onboarding status, and null userId', async () => {
       employeeRepo.findByWorkEmail.mockResolvedValue(null);
+      employeeRepo.findByCode.mockResolvedValue(null);
       departmentRepo.findById.mockResolvedValue(activeDepartment);
       designationRepo.findById.mockResolvedValue(activeDesignation);
       branchRepo.findById.mockResolvedValue(activeBranch);
-      employeeRepo.getNextEmployeeCode = jest
-        .fn()
-        .mockResolvedValue('EMP-0010');
 
       const createdEmployeeDoc = {
         _id: new Types.ObjectId(),
@@ -430,6 +427,7 @@ describe('EmployeesService', () => {
       employeeRepo.create.mockResolvedValue(createdEmployeeDoc);
 
       const dto: CreateEmployeeDto = {
+        employeeCode: 'EMP-0010',
         firstName: 'Alice',
         lastName: 'Smith',
         workEmail: 'alice.smith@company.com',
@@ -478,6 +476,7 @@ describe('EmployeesService', () => {
       });
 
       const dto: CreateEmployeeDto = {
+        employeeCode: 'EMP-0011',
         firstName: 'Alice',
         lastName: 'Smith',
         workEmail: 'alice.smith@company.com',
@@ -490,6 +489,248 @@ describe('EmployeesService', () => {
 
       await expect(service.create(dto, actorId, metadata)).rejects.toThrow(
         AppError,
+      );
+    });
+
+    it('rejects missing, null, empty, or whitespace-only employeeCode at service boundary without starting transaction', async () => {
+      for (const blankInput of [undefined, null, '', '   ']) {
+        jest.clearAllMocks();
+        const dto = {
+          ...(blankInput !== undefined ? { employeeCode: blankInput } : {}),
+          firstName: 'Missing',
+          lastName: 'Code',
+          workEmail: 'missing.code@company.com',
+          dateOfJoining: new Date('2026-03-01'),
+          departmentId: activeDepartment._id.toString(),
+          designationId: activeDesignation._id.toString(),
+          branchId: activeBranch._id.toString(),
+          employmentType: EmploymentType.FULL_TIME,
+        } as CreateEmployeeDto;
+
+        await expect(
+          service.create(dto, actorId, metadata),
+        ).rejects.toMatchObject({
+          code: ErrorCode.VALIDATION_ERROR,
+          statusCode: HttpStatus.BAD_REQUEST,
+          message: 'Employee code is required',
+        });
+        expect(employeeRepo.create).not.toHaveBeenCalled();
+      }
+    });
+
+    it('normalizes and saves valid manually entered employeeCode across company-approved formats', async () => {
+      employeeRepo.findByWorkEmail.mockResolvedValueOnce(null);
+      departmentRepo.findById.mockResolvedValueOnce(activeDepartment);
+      designationRepo.findById.mockResolvedValueOnce(activeDesignation);
+      branchRepo.findById.mockResolvedValueOnce(activeBranch);
+      employeeRepo.findByCode.mockResolvedValueOnce(null);
+      employeeRepo.create.mockImplementationOnce(
+        (data: Record<string, unknown>) =>
+          Promise.resolve({ _id: new Types.ObjectId(), ...data }),
+      );
+
+      const dto: CreateEmployeeDto = {
+        employeeCode: '  web/2026/056  ',
+        firstName: 'Custom',
+        lastName: 'Code',
+        workEmail: 'custom.code@company.com',
+        dateOfJoining: new Date('2026-03-01'),
+        departmentId: activeDepartment._id.toString(),
+        designationId: activeDesignation._id.toString(),
+        branchId: activeBranch._id.toString(),
+        employmentType: EmploymentType.FULL_TIME,
+      };
+
+      const res = await service.create(dto, actorId, metadata);
+      expect(employeeRepo.findByCode).toHaveBeenCalledWith(
+        'WEB/2026/056',
+        undefined,
+        mockSession,
+      );
+      expect(res.employeeCode).toBe('WEB/2026/056');
+    });
+
+    it('rejects invalid custom employeeCode at service boundary without starting transaction', async () => {
+      for (const badCode of ['EMP 001', '/WEB/01', '-EMP01', 'X'.repeat(31)]) {
+        jest.clearAllMocks();
+        const dto: CreateEmployeeDto = {
+          employeeCode: badCode,
+          firstName: 'Bad',
+          lastName: 'Code',
+          workEmail: 'bad.code@company.com',
+          dateOfJoining: new Date('2026-03-01'),
+          departmentId: activeDepartment._id.toString(),
+          designationId: activeDesignation._id.toString(),
+          branchId: activeBranch._id.toString(),
+          employmentType: EmploymentType.FULL_TIME,
+        };
+
+        await expect(
+          service.create(dto, actorId, metadata),
+        ).rejects.toMatchObject({
+          code: ErrorCode.VALIDATION_ERROR,
+          statusCode: HttpStatus.BAD_REQUEST,
+        });
+        expect(employeeRepo.create).not.toHaveBeenCalled();
+      }
+    });
+
+    it('rejects duplicate custom employeeCode (including soft-deleted match) with 409 CONFLICT', async () => {
+      employeeRepo.findByWorkEmail.mockResolvedValueOnce(null);
+      departmentRepo.findById.mockResolvedValueOnce(activeDepartment);
+      designationRepo.findById.mockResolvedValueOnce(activeDesignation);
+      branchRepo.findById.mockResolvedValueOnce(activeBranch);
+      employeeRepo.findByCode.mockResolvedValueOnce({
+        _id: new Types.ObjectId(),
+        employeeCode: 'ENG-101',
+        deletedAt: new Date(),
+      });
+
+      const dto: CreateEmployeeDto = {
+        employeeCode: 'eng-101',
+        firstName: 'Dup',
+        lastName: 'Code',
+        workEmail: 'dup.code@company.com',
+        dateOfJoining: new Date('2026-03-01'),
+        departmentId: activeDepartment._id.toString(),
+        designationId: activeDesignation._id.toString(),
+        branchId: activeBranch._id.toString(),
+        employmentType: EmploymentType.FULL_TIME,
+      };
+
+      await expect(
+        service.create(dto, actorId, metadata),
+      ).rejects.toMatchObject({
+        code: ErrorCode.RESOURCE_ALREADY_EXISTS,
+        statusCode: HttpStatus.CONFLICT,
+        message: 'Employee code already exists',
+      });
+      expect(employeeRepo.create).not.toHaveBeenCalled();
+    });
+
+    it('maps E11000 duplicate employeeCode errors to 409 CONFLICT without retrying', async () => {
+      employeeRepo.findByWorkEmail.mockResolvedValueOnce(null);
+      departmentRepo.findById.mockResolvedValueOnce(activeDepartment);
+      designationRepo.findById.mockResolvedValueOnce(activeDesignation);
+      branchRepo.findById.mockResolvedValueOnce(activeBranch);
+      employeeRepo.findByCode.mockResolvedValueOnce(null);
+      employeeRepo.create.mockRejectedValueOnce({
+        code: 11000,
+        keyPattern: { employeeCode: 1 },
+        keyValue: { employeeCode: 'CONC-01' },
+      });
+
+      await expect(
+        service.create(
+          {
+            employeeCode: 'CONC-01',
+            firstName: 'Race',
+            lastName: 'Winner',
+            workEmail: 'conc@company.com',
+            dateOfJoining: new Date('2026-03-01'),
+            departmentId: activeDepartment._id.toString(),
+            designationId: activeDesignation._id.toString(),
+            branchId: activeBranch._id.toString(),
+            employmentType: EmploymentType.FULL_TIME,
+          },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.RESOURCE_ALREADY_EXISTS,
+        statusCode: HttpStatus.CONFLICT,
+        message: 'Employee code already exists',
+      });
+      expect(employeeRepo.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('preserves employeeCode during general update, department transfer, branch transfer, offboarding, and soft delete', async () => {
+      const empId = new Types.ObjectId();
+      const newDeptId = new Types.ObjectId();
+      const newBranchId = new Types.ObjectId();
+      const existingEmp = {
+        _id: empId,
+        userId: null,
+        employeeCode: 'FIXED-007',
+        firstName: 'Immut',
+        lastName: 'Code',
+        workEmail: 'immut@company.com',
+        dateOfJoining: new Date('2026-01-01'),
+        departmentId: activeDepartment._id,
+        designationId: activeDesignation._id,
+        branchId: activeBranch._id,
+        teamId: null,
+        reportingManagerId: null,
+        employmentType: EmploymentType.FULL_TIME,
+        employmentStatus: EmploymentStatus.ACTIVE,
+        onboardingStatus: OnboardingStatus.COMPLETED,
+        skills: [],
+        certifications: [],
+      };
+
+      // Update including department & branch change + injected employeeCode on cast payload
+      employeeRepo.findById.mockResolvedValueOnce(existingEmp);
+      departmentRepo.findById.mockResolvedValueOnce({
+        _id: newDeptId,
+        name: 'Finance',
+        isActive: true,
+      });
+      branchRepo.findById.mockResolvedValueOnce({
+        _id: newBranchId,
+        name: 'Mumbai',
+        isActive: true,
+      });
+      employeeRepo.updateById.mockImplementationOnce(
+        (_id: unknown, payload: Record<string, unknown>) =>
+          Promise.resolve({ ...existingEmp, ...payload }),
+      );
+
+      const updated = await service.update(
+        empId,
+        {
+          departmentId: newDeptId.toString(),
+          branchId: newBranchId.toString(),
+          employeeCode: 'HACKED-999',
+        } as unknown as Record<string, unknown>,
+        actorId,
+        metadata,
+      );
+
+      expect(updated.employeeCode).toBe('FIXED-007');
+      const updatePayload = employeeRepo.updateById.mock.calls[0][1] as Record<
+        string,
+        unknown
+      >;
+      expect(updatePayload.employeeCode).toBeUndefined();
+
+      // Resignation keeps employeeCode unchanged
+      employeeRepo.findById.mockResolvedValueOnce(existingEmp);
+      employeeRepo.updateById.mockImplementationOnce(
+        (_id: unknown, payload: Record<string, unknown>) =>
+          Promise.resolve({ ...existingEmp, ...payload }),
+      );
+      const resigned = await service.updateStatus(
+        empId,
+        {
+          employmentStatus: EmploymentStatus.RESIGNED,
+          lastWorkingDate: new Date('2026-12-31'),
+        },
+        actorId,
+        metadata,
+      );
+      expect(resigned.employeeCode).toBe('FIXED-007');
+
+      // Soft delete logs preserved employeeCode and never clears it
+      employeeRepo.findById.mockResolvedValueOnce(existingEmp);
+      employeeRepo.softDelete.mockResolvedValueOnce({
+        ...existingEmp,
+        deletedAt: new Date(),
+      });
+      await service.delete(empId, actorId, metadata);
+      expect(employeeRepo.softDelete).toHaveBeenCalledWith(
+        empId,
+        actorId,
+        mockSession,
       );
     });
   });
@@ -3183,10 +3424,10 @@ describe('EmployeesService', () => {
 
     it('defaults isRemoteAllowed to false on create when omitted and returns it in EmployeeResponse', async () => {
       employeeRepo.findByWorkEmail.mockResolvedValueOnce(null);
+      employeeRepo.findByCode.mockResolvedValueOnce(null);
       departmentRepo.findById.mockResolvedValueOnce(activeDepartment);
       designationRepo.findById.mockResolvedValueOnce(activeDesignation);
       branchRepo.findById.mockResolvedValueOnce(activeBranch);
-      employeeRepo.getNextEmployeeCode = jest.fn().mockResolvedValue('EMP-901');
       employeeRepo.create.mockImplementationOnce(
         (data: Record<string, unknown>) =>
           Promise.resolve({
@@ -3197,6 +3438,7 @@ describe('EmployeesService', () => {
 
       const res = await service.create(
         {
+          employeeCode: 'EMP-901',
           firstName: 'Neha',
           lastName: 'Verma',
           workEmail: 'neha.verma@company.com',
@@ -3393,9 +3635,7 @@ describe('EmployeesService', () => {
       branchRepo.lockActiveById = jest.fn().mockResolvedValue(activeBranch);
       teamRepo.lockActiveById = jest.fn().mockResolvedValue(activeTeam);
       employeeRepo.findByWorkEmail.mockResolvedValue(null);
-      employeeRepo.getNextEmployeeCode = jest
-        .fn()
-        .mockResolvedValue('EMP-9991');
+      employeeRepo.findByCode.mockResolvedValue(null);
       employeeRepo.create.mockResolvedValue({
         _id: new Types.ObjectId(),
         employeeCode: 'EMP-9991',
@@ -3418,6 +3658,7 @@ describe('EmployeesService', () => {
 
       await service.create(
         {
+          employeeCode: 'EMP-9991',
           firstName: 'Lock',
           lastName: 'Test',
           workEmail: 'lock@test.com',
@@ -3817,6 +4058,141 @@ describe('EmployeesService', () => {
 
       expect(updated.branchId).toBe(branchB2Id.toString());
       expect(employeeRepo.updateById).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('update hardening & Edit Employee edge cases', () => {
+    const empId = new Types.ObjectId();
+    const actorId = new Types.ObjectId();
+    const metadata = { ipAddress: '127.0.0.1', userAgent: 'Jest' };
+
+    const makeBaseEmployee = (overrides: Record<string, unknown> = {}) => ({
+      _id: empId,
+      userId: null,
+      employeeCode: 'SMS/2026/08',
+      firstName: 'Disha',
+      lastName: 'Tiwari',
+      workEmail: 'disha@company.com',
+      dateOfJoining: new Date('2026-04-01T00:00:00.000Z'),
+      lastWorkingDate: null,
+      terminationDate: null,
+      departmentId: activeDepartment._id,
+      designationId: activeDesignation._id,
+      branchId: activeBranch._id,
+      teamId: null,
+      reportingManagerId: null,
+      employmentType: EmploymentType.FULL_TIME,
+      employmentStatus: EmploymentStatus.ACTIVE,
+      onboardingStatus: OnboardingStatus.PENDING_INVITE,
+      isRemoteAllowed: false,
+      deletedAt: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      ...overrides,
+    });
+
+    it('updates permitted fields cleanly without modifying immutable employeeCode', async () => {
+      const existing = makeBaseEmployee();
+      employeeRepo.findById.mockResolvedValue(existing);
+      employeeRepo.updateById.mockImplementationOnce(
+        (_id: unknown, payload: Record<string, unknown>) =>
+          Promise.resolve({ ...existing, ...payload }),
+      );
+
+      const updated = await service.update(
+        empId,
+        {
+          firstName: 'Disha',
+          lastName: 'Verma',
+          employmentType: EmploymentType.CONTRACT,
+          isRemoteAllowed: true,
+        },
+        actorId,
+        metadata,
+      );
+
+      expect(updated.lastName).toBe('Verma');
+      expect(updated.employmentType).toBe(EmploymentType.CONTRACT);
+      expect(updated.isRemoteAllowed).toBe(true);
+      expect(updated.employeeCode).toBe('SMS/2026/08');
+      expect(employeeRepo.findByWorkEmail).not.toHaveBeenCalled();
+    });
+
+    it('treats case-only workEmail differences as unchanged and avoids duplicate check or invite revocation', async () => {
+      const existing = makeBaseEmployee({ workEmail: 'disha@company.com' });
+      employeeRepo.findById.mockResolvedValue(existing);
+      employeeRepo.updateById.mockImplementationOnce(
+        (_id: unknown, payload: Record<string, unknown>) =>
+          Promise.resolve({ ...existing, ...payload }),
+      );
+
+      const updated = await service.update(
+        empId,
+        {
+          firstName: 'Disha Updated',
+          workEmail: '  DISHA@Company.COM  ',
+        },
+        actorId,
+        metadata,
+      );
+
+      expect(employeeRepo.findByWorkEmail).not.toHaveBeenCalled();
+      expect(invitationTokenRepo.revokePendingTokens).not.toHaveBeenCalled();
+      expect(updated.workEmail).toBe('disha@company.com');
+      expect(updated.firstName).toBe('Disha Updated');
+    });
+
+    it('rejects duplicate workEmail with 409 Conflict from pre-check and concurrent E11000 race', async () => {
+      const existing = makeBaseEmployee();
+      employeeRepo.findById.mockResolvedValue(existing);
+      employeeRepo.findByWorkEmail.mockResolvedValueOnce({
+        _id: new Types.ObjectId(),
+        workEmail: 'taken@company.com',
+      });
+
+      await expect(
+        service.update(
+          empId,
+          { workEmail: 'TAKEN@Company.com' },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.RESOURCE_ALREADY_EXISTS,
+        statusCode: HttpStatus.CONFLICT,
+        message: 'Work email already exists',
+      });
+      expect(employeeRepo.updateById).not.toHaveBeenCalled();
+
+      employeeRepo.findByWorkEmail.mockResolvedValueOnce(null);
+      employeeRepo.updateById.mockRejectedValueOnce({
+        code: 11000,
+        keyPattern: { workEmail: 1 },
+      });
+
+      await expect(
+        service.update(
+          empId,
+          { workEmail: 'race@company.com' },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.RESOURCE_ALREADY_EXISTS,
+        statusCode: HttpStatus.CONFLICT,
+        message: 'Work email already exists',
+      });
+    });
+
+    it('throws 404 when updating non-existent employee ID', async () => {
+      employeeRepo.findById.mockResolvedValue(null);
+
+      await expect(
+        service.update(empId, { firstName: 'Missing' }, actorId, metadata),
+      ).rejects.toMatchObject({
+        code: ErrorCode.RESOURCE_NOT_FOUND,
+        statusCode: HttpStatus.NOT_FOUND,
+      });
     });
   });
 });

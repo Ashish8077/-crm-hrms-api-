@@ -2160,7 +2160,7 @@ describe('AttendanceService', () => {
       }
     });
 
-    it('Non-blocking checkOut (IP_ONLY): succeeds when IP mismatches and flags for HR review with isIpVerified: false', async () => {
+    it('Blocking checkOut (IP_ONLY): rejects unauthorized IP or missing allowedIps with 403 without mutating session, and succeeds on authorized IP', async () => {
       jest.useFakeTimers();
       try {
         jest.setSystemTime(new Date('2026-10-15T12:00:00.000Z'));
@@ -2168,6 +2168,7 @@ describe('AttendanceService', () => {
         branchRepo.findById.mockResolvedValue({
           ...mockBranch,
           verificationMode: OfficeVerificationMode.IP_ONLY,
+          enforceIpCheck: true,
         });
         attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
           ...mockAttendance,
@@ -2181,24 +2182,186 @@ describe('AttendanceService', () => {
           }),
         );
 
-        const failedIpOut = await service.checkOut(
-          actorUserId,
-          {},
-          { ipAddress: '203.0.113.55', userAgent: 'Desktop/Browser' },
-        );
-        expect(failedIpOut.checkoutNeedsReview).toBe(true);
-        expect(failedIpOut.checkoutReviewReason).toBe('IP_VERIFICATION_FAILED');
-        expect(failedIpOut.checkOutLocation?.isIpVerified).toBe(false);
-        expect(failedIpOut.checkOutLocation?.isGeofenceVerified).toBe(false);
+        await expect(
+          service.checkOut(
+            actorUserId,
+            {},
+            { ipAddress: '203.0.113.55', userAgent: 'Mobile/Safari' },
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+          message:
+            'Attendance action is restricted to your authorized office network. Please connect to the approved office Wi-Fi and try again.',
+        });
+        expect(attendanceRepo.checkOutSession).not.toHaveBeenCalled();
+        expect(attendanceRepo.expireStaleSession).not.toHaveBeenCalled();
+
+        branchRepo.findById.mockResolvedValueOnce({
+          ...mockBranch,
+          verificationMode: OfficeVerificationMode.IP_ONLY,
+          enforceIpCheck: true,
+          allowedIps: [],
+        });
+        await expect(
+          service.checkOut(
+            actorUserId,
+            {},
+            { ipAddress: '192.168.1.100', userAgent: 'Desktop/Browser' },
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+        });
+        expect(attendanceRepo.checkOutSession).not.toHaveBeenCalled();
 
         const matchedIpOut = await service.checkOut(
           actorUserId,
           {},
-          { ipAddress: '192.168.1.100', userAgent: 'Desktop/Browser' },
+          { ipAddress: '::ffff:192.168.1.100', userAgent: 'Desktop/Browser' },
         );
         expect(matchedIpOut.checkoutNeedsReview).toBe(false);
         expect(matchedIpOut.checkoutReviewReason).toBeNull();
         expect(matchedIpOut.checkOutLocation?.isIpVerified).toBe(true);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('Enforces branch IP check consistently across startBreak and endBreak for OFFICE attendance, allowing WFH/ON_DUTY exceptions', async () => {
+      jest.useFakeTimers();
+      try {
+        jest.setSystemTime(new Date('2026-10-15T06:00:00.000Z'));
+        employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+        branchRepo.findById.mockResolvedValue({
+          ...mockBranch,
+          verificationMode: OfficeVerificationMode.IP_ONLY,
+          enforceIpCheck: true,
+        });
+
+        // 1. startBreak from unauthorized mobile IP -> 403, no mutation
+        attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+          ...mockAttendance,
+          status: AttendanceStatus.CHECKED_IN,
+          workMode: WorkMode.OFFICE,
+        });
+        await expect(
+          service.startBreak(
+            actorUserId,
+            {},
+            { ipAddress: '203.0.113.88', userAgent: 'Mobile' },
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+        });
+        expect(attendanceRepo.startBreak).not.toHaveBeenCalled();
+        expect(attendanceRepo.expireStaleSession).not.toHaveBeenCalled();
+
+        // 2. startBreak from authorized IP -> succeeds
+        attendanceRepo.startBreak.mockResolvedValueOnce({
+          ...mockAttendance,
+          status: AttendanceStatus.ON_BREAK,
+          breaks: [
+            {
+              startTime: new Date(),
+              endTime: null,
+              durationMinutes: null,
+              type: BreakType.LUNCH,
+            },
+          ],
+        });
+        const breakStarted = await service.startBreak(
+          actorUserId,
+          {},
+          { ipAddress: '192.168.1.100', userAgent: 'Desktop' },
+        );
+        expect(breakStarted.status).toBe(AttendanceStatus.ON_BREAK);
+        expect(attendanceRepo.startBreak).toHaveBeenCalledTimes(1);
+
+        // 3. endBreak from unauthorized mobile IP -> 403, no mutation
+        attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+          ...mockAttendance,
+          status: AttendanceStatus.ON_BREAK,
+          workMode: WorkMode.OFFICE,
+          breaks: [
+            {
+              startTime: new Date(Date.now() - 15 * 60 * 1000),
+              endTime: null,
+              durationMinutes: null,
+              type: BreakType.LUNCH,
+            },
+          ],
+        });
+        await expect(
+          service.endBreak(
+            actorUserId,
+            {},
+            { ipAddress: '203.0.113.88', userAgent: 'Mobile' },
+          ),
+        ).rejects.toMatchObject({
+          code: ErrorCode.FORBIDDEN,
+          statusCode: HttpStatus.FORBIDDEN,
+        });
+        expect(attendanceRepo.endActiveBreak).not.toHaveBeenCalled();
+        expect(attendanceRepo.expireStaleSession).not.toHaveBeenCalled();
+
+        // 4. endBreak from authorized IP -> succeeds
+        attendanceRepo.endActiveBreak.mockResolvedValueOnce({
+          ...mockAttendance,
+          status: AttendanceStatus.CHECKED_IN,
+          totalBreakMinutes: 15,
+        });
+        const breakEnded = await service.endBreak(
+          actorUserId,
+          {},
+          { ipAddress: '127.0.0.1', userAgent: 'Desktop' },
+        );
+        expect(breakEnded.status).toBe(AttendanceStatus.CHECKED_IN);
+        expect(attendanceRepo.endActiveBreak).toHaveBeenCalledTimes(1);
+
+        // 5. Approved ON_DUTY session allows startBreak & endBreak from outside office IP
+        attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+          ...mockAttendance,
+          status: AttendanceStatus.CHECKED_IN,
+          workMode: WorkMode.ON_DUTY,
+        });
+        attendanceRepo.startBreak.mockResolvedValueOnce({
+          ...mockAttendance,
+          status: AttendanceStatus.ON_BREAK,
+          workMode: WorkMode.ON_DUTY,
+        });
+        const remoteBreakStart = await service.startBreak(
+          actorUserId,
+          {},
+          { ipAddress: '203.0.113.88', userAgent: 'Mobile' },
+        );
+        expect(remoteBreakStart.status).toBe(AttendanceStatus.ON_BREAK);
+
+        attendanceRepo.findByEmployeeAndDate.mockResolvedValue({
+          ...mockAttendance,
+          status: AttendanceStatus.ON_BREAK,
+          workMode: WorkMode.ON_DUTY,
+          breaks: [
+            {
+              startTime: new Date(Date.now() - 10 * 60 * 1000),
+              endTime: null,
+              durationMinutes: null,
+              type: BreakType.TEA,
+            },
+          ],
+        });
+        attendanceRepo.endActiveBreak.mockResolvedValueOnce({
+          ...mockAttendance,
+          status: AttendanceStatus.CHECKED_IN,
+          workMode: WorkMode.ON_DUTY,
+        });
+        const remoteBreakEnd = await service.endBreak(
+          actorUserId,
+          {},
+          { ipAddress: '203.0.113.88', userAgent: 'Mobile' },
+        );
+        expect(remoteBreakEnd.status).toBe(AttendanceStatus.CHECKED_IN);
       } finally {
         jest.useRealTimers();
       }

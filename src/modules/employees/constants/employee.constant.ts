@@ -31,6 +31,15 @@ export const ActiveEmploymentStatuses = [
  * salary assignment, and dashboard metadata when the caller holds HRMS access.
  * Rejects unsupported/inactive states such as 'inactive' or 'suspended'.
  */
+export const EMPLOYEE_CODE_MAX_LENGTH = 30;
+export const EMPLOYEE_CODE_REGEX = /^[A-Z0-9](?:[A-Z0-9/_.-]{0,28}[A-Z0-9])?$/;
+export const EMPLOYEE_CODE_VALIDATION_MESSAGE =
+  'Employee code must be 1 to 30 characters, start and end with a letter or number, and only contain letters, numbers, /, -, _, or . without spaces';
+
+export function normalizeEmployeeCode(value: string): string {
+  return value.trim().toUpperCase();
+}
+
 export const EssSelfServiceAllowedStatuses = [
   ...ActiveEmploymentStatuses,
   EmploymentStatus.RESIGNED,

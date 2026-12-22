@@ -20,6 +20,7 @@ import { buildPaginationMeta } from '../../../common/pagination/pagination.util'
 import {
   ActiveEmploymentStatuses,
   EmploymentStatus,
+  normalizeEmployeeCode,
 } from '../constants/employee.constant';
 import {
   InvitationTokenStatus,
@@ -146,15 +147,16 @@ export class EmployeeRepository {
     session?: ClientSession,
   ): Promise<EmployeeLean | null> {
     const query: Record<string, any> = {
-      employeeCode,
-      deletedAt: null,
+      employeeCode: normalizeEmployeeCode(employeeCode),
     };
 
     if (excludeId) {
       query._id = { $ne: excludeId };
     }
 
-    const mongooseQuery = this.employeeModel.findOne(query);
+    const mongooseQuery = this.employeeModel
+      .findOne(query)
+      .collation({ locale: 'en', strength: 2 });
     if (session) {
       mongooseQuery.session(session);
     }
@@ -652,73 +654,6 @@ export class EmployeeRepository {
     }
     const result = await query.exec();
     return result.modifiedCount;
-  }
-
-  async getNextEmployeeCode(): Promise<string> {
-    const collection = this.employeeModel.db.collection<{
-      _id: string;
-      seq: number;
-    }>('counters');
-    const result = await collection.findOneAndUpdate(
-      { _id: 'employeeCode' },
-      { $inc: { seq: 1 } },
-      { returnDocument: 'after', upsert: true },
-    );
-
-    let seq = 1;
-    if (result) {
-      if (
-        'value' in result &&
-        result.value &&
-        typeof (result.value as { seq: number }).seq === 'number'
-      ) {
-        seq = (result.value as { seq: number }).seq;
-      } else if (
-        'seq' in result &&
-        typeof (result as { seq: number }).seq === 'number'
-      ) {
-        seq = (result as { seq: number }).seq;
-      }
-    }
-
-    let code = `EMP-${String(seq).padStart(4, '0')}`;
-
-    // Self-healing guard: If the counter generated a code that already exists in employees
-    // (due to past seeded records, manual insertions, or desynchronized counter),
-    // find the highest existing employeeCode in the database and advance the sequence.
-    const collision = await this.employeeModel
-      .findOne({ employeeCode: code })
-      .collation({ locale: 'en', strength: 2 })
-      .lean()
-      .exec();
-
-    if (collision) {
-      const allCodes = await this.employeeModel
-        .find({ employeeCode: /^EMP-\d+$/i }, { employeeCode: 1 })
-        .lean()
-        .exec();
-
-      let maxSeq = seq;
-      for (const doc of allCodes) {
-        const match = doc.employeeCode?.match(/^EMP-(\d+)$/i);
-        if (match) {
-          const num = parseInt(match[1], 10);
-          if (num > maxSeq) {
-            maxSeq = num;
-          }
-        }
-      }
-
-      const nextSeq = maxSeq + 1;
-      await collection.updateOne(
-        { _id: 'employeeCode' },
-        { $set: { seq: nextSeq } },
-        { upsert: true },
-      );
-      code = `EMP-${String(nextSeq).padStart(4, '0')}`;
-    }
-
-    return code;
   }
 
   async findAllByUserIds(

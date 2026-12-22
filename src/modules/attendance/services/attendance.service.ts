@@ -63,6 +63,12 @@ import {
   ShiftCalculationParams,
 } from '../utils/attendance-calculation.util';
 import { normalizeClientIp } from '../../../common/utils/ip-validation.util';
+import {
+  AttendanceIpResolution,
+  EmployeeAttendanceIpAction,
+  OfficeAttendanceIpDecision,
+  evaluateOfficeAttendanceIpPolicy,
+} from '../utils/attendance-ip-policy.util';
 import { GeoLocation, ShiftSnapshot } from '../schemas/attendance.schema';
 import { CheckInDto, GeoLocationDto } from '../dto/check-in.dto';
 import { AdminManualAttendanceDto } from '../dto/admin-manual-attendance.dto';
@@ -225,13 +231,8 @@ export class AttendanceService {
    */
   private resolveAttendanceVerificationIp(
     actualClientIp: string | null,
-    actionLabel: 'check-in' | 'check-out',
-  ): {
-    verificationIp: string | null;
-    actualClientIp: string | null;
-    isSimulated: boolean;
-    simulatedIp: string | null;
-  } {
+    actionLabel: EmployeeAttendanceIpAction,
+  ): AttendanceIpResolution {
     const normalizedActualIp = normalizeClientIp(actualClientIp);
     const nodeEnv =
       this.configService?.get<string>('app.nodeEnv') ?? process.env.NODE_ENV;
@@ -265,6 +266,39 @@ export class AttendanceService {
       isSimulated: true,
       simulatedIp: configuredSimulatedIp,
     };
+  }
+
+  /**
+   * Centralized network authorization guard for all employee-initiated attendance punches
+   * (`check-in`, `check-out`, `break-start`, `break-end`). Must execute before any DB writes.
+   */
+  private authorizeEmployeeAttendanceIpPolicy(input: {
+    employee: EmployeeLean;
+    action: EmployeeAttendanceIpAction;
+    workMode: WorkMode;
+    branch: Branch | null;
+    rawIpAddress: string | null | undefined;
+  }): OfficeAttendanceIpDecision {
+    const ipResolution = this.resolveAttendanceVerificationIp(
+      input.rawIpAddress ?? null,
+      input.action,
+    );
+
+    try {
+      return evaluateOfficeAttendanceIpPolicy({
+        action: input.action,
+        workMode: input.workMode,
+        branch: input.branch,
+        ipResolution,
+      });
+    } catch (err: unknown) {
+      if (err instanceof AppError && err.statusCode === HttpStatus.FORBIDDEN) {
+        this.logger.warn(
+          `Blocked attendance ${input.action} by office IP policy (employeeId=${input.employee._id.toString()})`,
+        );
+      }
+      throw err;
+    }
   }
 
   private async authorizeRegularizationDecision(
@@ -581,25 +615,18 @@ export class AttendanceService {
     return { attendanceDate, timezone, branch };
   }
 
-  /**
-   * Transitions an expired unclosed CHECKED_IN / ON_BREAK session to INCOMPLETE
-   * (`checkoutNeedsReview = true`, `checkOutTime = null`, `overtimeMinutes = 0`)
-   * without fabricating a checkout timestamp.
-   */
-  private async expireOpenSessionIfExpired(
+  private async isOpenSessionExpired(
     attendance: AttendanceLean | null | undefined,
     branchTimezone: string,
     now: Date,
-    actorId?: Types.ObjectId,
-    metadata?: ClientMetadata,
-  ): Promise<{ expired: boolean; updated: AttendanceLean | null }> {
+  ): Promise<boolean> {
     if (
       !attendance ||
       (attendance.status !== AttendanceStatus.CHECKED_IN &&
         attendance.status !== AttendanceStatus.ON_BREAK) ||
       attendance.checkOutTime !== null
     ) {
-      return { expired: false, updated: attendance ?? null };
+      return false;
     }
 
     const expiryCutoff = AttendanceCalculationUtil.getSessionExpiryCutoff(
@@ -608,7 +635,7 @@ export class AttendanceService {
       branchTimezone,
     );
     if (now.getTime() < expiryCutoff.getTime()) {
-      return { expired: false, updated: attendance };
+      return false;
     }
 
     if (
@@ -622,8 +649,32 @@ export class AttendanceService {
           attendance.attendanceDate,
         );
       if (lockedPeriod) {
-        return { expired: false, updated: attendance };
+        return false;
       }
+    }
+
+    return true;
+  }
+
+  /**
+   * Transitions an expired unclosed CHECKED_IN / ON_BREAK session to INCOMPLETE
+   * (`checkoutNeedsReview = true`, `checkOutTime = null`, `overtimeMinutes = 0`)
+   * without fabricating a checkout timestamp.
+   */
+  private async expireOpenSessionIfExpired(
+    attendance: AttendanceLean | null | undefined,
+    branchTimezone: string,
+    now: Date,
+    actorId?: Types.ObjectId,
+    metadata?: ClientMetadata,
+  ): Promise<{ expired: boolean; updated: AttendanceLean | null }> {
+    const expired = await this.isOpenSessionExpired(
+      attendance,
+      branchTimezone,
+      now,
+    );
+    if (!expired || !attendance) {
+      return { expired: false, updated: attendance ?? null };
     }
 
     const reason = `Checkout window expired after shift end for ${attendance.attendanceDate}`;
@@ -871,14 +922,16 @@ export class AttendanceService {
   }
 
   /**
-   * Evaluates check-out verification without blocking check-out.
-   * Failed or incomplete verifications are marked unverified and flagged for HR review.
+   * Evaluates check-out location/network verification metadata.
+   * Note: IP_ONLY enforcement already throws 403 Forbidden via authorizeEmployeeAttendanceIpPolicy
+   * before checkout execution; GPS_ONLY retains non-blocking HR-review flags.
    */
   private evaluateCheckOutVerification(
     location: GeoLocationDto | undefined,
     workMode: WorkMode,
     branch: Branch | null,
     ipAddress: string | null,
+    ipPolicyDecision?: OfficeAttendanceIpDecision,
   ): {
     checkOutLocation?: GeoLocation;
     checkoutNeedsReview: boolean;
@@ -908,56 +961,37 @@ export class AttendanceService {
     const verificationMode = resolveBranchVerificationMode(branch);
 
     if (verificationMode === OfficeVerificationMode.IP_ONLY) {
-      const branchAllowedIps = (branch?.allowedIps ?? [])
-        .map((ip) => ip.trim())
-        .filter(Boolean);
-      if (!branch || branchAllowedIps.length === 0) {
-        return {
-          checkOutLocation: {
-            ...safeCoords,
-            isWithinGeofence: false,
-            isGeofenceVerified: false,
-            isIpVerified: false,
-            distanceMeters: null,
-          },
-          checkoutNeedsReview: true,
-          checkoutReviewReason: 'BRANCH_IP_CONFIG_MISSING',
-        };
-      }
-
       const ipResolution = this.resolveAttendanceVerificationIp(
         ipAddress,
         'check-out',
       );
-      const isIpMatched = AttendanceCalculationUtil.isIpAllowed(
-        ipResolution.verificationIp,
-        branchAllowedIps,
-      );
+      const decision =
+        ipPolicyDecision ??
+        evaluateOfficeAttendanceIpPolicy({
+          action: 'check-out',
+          workMode,
+          branch,
+          ipResolution,
+        });
 
       return {
         checkOutLocation: {
           ...safeCoords,
           isWithinGeofence: false,
           isGeofenceVerified: false,
-          isIpVerified: isIpMatched,
+          isIpVerified: decision.isIpVerified,
           distanceMeters: null,
-          ...(ipResolution.isSimulated && ipResolution.simulatedIp
+          ...(decision.isSimulatedIp && decision.simulatedIp
             ? {
                 isSimulatedIp: true,
-                simulatedIp: ipResolution.simulatedIp,
+                simulatedIp: decision.simulatedIp,
               }
             : {}),
         },
-        checkoutNeedsReview: !isIpMatched,
-        checkoutReviewReason: isIpMatched ? null : 'IP_VERIFICATION_FAILED',
-        ...(ipResolution.isSimulated && ipResolution.simulatedIp
-          ? {
-              ipVerificationAudit: {
-                ipVerificationMode: 'DEVELOPMENT_SIMULATED',
-                actualClientIp: ipResolution.actualClientIp,
-                simulatedOfficeIp: ipResolution.simulatedIp,
-              },
-            }
+        checkoutNeedsReview: false,
+        checkoutReviewReason: null,
+        ...(decision.ipVerificationAudit
+          ? { ipVerificationAudit: decision.ipVerificationAudit }
           : {}),
       };
     }
@@ -1277,16 +1311,15 @@ export class AttendanceService {
       );
     }
 
-    // Expire stale open session if past shift checkout cutoff; block only if still active
+    // Detect active open session; reject immediately if still open, otherwise expire after auth passes
     const activeSession =
       await this.attendanceRepository.findActiveSessionByEmployee(employee._id);
+    let pendingExpiredActiveSession: AttendanceLean | null = null;
     if (activeSession) {
-      const { expired } = await this.expireOpenSessionIfExpired(
+      const expired = await this.isOpenSessionExpired(
         activeSession,
         branchTimezone,
         now,
-        actorId,
-        metadata,
       );
       if (!expired) {
         throw new AppError(
@@ -1295,6 +1328,7 @@ export class AttendanceService {
           HttpStatus.CONFLICT,
         );
       }
+      pendingExpiredActiveSession = activeSession;
     }
 
     // Resolve shift before evaluating overnight anchor so post-midnight check-ins
@@ -1501,52 +1535,24 @@ export class AttendanceService {
       const verificationMode = resolveBranchVerificationMode(branch);
 
       if (verificationMode === OfficeVerificationMode.IP_ONLY) {
-        const branchAllowedIps = (branch.allowedIps ?? [])
-          .map((ip) => ip.trim())
-          .filter(Boolean);
-        if (branchAllowedIps.length === 0) {
-          throw new AppError(
-            ErrorCode.FORBIDDEN,
-            'Office IP verification is enabled for this branch, but no allowed IP addresses are configured.',
-            HttpStatus.FORBIDDEN,
-          );
-        }
-        const ipResolution = this.resolveAttendanceVerificationIp(
-          metadata.ipAddress,
-          'check-in',
-        );
-        const isIpMatched = AttendanceCalculationUtil.isIpAllowed(
-          ipResolution.verificationIp,
-          branchAllowedIps,
-        );
-        if (!isIpMatched) {
-          const message = ipResolution.isSimulated
-            ? `Office punch-in restricted to office Wi-Fi network. Simulated IP (${ipResolution.verificationIp ?? 'unknown'}) is not authorized (actual IP: ${ipResolution.actualClientIp ?? 'unknown'}).`
-            : `Office punch-in restricted to office Wi-Fi network. Your IP (${ipResolution.verificationIp ?? 'unknown'}) is not authorized.`;
-          throw new AppError(
-            ErrorCode.FORBIDDEN,
-            message,
-            HttpStatus.FORBIDDEN,
-          );
-        }
-
-        if (ipResolution.isSimulated && ipResolution.simulatedIp) {
-          simulatedCheckInAuditDetails = {
-            ipVerificationMode: 'DEVELOPMENT_SIMULATED',
-            actualClientIp: ipResolution.actualClientIp,
-            simulatedOfficeIp: ipResolution.simulatedIp,
-          };
-        }
+        const ipDecision = this.authorizeEmployeeAttendanceIpPolicy({
+          employee,
+          action: 'check-in',
+          workMode: WorkMode.OFFICE,
+          branch,
+          rawIpAddress: metadata.ipAddress,
+        });
+        simulatedCheckInAuditDetails = ipDecision.ipVerificationAudit;
 
         geofenceResult = {
           isWithinGeofence: false,
           isGeofenceVerified: false,
-          isIpVerified: true,
+          isIpVerified: ipDecision.isIpVerified,
           distanceMeters: null,
-          ...(ipResolution.isSimulated && ipResolution.simulatedIp
+          ...(ipDecision.isSimulatedIp && ipDecision.simulatedIp
             ? {
                 isSimulatedIp: true,
-                simulatedIp: ipResolution.simulatedIp,
+                simulatedIp: ipDecision.simulatedIp,
               }
             : {}),
         };
@@ -1576,6 +1582,17 @@ export class AttendanceService {
         isIpVerified: false,
         distanceMeters: null,
       };
+    }
+
+    // Only expire previous stale session after all authorization checks pass
+    if (pendingExpiredActiveSession) {
+      await this.expireOpenSessionIfExpired(
+        pendingExpiredActiveSession,
+        branchTimezone,
+        now,
+        actorId,
+        metadata,
+      );
     }
 
     // 5. Snapshot shift and compute late marking (respecting branch timezone and half-day sessions)
@@ -2181,6 +2198,15 @@ export class AttendanceService {
       );
     }
 
+    // Centralized office IP authorization MUST execute before any attendance mutations (including stale session expiry)
+    const ipPolicyDecision = this.authorizeEmployeeAttendanceIpPolicy({
+      employee,
+      action: 'check-out',
+      workMode: attendance.workMode,
+      branch,
+      rawIpAddress: metadata.ipAddress,
+    });
+
     // Guard against expired stale open sessions (prevents accidental 24h checkout & false OT)
     const { expired: sessionExpired } = await this.expireOpenSessionIfExpired(
       attendance,
@@ -2266,6 +2292,7 @@ export class AttendanceService {
       attendance.workMode,
       branch,
       normalizeClientIp(metadata.ipAddress),
+      ipPolicyDecision,
     );
 
     const session = await this.connection.startSession();
@@ -2382,8 +2409,11 @@ export class AttendanceService {
   ): Promise<AttendanceResponse> {
     const now = new Date();
     const employee = await this.getEligibleEmployeeForAttendance(actorId, now);
-    const { attendanceDate, timezone: branchTimezone } =
-      await this.resolveAttendanceDateForEmployee(employee, now);
+    const {
+      attendanceDate,
+      timezone: branchTimezone,
+      branch,
+    } = await this.resolveAttendanceDateForEmployee(employee, now);
 
     const attendance = await this.resolveActiveOrTodayAttendance(
       employee._id,
@@ -2397,6 +2427,14 @@ export class AttendanceService {
         HttpStatus.BAD_REQUEST,
       );
     }
+
+    const ipPolicyDecision = this.authorizeEmployeeAttendanceIpPolicy({
+      employee,
+      action: 'break-start',
+      workMode: attendance.workMode,
+      branch,
+      rawIpAddress: metadata.ipAddress,
+    });
 
     const { expired: sessionExpired } = await this.expireOpenSessionIfExpired(
       attendance,
@@ -2473,9 +2511,12 @@ export class AttendanceService {
             action: AuditAction.ATTENDANCE_BREAK_START,
             targetId: attendance._id,
             targetModel: AuditTargetModel.ATTENDANCE,
-            ipAddress: metadata.ipAddress,
+            ipAddress: normalizeClientIp(metadata.ipAddress),
             userAgent: metadata.userAgent,
-            details: { breakType: breakSession.type },
+            details: {
+              breakType: breakSession.type,
+              ...(ipPolicyDecision.ipVerificationAudit ?? {}),
+            },
           },
           s,
         );
@@ -2497,8 +2538,11 @@ export class AttendanceService {
   ): Promise<AttendanceResponse> {
     const now = new Date();
     const employee = await this.getEligibleEmployeeForAttendance(actorId, now);
-    const { attendanceDate, timezone: branchTimezone } =
-      await this.resolveAttendanceDateForEmployee(employee, now);
+    const {
+      attendanceDate,
+      timezone: branchTimezone,
+      branch,
+    } = await this.resolveAttendanceDateForEmployee(employee, now);
 
     const attendance = await this.resolveActiveOrTodayAttendance(
       employee._id,
@@ -2512,6 +2556,14 @@ export class AttendanceService {
         HttpStatus.BAD_REQUEST,
       );
     }
+
+    const ipPolicyDecision = this.authorizeEmployeeAttendanceIpPolicy({
+      employee,
+      action: 'break-end',
+      workMode: attendance.workMode,
+      branch,
+      rawIpAddress: metadata.ipAddress,
+    });
 
     const { expired: sessionExpired } = await this.expireOpenSessionIfExpired(
       attendance,
@@ -2578,9 +2630,13 @@ export class AttendanceService {
             action: AuditAction.ATTENDANCE_BREAK_END,
             targetId: attendance._id,
             targetModel: AuditTargetModel.ATTENDANCE,
-            ipAddress: metadata.ipAddress,
+            ipAddress: normalizeClientIp(metadata.ipAddress),
             userAgent: metadata.userAgent,
-            details: { durationMinutes: breakDuration, totalBreakMinutes },
+            details: {
+              durationMinutes: breakDuration,
+              totalBreakMinutes,
+              ...(ipPolicyDecision.ipVerificationAudit ?? {}),
+            },
           },
           s,
         );
