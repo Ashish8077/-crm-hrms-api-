@@ -46,7 +46,9 @@ import { DashboardController } from './dashboard.controller';
 import { EmployeeDashboardController } from './controllers/employee-dashboard.controller';
 import { EmployeeDashboardService } from './services/employee-dashboard.service';
 import { HrDashboardController } from './controllers/hr-dashboard.controller';
+import { ManagerDashboardController } from './controllers/manager-dashboard.controller';
 import { HrDashboardService } from './services/hr-dashboard.service';
+import { ManagerDashboardService } from './services/manager-dashboard.service';
 import { EmployeesModule } from '../employees/employees.module';
 import { EmployeeSalariesModule } from '../employee-salaries/employee-salaries.module';
 import { AttendanceModule } from '../attendance/attendance.module';
@@ -56,6 +58,8 @@ import { PayslipsModule } from '../payslips/payslips.module';
 import { PayrollPeriodsModule } from '../payroll-periods/payroll-periods.module';
 import { AuthorizationModule } from '../authorization/authorization.module';
 import { AuditLogsModule } from '../audit-logs/audit-logs.module';
+import { DepartmentsModule } from '../departments/departments.module';
+import { DesignationsModule } from '../designations/designations.module';
 
 @Module({
   imports: [
@@ -87,11 +91,14 @@ import { AuditLogsModule } from '../audit-logs/audit-logs.module';
     PayrollPeriodsModule,
     AuthorizationModule,
     AuditLogsModule,
+    DepartmentsModule,
+    DesignationsModule,
   ],
   controllers: [
     DashboardController,
     EmployeeDashboardController,
     HrDashboardController,
+    ManagerDashboardController,
   ],
   providers: [
     SalesQuotaRepository,
@@ -106,6 +113,7 @@ import { AuditLogsModule } from '../audit-logs/audit-logs.module';
     DashboardService,
     EmployeeDashboardService,
     HrDashboardService,
+    ManagerDashboardService,
   ],
   exports: [
     DashboardService,
@@ -113,6 +121,7 @@ import { AuditLogsModule } from '../audit-logs/audit-logs.module';
     ProductAnalyticsService,
     EmployeeDashboardService,
     HrDashboardService,
+    ManagerDashboardService,
   ],
 })
 export class DashboardModule {}

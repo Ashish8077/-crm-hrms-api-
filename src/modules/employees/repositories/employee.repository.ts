@@ -722,6 +722,7 @@ export class EmployeeRepository {
       typeof managerId === 'string' ? new Types.ObjectId(managerId) : managerId;
     const query = this.employeeModel.exists({
       reportingManagerId: targetManagerId,
+      _id: { $ne: targetManagerId },
       employmentStatus: { $in: ActiveEmploymentStatuses },
       deletedAt: null,
     });
@@ -730,6 +731,75 @@ export class EmployeeRepository {
     }
     const found = await query.exec();
     return Boolean(found);
+  }
+
+  /**
+   * Aggregates direct-report counts for a manager across lifecycle statuses
+   * in a single indexed query via `ix_employees_manager_status_deleted`.
+   * Separates reporting-relationship total (all non-deleted direct reports) from
+   * operationally active team members (`ACTIVE` | `PROBATION` | `NOTICE_PERIOD`).
+   */
+  async getDirectReportOverview(
+    managerId: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<{
+    totalDirectReports: number;
+    activeTeamMembers: number;
+    pendingApprovalEmployees: number;
+    separatedEmployees: number;
+  }> {
+    const targetManagerId =
+      typeof managerId === 'string' ? new Types.ObjectId(managerId) : managerId;
+
+    const aggregate = this.employeeModel.aggregate<{
+      _id: EmploymentStatus;
+      count: number;
+    }>([
+      {
+        $match: {
+          reportingManagerId: targetManagerId,
+          _id: { $ne: targetManagerId },
+          deletedAt: null,
+        },
+      },
+      {
+        $group: {
+          _id: '$employmentStatus',
+          count: { $sum: 1 },
+        },
+      },
+    ]);
+    if (session) {
+      aggregate.session(session);
+    }
+    const rows = await aggregate.exec();
+
+    let totalDirectReports = 0;
+    let activeTeamMembers = 0;
+    let pendingApprovalEmployees = 0;
+    let separatedEmployees = 0;
+
+    for (const row of rows) {
+      const count = Number(row.count || 0);
+      totalDirectReports += count;
+      if (ActiveEmploymentStatuses.includes(row._id)) {
+        activeTeamMembers += count;
+      } else if (row._id === EmploymentStatus.PENDING_APPROVAL) {
+        pendingApprovalEmployees += count;
+      } else if (
+        row._id === EmploymentStatus.RESIGNED ||
+        row._id === EmploymentStatus.TERMINATED
+      ) {
+        separatedEmployees += count;
+      }
+    }
+
+    return {
+      totalDirectReports,
+      activeTeamMembers,
+      pendingApprovalEmployees,
+      separatedEmployees,
+    };
   }
 
   /**

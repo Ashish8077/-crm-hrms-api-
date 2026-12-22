@@ -504,6 +504,14 @@ export class ExpensesService {
       );
     }
 
+    if (!ActiveEmploymentStatuses.includes(claimEmployee.employmentStatus)) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Manager approval is only permitted for active direct reports. Separated or pending-approval employee claims remain preserved for HR review.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
     // Authoritative check against live reportingManagerId prevents removed managers from approving reassigned employees
     if (
       !claimEmployee.reportingManagerId ||
@@ -1455,6 +1463,22 @@ export class ExpensesService {
    */
   async getOrgExpenseSummary() {
     return this.expenseRepository.getOrgExpenseSummary();
+  }
+
+  /**
+   * Counts pending Stage-1 manager expense approvals across active direct reports.
+   */
+  async getPendingManagerExpenseCount(
+    managerEmployeeId: Types.ObjectId,
+    directReportIdsInput?: Types.ObjectId[],
+  ): Promise<number> {
+    const directReportIds =
+      directReportIdsInput ??
+      (await this.expenseRepository.findDirectReportEmployeeIds(
+        managerEmployeeId,
+      ));
+    if (directReportIds.length === 0) return 0;
+    return this.expenseRepository.countPendingByEmployees(directReportIds);
   }
 
   private async runInTransaction<T>(

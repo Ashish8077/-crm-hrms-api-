@@ -776,6 +776,72 @@ export class AttendanceRepository implements OnModuleInit {
   }
 
   /**
+   * Queries daily attendance status and late flag scoped strictly to specific employees
+   * (e.g. a manager's active direct reports), leveraging uq_attendance_emp_date.
+   */
+  async findTeamDailyStatusesByDates(
+    employeeIds: Types.ObjectId[],
+    attendanceDates: string[],
+  ): Promise<
+    Array<{
+      employeeId: Types.ObjectId;
+      attendanceDate: string;
+      status: AttendanceStatus;
+      isLate?: boolean;
+      checkInTime?: Date | null;
+      leaveRequestId?: Types.ObjectId | null;
+    }>
+  > {
+    if (employeeIds.length === 0 || attendanceDates.length === 0) {
+      return [];
+    }
+    return this.attendanceModel
+      .find({
+        employeeId: { $in: employeeIds },
+        attendanceDate: { $in: attendanceDates },
+        deletedAt: null,
+      })
+      .select(
+        'employeeId attendanceDate status isLate checkInTime leaveRequestId',
+      )
+      .lean<
+        Array<{
+          employeeId: Types.ObjectId;
+          attendanceDate: string;
+          status: AttendanceStatus;
+          isLate?: boolean;
+          checkInTime?: Date | null;
+          leaveRequestId?: Types.ObjectId | null;
+        }>
+      >()
+      .exec();
+  }
+
+  /**
+   * Queries projected attendance operational details strictly for a manager's
+   * active direct reports without exposing geolocation, IP, device metadata, or notes.
+   */
+  async findTeamDailyDetailsByDates(
+    employeeIds: Types.ObjectId[],
+    attendanceDates: string[],
+  ): Promise<AttendanceLean[]> {
+    if (employeeIds.length === 0 || attendanceDates.length === 0) {
+      return [];
+    }
+    return this.attendanceModel
+      .find({
+        employeeId: { $in: employeeIds },
+        attendanceDate: { $in: attendanceDates },
+        deletedAt: null,
+      })
+      .select(
+        'employeeId attendanceDate status workMode shiftSnapshot checkInTime checkOutTime isLate lateMinutes breaks totalBreakMinutes leaveRequestId',
+      )
+      .lean<AttendanceLean[]>()
+      .exec();
+  }
+
+  /**
    * Returns sorted distinct calendar dates within [startDate, endDate] that already
    * have finalized/recorded historical attendance (excluding open CHECKED_IN/ON_BREAK sessions).
    */

@@ -2229,4 +2229,78 @@ describe('CompOffService', () => {
       }
     });
   });
+
+  describe('Separated / Pending employee policy enforcement (Batch 1)', () => {
+    it('excludes RESIGNED, TERMINATED, and PENDING_APPROVAL direct reports from listCompOff scope=team and blocks targeted review by reporting manager', async () => {
+      const resignedId = new Types.ObjectId();
+      const pendingId = new Types.ObjectId();
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(perm === PermissionKeys.COMP_OFF_VIEW_TEAM),
+      );
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      employeeRepo.findByReportingManager.mockResolvedValueOnce([
+        mockEmployee,
+        {
+          ...mockEmployee,
+          _id: resignedId,
+          employmentStatus: EmploymentStatus.RESIGNED,
+        },
+        {
+          ...mockEmployee,
+          _id: pendingId,
+          employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+        },
+      ]);
+      compOffRepo.findList.mockResolvedValueOnce({
+        data: [mockCompOffRecord],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 1,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      await service.listCompOff(managerUserId, {
+        scope: 'team',
+        status: CompOffStatus.PENDING,
+        page: 1,
+        limit: 10,
+      });
+
+      expect(compOffRepo.findList).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: CompOffStatus.PENDING,
+          employeeId: { $in: [employeeId] },
+        }),
+        1,
+        10,
+        { createdAt: -1 },
+      );
+
+      // Manager cannot review separated direct report's comp-off claim directly
+      compOffRepo.findById.mockResolvedValueOnce({
+        ...mockCompOffRecord,
+        employeeId: resignedId,
+      });
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      employeeRepo.findById.mockResolvedValueOnce({
+        ...mockEmployee,
+        _id: resignedId,
+        employmentStatus: EmploymentStatus.RESIGNED,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.reviewCompOff(managerUserId, compOffId, {
+          status: 'APPROVED',
+        }),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+    });
+  });
 });

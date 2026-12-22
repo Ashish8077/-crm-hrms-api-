@@ -4,6 +4,7 @@ import { ClientSession, Model, Types } from 'mongoose';
 import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import { Decimal, toDecimal } from '../../../common/utils/financial-math.util';
+import { ActiveEmploymentStatuses } from '../../employees/constants/employee.constant';
 import {
   Employee,
   EmployeeDocument,
@@ -110,11 +111,29 @@ export class ExpenseRepository {
     managerEmployeeId: Types.ObjectId,
   ): Promise<Types.ObjectId[]> {
     const rows = await this.employeeModel
-      .find({ reportingManagerId: managerEmployeeId, deletedAt: null })
+      .find({
+        reportingManagerId: managerEmployeeId,
+        _id: { $ne: managerEmployeeId },
+        employmentStatus: { $in: ActiveEmploymentStatuses },
+        deletedAt: null,
+      })
       .select('_id')
       .lean<Array<{ _id: Types.ObjectId }>>()
       .exec();
     return rows.map((row) => row._id);
+  }
+
+  async countPendingByEmployees(
+    employeeIds: Types.ObjectId[],
+  ): Promise<number> {
+    if (employeeIds.length === 0) return 0;
+    return this.expenseModel
+      .countDocuments({
+        employeeId: { $in: employeeIds },
+        status: ExpenseStatus.PENDING_MANAGER_APPROVAL,
+        deletedAt: null,
+      })
+      .exec();
   }
 
   async updatePendingClaimAtomically(

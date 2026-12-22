@@ -245,6 +245,7 @@ export class AttendanceController {
   @ApiOkResponse({ description: 'Paginated regularization requests.' })
   @RequireAnyPermission(
     PermissionKeys.ATTENDANCE_VIEW,
+    PermissionKeys.ATTENDANCE_APPROVE,
     PermissionKeys.ATTENDANCE_CREATE,
   )
   async listRegularizations(

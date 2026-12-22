@@ -99,6 +99,25 @@ import { PaginatedResult } from '../../../common/pagination/types/pagination.typ
 import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
 import { AuthorizationService } from '../../authorization/authorization.service';
 import { PermissionKeys } from '../../permissions/constants/permission.constant';
+import { ManagerTeamAttendanceCategory } from '../../dashboard/dto/manager-team-attendance-query.dto';
+import type {
+  ManagerTeamAttendanceActiveBreakDto,
+  ManagerTeamAttendanceItemDto,
+  ManagerTeamAttendanceRowCategory,
+  ManagerTeamAttendanceShiftDto,
+  ManagerTeamAttendanceStatesDto,
+} from '../../dashboard/dto/manager-dashboard-response.dto';
+
+export interface EvaluatedTeamEmployeeAttendance {
+  emp: EmployeeLean;
+  empIdStr: string;
+  timezone: string;
+  empDate: string;
+  shift: ShiftSnapshotSource | null;
+  rec: AttendanceLean | null;
+  states: ManagerTeamAttendanceStatesDto;
+  rowCategory: ManagerTeamAttendanceRowCategory;
+}
 
 @Injectable()
 export class AttendanceService {
@@ -334,7 +353,7 @@ export class AttendanceService {
 
     const requestedEmployee =
       await this.employeeRepository.findById(targetEmployeeId);
-    if (!requestedEmployee) {
+    if (!requestedEmployee || requestedEmployee.deletedAt) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
         action === 'approve'
@@ -347,10 +366,15 @@ export class AttendanceService {
     const isApproverOperational =
       !approverEmployee ||
       ActiveEmploymentStatuses.includes(approverEmployee.employmentStatus);
+    const isTargetOperational = ActiveEmploymentStatuses.includes(
+      requestedEmployee.employmentStatus,
+    );
 
     const isReportingManager = Boolean(
       approverEmployee &&
+      !approverEmployee.deletedAt &&
       ActiveEmploymentStatuses.includes(approverEmployee.employmentStatus) &&
+      isTargetOperational &&
       requestedEmployee.reportingManagerId &&
       requestedEmployee.reportingManagerId.toString() ===
         approverEmployee._id.toString(),
@@ -4397,5 +4421,732 @@ export class AttendanceService {
       absentFinalized,
       notCheckedIn,
     };
+  }
+
+  private classifyTeamMemberDailyState(input: {
+    isWithinTenure: boolean;
+    shiftGraceReached: boolean;
+    isNonWorking: boolean;
+    onLeaveScheduled: boolean;
+    rec: {
+      status: AttendanceStatus;
+      isLate?: boolean;
+      checkInTime?: Date | null;
+      leaveRequestId?: Types.ObjectId | null;
+    } | null;
+  }): {
+    states: ManagerTeamAttendanceStatesDto;
+    rowCategory: ManagerTeamAttendanceRowCategory;
+  } | null {
+    const {
+      isWithinTenure,
+      shiftGraceReached,
+      isNonWorking,
+      onLeaveScheduled,
+      rec,
+    } = input;
+
+    if (rec) {
+      const isHalfDayUnpunchedLeave =
+        rec.status === AttendanceStatus.HALF_DAY &&
+        rec.checkInTime === null &&
+        rec.leaveRequestId != null;
+
+      const isCheckedInNow = rec.status === AttendanceStatus.CHECKED_IN;
+      const isOnBreak = rec.status === AttendanceStatus.ON_BREAK;
+      const isPresent =
+        isCheckedInNow ||
+        isOnBreak ||
+        rec.status === AttendanceStatus.PRESENT ||
+        rec.status === AttendanceStatus.LATE ||
+        rec.status === AttendanceStatus.REGULARIZED ||
+        (rec.status === AttendanceStatus.HALF_DAY && !isHalfDayUnpunchedLeave);
+      const isOnLeave =
+        rec.status === AttendanceStatus.ON_LEAVE || isHalfDayUnpunchedLeave;
+      const isIncomplete = rec.status === AttendanceStatus.INCOMPLETE;
+      const isAbsent = rec.status === AttendanceStatus.ABSENT;
+      const isWeeklyOffOrHoliday =
+        rec.status === AttendanceStatus.WEEK_OFF ||
+        rec.status === AttendanceStatus.HOLIDAY;
+      const isLate =
+        rec.status === AttendanceStatus.LATE ||
+        (isPresent && rec.isLate === true) ||
+        (isIncomplete && rec.isLate === true);
+
+      let rowCategory: ManagerTeamAttendanceRowCategory = 'PRESENT';
+      if (isOnLeave) {
+        rowCategory = 'ON_LEAVE';
+      } else if (isIncomplete) {
+        rowCategory = 'INCOMPLETE';
+      } else if (isAbsent) {
+        rowCategory = 'ABSENT';
+      } else if (isWeeklyOffOrHoliday) {
+        rowCategory = 'OFF_HOLIDAY';
+      }
+
+      return {
+        rowCategory,
+        states: {
+          isPresent,
+          isLate,
+          isCheckedInNow,
+          isOnBreak,
+          isOnLeave,
+          isNotCheckedIn: false,
+          isAbsent,
+          isIncomplete,
+          isWeeklyOffOrHoliday,
+          isBeforeShift: false,
+        },
+      };
+    }
+
+    if (!isWithinTenure) {
+      return null;
+    }
+
+    if (isNonWorking) {
+      return {
+        rowCategory: 'OFF_HOLIDAY',
+        states: {
+          isPresent: false,
+          isLate: false,
+          isCheckedInNow: false,
+          isOnBreak: false,
+          isOnLeave: false,
+          isNotCheckedIn: false,
+          isAbsent: false,
+          isIncomplete: false,
+          isWeeklyOffOrHoliday: true,
+          isBeforeShift: false,
+        },
+      };
+    }
+
+    if (onLeaveScheduled) {
+      return {
+        rowCategory: 'ON_LEAVE',
+        states: {
+          isPresent: false,
+          isLate: false,
+          isCheckedInNow: false,
+          isOnBreak: false,
+          isOnLeave: true,
+          isNotCheckedIn: false,
+          isAbsent: false,
+          isIncomplete: false,
+          isWeeklyOffOrHoliday: false,
+          isBeforeShift: false,
+        },
+      };
+    }
+
+    if (shiftGraceReached) {
+      return {
+        rowCategory: 'NOT_CHECKED_IN',
+        states: {
+          isPresent: false,
+          isLate: false,
+          isCheckedInNow: false,
+          isOnBreak: false,
+          isOnLeave: false,
+          isNotCheckedIn: true,
+          isAbsent: false,
+          isIncomplete: false,
+          isWeeklyOffOrHoliday: false,
+          isBeforeShift: false,
+        },
+      };
+    }
+
+    return {
+      rowCategory: 'BEFORE_SHIFT',
+      states: {
+        isPresent: false,
+        isLate: false,
+        isCheckedInNow: false,
+        isOnBreak: false,
+        isOnLeave: false,
+        isNotCheckedIn: false,
+        isAbsent: false,
+        isIncomplete: false,
+        isWeeklyOffOrHoliday: false,
+        isBeforeShift: true,
+      },
+    };
+  }
+
+  private async evaluateTeamTodayAttendance(
+    managerEmployeeId: Types.ObjectId | string,
+    options?: {
+      targetDate?: string;
+      referenceNow?: Date;
+      activeDirectReports?: EmployeeLean[];
+      includeDetails?: boolean;
+    },
+  ): Promise<{
+    now: Date;
+    attendanceDate: string;
+    activeEmployees: EmployeeLean[];
+    eligibleTeamMembers: number;
+    evaluated: EvaluatedTeamEmployeeAttendance[];
+  }> {
+    const now = options?.referenceNow ?? new Date();
+    const targetDate = options?.targetDate;
+    const attendanceDate =
+      targetDate ??
+      AttendanceCalculationUtil.getAttendanceDateString(
+        now,
+        ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
+      );
+
+    const managerObjId =
+      typeof managerEmployeeId === 'string'
+        ? new Types.ObjectId(managerEmployeeId)
+        : managerEmployeeId;
+
+    const activeEmployees =
+      options?.activeDirectReports ??
+      (await this.getActiveDirectReports(managerObjId));
+
+    if (activeEmployees.length === 0) {
+      return {
+        now,
+        attendanceDate,
+        activeEmployees: [],
+        eligibleTeamMembers: 0,
+        evaluated: [],
+      };
+    }
+
+    const [branchTimezoneMap, shiftMap] = await Promise.all([
+      this.resolveBranchTimezonesForEmployees(activeEmployees),
+      this.resolveShiftsForEmployees(activeEmployees),
+    ]);
+
+    const evaluatedEmployees = activeEmployees.map((emp) => {
+      const empIdStr = emp._id.toString();
+      const bKey = emp.branchId ? emp.branchId.toString() : 'default';
+      const timezone =
+        branchTimezoneMap.get(bKey) ?? ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE;
+      const shiftKey = emp.shiftId ? emp.shiftId.toString() : 'default';
+      const shift = shiftMap.get(shiftKey) ?? null;
+
+      const context = this.evaluateEmployeeShiftSummaryContext(
+        emp,
+        timezone,
+        shift,
+        now,
+        targetDate,
+      );
+
+      return {
+        emp,
+        empIdStr,
+        timezone,
+        shift,
+        ...context,
+      };
+    });
+
+    const uniqueDates = new Set<string>();
+    const expectedDateByEmpId = new Map<string, string>();
+    const uniqueBranchDates = new Map<
+      string,
+      { branchId: Types.ObjectId | null | undefined; dateStr: string }
+    >();
+
+    for (const item of evaluatedEmployees) {
+      uniqueDates.add(item.empDate);
+      expectedDateByEmpId.set(item.empIdStr, item.empDate);
+      const branchDateKey = `${item.emp.branchId ? item.emp.branchId.toString() : 'default'}:${item.empDate}`;
+      if (!uniqueBranchDates.has(branchDateKey)) {
+        uniqueBranchDates.set(branchDateKey, {
+          branchId: item.emp.branchId,
+          dateStr: item.empDate,
+        });
+      }
+    }
+
+    const teamEmployeeIds = activeEmployees.map((emp) => emp._id);
+    const datesToQuery = Array.from(uniqueDates);
+
+    const leaveRepo = this.leaveRequestRepository;
+    const hasDetailsBatchMethod =
+      typeof this.attendanceRepository.findTeamDailyDetailsByDates ===
+      'function';
+    const hasTeamBatchMethod =
+      typeof this.attendanceRepository.findTeamDailyStatusesByDates ===
+      'function';
+    const hasTeamLeaveMethod =
+      leaveRepo !== undefined &&
+      typeof leaveRepo.findApprovedLeaveEmployeeIdsForEmployees === 'function';
+
+    const attendanceQueryPromise: Promise<
+      ReadonlyArray<
+        Partial<AttendanceLean> & {
+          employeeId: Types.ObjectId;
+          attendanceDate: string;
+          status: AttendanceStatus;
+        }
+      >
+    > = options?.includeDetails
+      ? hasDetailsBatchMethod
+        ? this.attendanceRepository.findTeamDailyDetailsByDates(
+            teamEmployeeIds,
+            datesToQuery,
+          )
+        : hasTeamBatchMethod
+          ? this.attendanceRepository.findTeamDailyStatusesByDates(
+              teamEmployeeIds,
+              datesToQuery,
+            )
+          : Promise.resolve([])
+      : hasTeamBatchMethod
+        ? this.attendanceRepository.findTeamDailyStatusesByDates(
+            teamEmployeeIds,
+            datesToQuery,
+          )
+        : Promise.resolve([]);
+
+    const [attendanceRecords, leaveEntries, nonWorkingEntries] =
+      await Promise.all([
+        attendanceQueryPromise,
+        Promise.all(
+          datesToQuery.map(async (d) => {
+            const set = hasTeamLeaveMethod
+              ? await leaveRepo.findApprovedLeaveEmployeeIdsForEmployees(
+                  d,
+                  teamEmployeeIds,
+                )
+              : new Set<string>();
+            return [d, set] as const;
+          }),
+        ),
+        Promise.all(
+          Array.from(uniqueBranchDates.entries()).map(
+            async ([branchDateKey, { branchId, dateStr }]) => {
+              const isWeeklyOff = this.weeklyOffService
+                ? await this.weeklyOffService.isWeeklyOff(dateStr, branchId)
+                : AttendanceCalculationUtil.isWeeklyOff(dateStr);
+
+              let isHoliday = false;
+              if (this.holidayRepository) {
+                const holidays =
+                  await this.holidayRepository.findApplicableHolidays(
+                    dateStr,
+                    dateStr,
+                    branchId,
+                  );
+                isHoliday = holidays.some(
+                  (h) =>
+                    h.isActive &&
+                    !h.deletedAt &&
+                    isMandatoryHolidayType(h.type),
+                );
+              }
+
+              return [branchDateKey, isWeeklyOff || isHoliday] as const;
+            },
+          ),
+        ),
+      ]);
+
+    const leaveMapByDate = new Map<string, Set<string>>(leaveEntries);
+    const branchNonWorkingCache = new Map<string, boolean>(nonWorkingEntries);
+
+    const recordByEmpId = new Map<string, AttendanceLean>();
+    for (const rec of attendanceRecords) {
+      const eid = rec.employeeId.toString();
+      const expectedDate = expectedDateByEmpId.get(eid);
+      if (expectedDate !== undefined && rec.attendanceDate === expectedDate) {
+        recordByEmpId.set(eid, rec as AttendanceLean);
+      }
+    }
+
+    let eligibleTeamMembers = 0;
+    const evaluated: EvaluatedTeamEmployeeAttendance[] = [];
+
+    for (const item of evaluatedEmployees) {
+      if (item.isWithinTenure) {
+        eligibleTeamMembers++;
+      }
+
+      const rec = recordByEmpId.get(item.empIdStr) ?? null;
+      const branchDateKey = `${item.emp.branchId ? item.emp.branchId.toString() : 'default'}:${item.empDate}`;
+      const isNonWorking = branchNonWorkingCache.get(branchDateKey) ?? false;
+      const onLeaveScheduled =
+        leaveMapByDate.get(item.empDate)?.has(item.empIdStr) ?? false;
+
+      const classified = this.classifyTeamMemberDailyState({
+        isWithinTenure: item.isWithinTenure,
+        shiftGraceReached: item.shiftGraceReached,
+        isNonWorking,
+        onLeaveScheduled,
+        rec,
+      });
+
+      if (!classified) {
+        continue;
+      }
+
+      evaluated.push({
+        emp: item.emp,
+        empIdStr: item.empIdStr,
+        timezone: item.timezone,
+        empDate: item.empDate,
+        shift: item.shift,
+        rec,
+        states: classified.states,
+        rowCategory: classified.rowCategory,
+      });
+    }
+
+    return {
+      now,
+      attendanceDate,
+      activeEmployees,
+      eligibleTeamMembers,
+      evaluated,
+    };
+  }
+
+  /**
+   * Aggregates today's attendance summary strictly for a manager's active direct reports.
+   * Reuses branch timezone, shift/overnight resolution, weekly-off/holiday memoization,
+   * and approved leave exclusions without double counting mutually exclusive daily states.
+   */
+  async getTeamTodayAttendanceSummary(
+    managerEmployeeId: Types.ObjectId | string,
+    options?: {
+      targetDate?: string;
+      referenceNow?: Date;
+      activeDirectReports?: EmployeeLean[];
+    },
+  ): Promise<{
+    attendanceDate: string;
+    activeTeamMembers: number;
+    eligibleTeamMembers: number;
+    present: number;
+    currentlyCheckedIn: number;
+    onBreak: number;
+    late: number;
+    onLeave: number;
+    absent: number;
+    incomplete: number;
+    notCheckedIn: number;
+    weeklyOffOrHoliday: number;
+    evaluatedAt: string;
+    semantics: {
+      presentIncludesLate: boolean;
+      lateIsOverlapCount: boolean;
+      overlappingMetrics: string[];
+      mutuallyExclusiveStates: string[];
+    };
+  }> {
+    const emptySemantics = {
+      presentIncludesLate: true,
+      lateIsOverlapCount: true,
+      overlappingMetrics: ['late', 'currentlyCheckedIn', 'onBreak'],
+      mutuallyExclusiveStates: [
+        'present',
+        'incomplete',
+        'absent',
+        'onLeave',
+        'weeklyOffOrHoliday',
+        'notCheckedIn',
+      ],
+    };
+
+    const {
+      now,
+      attendanceDate,
+      activeEmployees,
+      eligibleTeamMembers,
+      evaluated,
+    } = await this.evaluateTeamTodayAttendance(managerEmployeeId, {
+      ...options,
+      includeDetails: false,
+    });
+
+    if (activeEmployees.length === 0) {
+      return {
+        attendanceDate,
+        activeTeamMembers: 0,
+        eligibleTeamMembers: 0,
+        present: 0,
+        currentlyCheckedIn: 0,
+        onBreak: 0,
+        late: 0,
+        onLeave: 0,
+        absent: 0,
+        incomplete: 0,
+        notCheckedIn: 0,
+        weeklyOffOrHoliday: 0,
+        evaluatedAt: now.toISOString(),
+        semantics: emptySemantics,
+      };
+    }
+
+    let present = 0;
+    let currentlyCheckedIn = 0;
+    let onBreak = 0;
+    let late = 0;
+    let onLeave = 0;
+    let absent = 0;
+    let incomplete = 0;
+    let notCheckedIn = 0;
+    let weeklyOffOrHoliday = 0;
+
+    for (const entry of evaluated) {
+      const { states } = entry;
+      if (states.isPresent) present++;
+      if (states.isCheckedInNow) currentlyCheckedIn++;
+      if (states.isOnBreak) onBreak++;
+      if (states.isLate) late++;
+      if (states.isOnLeave) onLeave++;
+      if (states.isAbsent) absent++;
+      if (states.isIncomplete) incomplete++;
+      if (states.isNotCheckedIn) notCheckedIn++;
+      if (states.isWeeklyOffOrHoliday) weeklyOffOrHoliday++;
+    }
+
+    return {
+      attendanceDate,
+      activeTeamMembers: activeEmployees.length,
+      eligibleTeamMembers,
+      present,
+      currentlyCheckedIn,
+      onBreak,
+      late,
+      onLeave,
+      absent,
+      incomplete,
+      notCheckedIn,
+      weeklyOffOrHoliday,
+      evaluatedAt: now.toISOString(),
+      semantics: emptySemantics,
+    };
+  }
+
+  private matchesTeamAttendanceCategory(
+    entry: EvaluatedTeamEmployeeAttendance,
+    category: ManagerTeamAttendanceCategory,
+  ): boolean {
+    switch (category) {
+      case ManagerTeamAttendanceCategory.ALL:
+        return true;
+      case ManagerTeamAttendanceCategory.PRESENT:
+        return entry.states.isPresent;
+      case ManagerTeamAttendanceCategory.ARRIVED_LATE:
+        return entry.states.isLate;
+      case ManagerTeamAttendanceCategory.CHECKED_IN_NOW:
+        return entry.states.isCheckedInNow;
+      case ManagerTeamAttendanceCategory.ON_BREAK:
+        return entry.states.isOnBreak;
+      case ManagerTeamAttendanceCategory.ON_LEAVE:
+        return entry.states.isOnLeave;
+      case ManagerTeamAttendanceCategory.NOT_CHECKED_IN:
+        return entry.states.isNotCheckedIn;
+      case ManagerTeamAttendanceCategory.ABSENT:
+        return entry.states.isAbsent;
+      case ManagerTeamAttendanceCategory.INCOMPLETE:
+        return entry.states.isIncomplete;
+      case ManagerTeamAttendanceCategory.OFF_HOLIDAY:
+        return entry.states.isWeeklyOffOrHoliday;
+    }
+  }
+
+  private buildTeamAttendanceShiftDto(
+    rec: AttendanceLean | null,
+    resolvedShift: ShiftSnapshotSource | null,
+  ): ManagerTeamAttendanceShiftDto | null {
+    const src = rec?.shiftSnapshot ?? resolvedShift;
+    if (!src) {
+      return null;
+    }
+    return {
+      name: src.name,
+      code: src.code,
+      startTime: src.startTime,
+      endTime: src.endTime,
+      isOvernight: Boolean(src.isOvernight),
+    };
+  }
+
+  private resolveActiveBreakDto(
+    rec: AttendanceLean | null,
+    timezone: string,
+    now: Date,
+  ): ManagerTeamAttendanceActiveBreakDto | null {
+    if (!rec || rec.status !== AttendanceStatus.ON_BREAK) {
+      return null;
+    }
+    const activeBreak = (rec.breaks || []).find(
+      (b) =>
+        (b.endTime === null || b.endTime === undefined) && Boolean(b.startTime),
+    );
+    if (!activeBreak) {
+      return null;
+    }
+    const startDate =
+      activeBreak.startTime instanceof Date
+        ? activeBreak.startTime
+        : new Date(activeBreak.startTime);
+    if (Number.isNaN(startDate.getTime())) {
+      return null;
+    }
+    const formattedStart = AttendanceCalculationUtil.formatZonedISO(
+      startDate,
+      timezone,
+    );
+    if (!formattedStart) {
+      return null;
+    }
+    return {
+      startTime: formattedStart,
+      type: activeBreak.type,
+      elapsedMinutes: AttendanceCalculationUtil.calculateDurationMinutes(
+        startDate,
+        now,
+      ),
+    };
+  }
+
+  /**
+   * Returns paginated, filtered, searchable employee-wise today attendance rows
+   * sharing the exact same classification rules as `getTeamTodayAttendanceSummary`.
+   */
+  async getTeamTodayAttendanceEmployees(
+    managerEmployeeId: Types.ObjectId | string,
+    query: {
+      category?: ManagerTeamAttendanceCategory;
+      search?: string;
+      page?: number;
+      limit?: number;
+    },
+    options?: {
+      targetDate?: string;
+      referenceNow?: Date;
+      activeDirectReports?: EmployeeLean[];
+    },
+  ): Promise<{
+    items: Array<{
+      item: ManagerTeamAttendanceItemDto;
+      departmentId: string | null;
+      designationId: string | null;
+    }>;
+    meta: ReturnType<typeof buildPaginationMeta>;
+  }> {
+    const { now, evaluated } = await this.evaluateTeamTodayAttendance(
+      managerEmployeeId,
+      {
+        ...options,
+        includeDetails: true,
+      },
+    );
+
+    const category = query.category ?? ManagerTeamAttendanceCategory.ALL;
+    const normalizedSearch = query.search?.trim().toLowerCase() ?? '';
+    const page = Math.max(1, query.page ?? 1);
+    const limit = Math.min(100, Math.max(1, query.limit ?? 25));
+
+    const filtered = evaluated.filter((entry) => {
+      if (!this.matchesTeamAttendanceCategory(entry, category)) {
+        return false;
+      }
+      if (!normalizedSearch) {
+        return true;
+      }
+      const firstName = (entry.emp.firstName ?? '').trim().toLowerCase();
+      const lastName = (entry.emp.lastName ?? '').trim().toLowerCase();
+      const fullName = `${firstName} ${lastName}`.trim();
+      const employeeCode = (entry.emp.employeeCode ?? '').trim().toLowerCase();
+      return (
+        firstName.includes(normalizedSearch) ||
+        lastName.includes(normalizedSearch) ||
+        fullName.includes(normalizedSearch) ||
+        employeeCode.includes(normalizedSearch)
+      );
+    });
+
+    filtered.sort((a, b) => {
+      const firstCmp = (a.emp.firstName ?? '').localeCompare(
+        b.emp.firstName ?? '',
+        undefined,
+        { sensitivity: 'base' },
+      );
+      if (firstCmp !== 0) return firstCmp;
+      const lastCmp = (a.emp.lastName ?? '').localeCompare(
+        b.emp.lastName ?? '',
+        undefined,
+        { sensitivity: 'base' },
+      );
+      if (lastCmp !== 0) return lastCmp;
+      const codeCmp = (a.emp.employeeCode ?? '').localeCompare(
+        b.emp.employeeCode ?? '',
+        undefined,
+        { sensitivity: 'base' },
+      );
+      if (codeCmp !== 0) return codeCmp;
+      return a.empIdStr.localeCompare(b.empIdStr);
+    });
+
+    const total = filtered.length;
+    const meta = buildPaginationMeta(total, page, limit);
+    const startIdx = (page - 1) * limit;
+    const pageSlice = filtered.slice(startIdx, startIdx + limit);
+
+    const items = pageSlice.map((entry) => {
+      const firstName = entry.emp.firstName ?? '';
+      const lastName = entry.emp.lastName ?? '';
+      const fullName = `${firstName} ${lastName}`.trim();
+      const rec = entry.rec;
+
+      const dtoItem: ManagerTeamAttendanceItemDto = {
+        employee: {
+          id: entry.empIdStr,
+          employeeCode: entry.emp.employeeCode,
+          firstName,
+          lastName,
+          fullName,
+          department: null,
+          designation: null,
+        },
+        attendanceDate: entry.empDate,
+        attendanceStatus: rec?.status ?? null,
+        category: entry.rowCategory,
+        states: entry.states,
+        shift: this.buildTeamAttendanceShiftDto(rec, entry.shift),
+        checkInTime: rec?.checkInTime
+          ? AttendanceCalculationUtil.formatZonedISO(
+              rec.checkInTime,
+              entry.timezone,
+            )
+          : null,
+        checkOutTime: rec?.checkOutTime
+          ? AttendanceCalculationUtil.formatZonedISO(
+              rec.checkOutTime,
+              entry.timezone,
+            )
+          : null,
+        lateMinutes: rec?.lateMinutes ?? 0,
+        workMode: rec?.workMode ?? null,
+        totalBreakMinutes: rec?.totalBreakMinutes ?? 0,
+        activeBreak: this.resolveActiveBreakDto(rec, entry.timezone, now),
+      };
+
+      return {
+        item: dtoItem,
+        departmentId: entry.emp.departmentId
+          ? entry.emp.departmentId.toString()
+          : null,
+        designationId: entry.emp.designationId
+          ? entry.emp.designationId.toString()
+          : null,
+      };
+    });
+
+    return { items, meta };
   }
 }

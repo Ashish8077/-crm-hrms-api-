@@ -286,4 +286,61 @@ describe('AttendanceRepository - Daily HR Dashboard methods', () => {
       expect(optionsArg).toEqual({ session: undefined });
     });
   });
+
+  describe('findTeamDailyStatusesByDates', () => {
+    const empA = new Types.ObjectId();
+    const empB = new Types.ObjectId();
+
+    it('returns empty array without hitting MongoDB when employeeIds or dates are empty', async () => {
+      mockAttendanceModel.find = jest.fn();
+
+      expect(
+        await repository.findTeamDailyStatusesByDates([], ['2026-12-22']),
+      ).toEqual([]);
+      expect(await repository.findTeamDailyStatusesByDates([empA], [])).toEqual(
+        [],
+      );
+      expect(mockAttendanceModel.find).not.toHaveBeenCalled();
+    });
+
+    it('queries only specified team employeeIds and projects status and isLate', async () => {
+      const selectMock = jest.fn().mockReturnValue({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue([
+            {
+              employeeId: empA,
+              attendanceDate: '2026-12-22',
+              status: AttendanceStatus.CHECKED_IN,
+              isLate: true,
+            },
+            {
+              employeeId: empB,
+              attendanceDate: '2026-12-22',
+              status: AttendanceStatus.PRESENT,
+              isLate: false,
+            },
+          ]),
+        }),
+      });
+      mockAttendanceModel.find = jest.fn().mockReturnValue({
+        select: selectMock,
+      });
+
+      const res = await repository.findTeamDailyStatusesByDates(
+        [empA, empB],
+        ['2026-12-22'],
+      );
+
+      expect(mockAttendanceModel.find).toHaveBeenCalledWith({
+        employeeId: { $in: [empA, empB] },
+        attendanceDate: { $in: ['2026-12-22'] },
+        deletedAt: null,
+      });
+      expect(selectMock).toHaveBeenCalledWith(
+        'employeeId attendanceDate status isLate checkInTime leaveRequestId',
+      );
+      expect(res).toHaveLength(2);
+      expect(res[0].isLate).toBe(true);
+    });
+  });
 });

@@ -903,6 +903,7 @@ describe('EmployeeRepository - updateOnboardingStatusIfEligible', () => {
         (mockEmployeeModel as unknown as { exists: jest.Mock }).exists,
       ).toHaveBeenCalledWith({
         reportingManagerId: managerId,
+        _id: { $ne: managerId },
         employmentStatus: { $in: ActiveEmploymentStatuses },
         deletedAt: null,
       });
@@ -1023,6 +1024,51 @@ describe('EmployeeRepository - updateOnboardingStatusIfEligible', () => {
         strength: 2,
       });
       expect(mockQuery.session).toHaveBeenCalledWith(mockSession);
+    });
+  });
+
+  describe('getDirectReportOverview', () => {
+    it('separates totalDirectReports across all non-deleted statuses from activeTeamMembers (ACTIVE/PROBATION/NOTICE_PERIOD)', async () => {
+      const managerId = new Types.ObjectId();
+      const mockAggregate = {
+        session: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue([
+          { _id: EmploymentStatus.ACTIVE, count: 4 },
+          { _id: EmploymentStatus.PROBATION, count: 2 },
+          { _id: EmploymentStatus.NOTICE_PERIOD, count: 1 },
+          { _id: EmploymentStatus.PENDING_APPROVAL, count: 3 },
+          { _id: EmploymentStatus.RESIGNED, count: 2 },
+          { _id: EmploymentStatus.TERMINATED, count: 1 },
+        ]),
+      };
+      (mockEmployeeModel as unknown as { aggregate: jest.Mock }).aggregate =
+        jest.fn().mockReturnValue(mockAggregate);
+
+      const summary = await repository.getDirectReportOverview(managerId);
+
+      expect(summary).toEqual({
+        totalDirectReports: 13,
+        activeTeamMembers: 7,
+        pendingApprovalEmployees: 3,
+        separatedEmployees: 3,
+      });
+      expect(
+        (mockEmployeeModel as unknown as { aggregate: jest.Mock }).aggregate,
+      ).toHaveBeenCalledWith([
+        {
+          $match: {
+            reportingManagerId: managerId,
+            _id: { $ne: managerId },
+            deletedAt: null,
+          },
+        },
+        {
+          $group: {
+            _id: '$employmentStatus',
+            count: { $sum: 1 },
+          },
+        },
+      ]);
     });
   });
 });

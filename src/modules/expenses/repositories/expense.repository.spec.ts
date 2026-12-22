@@ -3,6 +3,7 @@ import { Model, Types } from 'mongoose';
 import { ExpenseRepository } from './expense.repository';
 import { Expense } from '../schemas/expense.schema';
 import { ExpenseStatus } from '../constants/expense.constant';
+import { ActiveEmploymentStatuses } from '../../employees/constants/employee.constant';
 
 describe('ExpenseRepository - getOrgExpenseSummary (HR Dashboard)', () => {
   let repository: ExpenseRepository;
@@ -232,5 +233,32 @@ describe('ExpenseRepository - getOrgExpenseSummary (HR Dashboard)', () => {
       totalCount: 10,
       totalPendingAmount: 2000,
     });
+  });
+
+  it('findDirectReportEmployeeIds filters active non-deleted direct reports excluding self, and countPendingByEmployees queries indexed status count', async () => {
+    const mgrId = new Types.ObjectId();
+    const emp1 = new Types.ObjectId();
+    const execFind = jest.fn().mockResolvedValue([{ _id: emp1 }]);
+    const leanFind = jest.fn().mockReturnValue({ exec: execFind });
+    const selectFind = jest.fn().mockReturnValue({ lean: leanFind });
+    const findEmpMock = jest.fn().mockReturnValue({ select: selectFind });
+    (mockEmployeeModel as unknown as { find: jest.Mock }).find = findEmpMock;
+
+    const ids = await repository.findDirectReportEmployeeIds(mgrId);
+    expect(ids).toEqual([emp1]);
+    expect(findEmpMock).toHaveBeenCalledWith({
+      reportingManagerId: mgrId,
+      _id: { $ne: mgrId },
+      employmentStatus: { $in: ActiveEmploymentStatuses },
+      deletedAt: null,
+    });
+
+    const execCount = jest.fn().mockResolvedValue(3);
+    (
+      mockExpenseModel as unknown as { countDocuments: jest.Mock }
+    ).countDocuments = jest.fn().mockReturnValue({ exec: execCount });
+    const pendingCount = await repository.countPendingByEmployees([emp1]);
+    expect(pendingCount).toBe(3);
+    expect(await repository.countPendingByEmployees([])).toBe(0);
   });
 });

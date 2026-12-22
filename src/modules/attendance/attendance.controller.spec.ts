@@ -323,7 +323,6 @@ describe('AttendanceController', () => {
         AttendanceController.prototype.getTodayStatus,
         AttendanceController.prototype.getCalendar,
         AttendanceController.prototype.getSummary,
-        AttendanceController.prototype.listRegularizations,
       ]) {
         const anyPerms = Reflect.getMetadata(
           REQUIRE_ANY_PERMISSION_KEY,
@@ -334,6 +333,16 @@ describe('AttendanceController', () => {
           PermissionKeys.ATTENDANCE_CREATE,
         ]);
       }
+
+      const listRegPerms = Reflect.getMetadata(
+        REQUIRE_ANY_PERMISSION_KEY,
+        AttendanceController.prototype.listRegularizations,
+      ) as string[];
+      expect(listRegPerms).toEqual([
+        PermissionKeys.ATTENDANCE_VIEW,
+        PermissionKeys.ATTENDANCE_APPROVE,
+        PermissionKeys.ATTENDANCE_CREATE,
+      ]);
 
       const reportPerms = Reflect.getMetadata(
         REQUIRE_PERMISSIONS_KEY,

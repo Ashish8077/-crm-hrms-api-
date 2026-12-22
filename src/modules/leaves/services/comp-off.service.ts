@@ -99,6 +99,26 @@ export class CompOffService {
     };
   }
 
+  private async getActiveDirectReports(
+    managerEmployeeId: Types.ObjectId,
+  ): Promise<EmployeeLean[]> {
+    const directReports =
+      (typeof this.employeeRepo.findActiveByReportingManager === 'function'
+        ? await this.employeeRepo.findActiveByReportingManager(
+            managerEmployeeId,
+          )
+        : await this.employeeRepo.findByReportingManager(managerEmployeeId)) ??
+      [];
+
+    const managerIdStr = managerEmployeeId.toString();
+    return directReports.filter(
+      (emp) =>
+        !emp.deletedAt &&
+        emp._id.toString() !== managerIdStr &&
+        ActiveEmploymentStatuses.includes(emp.employmentStatus),
+    );
+  }
+
   private async getEffectiveConfigurationValues(session?: ClientSession) {
     const defaults = this.getDefaultConfigurationValues();
     if (!this.compOffConfigRepo) {
@@ -476,7 +496,7 @@ export class CompOffService {
     }
 
     const targetEmployee = await this.employeeRepo.findById(compOff.employeeId);
-    if (!targetEmployee) {
+    if (!targetEmployee || targetEmployee.deletedAt) {
       throw new AppError(
         ErrorCode.RESOURCE_NOT_FOUND,
         'Target employee profile not found',
@@ -488,10 +508,14 @@ export class CompOffService {
       !currentEmployee ||
       (!currentEmployee.deletedAt &&
         ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus));
+    const isTargetOperational = ActiveEmploymentStatuses.includes(
+      targetEmployee.employmentStatus,
+    );
 
     const isReportingManager = Boolean(
       currentEmployee &&
       isActorActive &&
+      isTargetOperational &&
       targetEmployee.reportingManagerId &&
       targetEmployee.reportingManagerId.toString() ===
         currentEmployee._id.toString(),
@@ -744,10 +768,14 @@ export class CompOffService {
       }
 
       const currentEmployee = await this.employeeRepo.findByUserId(actorId);
-      if (!currentEmployee) {
+      if (
+        !currentEmployee ||
+        currentEmployee.deletedAt ||
+        !ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus)
+      ) {
         throw new AppError(
           ErrorCode.FORBIDDEN,
-          'Linked employee profile required to view team comp-off records',
+          'Active linked employee profile required to view team comp-off records',
           HttpStatus.FORBIDDEN,
         );
       }
@@ -757,13 +785,19 @@ export class CompOffService {
         const isSelf =
           currentEmployee._id.toString() === targetEmpId.toString();
         const targetEmployee = await this.employeeRepo.findById(targetEmpId);
-        const isDirectReport = Boolean(
+        const isTargetActive = Boolean(
+          targetEmployee &&
+          !targetEmployee.deletedAt &&
+          ActiveEmploymentStatuses.includes(targetEmployee.employmentStatus),
+        );
+        const isActiveDirectReport = Boolean(
+          isTargetActive &&
           targetEmployee?.reportingManagerId &&
           targetEmployee.reportingManagerId.toString() ===
             currentEmployee._id.toString(),
         );
 
-        if (isSelf || !isDirectReport) {
+        if (isSelf || !isActiveDirectReport) {
           throw new AppError(
             ErrorCode.FORBIDDEN,
             'Insufficient permissions to view comp-off records for this employee',
@@ -773,12 +807,10 @@ export class CompOffService {
 
         filter.employeeId = targetEmpId;
       } else {
-        const directReports = await this.employeeRepo.findByReportingManager(
+        const activeDirectReports = await this.getActiveDirectReports(
           currentEmployee._id,
         );
-        const directReportIds = directReports
-          .map((r: EmployeeLean) => r._id)
-          .filter((id) => id.toString() !== currentEmployee._id.toString());
+        const directReportIds = activeDirectReports.map((emp) => emp._id);
 
         if (directReportIds.length === 0) {
           return {
@@ -821,11 +853,23 @@ export class CompOffService {
             currentEmployee?._id.toString() === targetEmpId.toString();
 
           const targetEmployee = await this.employeeRepo.findById(targetEmpId);
-          const isReportingManager =
+          const isActorActive = Boolean(
             currentEmployee &&
+            !currentEmployee.deletedAt &&
+            ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus),
+          );
+          const isTargetActive = Boolean(
+            targetEmployee &&
+            !targetEmployee.deletedAt &&
+            ActiveEmploymentStatuses.includes(targetEmployee.employmentStatus),
+          );
+          const isReportingManager = Boolean(
+            isActorActive &&
+            isTargetActive &&
             targetEmployee?.reportingManagerId &&
             targetEmployee.reportingManagerId.toString() ===
-              currentEmployee._id.toString();
+              currentEmployee?._id.toString(),
+          );
 
           if (!isSelf && !isReportingManager && !hasOrgViewPermission) {
             throw new AppError(
@@ -840,11 +884,15 @@ export class CompOffService {
           if (hasOrgViewPermission) {
             // HR with organization-wide permission can see all records
           } else if (currentEmployee) {
-            // Team manager can see direct reports + self only (legacy default when scope omitted)
-            const directReports =
-              await this.employeeRepo.findByReportingManager(
-                currentEmployee._id,
+            // Team manager can see active direct reports + self only (legacy default when scope omitted)
+            const isActorActive =
+              !currentEmployee.deletedAt &&
+              ActiveEmploymentStatuses.includes(
+                currentEmployee.employmentStatus,
               );
+            const directReports = isActorActive
+              ? await this.getActiveDirectReports(currentEmployee._id)
+              : [];
             const allowedIds = [
               currentEmployee._id,
               ...directReports.map((r: EmployeeLean) => r._id),
@@ -893,11 +941,23 @@ export class CompOffService {
       currentEmployee._id.toString() === compOff.employeeId.toString();
 
     const targetEmployee = await this.employeeRepo.findById(compOff.employeeId);
-    const isReportingManager =
+    const isActorActive = Boolean(
       currentEmployee &&
+      !currentEmployee.deletedAt &&
+      ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus),
+    );
+    const isTargetActive = Boolean(
+      targetEmployee &&
+      !targetEmployee.deletedAt &&
+      ActiveEmploymentStatuses.includes(targetEmployee.employmentStatus),
+    );
+    const isReportingManager = Boolean(
+      isActorActive &&
+      isTargetActive &&
       targetEmployee?.reportingManagerId &&
       targetEmployee.reportingManagerId.toString() ===
-        currentEmployee._id.toString();
+        currentEmployee?._id.toString(),
+    );
 
     const hasOrgViewPermission =
       (await this.authorizationService.hasPermission(
@@ -1213,5 +1273,14 @@ export class CompOffService {
       skippedCount,
       errorCount,
     };
+  }
+
+  /**
+   * Returns count of PENDING comp-off claims scoped to a manager's active direct reports.
+   */
+  async getPendingTeamCompOffCount(
+    directReportIds: Types.ObjectId[],
+  ): Promise<number> {
+    return this.compOffRepo.countPendingByEmployees(directReportIds);
   }
 }

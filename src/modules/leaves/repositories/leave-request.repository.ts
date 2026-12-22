@@ -274,6 +274,55 @@ export class LeaveRequestRepository implements OnModuleInit {
   }
 
   /**
+   * Returns active-approved leave employee IDs on `dateStr` scoped to a specific team,
+   * respecting excludedDates snapshot exclusions and preserving legacy records where
+   * excludedDates is unset.
+   */
+  async findApprovedLeaveEmployeeIdsForEmployees(
+    dateStr: string,
+    employeeIds: Types.ObjectId[],
+  ): Promise<Set<string>> {
+    if (employeeIds.length === 0) {
+      return new Set<string>();
+    }
+    const docs = await this.leaveRequestModel
+      .find({
+        employeeId: { $in: employeeIds },
+        status: LeaveRequestStatus.APPROVED,
+        startDate: { $lte: dateStr },
+        endDate: { $gte: dateStr },
+        excludedDates: { $ne: dateStr },
+        deletedAt: null,
+      })
+      .select('employeeId excludedDates')
+      .lean<Array<{ employeeId: Types.ObjectId; excludedDates?: string[] }>>()
+      .exec();
+
+    const result = new Set<string>();
+    for (const doc of docs) {
+      if (!doc.excludedDates?.includes(dateStr)) {
+        result.add(doc.employeeId.toString());
+      }
+    }
+    return result;
+  }
+
+  async countPendingByEmployees(
+    employeeIds: Types.ObjectId[],
+  ): Promise<number> {
+    if (employeeIds.length === 0) {
+      return 0;
+    }
+    return this.leaveRequestModel
+      .countDocuments({
+        employeeId: { $in: employeeIds },
+        status: LeaveRequestStatus.PENDING,
+        deletedAt: null,
+      })
+      .exec();
+  }
+
+  /**
    * Aggregates organization-wide leave overview counts for the HR Dashboard.
    */
   async getLeaveOverviewSummary(now: Date = new Date()): Promise<{

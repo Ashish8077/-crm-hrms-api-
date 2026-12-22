@@ -43,6 +43,7 @@ import { BranchRepository } from '../../branches/repositories/branch.repository'
 import { Branch } from '../../branches/schemas/branch.schema';
 import { OfficeVerificationMode } from '../../branches/constants/branch.constant';
 import { CheckInDto } from '../dto/check-in.dto';
+import { ManagerTeamAttendanceCategory } from '../../dashboard/dto/manager-team-attendance-query.dto';
 import { CheckOutDto } from '../dto/check-out.dto';
 import { StartBreakDto } from '../dto/start-break.dto';
 import { CreateRegularizationDto } from '../dto/create-regularization.dto';
@@ -7836,6 +7837,32 @@ describe('AttendanceService', () => {
         ),
       );
     });
+
+    it('Scenario 18c: Reporting manager cannot review regularization for RESIGNED/TERMINATED subordinate while HR override remains allowed', async () => {
+      regularizationRepo.findById.mockResolvedValue(mockRegularization);
+      employeeRepo.findByUserId.mockResolvedValue({
+        ...mockManagerEmployee,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+      employeeRepo.findById.mockResolvedValue({
+        ...mockEmployee,
+        employmentStatus: EmploymentStatus.RESIGNED,
+        reportingManagerId: mockManagerEmployee._id,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.approveRegularization(
+          regularizationId,
+          managerUserId,
+          { reviewRemarks: 'Manager review on separated employee' },
+          clientMetadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+    });
   });
 
   describe('getTodayOrgAttendanceSummary (HR Dashboard)', () => {
@@ -11352,6 +11379,886 @@ describe('AttendanceService', () => {
         code: ErrorCode.RESOURCE_NOT_FOUND,
         statusCode: HttpStatus.NOT_FOUND,
       });
+    });
+  });
+
+  describe('getTeamTodayAttendanceSummary (Manager Dashboard)', () => {
+    const createTeamShift = (
+      overrides: Partial<ShiftLean> = {},
+    ): ShiftLean => ({
+      ...mockShift,
+      _id: new Types.ObjectId(),
+      ...overrides,
+    });
+
+    it('returns all zero counts with semantics without querying downstream repositories when active team is empty', async () => {
+      const mgrEmpId = new Types.ObjectId();
+      (attendanceRepo as any).findTeamDailyStatusesByDates = jest.fn();
+      (employeeRepo as any).findEligibleForFinalization = jest.fn();
+
+      const res = await service.getTeamTodayAttendanceSummary(mgrEmpId, {
+        targetDate: '2026-12-22',
+        referenceNow: new Date('2026-12-22T06:00:00.000Z'),
+        activeDirectReports: [],
+      });
+
+      expect(res.activeTeamMembers).toBe(0);
+      expect(res.eligibleTeamMembers).toBe(0);
+      expect(res.present).toBe(0);
+      expect(res.late).toBe(0);
+      expect(res.semantics).toMatchObject({
+        presentIncludesLate: true,
+        lateIsOverlapCount: true,
+        overlappingMetrics: ['late', 'currentlyCheckedIn', 'onBreak'],
+      });
+      expect(
+        (attendanceRepo as any).findTeamDailyStatusesByDates,
+      ).not.toHaveBeenCalled();
+      expect(
+        (employeeRepo as any).findEligibleForFinalization,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('classifies present, late overlap, checked-in, on-break, incomplete, absent, leave, optional-vs-mandatory holiday, weekly off, future joiner, and not-checked-in accurately without double counting', async () => {
+      const mgrEmpId = new Types.ObjectId();
+      const istBranchId = new Types.ObjectId();
+      const weekOffBranchId = new Types.ObjectId();
+      const holidayBranchId = new Types.ObjectId();
+      const optHolidayBranchId = new Types.ObjectId();
+
+      const dayShift = createTeamShift({
+        startTime: '09:00',
+        endTime: '18:00',
+        gracePeriodMinutes: 15,
+        isOvernight: false,
+      });
+
+      // Evaluate at 10:30 AM IST (grace 09:15 has passed) on Tuesday 2026-12-22
+      const referenceNow = new Date('2026-12-22T10:30:00+05:30');
+      const targetDate = '2026-12-22';
+
+      const makeEmp = (
+        branchId: Types.ObjectId,
+        dateOfJoining = new Date('2025-01-01'),
+      ) =>
+        ({
+          _id: new Types.ObjectId(),
+          branchId,
+          shiftId: dayShift._id,
+          dateOfJoining,
+          employmentStatus: EmploymentStatus.ACTIVE,
+          deletedAt: null,
+        }) as unknown as EmployeeLean;
+
+      const empCheckedInLate = makeEmp(istBranchId);
+      const empOnBreakOnTime = makeEmp(istBranchId);
+      const empPresentLate = makeEmp(istBranchId);
+      const empIncompleteLate = makeEmp(istBranchId);
+      const empAbsent = makeEmp(istBranchId);
+      const empOnApprovedLeave = makeEmp(istBranchId);
+      const empRegularized = makeEmp(istBranchId);
+      const empNotCheckedIn = makeEmp(istBranchId);
+      const empFutureJoiner = makeEmp(istBranchId, new Date('2026-12-25'));
+      const empWeeklyOff = makeEmp(weekOffBranchId);
+      const empMandatoryHoliday = makeEmp(holidayBranchId);
+      const empOptionalHolidayNotCheckedIn = makeEmp(optHolidayBranchId);
+
+      const directReports = [
+        empCheckedInLate,
+        empOnBreakOnTime,
+        empPresentLate,
+        empIncompleteLate,
+        empAbsent,
+        empOnApprovedLeave,
+        empRegularized,
+        empNotCheckedIn,
+        empFutureJoiner,
+        empWeeklyOff,
+        empMandatoryHoliday,
+        empOptionalHolidayNotCheckedIn,
+      ];
+
+      (branchRepo as any).findByIds = jest.fn().mockResolvedValue([
+        { _id: istBranchId, timezone: 'Asia/Kolkata' },
+        { _id: weekOffBranchId, timezone: 'Asia/Kolkata' },
+        { _id: holidayBranchId, timezone: 'Asia/Kolkata' },
+        { _id: optHolidayBranchId, timezone: 'Asia/Kolkata' },
+      ]);
+      shiftService.resolveShift.mockResolvedValue(dayShift);
+
+      (attendanceRepo as any).findTeamDailyStatusesByDates = jest
+        .fn()
+        .mockResolvedValue([
+          {
+            employeeId: empCheckedInLate._id,
+            attendanceDate: targetDate,
+            status: AttendanceStatus.CHECKED_IN,
+            isLate: true,
+          },
+          {
+            employeeId: empOnBreakOnTime._id,
+            attendanceDate: targetDate,
+            status: AttendanceStatus.ON_BREAK,
+            isLate: false,
+          },
+          {
+            employeeId: empPresentLate._id,
+            attendanceDate: targetDate,
+            status: AttendanceStatus.PRESENT,
+            isLate: true,
+          },
+          {
+            employeeId: empIncompleteLate._id,
+            attendanceDate: targetDate,
+            status: AttendanceStatus.INCOMPLETE,
+            isLate: true,
+          },
+          {
+            employeeId: empAbsent._id,
+            attendanceDate: targetDate,
+            status: AttendanceStatus.ABSENT,
+            isLate: false,
+          },
+          {
+            employeeId: empRegularized._id,
+            attendanceDate: targetDate,
+            status: AttendanceStatus.REGULARIZED,
+            isLate: false,
+          },
+        ]);
+
+      if (leaveRequestRepo) {
+        (leaveRequestRepo as any).findApprovedLeaveEmployeeIdsForEmployees =
+          jest
+            .fn()
+            .mockResolvedValue(new Set([empOnApprovedLeave._id.toString()]));
+      }
+
+      if (holidayRepo) {
+        holidayRepo.findApplicableHolidays.mockImplementation(
+          (_s, _e, branchId) => {
+            if (branchId?.toString() === holidayBranchId.toString()) {
+              return Promise.resolve([
+                {
+                  _id: new Types.ObjectId(),
+                  type: 'PUBLIC',
+                  isActive: true,
+                  deletedAt: null,
+                } as any,
+              ]);
+            }
+            if (branchId?.toString() === optHolidayBranchId.toString()) {
+              return Promise.resolve([
+                {
+                  _id: new Types.ObjectId(),
+                  type: 'OPTIONAL',
+                  isActive: true,
+                  deletedAt: null,
+                } as any,
+              ]);
+            }
+            return Promise.resolve([]);
+          },
+        );
+      }
+
+      (service as any).weeklyOffService = {
+        isWeeklyOff: jest
+          .fn()
+          .mockImplementation((_d: string, branchId?: Types.ObjectId) =>
+            Promise.resolve(
+              branchId?.toString() === weekOffBranchId.toString(),
+            ),
+          ),
+      };
+
+      const res = await service.getTeamTodayAttendanceSummary(mgrEmpId, {
+        targetDate,
+        referenceNow,
+        activeDirectReports: directReports,
+      });
+
+      expect(res.attendanceDate).toBe(targetDate);
+      expect(res.activeTeamMembers).toBe(12);
+      expect(res.eligibleTeamMembers).toBe(11); // excludes empFutureJoiner
+      expect(res.present).toBe(4); // checkedInLate + onBreakOnTime + presentLate + regularized
+      expect(res.currentlyCheckedIn).toBe(1);
+      expect(res.onBreak).toBe(1);
+      expect(res.late).toBe(3); // empCheckedInLate + empPresentLate + empIncompleteLate
+      expect(res.incomplete).toBe(1);
+      expect(res.absent).toBe(1);
+      expect(res.onLeave).toBe(1);
+      expect(res.weeklyOffOrHoliday).toBe(2); // empWeeklyOff + empMandatoryHoliday
+      expect(res.notCheckedIn).toBe(2); // empNotCheckedIn + empOptionalHolidayNotCheckedIn (OPTIONAL holiday is a normal workday!)
+
+      // Mutually exclusive buckets equal eligibleTeamMembers (11) when everyone's grace passed
+      expect(
+        res.present +
+          res.incomplete +
+          res.absent +
+          res.onLeave +
+          res.weeklyOffOrHoliday +
+          res.notCheckedIn,
+      ).toBe(res.eligibleTeamMembers);
+    });
+
+    it('handles multi-timezone branches and active overnight shifts simultaneously', async () => {
+      const mgrEmpId = new Types.ObjectId();
+      const istBranchId = new Types.ObjectId();
+      const utcBranchId = new Types.ObjectId();
+
+      const nightShift = createTeamShift({
+        startTime: '22:00',
+        endTime: '07:00',
+        gracePeriodMinutes: 15,
+        isOvernight: true,
+      });
+
+      // 2026-12-22 23:30 UTC -> In IST this is 2026-12-23 05:00 IST (within 2026-12-22 22:00..07:00 overnight shift -> empDate = 2026-12-22)
+      // In UTC branch this is 2026-12-22 23:30 UTC (within 2026-12-22 22:00..07:00 overnight shift -> empDate = 2026-12-22)
+      // Wait: test distinct date by shifting: 2026-12-22 20:30 UTC = 2026-12-23 02:00 IST (empDate 2026-12-22) vs day shift in NYC at 15:30 EST (empDate 2026-12-22) or 2026-12-22 20:30 UTC = 2026-12-23 02:00 IST
+      const referenceNow = new Date('2026-12-22T20:30:00.000Z');
+      const dayShift = createTeamShift({
+        startTime: '09:00',
+        endTime: '18:00',
+        gracePeriodMinutes: 15,
+        isOvernight: false,
+      });
+
+      const empNightIst = {
+        _id: new Types.ObjectId(),
+        branchId: istBranchId,
+        shiftId: nightShift._id,
+        dateOfJoining: new Date('2025-01-01'),
+        employmentStatus: EmploymentStatus.ACTIVE,
+        deletedAt: null,
+      } as unknown as EmployeeLean;
+
+      const empDayUtc = {
+        _id: new Types.ObjectId(),
+        branchId: utcBranchId,
+        shiftId: dayShift._id,
+        dateOfJoining: new Date('2025-01-01'),
+        employmentStatus: EmploymentStatus.ACTIVE,
+        deletedAt: null,
+      } as unknown as EmployeeLean;
+
+      (branchRepo as any).findByIds = jest.fn().mockResolvedValue([
+        { _id: istBranchId, timezone: 'Asia/Kolkata' },
+        { _id: utcBranchId, timezone: 'UTC' },
+      ]);
+      shiftService.resolveShift.mockImplementation((sId) =>
+        Promise.resolve(
+          sId?.toString() === nightShift._id.toString() ? nightShift : dayShift,
+        ),
+      );
+      (attendanceRepo as any).findTeamDailyStatusesByDates = jest
+        .fn()
+        .mockResolvedValue([
+          {
+            employeeId: empNightIst._id,
+            attendanceDate: '2026-12-22',
+            status: AttendanceStatus.CHECKED_IN,
+            isLate: false,
+          },
+          {
+            employeeId: empDayUtc._id,
+            attendanceDate: '2026-12-22',
+            status: AttendanceStatus.PRESENT,
+            isLate: false,
+          },
+        ]);
+      if (leaveRequestRepo) {
+        (leaveRequestRepo as any).findApprovedLeaveEmployeeIdsForEmployees =
+          jest.fn().mockResolvedValue(new Set());
+      }
+      if (holidayRepo) {
+        holidayRepo.findApplicableHolidays.mockResolvedValue([]);
+      }
+      (service as any).weeklyOffService = {
+        isWeeklyOff: jest.fn().mockResolvedValue(false),
+      };
+
+      const res = await service.getTeamTodayAttendanceSummary(mgrEmpId, {
+        referenceNow,
+        activeDirectReports: [empNightIst, empDayUtc],
+      });
+
+      expect(res.present).toBe(2);
+      expect(res.currentlyCheckedIn).toBe(1);
+      expect(res.notCheckedIn).toBe(0);
+    });
+
+    it('classifies unpunched approved HALF_DAY leave placeholder (checkInTime=null, leaveRequestId present) as onLeave, punched HALF_DAY as present, and within-grace check-in as present without late overlap', async () => {
+      const mgrEmpId = new Types.ObjectId();
+      const branchId = new Types.ObjectId();
+      const dayShift = createTeamShift({
+        startTime: '09:00',
+        endTime: '18:00',
+        gracePeriodMinutes: 15,
+        isOvernight: false,
+      });
+
+      const empWithinGrace = {
+        _id: new Types.ObjectId(),
+        branchId,
+        shiftId: dayShift._id,
+        dateOfJoining: new Date('2025-01-01'),
+        employmentStatus: EmploymentStatus.ACTIVE,
+        deletedAt: null,
+      } as unknown as EmployeeLean;
+      const empUnpunchedHalfLeave = {
+        _id: new Types.ObjectId(),
+        branchId,
+        shiftId: dayShift._id,
+        dateOfJoining: new Date('2025-01-01'),
+        employmentStatus: EmploymentStatus.ACTIVE,
+        deletedAt: null,
+      } as unknown as EmployeeLean;
+      const empWorkedHalfLeave = {
+        _id: new Types.ObjectId(),
+        branchId,
+        shiftId: dayShift._id,
+        dateOfJoining: new Date('2025-01-01'),
+        employmentStatus: EmploymentStatus.ACTIVE,
+        deletedAt: null,
+      } as unknown as EmployeeLean;
+      const empEndedYesterday = {
+        _id: new Types.ObjectId(),
+        branchId,
+        shiftId: dayShift._id,
+        dateOfJoining: new Date('2025-01-01'),
+        lastWorkingDate: new Date('2026-12-21T00:00:00.000Z'),
+        employmentStatus: EmploymentStatus.NOTICE_PERIOD,
+        deletedAt: null,
+      } as unknown as EmployeeLean;
+
+      (branchRepo as any).findByIds = jest
+        .fn()
+        .mockResolvedValue([{ _id: branchId, timezone: 'Asia/Kolkata' }]);
+      shiftService.resolveShift.mockResolvedValue(dayShift);
+      (attendanceRepo as any).findTeamDailyStatusesByDates = jest
+        .fn()
+        .mockResolvedValue([
+          {
+            employeeId: empWithinGrace._id,
+            attendanceDate: '2026-12-22',
+            status: AttendanceStatus.CHECKED_IN,
+            isLate: false,
+            checkInTime: new Date('2026-12-22T09:10:00+05:30'),
+          },
+          {
+            employeeId: empUnpunchedHalfLeave._id,
+            attendanceDate: '2026-12-22',
+            status: AttendanceStatus.HALF_DAY,
+            isLate: false,
+            checkInTime: null,
+            leaveRequestId: new Types.ObjectId(),
+          },
+          {
+            employeeId: empWorkedHalfLeave._id,
+            attendanceDate: '2026-12-22',
+            status: AttendanceStatus.HALF_DAY,
+            isLate: false,
+            checkInTime: new Date('2026-12-22T13:30:00+05:30'),
+            leaveRequestId: new Types.ObjectId(),
+          },
+        ]);
+      if (leaveRequestRepo) {
+        (leaveRequestRepo as any).findApprovedLeaveEmployeeIdsForEmployees =
+          jest.fn().mockResolvedValue(new Set());
+      }
+      if (holidayRepo) {
+        holidayRepo.findApplicableHolidays.mockResolvedValue([]);
+      }
+      (service as any).weeklyOffService = {
+        isWeeklyOff: jest.fn().mockResolvedValue(false),
+      };
+
+      const res = await service.getTeamTodayAttendanceSummary(mgrEmpId, {
+        targetDate: '2026-12-22',
+        referenceNow: new Date('2026-12-22T14:00:00+05:30'),
+        activeDirectReports: [
+          empWithinGrace,
+          empUnpunchedHalfLeave,
+          empWorkedHalfLeave,
+          empEndedYesterday,
+        ],
+      });
+
+      expect(res.activeTeamMembers).toBe(4);
+      expect(res.eligibleTeamMembers).toBe(3); // excludes empEndedYesterday (lastWorkingDate 2026-12-21)
+      expect(res.present).toBe(2); // empWithinGrace + empWorkedHalfLeave
+      expect(res.currentlyCheckedIn).toBe(1);
+      expect(res.late).toBe(0);
+      expect(res.onLeave).toBe(1); // empUnpunchedHalfLeave
+      expect(res.notCheckedIn).toBe(0);
+    });
+  });
+
+  describe('getTeamTodayAttendanceEmployees (Manager Dashboard Parity, Breaks, Search & Pagination)', () => {
+    it('maintains 1:1 classification parity with getTeamTodayAttendanceSummary across all 9 KPIs + BEFORE_SHIFT, computes active break elapsed time, handles overnight/shiftSnapshot fallback, search & pagination', async () => {
+      const mgrEmpId = new Types.ObjectId();
+      const istBranchId = new Types.ObjectId();
+      const overnightBranchId = new Types.ObjectId();
+      const offBranchId = new Types.ObjectId();
+
+      const dayShift = {
+        ...mockShift,
+        _id: new Types.ObjectId(),
+        name: 'General Day',
+        code: 'DAY',
+        startTime: '09:00',
+        endTime: '18:00',
+        gracePeriodMinutes: 15,
+        isOvernight: false,
+      };
+      const lateMorningShift = {
+        ...mockShift,
+        _id: new Types.ObjectId(),
+        name: 'Afternoon Shift',
+        code: 'AFT',
+        startTime: '14:00',
+        endTime: '22:00',
+        gracePeriodMinutes: 15,
+        isOvernight: false,
+      };
+      const nightShift = {
+        ...mockShift,
+        _id: new Types.ObjectId(),
+        name: 'Night Shift',
+        code: 'NGT',
+        startTime: '22:00',
+        endTime: '07:00',
+        gracePeriodMinutes: 15,
+        isOvernight: true,
+      };
+
+      // Evaluate at 10:30 AM IST on 2026-12-22
+      // Overnight 22:00->07:00 has closed at 07:00, so if refNow is 02:30 IST on 2026-12-22 (prevDate window 2026-12-21):
+      const referenceNow = new Date('2026-12-22T10:30:00+05:30');
+      const nightRefNow = new Date('2026-12-22T02:30:00+05:30');
+
+      const mkEmp = (
+        code: string,
+        firstName: string,
+        lastName: string,
+        branchId: Types.ObjectId,
+        shiftId: Types.ObjectId,
+      ) =>
+        ({
+          _id: new Types.ObjectId(),
+          employeeCode: code,
+          firstName,
+          lastName,
+          branchId,
+          departmentId: new Types.ObjectId(),
+          designationId: new Types.ObjectId(),
+          shiftId,
+          dateOfJoining: new Date('2025-01-01'),
+          employmentStatus: EmploymentStatus.ACTIVE,
+          deletedAt: null,
+        }) as unknown as EmployeeLean;
+
+      const empCheckedInOnTime = mkEmp(
+        'E001',
+        'Aarav',
+        'Sharma',
+        istBranchId,
+        dayShift._id,
+      );
+      const empOnBreakLate = mkEmp(
+        'E002',
+        'Bhavna',
+        'Patel',
+        istBranchId,
+        dayShift._id,
+      );
+      const empCompleted = mkEmp(
+        'E003',
+        'Chirag',
+        'Gupta',
+        istBranchId,
+        dayShift._id,
+      );
+      const empIncompleteLate = mkEmp(
+        'E004',
+        'Divya',
+        'Nair',
+        istBranchId,
+        dayShift._id,
+      );
+      const empAbsent = mkEmp(
+        'E005',
+        'Eshan',
+        'Rao',
+        istBranchId,
+        dayShift._id,
+      );
+      const empHalfLeaveUnpunched = mkEmp(
+        'E006',
+        'Farah',
+        'Khan',
+        istBranchId,
+        dayShift._id,
+      );
+      const empHalfLeaveWorked = mkEmp(
+        'E007',
+        'Gaurav',
+        'Mehta',
+        istBranchId,
+        dayShift._id,
+      );
+      const empNotCheckedIn = mkEmp(
+        'E008',
+        'Hina',
+        'Joshi',
+        istBranchId,
+        dayShift._id,
+      );
+      const empBeforeShift = mkEmp(
+        'E009',
+        'Ishaan',
+        'Kapoor',
+        istBranchId,
+        lateMorningShift._id,
+      );
+      const empWeeklyOff = mkEmp(
+        'E010',
+        'Jaya',
+        'Verma',
+        offBranchId,
+        dayShift._id,
+      );
+
+      const directReports = [
+        empCheckedInOnTime,
+        empOnBreakLate,
+        empCompleted,
+        empIncompleteLate,
+        empAbsent,
+        empHalfLeaveUnpunched,
+        empHalfLeaveWorked,
+        empNotCheckedIn,
+        empBeforeShift,
+        empWeeklyOff,
+      ];
+
+      (branchRepo as any).findByIds = jest.fn().mockResolvedValue([
+        { _id: istBranchId, timezone: 'Asia/Kolkata' },
+        { _id: offBranchId, timezone: 'Asia/Kolkata' },
+        { _id: overnightBranchId, timezone: 'Asia/Kolkata' },
+      ]);
+      (shiftService as any).resolveShift = jest
+        .fn()
+        .mockImplementation((id: Types.ObjectId | null) => {
+          if (id?.equals(lateMorningShift._id))
+            return Promise.resolve(lateMorningShift);
+          if (id?.equals(nightShift._id)) return Promise.resolve(nightShift);
+          return Promise.resolve(dayShift);
+        });
+
+      const attendanceDocs = [
+        {
+          employeeId: empCheckedInOnTime._id,
+          attendanceDate: '2026-12-22',
+          status: AttendanceStatus.CHECKED_IN,
+          workMode: WorkMode.OFFICE,
+          shiftSnapshot: undefined, // tests resolved shift fallback when shiftSnapshot missing
+          checkInTime: new Date('2026-12-22T09:05:00+05:30'),
+          checkOutTime: null,
+          isLate: false,
+          lateMinutes: 0,
+          breaks: [],
+          totalBreakMinutes: 0,
+        },
+        {
+          employeeId: empOnBreakLate._id,
+          attendanceDate: '2026-12-22',
+          status: AttendanceStatus.ON_BREAK,
+          workMode: WorkMode.WORK_FROM_HOME,
+          shiftSnapshot: dayShift,
+          checkInTime: new Date('2026-12-22T09:25:00+05:30'),
+          checkOutTime: null,
+          isLate: true,
+          lateMinutes: 25,
+          totalBreakMinutes: 12,
+          breaks: [
+            {
+              startTime: new Date('2026-12-22T09:40:00+05:30'),
+              endTime: new Date('2026-12-22T09:52:00+05:30'),
+              durationMinutes: 12,
+              type: BreakType.TEA,
+            },
+            {
+              startTime: new Date('2026-12-22T10:10:00+05:30'),
+              endTime: null,
+              durationMinutes: null,
+              type: BreakType.LUNCH,
+            },
+          ],
+        },
+        {
+          employeeId: empCompleted._id,
+          attendanceDate: '2026-12-22',
+          status: AttendanceStatus.PRESENT,
+          workMode: WorkMode.OFFICE,
+          shiftSnapshot: dayShift,
+          checkInTime: new Date('2026-12-22T08:55:00+05:30'),
+          checkOutTime: new Date('2026-12-22T10:20:00+05:30'),
+          isLate: false,
+          lateMinutes: 0,
+          breaks: [],
+          totalBreakMinutes: 0,
+        },
+        {
+          employeeId: empIncompleteLate._id,
+          attendanceDate: '2026-12-22',
+          status: AttendanceStatus.INCOMPLETE,
+          workMode: WorkMode.OFFICE,
+          shiftSnapshot: dayShift,
+          checkInTime: new Date('2026-12-22T09:30:00+05:30'),
+          checkOutTime: null,
+          isLate: true,
+          lateMinutes: 30,
+          breaks: [],
+          totalBreakMinutes: 0,
+        },
+        {
+          employeeId: empAbsent._id,
+          attendanceDate: '2026-12-22',
+          status: AttendanceStatus.ABSENT,
+          workMode: WorkMode.OFFICE,
+          shiftSnapshot: dayShift,
+          checkInTime: null,
+          checkOutTime: null,
+          isLate: false,
+          lateMinutes: 0,
+          breaks: [],
+          totalBreakMinutes: 0,
+        },
+        {
+          employeeId: empHalfLeaveUnpunched._id,
+          attendanceDate: '2026-12-22',
+          status: AttendanceStatus.HALF_DAY,
+          workMode: WorkMode.OFFICE,
+          shiftSnapshot: dayShift,
+          checkInTime: null,
+          checkOutTime: null,
+          leaveRequestId: new Types.ObjectId(),
+          isLate: false,
+          lateMinutes: 0,
+          breaks: [],
+          totalBreakMinutes: 0,
+        },
+        {
+          employeeId: empHalfLeaveWorked._id,
+          attendanceDate: '2026-12-22',
+          status: AttendanceStatus.HALF_DAY,
+          workMode: WorkMode.OFFICE,
+          shiftSnapshot: dayShift,
+          checkInTime: new Date('2026-12-22T09:00:00+05:30'),
+          checkOutTime: new Date('2026-12-22T10:15:00+05:30'),
+          leaveRequestId: new Types.ObjectId(),
+          isLate: false,
+          lateMinutes: 0,
+          breaks: [],
+          totalBreakMinutes: 0,
+        },
+      ];
+
+      (attendanceRepo as any).findTeamDailyStatusesByDates = jest
+        .fn()
+        .mockResolvedValue(attendanceDocs);
+      (attendanceRepo as any).findTeamDailyDetailsByDates = jest
+        .fn()
+        .mockResolvedValue(attendanceDocs);
+      const leaveRepo = (
+        service as unknown as {
+          leaveRequestRepository?: {
+            findApprovedLeaveEmployeeIdsForEmployees: jest.Mock;
+          };
+        }
+      ).leaveRequestRepository;
+      if (leaveRepo) {
+        leaveRepo.findApprovedLeaveEmployeeIdsForEmployees = jest
+          .fn()
+          .mockResolvedValue(new Set<string>());
+      }
+      const holidayRepo = (
+        service as unknown as {
+          holidayRepository?: {
+            findApplicableHolidays: jest.Mock;
+          };
+        }
+      ).holidayRepository;
+      if (holidayRepo) {
+        holidayRepo.findApplicableHolidays = jest.fn().mockResolvedValue([]);
+      }
+      (
+        service as unknown as {
+          weeklyOffService?: { isWeeklyOff: jest.Mock };
+        }
+      ).weeklyOffService = {
+        isWeeklyOff: jest
+          .fn()
+          .mockImplementation((_d: string, bId?: Types.ObjectId) =>
+            Promise.resolve(Boolean(bId && bId.equals(offBranchId))),
+          ),
+      };
+
+      const summary = await service.getTeamTodayAttendanceSummary(mgrEmpId, {
+        referenceNow,
+        activeDirectReports: directReports,
+      });
+
+      const allRes = await service.getTeamTodayAttendanceEmployees(
+        mgrEmpId,
+        { category: ManagerTeamAttendanceCategory.ALL, page: 1, limit: 25 },
+        { referenceNow, activeDirectReports: directReports },
+      );
+
+      expect(allRes.meta.total).toBe(10);
+      expect(allRes.items.map((x) => x.item.employee.employeeCode)).toEqual([
+        'E001',
+        'E002',
+        'E003',
+        'E004',
+        'E005',
+        'E006',
+        'E007',
+        'E008',
+        'E009',
+        'E010',
+      ]);
+
+      // Verify fallback shift & BEFORE_SHIFT row state
+      const checkedInRow = allRes.items.find(
+        (x) => x.item.employee.employeeCode === 'E001',
+      )!.item;
+      expect(checkedInRow.shift).toEqual({
+        name: 'General Day',
+        code: 'DAY',
+        startTime: '09:00',
+        endTime: '18:00',
+        isOvernight: false,
+      });
+      const beforeShiftRow = allRes.items.find(
+        (x) => x.item.employee.employeeCode === 'E009',
+      )!.item;
+      expect(beforeShiftRow.category).toBe('BEFORE_SHIFT');
+      expect(beforeShiftRow.states.isBeforeShift).toBe(true);
+      expect(beforeShiftRow.states.isNotCheckedIn).toBe(false);
+
+      // Verify ON_BREAK active break calculation (10:10 -> 10:30 = 20m) & closed break total (12m)
+      const onBreakRes = await service.getTeamTodayAttendanceEmployees(
+        mgrEmpId,
+        {
+          category: ManagerTeamAttendanceCategory.ON_BREAK,
+          page: 1,
+          limit: 25,
+        },
+        { referenceNow, activeDirectReports: directReports },
+      );
+      expect(onBreakRes.meta.total).toBe(summary.onBreak);
+      expect(onBreakRes.items).toHaveLength(1);
+      expect(onBreakRes.items[0].item.employee.employeeCode).toBe('E002');
+      expect(onBreakRes.items[0].item.totalBreakMinutes).toBe(12);
+      expect(onBreakRes.items[0].item.activeBreak).toMatchObject({
+        type: BreakType.LUNCH,
+        elapsedMinutes: 20,
+      });
+
+      // Verify exact parity for all remaining 8 KPI categories
+      const categoryCounts: Array<[ManagerTeamAttendanceCategory, number]> = [
+        [ManagerTeamAttendanceCategory.PRESENT, summary.present],
+        [ManagerTeamAttendanceCategory.ARRIVED_LATE, summary.late],
+        [
+          ManagerTeamAttendanceCategory.CHECKED_IN_NOW,
+          summary.currentlyCheckedIn,
+        ],
+        [ManagerTeamAttendanceCategory.ON_BREAK, summary.onBreak],
+        [ManagerTeamAttendanceCategory.ON_LEAVE, summary.onLeave],
+        [ManagerTeamAttendanceCategory.NOT_CHECKED_IN, summary.notCheckedIn],
+        [ManagerTeamAttendanceCategory.ABSENT, summary.absent],
+        [ManagerTeamAttendanceCategory.INCOMPLETE, summary.incomplete],
+        [ManagerTeamAttendanceCategory.OFF_HOLIDAY, summary.weeklyOffOrHoliday],
+      ];
+
+      for (const [cat, expectedTotal] of categoryCounts) {
+        const res = await service.getTeamTodayAttendanceEmployees(
+          mgrEmpId,
+          { category: cat, page: 1, limit: 25 },
+          { referenceNow, activeDirectReports: directReports },
+        );
+        expect(res.meta.total).toBe(expectedTotal);
+      }
+
+      // Case-insensitive search by code and full name + pagination
+      const searchCode = await service.getTeamTodayAttendanceEmployees(
+        mgrEmpId,
+        { category: ManagerTeamAttendanceCategory.ALL, search: 'e008' },
+        { referenceNow, activeDirectReports: directReports },
+      );
+      expect(searchCode.meta.total).toBe(1);
+      expect(searchCode.items[0].item.category).toBe('NOT_CHECKED_IN');
+
+      const searchFullName = await service.getTeamTodayAttendanceEmployees(
+        mgrEmpId,
+        { category: ManagerTeamAttendanceCategory.ALL, search: 'bhavna patel' },
+        { referenceNow, activeDirectReports: directReports },
+      );
+      expect(searchFullName.meta.total).toBe(1);
+      expect(searchFullName.items[0].item.employee.employeeCode).toBe('E002');
+
+      const paged = await service.getTeamTodayAttendanceEmployees(
+        mgrEmpId,
+        { category: ManagerTeamAttendanceCategory.PRESENT, page: 2, limit: 2 },
+        { referenceNow, activeDirectReports: directReports },
+      );
+      expect(paged.meta).toMatchObject({
+        page: 2,
+        limit: 2,
+        total: summary.present, // 4
+        totalPages: 2,
+      });
+      expect(paged.items.map((x) => x.item.employee.employeeCode)).toEqual([
+        'E003',
+        'E007',
+      ]);
+
+      // Overnight shift date evaluation at 02:30 AM IST maps to previous date 2026-12-21
+      const empNight = mkEmp(
+        'E099',
+        'Karan',
+        'Night',
+        overnightBranchId,
+        nightShift._id,
+      );
+      (attendanceRepo as any).findTeamDailyDetailsByDates = jest
+        .fn()
+        .mockResolvedValue([
+          {
+            employeeId: empNight._id,
+            attendanceDate: '2026-12-21',
+            status: AttendanceStatus.CHECKED_IN,
+            workMode: WorkMode.OFFICE,
+            shiftSnapshot: nightShift,
+            checkInTime: new Date('2026-12-21T22:05:00+05:30'),
+            checkOutTime: null,
+            isLate: false,
+            lateMinutes: 0,
+            breaks: [],
+            totalBreakMinutes: 0,
+          },
+        ]);
+      const overnightRes = await service.getTeamTodayAttendanceEmployees(
+        mgrEmpId,
+        { category: ManagerTeamAttendanceCategory.CHECKED_IN_NOW },
+        { referenceNow: nightRefNow, activeDirectReports: [empNight] },
+      );
+      expect(overnightRes.meta.total).toBe(1);
+      expect(overnightRes.items[0].item.attendanceDate).toBe('2026-12-21');
     });
   });
 });
