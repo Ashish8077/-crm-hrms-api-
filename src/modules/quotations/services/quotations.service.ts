@@ -450,6 +450,59 @@ export class QuotationsService {
     };
   }
 
+  private async notifyPendingTierApprovers(params: {
+    quoteId: Types.ObjectId;
+    quoteNumber: string;
+    tier: number;
+    ownerId: Types.ObjectId;
+    actorId: Types.ObjectId;
+    title: string;
+    message: string;
+  }): Promise<void> {
+    if (
+      !this.crmNotificationsService ||
+      typeof this.dataScopeService?.resolveReportingApproverUserIds !==
+        'function'
+    ) {
+      return;
+    }
+
+    const preferredRoleKeys: readonly string[] =
+      params.tier <= Number(ApprovalTierLevel.TIER_1_MANAGER)
+        ? [
+            SystemRole.SALES_MANAGER,
+            SystemRole.SALES_HEAD,
+            SystemRole.BUSINESS_HEAD,
+          ]
+        : params.tier === Number(ApprovalTierLevel.TIER_2_VP_FINANCE)
+          ? [
+              SystemRole.SALES_HEAD,
+              SystemRole.FINANCE,
+              SystemRole.BUSINESS_HEAD,
+            ]
+          : [
+              SystemRole.BUSINESS_HEAD,
+              SystemRole.ADMIN,
+              SystemRole.SUPER_ADMIN,
+            ];
+
+    const approverIds = await this.dataScopeService
+      .resolveReportingApproverUserIds(params.ownerId, preferredRoleKeys)
+      .catch(() => [] as Types.ObjectId[]);
+
+    for (const approverId of approverIds) {
+      await this.crmNotificationsService.notifyUserSafe({
+        recipientUserId: approverId,
+        actorUserId: params.actorId,
+        category: NotificationCategory.QUOTATION_APPROVAL,
+        title: params.title,
+        message: params.message,
+        entityType: 'Quotation',
+        entityId: params.quoteId,
+      });
+    }
+  }
+
   private resolveApprovalStep(quote: QuotationLean): {
     sortedTiers: number[];
     activeTier: number;
@@ -2476,6 +2529,20 @@ export class QuotationsService {
       { tier: quote.currentApprovalTier, notes: requestNote },
     );
 
+    await this.notifyPendingTierApprovers({
+      quoteId: id,
+      quoteNumber: quote.quoteNumber,
+      tier: Number(
+        updated?.currentApprovalTier ??
+          quote.currentApprovalTier ??
+          ApprovalTierLevel.TIER_1_MANAGER,
+      ),
+      ownerId: quote.ownerId ?? quote.createdBy ?? ctx.actorId,
+      actorId: ctx.actorId,
+      title: `Quotation ${quote.quoteNumber} Approval Required`,
+      message: `Quotation submitted for tier-${quote.currentApprovalTier} approval.`,
+    });
+
     return QuotationMapper.toResponse(
       updated!,
       ctx.canViewCost,
@@ -2600,6 +2667,18 @@ export class QuotationsService {
       entityType: 'Quotation',
       entityId: id,
     });
+
+    if (action === 'APPROVE' && nextTier !== undefined) {
+      await this.notifyPendingTierApprovers({
+        quoteId: id,
+        quoteNumber: quote.quoteNumber,
+        tier: nextTier,
+        ownerId: quote.ownerId ?? quote.createdBy ?? ctx.actorId,
+        actorId: ctx.actorId,
+        title: `Quotation ${quote.quoteNumber} Escalated (Tier ${nextTier})`,
+        message: `Tier ${activeTier} approved; awaiting tier ${nextTier} approval.`,
+      });
+    }
 
     return QuotationMapper.toResponse(
       updated!,

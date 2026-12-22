@@ -684,6 +684,18 @@ export class DealsService {
 
     await this.invalidateDealAndAnalyticsCaches(createdDeal!._id.toString());
 
+    if (createdDeal!.ownerId && !createdDeal!.ownerId.equals(actorId)) {
+      await this.crmNotificationsService?.notifyUserSafe({
+        recipientUserId: createdDeal!.ownerId,
+        actorUserId: actorId,
+        category: NotificationCategory.WORKFLOW_AUTOMATION,
+        title: `Deal Assigned: ${createdDeal!.title}`,
+        message: 'A new deal has been assigned to you.',
+        entityType: 'Deal',
+        entityId: createdDeal!._id,
+      });
+    }
+
     const populated = await this.dealRepository.findByIdPopulated(
       createdDeal!._id,
     );

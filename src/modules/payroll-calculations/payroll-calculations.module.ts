@@ -19,6 +19,7 @@ import { SalaryStructuresModule } from '../salary-structures/salary-structures.m
 import { PayrollConfigurationModule } from '../payroll-configuration/payroll-configuration.module';
 import { AuditLogsModule } from '../audit-logs/audit-logs.module';
 import { AuthorizationModule } from '../authorization/authorization.module';
+import { DashboardCoreModule } from '../dashboard/dashboard-core.module';
 import { PayrollRecordRepository } from './repositories/payroll-record.repository';
 import { PayrollProcessingFailureRepository } from './repositories/payroll-processing-failure.repository';
 import { PayrollInputResolver } from './services/payroll-input.resolver';
@@ -52,6 +53,7 @@ import { PayrollPeriodReviewController } from './controllers/payroll-period-revi
     PayrollConfigurationModule,
     AuditLogsModule,
     forwardRef(() => AuthorizationModule),
+    DashboardCoreModule,
   ],
   controllers: [
     PayrollCalculationsController,

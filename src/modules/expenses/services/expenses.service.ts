@@ -1,4 +1,4 @@
-import { HttpStatus, Injectable, Logger } from '@nestjs/common';
+import { HttpStatus, Injectable, Logger, Optional } from '@nestjs/common';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
 import { ClientSession, Connection, Model, Types } from 'mongoose';
 import { AppError } from '../../../common/errors/app-error';
@@ -37,6 +37,8 @@ import {
   StorageOperationType,
 } from '../../storage/schemas/failed-storage-operation.schema';
 import { StorageService } from '../../storage/storage.service';
+import { CrmNotificationsService } from '../../dashboard/services/crm-notifications.service';
+import { NotificationCategory } from '../../tasks/schemas/activity-notification.schema';
 import {
   EXPENSE_CONSTANTS,
   ExpenseApprovalDecision,
@@ -76,6 +78,8 @@ export class ExpensesService {
     private readonly storageService: StorageService,
     @InjectModel(FailedStorageOperation.name)
     private readonly failedStorageModel: Model<FailedStorageOperationDocument>,
+    @Optional()
+    private readonly crmNotificationsService?: CrmNotificationsService,
   ) {}
 
   async submitExpense(
@@ -162,6 +166,22 @@ export class ExpensesService {
         );
       }
       throw error;
+    }
+
+    if (this.crmNotificationsService && employee.reportingManagerId) {
+      const approvers =
+        await this.crmNotificationsService.resolveManagerAndApproverUserIds({
+          reportingManagerEmployeeId: employee.reportingManagerId,
+        });
+      await this.crmNotificationsService.notifyManyUsersSafe(approvers, {
+        actorUserId: actorUserId,
+        category: NotificationCategory.EXPENSE_CLAIM,
+        title: `Expense Claim Submitted (${created.category})`,
+        message: `New expense claim (${created.category}) submitted for manager review.`,
+        entityType: 'Expense',
+        entityId: created._id,
+        idempotencyKey: `exp:sub:${created._id.toString()}`,
+      });
     }
 
     return ExpenseMapper.toResponse(created);
@@ -408,6 +428,22 @@ export class ExpensesService {
         clientMetadata?.requestId,
       );
     }
+
+    if (this.crmNotificationsService && existing.reportingManagerId) {
+      const approvers =
+        await this.crmNotificationsService.resolveManagerAndApproverUserIds({
+          reportingManagerEmployeeId: existing.reportingManagerId,
+        });
+      await this.crmNotificationsService.notifyManyUsersSafe(approvers, {
+        actorUserId,
+        category: NotificationCategory.EXPENSE_CLAIM,
+        title: `Expense Claim Cancelled (${existing.category})`,
+        message: `A pending expense claim (${existing.category}) was cancelled by the employee.`,
+        entityType: 'Expense',
+        entityId: existing._id,
+        idempotencyKey: `exp:cancel:${existing._id.toString()}`,
+      });
+    }
   }
 
   async listManagerPendingExpenses(
@@ -602,6 +638,41 @@ export class ExpensesService {
       return transitioned;
     });
 
+    if (this.crmNotificationsService) {
+      await this.crmNotificationsService.notifyUserSafe({
+        recipientUserId: claimEmployee.userId,
+        actorUserId: actorUserId,
+        category: NotificationCategory.EXPENSE_CLAIM,
+        title:
+          decision === ExpenseApprovalDecision.APPROVE
+            ? `Expense Approved by Manager (${updated.category})`
+            : `Expense Rejected by Manager (${updated.category})`,
+        message:
+          decision === ExpenseApprovalDecision.APPROVE
+            ? `Your expense claim (${updated.category}) passed manager review and is awaiting HR approval.`
+            : `Your expense claim (${updated.category}) was rejected during manager review.`,
+        entityType: 'Expense',
+        entityId: updated._id,
+        idempotencyKey: `exp:mgr:${decision.toLowerCase()}:emp:${updated._id.toString()}`,
+      });
+
+      if (decision === ExpenseApprovalDecision.APPROVE) {
+        const hrApprovers =
+          await this.crmNotificationsService.resolveActiveUserIdsByPermissions([
+            PermissionKeys.EXPENSES_HR_APPROVE,
+          ]);
+        await this.crmNotificationsService.notifyManyUsersSafe(hrApprovers, {
+          actorUserId,
+          category: NotificationCategory.EXPENSE_CLAIM,
+          title: `Expense Claim Awaiting HR Review (${updated.category})`,
+          message: `An expense claim (${updated.category}) requires HR approval.`,
+          entityType: 'Expense',
+          entityId: updated._id,
+          idempotencyKey: `exp:mgr-app:hr:${updated._id.toString()}`,
+        });
+      }
+    }
+
     return ExpenseMapper.toResponse(updated);
   }
 
@@ -727,6 +798,41 @@ export class ExpensesService {
 
       return transitioned;
     });
+
+    if (this.crmNotificationsService) {
+      await this.crmNotificationsService.notifyUserSafe({
+        recipientUserId: claimEmployee.userId,
+        actorUserId,
+        category: NotificationCategory.EXPENSE_CLAIM,
+        title:
+          decision === ExpenseApprovalDecision.APPROVE
+            ? `Expense Approved by HR (${updated.category})`
+            : `Expense Rejected by HR (${updated.category})`,
+        message:
+          decision === ExpenseApprovalDecision.APPROVE
+            ? `Your expense claim (${updated.category}) received final HR approval.`
+            : `Your expense claim (${updated.category}) was rejected during HR review.`,
+        entityType: 'Expense',
+        entityId: updated._id,
+        idempotencyKey: `exp:hr:${decision.toLowerCase()}:emp:${updated._id.toString()}`,
+      });
+
+      if (decision === ExpenseApprovalDecision.APPROVE) {
+        const financeUsers =
+          await this.crmNotificationsService.resolveActiveUserIdsByPermissions([
+            PermissionKeys.EXPENSES_REIMBURSE,
+          ]);
+        await this.crmNotificationsService.notifyManyUsersSafe(financeUsers, {
+          actorUserId,
+          category: NotificationCategory.EXPENSE_CLAIM,
+          title: `Expense Ready for Reimbursement (${updated.category})`,
+          message: `Approved expense claim (${updated.category}) is queued for reimbursement.`,
+          entityType: 'Expense',
+          entityId: updated._id,
+          idempotencyKey: `exp:hr-app:fin:${updated._id.toString()}`,
+        });
+      }
+    }
 
     return ExpenseMapper.toResponse(updated);
   }
@@ -872,6 +978,25 @@ export class ExpensesService {
 
       return transitioned;
     });
+
+    if (this.crmNotificationsService) {
+      const empMap = await this.crmNotificationsService.resolveEmployeeUserIds([
+        updated.employeeId,
+      ]);
+      const empUserId = empMap.get(updated.employeeId.toString());
+      if (empUserId) {
+        await this.crmNotificationsService.notifyUserSafe({
+          recipientUserId: empUserId,
+          actorUserId,
+          category: NotificationCategory.EXPENSE_CLAIM,
+          title: `Expense Reimbursed (${updated.category})`,
+          message: `Your expense claim (${updated.category}) reimbursement status is now PAID.`,
+          entityType: 'Expense',
+          entityId: updated._id,
+          idempotencyKey: `exp:paid:emp:${updated._id.toString()}`,
+        });
+      }
+    }
 
     return ExpenseMapper.toResponse(updated);
   }
