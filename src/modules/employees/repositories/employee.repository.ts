@@ -20,6 +20,7 @@ import { buildPaginationMeta } from '../../../common/pagination/pagination.util'
 import {
   ActiveEmploymentStatuses,
   EmploymentStatus,
+  EmploymentType,
   normalizeEmployeeCode,
 } from '../constants/employee.constant';
 import {
@@ -41,6 +42,26 @@ export interface PayrollAttendanceEmployeeProjection {
   branchId: Types.ObjectId;
   departmentId: Types.ObjectId;
   designationId: Types.ObjectId;
+}
+
+export interface ManagerTeamRosterProjection {
+  _id: Types.ObjectId;
+  employeeCode: string;
+  firstName: string;
+  lastName: string;
+  workEmail: string;
+  departmentId?: Types.ObjectId | null;
+  designationId?: Types.ObjectId | null;
+  branchId?: Types.ObjectId | null;
+  teamId?: Types.ObjectId | null;
+  employmentStatus: EmploymentStatus;
+  employmentType: EmploymentType;
+  dateOfJoining: Date;
+}
+
+export interface ManagerTeamProfileProjection extends ManagerTeamRosterProjection {
+  shiftId?: Types.ObjectId | null;
+  isRemoteAllowed?: boolean;
 }
 
 @Injectable()
@@ -800,6 +821,140 @@ export class EmployeeRepository {
       pendingApprovalEmployees,
       separatedEmployees,
     };
+  }
+
+  /**
+   * Checks whether the manager has at least one non-deleted direct report
+   * regardless of employment status (excluding self-references).
+   */
+  async hasDirectReports(
+    managerId: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<boolean> {
+    const targetManagerId =
+      typeof managerId === 'string' ? new Types.ObjectId(managerId) : managerId;
+    const query = this.employeeModel.exists({
+      reportingManagerId: targetManagerId,
+      _id: { $ne: targetManagerId },
+      deletedAt: null,
+    });
+    if (session) {
+      query.session(session);
+    }
+    const found = await query.exec();
+    return Boolean(found);
+  }
+
+  /**
+   * Returns paginated, allowlisted direct-report roster items strictly scoped
+   * to the manager using `ix_employees_manager_status_deleted`.
+   */
+  async findDirectReportsPaginated(
+    managerId: Types.ObjectId | string,
+    options: {
+      page?: number;
+      limit?: number;
+      search?: string;
+      employmentStatus?: EmploymentStatus;
+      departmentId?: string;
+    } = {},
+  ): Promise<PaginatedResult<ManagerTeamRosterProjection>> {
+    const targetManagerId =
+      typeof managerId === 'string' ? new Types.ObjectId(managerId) : managerId;
+    const page = Math.max(1, options.page ?? 1);
+    const limit = Math.min(100, Math.max(1, options.limit ?? 25));
+
+    const query: Record<string, unknown> = {
+      reportingManagerId: targetManagerId,
+      _id: { $ne: targetManagerId },
+      deletedAt: null,
+    };
+
+    if (options.employmentStatus) {
+      query.employmentStatus = options.employmentStatus;
+    }
+
+    if (options.departmentId && Types.ObjectId.isValid(options.departmentId)) {
+      query.departmentId = new Types.ObjectId(options.departmentId);
+    }
+
+    const searchOrClauses = this.buildSearchOrClauses(options.search, {
+      includeEmail: true,
+    });
+    if (searchOrClauses) {
+      query.$or = searchOrClauses;
+    }
+
+    const [data, total] = await Promise.all([
+      this.employeeModel
+        .find(query)
+        .select(
+          '_id employeeCode firstName lastName workEmail departmentId designationId branchId teamId employmentStatus employmentType dateOfJoining',
+        )
+        .sort({ firstName: 1, lastName: 1, _id: 1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean<ManagerTeamRosterProjection[]>()
+        .exec(),
+      this.employeeModel.countDocuments(query).exec(),
+    ]);
+
+    return {
+      data,
+      meta: buildPaginationMeta(total, page, limit),
+    };
+  }
+
+  /**
+   * Returns distinct non-null department ObjectIds referenced by a manager's
+   * non-deleted direct reports so roster filter options stay manager-scoped.
+   */
+  async findDistinctDirectReportDepartmentIds(
+    managerId: Types.ObjectId | string,
+  ): Promise<Types.ObjectId[]> {
+    const targetManagerId =
+      typeof managerId === 'string' ? new Types.ObjectId(managerId) : managerId;
+    const rawIds = await this.employeeModel
+      .distinct('departmentId', {
+        reportingManagerId: targetManagerId,
+        _id: { $ne: targetManagerId },
+        deletedAt: null,
+      })
+      .exec();
+
+    return rawIds.filter((id): id is Types.ObjectId => Boolean(id));
+  }
+
+  /**
+   * Fetches an allowlisted operational profile projection strictly if the target
+   * is a non-deleted direct report of `managerId` (and not the manager self-record).
+   */
+  async findDirectReportProfileById(
+    managerId: Types.ObjectId | string,
+    employeeId: Types.ObjectId | string,
+  ): Promise<ManagerTeamProfileProjection | null> {
+    const targetManagerId =
+      typeof managerId === 'string' ? new Types.ObjectId(managerId) : managerId;
+    const targetEmployeeId =
+      typeof employeeId === 'string'
+        ? new Types.ObjectId(employeeId)
+        : employeeId;
+
+    if (targetEmployeeId.equals(targetManagerId)) {
+      return null;
+    }
+
+    return this.employeeModel
+      .findOne({
+        _id: targetEmployeeId,
+        reportingManagerId: targetManagerId,
+        deletedAt: null,
+      })
+      .select(
+        '_id employeeCode firstName lastName workEmail departmentId designationId branchId teamId shiftId employmentStatus employmentType dateOfJoining isRemoteAllowed',
+      )
+      .lean<ManagerTeamProfileProjection | null>()
+      .exec();
   }
 
   /**

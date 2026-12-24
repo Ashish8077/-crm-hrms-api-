@@ -2258,4 +2258,406 @@ describe('Manager Dashboard — Isolated Real MongoDB, RBAC, Lifecycle & 5,000-E
       ]);
     }
   });
+
+  it('verifies GET /api/v1/dashboard/manager/team & :employeeId real-DB pagination, search, filters, zero-active roster access, safe allowlisted profile, IXSCAN, and RBAC isolation', async () => {
+    const httpServer = app!.getHttpServer();
+
+    const deptAId = new Types.ObjectId();
+    const deptBId = new Types.ObjectId();
+    const desigId = new Types.ObjectId();
+    const teamId = new Types.ObjectId();
+    const shiftId = new Types.ObjectId();
+
+    await Promise.all([
+      connection!.collection('departments').insertMany([
+        {
+          _id: deptAId,
+          name: `${runTag} Core Platform`,
+          code: `${runTag.slice(-5)}PA`,
+          isActive: true,
+          deletedAt: null,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        {
+          _id: deptBId,
+          name: `${runTag} Quality Ops`,
+          code: `${runTag.slice(-5)}QB`,
+          isActive: true,
+          deletedAt: null,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      ]),
+      connection!.collection('designations').insertOne({
+        _id: desigId,
+        name: `${runTag} Staff Engineer`,
+        code: `${runTag.slice(-5)}STF`,
+        isActive: true,
+        deletedAt: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }),
+      connection!.collection('teams').insertOne({
+        _id: teamId,
+        name: `${runTag} Alpha Squad`,
+        code: `${runTag.slice(-5)}ALF`,
+        departmentId: deptAId,
+        isActive: true,
+        deletedAt: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }),
+      connection!.collection('shifts').insertOne({
+        _id: shiftId,
+        name: `${runTag} Custom Shift`,
+        code: `${runTag.slice(-5)}CUS`,
+        startTime: '10:00',
+        endTime: '19:00',
+        isOvernight: false,
+        gracePeriodMinutes: 15,
+        breakDurationMinutes: 60,
+        minWorkMinutesForFullDay: 480,
+        minWorkMinutesForHalfDay: 240,
+        overtimeThresholdMinutes: 540,
+        isDefault: false,
+        isActive: true,
+        deletedAt: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }),
+    ]);
+
+    try {
+      // Manager WITHOUT leave_calendar.view_team (holds only leave_requests.approve)
+      const mgrAuth = await createAuthActor([
+        PermissionKeys.LEAVE_REQUESTS_APPROVE,
+      ]);
+      const mgrEmp = await createEmployeeDoc({
+        branchId: sharedBranch._id,
+        userId: mgrAuth.user._id,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+
+      // Other manager (cross-manager isolation)
+      const otherMgrAuth = await createAuthActor([
+        PermissionKeys.LEAVE_REQUESTS_APPROVE,
+      ]);
+      const otherMgrEmp = await createEmployeeDoc({
+        branchId: sharedBranch._id,
+        userId: otherMgrAuth.user._id,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+      const otherReport = await createEmployeeDoc({
+        branchId: sharedBranch._id,
+        reportingManagerId: otherMgrEmp._id,
+        firstName: 'OtherManager',
+        lastName: 'Report',
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+
+      // Zero-active-team manager (only RESIGNED direct report)
+      const separatedOnlyMgrAuth = await createAuthActor([
+        PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
+      ]);
+      const separatedOnlyMgrEmp = await createEmployeeDoc({
+        branchId: sharedBranch._id,
+        userId: separatedOnlyMgrAuth.user._id,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+      await createEmployeeDoc({
+        branchId: sharedBranch._id,
+        reportingManagerId: separatedOnlyMgrEmp._id,
+        firstName: 'SeparatedOnly',
+        lastName: 'Direct',
+        employmentStatus: EmploymentStatus.RESIGNED,
+      });
+
+      // Ordinary ESS user (ATTENDANCE_CREATE only)
+      const essAuth = await createAuthActor([PermissionKeys.ATTENDANCE_CREATE]);
+      const essEmp = await createEmployeeDoc({
+        branchId: sharedBranch._id,
+        userId: essAuth.user._id,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+      await createEmployeeDoc({
+        branchId: sharedBranch._id,
+        reportingManagerId: essEmp._id,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+
+      // Inactive manager
+      const resignedMgrAuth = await createAuthActor([
+        PermissionKeys.LEAVE_REQUESTS_APPROVE,
+      ]);
+      const resignedMgrEmp = await createEmployeeDoc({
+        branchId: sharedBranch._id,
+        userId: resignedMgrAuth.user._id,
+        employmentStatus: EmploymentStatus.RESIGNED,
+      });
+      const resignedMgrReport = await createEmployeeDoc({
+        branchId: sharedBranch._id,
+        reportingManagerId: resignedMgrEmp._id,
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+
+      // Direct reports for mgrEmp (plus soft-deleted report + PII seeded in DB)
+      const empAlice = await createEmployeeDoc({
+        branchId: sharedBranch._id,
+        reportingManagerId: mgrEmp._id,
+        departmentId: deptAId,
+        designationId: desigId,
+        firstName: 'Alice',
+        lastName: 'Alpha',
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+      await connection!.collection('employees').updateOne(
+        { _id: empAlice._id },
+        {
+          $set: {
+            teamId,
+            shiftId,
+            isRemoteAllowed: true,
+            phoneNumber: '+91-9000000001',
+            address: '123 Secret Street',
+            emergencyContact: { name: 'Secret Contact', phoneNumber: '111' },
+            bankDetails: {
+              bankName: 'Secret Bank',
+              accountNumber: '1234567890',
+              ifscCode: 'ABCD0001234',
+            },
+            skills: ['NestJS'],
+          },
+        },
+      );
+
+      const empBhavna = await createEmployeeDoc({
+        branchId: sharedBranch._id,
+        reportingManagerId: mgrEmp._id,
+        departmentId: deptBId,
+        designationId: desigId,
+        firstName: 'Bhavna',
+        lastName: 'Beta',
+        employmentStatus: EmploymentStatus.PROBATION,
+      });
+      await createEmployeeDoc({
+        branchId: sharedBranch._id,
+        reportingManagerId: mgrEmp._id,
+        departmentId: deptAId,
+        designationId: desigId,
+        firstName: 'Chirag',
+        lastName: 'Gamma',
+        employmentStatus: EmploymentStatus.RESIGNED,
+      });
+      const empDeleted = await createEmployeeDoc({
+        branchId: sharedBranch._id,
+        reportingManagerId: mgrEmp._id,
+        departmentId: deptAId,
+        designationId: desigId,
+        firstName: 'Deleted',
+        lastName: 'Member',
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+      await connection!
+        .collection('employees')
+        .updateOne(
+          { _id: empDeleted._id },
+          { $set: { deletedAt: new Date() } },
+        );
+
+      // 1) Roster loads without leave_calendar.view_team, excludes self/deleted/other-manager, sorts deterministically
+      const rosterP1 = await request(httpServer)
+        .get('/api/v1/dashboard/manager/team?page=1&limit=2')
+        .set('Cookie', mgrAuth.cookie)
+        .expect(HttpStatus.OK);
+      expect(rosterP1.body.data.meta).toMatchObject({
+        page: 1,
+        limit: 2,
+        total: 3,
+        totalPages: 2,
+        hasNextPage: true,
+        hasPreviousPage: false,
+      });
+      expect(
+        (rosterP1.body.data.items as Array<{ firstName: string }>).map(
+          (i) => i.firstName,
+        ),
+      ).toEqual(['Alice', 'Bhavna']);
+      expect(rosterP1.body.data.items[0]).toMatchObject({
+        employeeId: empAlice._id.toString(),
+        fullName: 'Alice Alpha',
+        department: { id: deptAId.toString(), name: `${runTag} Core Platform` },
+        designation: {
+          id: desigId.toString(),
+          name: `${runTag} Staff Engineer`,
+        },
+        branch: { id: sharedBranch._id.toString(), name: sharedBranch.name },
+        team: { id: teamId.toString(), name: `${runTag} Alpha Squad` },
+        employmentStatus: EmploymentStatus.ACTIVE,
+        employmentType: EmploymentType.FULL_TIME,
+      });
+      expect(rosterP1.body.data.availableDepartments).toHaveLength(2);
+      const aliceRosterRaw = rosterP1.body.data.items[0] as Record<
+        string,
+        unknown
+      >;
+      expect(aliceRosterRaw.bankDetails).toBeUndefined();
+      expect(aliceRosterRaw.phoneNumber).toBeUndefined();
+      expect(aliceRosterRaw.emergencyContact).toBeUndefined();
+
+      const rosterP2 = await request(httpServer)
+        .get('/api/v1/dashboard/manager/team?page=2&limit=2')
+        .set('Cookie', mgrAuth.cookie)
+        .expect(HttpStatus.OK);
+      expect(
+        (rosterP2.body.data.items as Array<{ firstName: string }>).map(
+          (i) => i.firstName,
+        ),
+      ).toEqual(['Chirag']);
+
+      // 2) Search & filters (name, code, workEmail, regex special chars, status, departmentId)
+      const searchCodeRes = await request(httpServer)
+        .get(
+          `/api/v1/dashboard/manager/team?search=${encodeURIComponent(empBhavna.employeeCode.toLowerCase())}`,
+        )
+        .set('Cookie', mgrAuth.cookie)
+        .expect(HttpStatus.OK);
+      expect(searchCodeRes.body.data.meta.total).toBe(1);
+      expect(searchCodeRes.body.data.items[0].employeeId).toBe(
+        empBhavna._id.toString(),
+      );
+
+      const searchRegexSafe = await request(httpServer)
+        .get('/api/v1/dashboard/manager/team?search=%5B%5E%2A%2B')
+        .set('Cookie', mgrAuth.cookie)
+        .expect(HttpStatus.OK);
+      expect(searchRegexSafe.body.data.meta.total).toBe(0);
+
+      const statusRes = await request(httpServer)
+        .get(
+          `/api/v1/dashboard/manager/team?employmentStatus=${EmploymentStatus.RESIGNED}&departmentId=${deptAId.toString()}`,
+        )
+        .set('Cookie', mgrAuth.cookie)
+        .expect(HttpStatus.OK);
+      expect(statusRes.body.data.meta.total).toBe(1);
+      expect(statusRes.body.data.items[0].firstName).toBe('Chirag');
+
+      // 3) Zero-active-team manager gets 403 on overview, 200 on My Team roster
+      await request(httpServer)
+        .get('/api/v1/dashboard/manager')
+        .set('Cookie', separatedOnlyMgrAuth.cookie)
+        .expect(HttpStatus.FORBIDDEN);
+
+      const sepRosterRes = await request(httpServer)
+        .get('/api/v1/dashboard/manager/team')
+        .set('Cookie', separatedOnlyMgrAuth.cookie)
+        .expect(HttpStatus.OK);
+      expect(sepRosterRes.body.data.meta.total).toBe(1);
+      expect(sepRosterRes.body.data.items[0].employmentStatus).toBe(
+        EmploymentStatus.RESIGNED,
+      );
+
+      // 4) Basic profile endpoint: valid direct report + sensitive PII exclusion + isolation
+      const profileRes = await request(httpServer)
+        .get(`/api/v1/dashboard/manager/team/${empAlice._id.toString()}`)
+        .set('Cookie', mgrAuth.cookie)
+        .expect(HttpStatus.OK);
+      expect(profileRes.body.data).toMatchObject({
+        employeeId: empAlice._id.toString(),
+        fullName: 'Alice Alpha',
+        isRemoteAllowed: true,
+        shift: {
+          id: shiftId.toString(),
+          name: `${runTag} Custom Shift`,
+          code: `${runTag.slice(-5)}CUS`.toUpperCase(),
+          startTime: '10:00',
+          endTime: '19:00',
+          isOvernight: false,
+          isDefaultFallback: false,
+        },
+      });
+      const profileRaw = profileRes.body.data as Record<string, unknown>;
+      for (const forbidden of [
+        'phoneNumber',
+        'dateOfBirth',
+        'address',
+        'emergencyContact',
+        'bankDetails',
+        'onboardingChecklist',
+        'skills',
+        'certifications',
+      ]) {
+        expect(profileRaw[forbidden]).toBeUndefined();
+      }
+
+      // Cross-manager / deleted / self / nonexistent -> 404; invalid id -> 400; ESS & inactive -> 403
+      await request(httpServer)
+        .get(`/api/v1/dashboard/manager/team/${otherReport._id.toString()}`)
+        .set('Cookie', mgrAuth.cookie)
+        .expect(HttpStatus.NOT_FOUND);
+      await request(httpServer)
+        .get(`/api/v1/dashboard/manager/team/${empDeleted._id.toString()}`)
+        .set('Cookie', mgrAuth.cookie)
+        .expect(HttpStatus.NOT_FOUND);
+      await request(httpServer)
+        .get(`/api/v1/dashboard/manager/team/${mgrEmp._id.toString()}`)
+        .set('Cookie', mgrAuth.cookie)
+        .expect(HttpStatus.NOT_FOUND);
+      await request(httpServer)
+        .get(
+          `/api/v1/dashboard/manager/team/${new Types.ObjectId().toString()}`,
+        )
+        .set('Cookie', mgrAuth.cookie)
+        .expect(HttpStatus.NOT_FOUND);
+      await request(httpServer)
+        .get('/api/v1/dashboard/manager/team/not-an-objectid')
+        .set('Cookie', mgrAuth.cookie)
+        .expect(HttpStatus.BAD_REQUEST);
+
+      // Invalid query params -> 400
+      await request(httpServer)
+        .get('/api/v1/dashboard/manager/team?limit=101')
+        .set('Cookie', mgrAuth.cookie)
+        .expect(HttpStatus.BAD_REQUEST);
+      await request(httpServer)
+        .get('/api/v1/dashboard/manager/team?departmentId=bad-id')
+        .set('Cookie', mgrAuth.cookie)
+        .expect(HttpStatus.BAD_REQUEST);
+
+      // ESS & inactive manager -> 403
+      await request(httpServer)
+        .get('/api/v1/dashboard/manager/team')
+        .set('Cookie', essAuth.cookie)
+        .expect(HttpStatus.FORBIDDEN);
+      await request(httpServer)
+        .get(
+          `/api/v1/dashboard/manager/team/${resignedMgrReport._id.toString()}`,
+        )
+        .set('Cookie', resignedMgrAuth.cookie)
+        .expect(HttpStatus.FORBIDDEN);
+
+      // 5) Explain plan verification on My Team index usage (IXSCAN, no COLLSCAN)
+      const explainResult = (await connection!
+        .collection('employees')
+        .find({
+          reportingManagerId: mgrEmp._id,
+          _id: { $ne: mgrEmp._id },
+          deletedAt: null,
+        })
+        .explain('executionStats')) as Record<string, any>;
+      const planStr = JSON.stringify(explainResult.queryPlanner?.winningPlan);
+      expect(planStr).toContain('IXSCAN');
+      expect(planStr).toContain('ix_employees_manager_status_deleted');
+      expect(planStr).not.toContain('COLLSCAN');
+    } finally {
+      await Promise.all([
+        connection!.collection('departments').deleteMany({
+          _id: { $in: [deptAId, deptBId] },
+        }),
+        connection!.collection('designations').deleteOne({ _id: desigId }),
+        connection!.collection('teams').deleteOne({ _id: teamId }),
+        connection!.collection('shifts').deleteOne({ _id: shiftId }),
+      ]);
+    }
+  });
 });

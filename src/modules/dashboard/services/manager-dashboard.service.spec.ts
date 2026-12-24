@@ -16,7 +16,13 @@ import { ExpensesService } from '../../expenses/services/expenses.service';
 import { AuthorizationService } from '../../authorization/authorization.service';
 import { DepartmentRepository } from '../../departments/repositories/department.repository';
 import { DesignationRepository } from '../../designations/repositories/designation.repository';
-import { EmploymentStatus } from '../../employees/constants/employee.constant';
+import { BranchRepository } from '../../branches/repositories/branch.repository';
+import { TeamRepository } from '../../teams/repositories/team.repository';
+import { ShiftRepository } from '../../attendance/repositories/shift.repository';
+import {
+  EmploymentStatus,
+  EmploymentType,
+} from '../../employees/constants/employee.constant';
 import { PermissionKeys } from '../../permissions/constants/permission.constant';
 import { ErrorCode } from '../../../common/errors/error-codes';
 
@@ -27,6 +33,10 @@ describe('ManagerDashboardService', () => {
     findByUserId: jest.fn(),
     findSoftDeletedByUserId: jest.fn(),
     findActiveByReportingManager: jest.fn(),
+    hasDirectReports: jest.fn(),
+    findDirectReportsPaginated: jest.fn(),
+    findDistinctDirectReportDepartmentIds: jest.fn(),
+    findDirectReportProfileById: jest.fn(),
   };
 
   const mockEmployeesService = {
@@ -44,6 +54,19 @@ describe('ManagerDashboardService', () => {
 
   const mockDesigRepo = {
     findNamesByIds: jest.fn(),
+  };
+
+  const mockBranchRepo = {
+    findNamesByIds: jest.fn(),
+  };
+
+  const mockTeamRepo = {
+    findNamesByIds: jest.fn(),
+  };
+
+  const mockShiftRepo = {
+    findById: jest.fn(),
+    findDefault: jest.fn(),
   };
 
   const mockRegularizationRepo = {
@@ -128,6 +151,9 @@ describe('ManagerDashboardService', () => {
         { provide: AuthorizationService, useValue: mockAuthorizationService },
         { provide: DepartmentRepository, useValue: mockDeptRepo },
         { provide: DesignationRepository, useValue: mockDesigRepo },
+        { provide: BranchRepository, useValue: mockBranchRepo },
+        { provide: TeamRepository, useValue: mockTeamRepo },
+        { provide: ShiftRepository, useValue: mockShiftRepo },
       ],
     }).compile();
 
@@ -614,6 +640,198 @@ describe('ManagerDashboardService', () => {
       await expect(
         service.getTodayTeamAttendanceEmployees(managerUserId, {}),
       ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+    });
+  });
+
+  describe('getMyTeam', () => {
+    it('returns paginated direct reports with batch resolved references and allows zero-active-report managers with separated/pending reports', async () => {
+      const deptId = new Types.ObjectId();
+      const desigId = new Types.ObjectId();
+      const branchId = new Types.ObjectId();
+      const teamId = new Types.ObjectId();
+      const reportId = new Types.ObjectId();
+
+      mockEmployeeRepo.findByUserId.mockResolvedValue({
+        _id: managerEmpId,
+        employmentStatus: EmploymentStatus.ACTIVE,
+        deletedAt: null,
+      });
+      mockEmployeeRepo.hasDirectReports.mockResolvedValue(true);
+      mockEmployeeRepo.findDirectReportsPaginated.mockResolvedValue({
+        data: [
+          {
+            _id: reportId,
+            employeeCode: 'EMP009',
+            firstName: 'Riya',
+            lastName: 'Sen',
+            workEmail: 'riya@company.com',
+            departmentId: deptId,
+            designationId: desigId,
+            branchId,
+            teamId,
+            employmentStatus: EmploymentStatus.RESIGNED,
+            employmentType: EmploymentType.FULL_TIME,
+            dateOfJoining: new Date('2025-05-01T00:00:00.000Z'),
+          },
+        ],
+        meta: {
+          page: 1,
+          limit: 25,
+          total: 1,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+      mockEmployeeRepo.findDistinctDirectReportDepartmentIds.mockResolvedValue([
+        deptId,
+      ]);
+      mockDeptRepo.findNamesByIds.mockResolvedValue(
+        new Map([[deptId.toString(), 'Product']]),
+      );
+      mockDesigRepo.findNamesByIds.mockResolvedValue(
+        new Map([[desigId.toString(), 'Designer']]),
+      );
+      mockBranchRepo.findNamesByIds.mockResolvedValue(
+        new Map([[branchId.toString(), 'Bengaluru HQ']]),
+      );
+      mockTeamRepo.findNamesByIds.mockResolvedValue(
+        new Map([[teamId.toString(), 'Design Core']]),
+      );
+
+      const res = await service.getMyTeam(managerUserId, {
+        page: 1,
+        limit: 25,
+      });
+
+      expect(res.items).toHaveLength(1);
+      expect(res.items[0]).toEqual({
+        employeeId: reportId.toString(),
+        employeeCode: 'EMP009',
+        firstName: 'Riya',
+        lastName: 'Sen',
+        fullName: 'Riya Sen',
+        workEmail: 'riya@company.com',
+        department: { id: deptId.toString(), name: 'Product' },
+        designation: { id: desigId.toString(), name: 'Designer' },
+        branch: { id: branchId.toString(), name: 'Bengaluru HQ' },
+        team: { id: teamId.toString(), name: 'Design Core' },
+        employmentStatus: EmploymentStatus.RESIGNED,
+        employmentType: EmploymentType.FULL_TIME,
+        dateOfJoining: '2025-05-01T00:00:00.000Z',
+      });
+      expect(res.availableDepartments).toEqual([
+        { id: deptId.toString(), name: 'Product' },
+      ]);
+      expect(mockDeptRepo.findNamesByIds).toHaveBeenCalledTimes(1);
+      expect(mockDesigRepo.findNamesByIds).toHaveBeenCalledTimes(1);
+      expect(mockBranchRepo.findNamesByIds).toHaveBeenCalledTimes(1);
+      expect(mockTeamRepo.findNamesByIds).toHaveBeenCalledTimes(1);
+    });
+
+    it('throws 403 FORBIDDEN when manager has zero assigned direct reports or inactive manager profile', async () => {
+      mockEmployeeRepo.findByUserId.mockResolvedValue({
+        _id: managerEmpId,
+        employmentStatus: EmploymentStatus.ACTIVE,
+        deletedAt: null,
+      });
+      mockEmployeeRepo.hasDirectReports.mockResolvedValue(false);
+
+      await expect(service.getMyTeam(managerUserId, {})).rejects.toMatchObject({
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      mockEmployeeRepo.findByUserId.mockResolvedValue({
+        _id: managerEmpId,
+        employmentStatus: EmploymentStatus.RESIGNED,
+        deletedAt: null,
+      });
+      await expect(service.getMyTeam(managerUserId, {})).rejects.toMatchObject({
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+    });
+  });
+
+  describe('getMyTeamMemberProfile', () => {
+    it('returns allowlisted operational fields with shift fallback and excludes PII', async () => {
+      const targetId = new Types.ObjectId();
+      const defaultShiftId = new Types.ObjectId();
+      const deptId = new Types.ObjectId();
+
+      mockEmployeeRepo.findByUserId.mockResolvedValue({
+        _id: managerEmpId,
+        employmentStatus: EmploymentStatus.ACTIVE,
+        deletedAt: null,
+      });
+      mockEmployeeRepo.findDirectReportProfileById.mockResolvedValue({
+        _id: targetId,
+        employeeCode: 'EMP042',
+        firstName: 'Kabir',
+        lastName: 'Mehta',
+        workEmail: 'kabir@company.com',
+        departmentId: deptId,
+        designationId: null,
+        branchId: null,
+        teamId: null,
+        shiftId: null,
+        employmentStatus: EmploymentStatus.ACTIVE,
+        employmentType: EmploymentType.FULL_TIME,
+        dateOfJoining: new Date('2026-02-10T00:00:00.000Z'),
+        isRemoteAllowed: true,
+        phoneNumber: '+91-9999999999',
+        bankDetails: { accountNumber: 'SECRET' },
+        emergencyContact: { name: 'Parent' },
+      });
+      mockDeptRepo.findNamesByIds.mockResolvedValue(
+        new Map([[deptId.toString(), 'Engineering']]),
+      );
+      mockShiftRepo.findDefault.mockResolvedValue({
+        _id: defaultShiftId,
+        name: 'General',
+        code: 'GEN',
+        startTime: '09:00',
+        endTime: '18:00',
+        isOvernight: false,
+        isActive: true,
+        deletedAt: null,
+      });
+
+      const profile = await service.getMyTeamMemberProfile(
+        managerUserId,
+        targetId,
+      );
+
+      expect(profile).toMatchObject({
+        employeeId: targetId.toString(),
+        fullName: 'Kabir Mehta',
+        isRemoteAllowed: true,
+        shift: {
+          id: defaultShiftId.toString(),
+          name: 'General',
+          code: 'GEN',
+          isDefaultFallback: true,
+        },
+      });
+      const raw = profile as unknown as Record<string, unknown>;
+      expect(raw.phoneNumber).toBeUndefined();
+      expect(raw.bankDetails).toBeUndefined();
+      expect(raw.emergencyContact).toBeUndefined();
+    });
+
+    it('throws 404 NOT_FOUND for cross-manager, self, deleted, or nonexistent employee', async () => {
+      mockEmployeeRepo.findByUserId.mockResolvedValue({
+        _id: managerEmpId,
+        employmentStatus: EmploymentStatus.ACTIVE,
+        deletedAt: null,
+      });
+      mockEmployeeRepo.findDirectReportProfileById.mockResolvedValue(null);
+
+      await expect(
+        service.getMyTeamMemberProfile(managerUserId, new Types.ObjectId()),
+      ).rejects.toMatchObject({
+        code: ErrorCode.RESOURCE_NOT_FOUND,
+        statusCode: HttpStatus.NOT_FOUND,
+      });
     });
   });
 });

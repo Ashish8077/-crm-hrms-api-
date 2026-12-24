@@ -60,6 +60,8 @@ import { AuthorizationModule } from '../authorization/authorization.module';
 import { AuditLogsModule } from '../audit-logs/audit-logs.module';
 import { DepartmentsModule } from '../departments/departments.module';
 import { DesignationsModule } from '../designations/designations.module';
+import { BranchesModule } from '../branches/branches.module';
+import { TeamsModule } from '../teams/teams.module';
 
 @Module({
   imports: [
@@ -93,6 +95,8 @@ import { DesignationsModule } from '../designations/designations.module';
     AuditLogsModule,
     DepartmentsModule,
     DesignationsModule,
+    forwardRef(() => BranchesModule),
+    forwardRef(() => TeamsModule),
   ],
   controllers: [
     DashboardController,

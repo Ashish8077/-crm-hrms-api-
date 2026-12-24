@@ -17,6 +17,8 @@ describe('ManagerDashboardController', () => {
     getOverview: jest.fn(),
     getTodayAttendance: jest.fn(),
     getTodayTeamAttendanceEmployees: jest.fn(),
+    getMyTeam: jest.fn(),
+    getMyTeamMemberProfile: jest.fn(),
   };
 
   beforeEach(async () => {
@@ -169,6 +171,86 @@ describe('ManagerDashboardController', () => {
       expect(
         mockManagerDashboardService.getTodayTeamAttendanceEmployees,
       ).toHaveBeenCalledWith(userId, query);
+      expect(res).toEqual({ success: true, data: expected });
+    });
+  });
+
+  describe('GET /dashboard/manager/team', () => {
+    it('requires manager workspace permissions and excludes ATTENDANCE_CREATE', () => {
+      const perms = reflector.get<string[]>(
+        REQUIRE_ANY_PERMISSION_KEY,
+        controller.getMyTeam,
+      );
+      expect(perms).toBeDefined();
+      expect(perms).toContain(PermissionKeys.LEAVE_REQUESTS_APPROVE);
+      expect(perms).toContain(PermissionKeys.ATTENDANCE_APPROVE);
+      expect(perms).toContain(PermissionKeys.COMP_OFF_VIEW_TEAM);
+      expect(perms).not.toContain(PermissionKeys.ATTENDANCE_CREATE);
+    });
+
+    it('delegates JWT userId and query DTO to managerDashboardService.getMyTeam', async () => {
+      const userId = new Types.ObjectId();
+      const query = { search: 'Aarav', page: 1, limit: 25 };
+      const expected = {
+        items: [],
+        availableDepartments: [],
+        meta: {
+          page: 1,
+          limit: 25,
+          total: 0,
+          totalPages: 0,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      };
+      mockManagerDashboardService.getMyTeam.mockResolvedValue(expected);
+
+      const req = {
+        user: { userId, roleIds: [], sessionId: new Types.ObjectId() },
+      } as unknown as AuthenticatedRequest;
+
+      const res = await controller.getMyTeam(query, req);
+
+      expect(mockManagerDashboardService.getMyTeam).toHaveBeenCalledWith(
+        userId,
+        query,
+      );
+      expect(res).toEqual({ success: true, data: expected });
+    });
+  });
+
+  describe('GET /dashboard/manager/team/:employeeId', () => {
+    it('requires manager workspace permissions and excludes ATTENDANCE_CREATE', () => {
+      const perms = reflector.get<string[]>(
+        REQUIRE_ANY_PERMISSION_KEY,
+        controller.getMyTeamMemberProfile,
+      );
+      expect(perms).toBeDefined();
+      expect(perms).toContain(PermissionKeys.LEAVE_CALENDAR_VIEW_TEAM);
+      expect(perms).toContain(PermissionKeys.ATTENDANCE_APPROVE);
+      expect(perms).not.toContain(PermissionKeys.ATTENDANCE_CREATE);
+    });
+
+    it('delegates JWT userId and employeeId to managerDashboardService.getMyTeamMemberProfile', async () => {
+      const userId = new Types.ObjectId();
+      const employeeId = new Types.ObjectId();
+      const expected = {
+        employeeId: employeeId.toString(),
+        employeeCode: 'EMP001',
+      };
+      mockManagerDashboardService.getMyTeamMemberProfile.mockResolvedValue(
+        expected,
+      );
+
+      const req = {
+        user: { userId, roleIds: [], sessionId: new Types.ObjectId() },
+      } as unknown as AuthenticatedRequest;
+
+      const res = await controller.getMyTeamMemberProfile(employeeId, req);
+
+      expect(
+        mockManagerDashboardService.getMyTeamMemberProfile,
+      ).toHaveBeenCalledWith(userId, employeeId);
       expect(res).toEqual({ success: true, data: expected });
     });
   });

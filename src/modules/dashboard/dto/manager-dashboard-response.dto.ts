@@ -1,5 +1,9 @@
 import { ApiProperty } from '@nestjs/swagger';
 import {
+  EmploymentStatus,
+  EmploymentType,
+} from '../../employees/constants/employee.constant';
+import {
   AttendanceStatus,
   BreakType,
   WorkMode,
@@ -302,4 +306,104 @@ export class ManagerTeamAttendanceListResponseDto {
     },
   })
   meta!: PaginationMeta;
+}
+
+export class ManagerTeamNamedRefDto {
+  @ApiProperty({ example: '6650b2f8a123456789abcdef' })
+  id!: string;
+
+  @ApiProperty({ example: 'Engineering' })
+  name!: string;
+}
+
+export class ManagerTeamMemberItemDto {
+  @ApiProperty({ example: '6650b2f8a123456789abcdef' })
+  employeeId!: string;
+
+  @ApiProperty({ example: 'EMP-0001' })
+  employeeCode!: string;
+
+  @ApiProperty({ example: 'Aarav' })
+  firstName!: string;
+
+  @ApiProperty({ example: 'Sharma' })
+  lastName!: string;
+
+  @ApiProperty({ example: 'Aarav Sharma' })
+  fullName!: string;
+
+  @ApiProperty({ example: 'aarav.sharma@company.com' })
+  workEmail!: string;
+
+  @ApiProperty({ type: ManagerTeamNamedRefDto, nullable: true })
+  department!: ManagerTeamNamedRefDto | null;
+
+  @ApiProperty({ type: ManagerTeamNamedRefDto, nullable: true })
+  designation!: ManagerTeamNamedRefDto | null;
+
+  @ApiProperty({ type: ManagerTeamNamedRefDto, nullable: true })
+  branch!: ManagerTeamNamedRefDto | null;
+
+  @ApiProperty({ type: ManagerTeamNamedRefDto, nullable: true })
+  team!: ManagerTeamNamedRefDto | null;
+
+  @ApiProperty({ enum: EmploymentStatus, example: EmploymentStatus.ACTIVE })
+  employmentStatus!: EmploymentStatus;
+
+  @ApiProperty({ enum: EmploymentType, example: EmploymentType.FULL_TIME })
+  employmentType!: EmploymentType;
+
+  @ApiProperty({ example: '2026-01-15T00:00:00.000Z' })
+  dateOfJoining!: string;
+}
+
+export class ManagerTeamListResponseDto {
+  @ApiProperty({ type: [ManagerTeamMemberItemDto] })
+  items!: ManagerTeamMemberItemDto[];
+
+  @ApiProperty({ type: [ManagerTeamNamedRefDto] })
+  availableDepartments!: ManagerTeamNamedRefDto[];
+
+  @ApiProperty({
+    example: {
+      page: 1,
+      limit: 25,
+      total: 50,
+      totalPages: 2,
+      hasNextPage: true,
+      hasPreviousPage: false,
+    },
+  })
+  meta!: PaginationMeta;
+}
+
+export class ManagerTeamMemberShiftDto {
+  @ApiProperty({ example: '6650b2f8a123456789abcdef' })
+  id!: string;
+
+  @ApiProperty({ example: 'General Shift' })
+  name!: string;
+
+  @ApiProperty({ example: 'GEN' })
+  code!: string;
+
+  @ApiProperty({ example: '09:00' })
+  startTime!: string;
+
+  @ApiProperty({ example: '18:00' })
+  endTime!: string;
+
+  @ApiProperty({ example: false })
+  isOvernight!: boolean;
+
+  @ApiProperty({ example: false })
+  isDefaultFallback!: boolean;
+}
+
+export class ManagerTeamMemberProfileDto extends ManagerTeamMemberItemDto {
+  @ApiProperty({ type: ManagerTeamMemberShiftDto, nullable: true })
+  shift!: ManagerTeamMemberShiftDto | null;
+
+  @ApiProperty({ example: false })
+  isRemoteAllowed!: boolean;
 }

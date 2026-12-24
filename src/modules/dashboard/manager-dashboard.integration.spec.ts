@@ -34,6 +34,10 @@ describe('Manager Dashboard Integration & Security (GET /api/v1/dashboard/manage
     findByUserId: jest.fn(),
     findSoftDeletedByUserId: jest.fn(),
     findActiveByReportingManager: jest.fn(),
+    hasDirectReports: jest.fn(),
+    findDirectReportsPaginated: jest.fn(),
+    findDistinctDirectReportDepartmentIds: jest.fn(),
+    findDirectReportProfileById: jest.fn(),
   };
 
   const mockAuthorizationService = {
@@ -273,5 +277,53 @@ describe('Manager Dashboard Integration & Security (GET /api/v1/dashboard/manage
     ).rejects.toMatchObject({
       statusCode: HttpStatus.FORBIDDEN,
     });
+  });
+
+  it('rejects ordinary ESS users from GET /dashboard/manager/team and /team/:employeeId at PermissionsGuard', async () => {
+    mockAuthorizationService.hasAnyPermission.mockResolvedValue(false);
+
+    for (const handler of [
+      controller.getMyTeam,
+      controller.getMyTeamMemberProfile,
+    ]) {
+      const { executionContext } = createContext(handler);
+      await expect(
+        permissionsGuard.canActivate(executionContext),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+    }
+  });
+
+  it('allows manager without leave_calendar.view_team (e.g. leave_requests.approve only) to fetch /dashboard/manager/team even with separated-only direct reports', async () => {
+    mockAuthorizationService.hasAnyPermission.mockResolvedValue(true);
+    mockEmployeeRepo.findByUserId.mockResolvedValue({
+      _id: managerEmpId,
+      employmentStatus: EmploymentStatus.ACTIVE,
+      deletedAt: null,
+    });
+    mockEmployeeRepo.hasDirectReports.mockResolvedValue(true);
+    mockEmployeeRepo.findDirectReportsPaginated.mockResolvedValue({
+      data: [],
+      meta: {
+        page: 1,
+        limit: 25,
+        total: 0,
+        totalPages: 0,
+        hasNextPage: false,
+        hasPreviousPage: false,
+      },
+    });
+    mockEmployeeRepo.findDistinctDirectReportDepartmentIds.mockResolvedValue(
+      [],
+    );
+
+    const { request, executionContext } = createContext(controller.getMyTeam);
+    expect(await permissionsGuard.canActivate(executionContext)).toBe(true);
+    expect(await hrmsAccessGuard.canActivate(executionContext)).toBe(true);
+
+    const res = await controller.getMyTeam({ page: 1, limit: 25 }, request);
+    expect(res.success).toBe(true);
+    expect(res.data.items).toEqual([]);
   });
 });
