@@ -1036,11 +1036,15 @@ export class EmployeeRepository {
     branchId?: Types.ObjectId | string,
     minDate?: Date,
     session?: ClientSession,
+    employeeIds?: Types.ObjectId[],
   ): Promise<EmployeeLean[]> {
     const query: Record<string, any> = { deletedAt: null };
     if (branchId) {
       query.branchId =
         typeof branchId === 'string' ? new Types.ObjectId(branchId) : branchId;
+    }
+    if (employeeIds && employeeIds.length > 0) {
+      query._id = { $in: employeeIds };
     }
     if (minDate) {
       query.$or = [

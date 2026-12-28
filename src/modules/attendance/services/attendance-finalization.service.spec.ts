@@ -6,6 +6,7 @@ jest.mock('@nestjs/schedule', () => ({
   },
 }));
 
+import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
 import { Types } from 'mongoose';
 import { AttendanceFinalizationService } from './attendance-finalization.service';
@@ -119,6 +120,12 @@ describe('Attendance Absence Finalization Workflow (Simplified)', () => {
       providers: [
         AttendanceFinalizationService,
         AttendanceFinalizationScheduler,
+        {
+          provide: ConfigService,
+          useValue: {
+            get: jest.fn().mockReturnValue(true),
+          },
+        },
         {
           provide: AttendanceRepository,
           useValue: {
@@ -960,6 +967,178 @@ describe('Attendance Absence Finalization Workflow (Simplified)', () => {
           attendanceDate: '2026-10-16',
         }),
       );
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('TC-AF-20 (Batch 3 P1): Passes minDate lookback to findEligibleForFinalization and finalizes eligible last working day (including overnight shifts) without marking post-separation dates ABSENT', async () => {
+    jest.useFakeTimers();
+    try {
+      // 2026-12-27 08:00 IST = 2026-12-27T02:30:00.000Z
+      jest.setSystemTime(new Date('2026-12-27T02:30:00.000Z'));
+
+      const nightShift = {
+        ...mockDayShift,
+        _id: new Types.ObjectId(),
+        startTime: '22:00',
+        endTime: '07:00',
+        isOvernight: true,
+        gracePeriodMinutes: 30,
+      };
+      shiftService.resolveShift.mockResolvedValue(nightShift);
+
+      const terminatedOnDec26: EmployeeLean = {
+        ...mockEmployee,
+        _id: new Types.ObjectId(),
+        employeeCode: 'EMP-TERM-NIGHT',
+        employmentStatus: EmploymentStatus.TERMINATED,
+        dateOfJoining: new Date('2026-01-01T00:00:00.000Z'),
+        lastWorkingDate: new Date('2026-12-26T18:00:00.000Z'), // 2026-12-26 23:30 IST
+        terminationDate: new Date('2026-12-26T18:00:00.000Z'),
+      };
+      employeeRepo.findEligibleForFinalization.mockResolvedValue([
+        terminatedOnDec26,
+      ]);
+
+      const metrics = await service.finalizeAbsences();
+
+      // Cron evaluates 2026-12-25, 2026-12-26, 2026-12-27 -> earliest 2026-12-25 -> minDate = 2026-12-23T00:00:00.000Z
+      expect(employeeRepo.findEligibleForFinalization).toHaveBeenCalledWith(
+        undefined,
+        new Date('2026-12-23T00:00:00.000Z'),
+      );
+      expect(metrics.absentCreatedCount).toBe(2);
+      expect(metrics.excludedTenureCount).toBe(1);
+      expect(attendanceRepo.createAbsentRecord).toHaveBeenCalledWith(
+        expect.objectContaining({ attendanceDate: '2026-12-25' }),
+      );
+      expect(attendanceRepo.createAbsentRecord).toHaveBeenCalledWith(
+        expect.objectContaining({ attendanceDate: '2026-12-26' }),
+      );
+      expect(attendanceRepo.createAbsentRecord).not.toHaveBeenCalledWith(
+        expect.objectContaining({ attendanceDate: '2026-12-27' }),
+      );
+
+      // Resigned employee with branch timezone boundary (America/New_York UTC-5)
+      branchRepo.findById.mockResolvedValue({
+        ...mockBranch,
+        timezone: 'America/New_York',
+      });
+      shiftService.resolveShift.mockResolvedValue(mockDayShift);
+      attendanceRepo.createAbsentRecord.mockClear();
+
+      const resignedNy: EmployeeLean = {
+        ...mockEmployee,
+        _id: new Types.ObjectId(),
+        employeeCode: 'EMP-RES-NY',
+        employmentStatus: EmploymentStatus.RESIGNED,
+        dateOfJoining: new Date('2026-01-01T00:00:00.000Z'),
+        lastWorkingDate: new Date('2026-12-26T22:00:00.000Z'), // Dec 26 17:00 EST -> Dec 26
+      };
+      employeeRepo.findEligibleForFinalization.mockResolvedValue([resignedNy]);
+      // Run at 2026-12-27T13:00:00.000Z = 08:00 EST on Dec 27
+      jest.setSystemTime(new Date('2026-12-27T13:00:00.000Z'));
+
+      const nyMetrics = await service.finalizeAbsences({
+        branchId,
+        targetDate: '2026-12-26',
+      });
+
+      expect(employeeRepo.findEligibleForFinalization).toHaveBeenCalledWith(
+        branchId,
+        new Date('2026-12-24T00:00:00.000Z'),
+      );
+      expect(nyMetrics.absentCreatedCount).toBe(1);
+      expect(attendanceRepo.createAbsentRecord).toHaveBeenCalledWith(
+        expect.objectContaining({ attendanceDate: '2026-12-26' }),
+      );
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('TC-AF-21 (Batch 4 P2): Supports bounded explicit recovery date range with employee scope, chunked batching, validation guards, and idempotency', async () => {
+    jest.useFakeTimers();
+    try {
+      jest.setSystemTime(new Date('2026-12-28T03:30:00.000Z')); // 09:00 IST Dec 28
+
+      // Validation guards
+      await expect(
+        service.finalizeAbsences({ startDate: '2026-12-20' }),
+      ).rejects.toThrow(/Both startDate and endDate/);
+
+      await expect(
+        service.finalizeAbsences({
+          targetDate: '2026-12-20',
+          startDate: '2026-12-20',
+          endDate: '2026-12-22',
+        }),
+      ).rejects.toThrow(/Cannot combine targetDate/);
+
+      await expect(
+        service.finalizeAbsences({
+          startDate: '2026-12-25',
+          endDate: '2026-12-20',
+        }),
+      ).rejects.toThrow(/cannot be after endDate/);
+
+      await expect(
+        service.finalizeAbsences({
+          startDate: '2026-11-01',
+          endDate: '2026-12-15',
+        }),
+      ).rejects.toThrow(/cannot exceed 31 days/);
+
+      const emp2Id = new Types.ObjectId();
+      const emp2: EmployeeLean = {
+        ...mockEmployee,
+        _id: emp2Id,
+        employeeCode: 'EMP-002',
+      };
+      employeeRepo.findEligibleForFinalization.mockResolvedValue([
+        mockEmployee,
+        emp2,
+      ]);
+
+      // Dec 24-27 (Dec 27 is Sunday weekly off -> excluded; Dec 24-26 created -> 3 * 2 = 6 absent)
+      weeklyOffService.isWeeklyOff.mockImplementation((dateStr) =>
+        Promise.resolve(dateStr === '2026-12-27'),
+      );
+      const firstRun = await service.finalizeAbsences({
+        startDate: '2026-12-24',
+        endDate: '2026-12-27',
+        branchId,
+        employeeIds: [employeeId, emp2Id],
+        batchSize: 1,
+      });
+
+      expect(employeeRepo.findEligibleForFinalization).toHaveBeenCalledWith(
+        branchId,
+        new Date('2026-12-22T00:00:00.000Z'),
+        undefined,
+        [employeeId, emp2Id],
+      );
+      expect(firstRun.evaluatedDates).toEqual([
+        '2026-12-24',
+        '2026-12-25',
+        '2026-12-26',
+        '2026-12-27',
+      ]);
+      expect(firstRun.totalEmployeesEvaluated).toBe(2);
+      expect(firstRun.absentCreatedCount).toBe(6);
+      expect(firstRun.excludedWeeklyOffCount).toBe(2);
+
+      // Re-run concurrency/idempotency: E11000 duplicate race yields created: false -> 0 duplicates
+      attendanceRepo.createAbsentRecord.mockResolvedValue({ created: false });
+      const secondRun = await service.finalizeAbsences({
+        startDate: '2026-12-24',
+        endDate: '2026-12-27',
+        branchId,
+        employeeIds: [employeeId, emp2Id],
+      });
+      expect(secondRun.absentCreatedCount).toBe(0);
+      expect(secondRun.alreadyRecordedCount).toBe(6);
     } finally {
       jest.useRealTimers();
     }

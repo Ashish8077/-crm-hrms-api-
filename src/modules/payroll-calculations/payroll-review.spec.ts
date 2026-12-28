@@ -1468,8 +1468,8 @@ describe('Step 6 — Payroll Review & Approval Integration Suite', () => {
     ).toBe(false);
     expect(recordStore.size).toBe(recordCountBeforeBlockedApproval);
 
-    // Resolve missing working days cleanly (simulate attendance finalization + 1 reviewable INCOMPLETE record)
-    // and recalculate affected records so snapshots reflect finalized attendance
+    // Resolve missing working days with an INCOMPLETE record (0 work minutes):
+    // must hard-block approval EVEN WITH acknowledgeAnomalies=true + descriptive reason
     attendanceBuckets.splice(partialBucketsStart);
     seedCompleteWeekdayAttendance(
       [emp1Id, emp2Id],
@@ -1484,6 +1484,76 @@ describe('Step 6 — Payroll Review & Approval Integration Suite', () => {
       {
         status: PayrollPeriodStatus.PROCESSING,
         reason: 'Reprocess after attendance finalization',
+      },
+      actorId,
+      [roleId],
+    );
+    await processingController.processPeriod(altPeriodId, {}, makeReq());
+    await periodsService.updateStatus(
+      altPeriodId,
+      { status: PayrollPeriodStatus.COMPLETED },
+      actorId,
+      [roleId],
+    );
+
+    const incompleteReview =
+      await reviewController.getReviewSummary(altPeriodId);
+    expect(incompleteReview.data.approvalEligibility.canApprove).toBe(false);
+    expect(incompleteReview.data.readiness.hasBlockingAnomalies).toBe(true);
+    expect(incompleteReview.data.readiness.blockingWarningCodes).toContain(
+      'INCOMPLETE_ATTENDANCE_RECORD',
+    );
+
+    await expect(
+      reviewController.approvePeriod(
+        altPeriodId,
+        {
+          acknowledgeAnomalies: true,
+          reason: 'Attempting to approve unresolved INCOMPLETE attendance',
+        },
+        makeReq(),
+      ),
+    ).rejects.toMatchObject({
+      code: ErrorCode.CONCURRENT_MODIFICATION,
+      statusCode: HttpStatus.CONFLICT,
+    });
+
+    // Partial work minutes (e.g. 120m) on INCOMPLETE record must also hard-block approval
+    for (const bucket of attendanceBuckets) {
+      if (bucket.attendanceDate === '2026-05-05') {
+        bucket.totalWorkMinutes = 120;
+      }
+    }
+    await expect(
+      reviewController.approvePeriod(
+        altPeriodId,
+        {
+          acknowledgeAnomalies: true,
+          reason: 'Attempting to approve partial-work INCOMPLETE attendance',
+        },
+        makeReq(),
+      ),
+    ).rejects.toMatchObject({
+      code: ErrorCode.CONCURRENT_MODIFICATION,
+      statusCode: HttpStatus.CONFLICT,
+    });
+
+    // Resolve INCOMPLETE via HR/regularization -> leaves only reviewable DUPLICATE_ATTENDANCE_RECORD, requiring ack + reason
+    for (const bucket of attendanceBuckets) {
+      if (bucket.attendanceDate === '2026-05-05') {
+        bucket.status = AttendanceStatus.PRESENT;
+        bucket.statuses = [AttendanceStatus.PRESENT];
+        bucket.totalWorkMinutes = 480;
+        if (bucket.employeeId.equals(emp1Id)) {
+          bucket.recordCount = 2;
+        }
+      }
+    }
+    await periodsService.updateStatus(
+      altPeriodId,
+      {
+        status: PayrollPeriodStatus.PROCESSING,
+        reason: 'Reprocess after incomplete attendance resolution',
       },
       actorId,
       [roleId],
@@ -1516,7 +1586,8 @@ describe('Step 6 — Payroll Review & Approval Integration Suite', () => {
       altPeriodId,
       {
         acknowledgeAnomalies: true,
-        reason: 'Incomplete punch verified with site lead',
+        reason:
+          'Duplicate punch verified with site lead after INCOMPLETE resolution',
       },
       makeReq(),
     );

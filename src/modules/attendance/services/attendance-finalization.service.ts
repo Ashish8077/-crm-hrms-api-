@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Inject,
   Injectable,
   Logger,
@@ -58,9 +59,13 @@ export interface FinalizationMetrics {
 
 export interface FinalizationOptions {
   targetDate?: string; // YYYY-MM-DD
+  startDate?: string; // Inclusive range start YYYY-MM-DD
+  endDate?: string; // Inclusive range end YYYY-MM-DD
   lookbackDays?: number; // default 2 (evaluates recent days up to today)
   branchId?: Types.ObjectId | string;
   employeeId?: Types.ObjectId | string;
+  employeeIds?: Array<Types.ObjectId | string>;
+  batchSize?: number;
 }
 
 @Injectable()
@@ -117,6 +122,60 @@ export class AttendanceFinalizationService {
     return emp.lastWorkingDate ?? emp.terminationDate ?? emp.resignationDate;
   }
 
+  private isValidCalendarDateString(dateStr: string): boolean {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      return false;
+    }
+    const [year, month, day] = dateStr.split('-').map(Number);
+    const utc = new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+    return (
+      !Number.isNaN(utc.getTime()) &&
+      utc.getUTCFullYear() === year &&
+      utc.getUTCMonth() === month - 1 &&
+      utc.getUTCDate() === day
+    );
+  }
+
+  private enumerateInclusiveDateRange(
+    startDate: string,
+    endDate: string,
+  ): string[] {
+    const dates: string[] = [];
+    let cursor = startDate;
+    while (cursor <= endDate) {
+      dates.push(cursor);
+      cursor = AttendanceCalculationUtil.getNextDateString(cursor);
+    }
+    return dates;
+  }
+
+  private computeFinalizationMinDate(
+    options: FinalizationOptions,
+    now: Date,
+  ): Date {
+    const MS_PER_HOUR = 60 * 60 * 1000;
+    let earliestDateStr = options.targetDate ?? options.startDate;
+
+    if (!earliestDateStr) {
+      const lookback = Math.max(0, options.lookbackDays ?? 2);
+      earliestDateStr = AttendanceCalculationUtil.getAttendanceDateString(
+        now,
+        'UTC',
+      );
+      for (let i = 0; i < lookback; i++) {
+        earliestDateStr =
+          AttendanceCalculationUtil.getPreviousDateString(earliestDateStr);
+      }
+    }
+
+    // 48-hour buffer before earliest target date handles branch timezone offsets
+    // (UTC-12 to UTC+14) and overnight shifts anchored on the separation date
+    // without loading historical employees separated in prior months/years.
+    return new Date(
+      Date.parse(`${earliestDateStr}T00:00:00.000Z`) - 48 * MS_PER_HOUR,
+    );
+  }
+
   /**
    * Main production entry point for absence finalization.
    * Runs daily via AttendanceFinalizationScheduler (or programmatically for testing).
@@ -126,6 +185,58 @@ export class AttendanceFinalizationService {
   ): Promise<FinalizationMetrics> {
     const startTime = Date.now();
     const now = new Date();
+
+    if (
+      (options.startDate && !options.endDate) ||
+      (!options.startDate && options.endDate)
+    ) {
+      throw new BadRequestException(
+        'Both startDate and endDate must be provided together.',
+      );
+    }
+    if (options.targetDate && (options.startDate || options.endDate)) {
+      throw new BadRequestException(
+        'Cannot combine targetDate with startDate/endDate range.',
+      );
+    }
+
+    let explicitDateRange: string[] | null = null;
+    if (options.startDate && options.endDate) {
+      if (
+        !this.isValidCalendarDateString(options.startDate) ||
+        !this.isValidCalendarDateString(options.endDate)
+      ) {
+        throw new BadRequestException(
+          'startDate and endDate must be valid YYYY-MM-DD calendar dates.',
+        );
+      }
+      if (options.startDate > options.endDate) {
+        throw new BadRequestException(
+          `startDate (${options.startDate}) cannot be after endDate (${options.endDate}).`,
+        );
+      }
+      const rangeDays =
+        AttendanceCalculationUtil.calculateCalendarDayDifference(
+          options.endDate,
+          options.startDate,
+        ) + 1;
+      if (rangeDays > ATTENDANCE_CONSTANTS.MAX_FINALIZATION_RECOVERY_DAYS) {
+        throw new BadRequestException(
+          `Finalization date range (${rangeDays} days) cannot exceed ${ATTENDANCE_CONSTANTS.MAX_FINALIZATION_RECOVERY_DAYS} days per run.`,
+        );
+      }
+      explicitDateRange = this.enumerateInclusiveDateRange(
+        options.startDate,
+        options.endDate,
+      );
+    } else if (
+      options.targetDate &&
+      !this.isValidCalendarDateString(options.targetDate)
+    ) {
+      throw new BadRequestException(
+        'targetDate must be a valid YYYY-MM-DD calendar date.',
+      );
+    }
 
     const metrics: FinalizationMetrics = {
       totalEmployeesEvaluated: 0,
@@ -149,14 +260,43 @@ export class AttendanceFinalizationService {
         ? new Types.ObjectId(options.branchId)
         : options.branchId
       : undefined;
+    const minDate = this.computeFinalizationMinDate(options, now);
+
+    const normalizedEmployeeIds = options.employeeIds
+      ? Array.from(
+          new Set(
+            options.employeeIds.map((id) =>
+              typeof id === 'string' ? id : id.toString(),
+            ),
+          ),
+        ).map((id) => new Types.ObjectId(id))
+      : undefined;
 
     let employees: EmployeeLean[] = [];
-    if (options.employeeId) {
+    if (
+      options.employeeId &&
+      (!normalizedEmployeeIds || normalizedEmployeeIds.length === 0)
+    ) {
       const emp = await this.employeeRepo.findById(options.employeeId);
-      if (emp) employees = [emp];
+      if (
+        emp &&
+        (!targetBranchId ||
+          emp.branchId?.toString() === targetBranchId.toString())
+      ) {
+        employees = [emp];
+      }
+    } else if (normalizedEmployeeIds && normalizedEmployeeIds.length > 0) {
+      employees = await this.employeeRepo.findEligibleForFinalization(
+        targetBranchId,
+        minDate,
+        undefined,
+        normalizedEmployeeIds,
+      );
     } else {
-      employees =
-        await this.employeeRepo.findEligibleForFinalization(targetBranchId);
+      employees = await this.employeeRepo.findEligibleForFinalization(
+        targetBranchId,
+        minDate,
+      );
     }
 
     if (employees.length === 0) {
@@ -191,54 +331,71 @@ export class AttendanceFinalizationService {
     const holidayCache = new Map<string, boolean>();
     const lockedPayrollCache = new Map<string, boolean>();
 
-    // Process each employee independently (isolated error handling)
-    for (const employee of employees) {
-      metrics.totalEmployeesEvaluated++;
+    const batchSize = Math.min(
+      ATTENDANCE_CONSTANTS.MAX_FINALIZATION_RECOVERY_EMPLOYEES,
+      Math.max(
+        1,
+        options.batchSize ?? ATTENDANCE_CONSTANTS.FINALIZATION_BATCH_SIZE,
+      ),
+    );
 
-      try {
-        const { timezone } = await getBranchInfo(employee.branchId);
+    // Process employees in bounded sequential chunks
+    for (let offset = 0; offset < employees.length; offset += batchSize) {
+      const batch = employees.slice(offset, offset + batchSize);
+      for (const employee of batch) {
+        metrics.totalEmployeesEvaluated++;
 
-        let targetDates: string[] = [];
-        if (options.targetDate) {
-          targetDates = [options.targetDate];
-        } else {
-          const todayStr = AttendanceCalculationUtil.getAttendanceDateString(
-            now,
-            timezone,
-          );
-          const lookback = options.lookbackDays ?? 2;
-          let candidate = todayStr;
-          for (let i = 0; i < lookback; i++) {
-            candidate =
-              AttendanceCalculationUtil.getPreviousDateString(candidate);
-            targetDates.push(candidate);
+        try {
+          const { timezone } = await getBranchInfo(employee.branchId);
+
+          let targetDates: string[] = [];
+          if (explicitDateRange) {
+            targetDates = explicitDateRange;
+          } else if (options.targetDate) {
+            targetDates = [options.targetDate];
+          } else {
+            const todayStr = AttendanceCalculationUtil.getAttendanceDateString(
+              now,
+              timezone,
+            );
+            const lookback = options.lookbackDays ?? 2;
+            let candidate = todayStr;
+            for (let i = 0; i < lookback; i++) {
+              candidate =
+                AttendanceCalculationUtil.getPreviousDateString(candidate);
+              targetDates.push(candidate);
+            }
+            targetDates.push(todayStr);
           }
-          targetDates.push(todayStr);
-        }
 
-        for (const dateStr of targetDates) {
-          evaluatedDatesSet.add(dateStr);
-          await this.evaluateEmployeeDate(
-            employee,
-            dateStr,
-            timezone,
-            now,
-            metrics,
-            weeklyOffCache,
-            holidayCache,
-            lockedPayrollCache,
+          for (const dateStr of targetDates) {
+            evaluatedDatesSet.add(dateStr);
+            await this.evaluateEmployeeDate(
+              employee,
+              dateStr,
+              timezone,
+              now,
+              metrics,
+              weeklyOffCache,
+              holidayCache,
+              lockedPayrollCache,
+            );
+          }
+        } catch (err: unknown) {
+          metrics.errorCount++;
+          metrics.errors.push({
+            employeeId: employee._id.toString(),
+            date:
+              options.targetDate ??
+              (options.startDate && options.endDate
+                ? `${options.startDate}..${options.endDate}`
+                : 'DAILY_RUN'),
+            error: (err as Error).message,
+          });
+          this.logger.warn(
+            `Error finalizing attendance for employee ${employee._id.toString()}: ${(err as Error).message}`,
           );
         }
-      } catch (err: unknown) {
-        metrics.errorCount++;
-        metrics.errors.push({
-          employeeId: employee._id.toString(),
-          date: options.targetDate ?? 'DAILY_RUN',
-          error: (err as Error).message,
-        });
-        this.logger.warn(
-          `Error finalizing attendance for employee ${employee._id.toString()}: ${(err as Error).message}`,
-        );
       }
     }
 

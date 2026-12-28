@@ -1461,12 +1461,61 @@ describe('Step 5 — Payroll Run / Processing Integration Suite', () => {
         },
       );
 
-    // 2. Restore day as INCOMPLETE (reviewable warning) -> blocked without ack, passes with ack + reason
+    // 2. Restore day as INCOMPLETE (0 work minutes or partial 120 work minutes) -> hard-blocks FINALIZED even with acknowledgeAnomalies=true
     attendanceBuckets.push({
       ...removedBucket,
       status: AttendanceStatus.INCOMPLETE,
       statuses: [AttendanceStatus.INCOMPLETE],
+      totalWorkMinutes: 0,
     });
+    await expect(
+      periodsService.updateStatus(
+        periodId,
+        {
+          status: PayrollPeriodStatus.FINALIZED,
+          acknowledgeAnomalies: true,
+          reason:
+            'Attempting to bypass incomplete attendance hard blocker via acknowledgment',
+        },
+        actorId,
+        [roleId],
+      ),
+    ).rejects.toMatchObject({
+      code: ErrorCode.CONCURRENT_MODIFICATION,
+      statusCode: HttpStatus.CONFLICT,
+    });
+
+    // Partial work minutes on INCOMPLETE record must still hard-block FINALIZED
+    attendanceBuckets[attendanceBuckets.length - 1] = {
+      ...removedBucket,
+      status: AttendanceStatus.INCOMPLETE,
+      statuses: [AttendanceStatus.INCOMPLETE],
+      totalWorkMinutes: 120,
+    };
+    await expect(
+      periodsService.updateStatus(
+        periodId,
+        {
+          status: PayrollPeriodStatus.FINALIZED,
+          acknowledgeAnomalies: true,
+          reason:
+            'Attempting to bypass partial-work incomplete attendance hard blocker',
+        },
+        actorId,
+        [roleId],
+      ),
+    ).rejects.toMatchObject({
+      code: ErrorCode.CONCURRENT_MODIFICATION,
+      statusCode: HttpStatus.CONFLICT,
+    });
+
+    // 3. Resolve INCOMPLETE to PRESENT with a reviewable warning (DUPLICATE_ATTENDANCE_RECORD) -> blocked without ack, passes with ack + reason
+    attendanceBuckets[attendanceBuckets.length - 1] = {
+      ...removedBucket,
+      status: AttendanceStatus.PRESENT,
+      statuses: [AttendanceStatus.PRESENT],
+      recordCount: 2,
+    };
     await expect(
       periodsService.updateStatus(
         periodId,
@@ -1486,7 +1535,7 @@ describe('Step 5 — Payroll Run / Processing Integration Suite', () => {
           status: PayrollPeriodStatus.FINALIZED,
           acknowledgeAnomalies: true,
           reason:
-            'Verified payroll completion and acknowledged test incomplete attendance flag',
+            'Verified payroll completion and acknowledged duplicate punch flag after INCOMPLETE resolution',
         },
         actorId,
         [roleId],

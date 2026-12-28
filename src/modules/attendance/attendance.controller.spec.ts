@@ -99,6 +99,8 @@ describe('AttendanceController', () => {
             approveRegularization: jest.fn(),
             rejectRegularization: jest.fn(),
             listReports: jest.fn(),
+            recoverMissedFinalization: jest.fn(),
+            resolveAttendanceRecord: jest.fn(),
           },
         },
       ],
@@ -446,6 +448,140 @@ describe('AttendanceController', () => {
         {},
         { ipAddress: '::1', userAgent: 'JestRunner/1.0' },
       );
+    });
+  });
+
+  describe('recoverMissedFinalization (Batch 4 P2)', () => {
+    it('enforces ATTENDANCE_EDIT permission and delegates dto + metadata', async () => {
+      const handler =
+        AttendanceController.prototype.recoverMissedFinalization.bind(
+          controller,
+        ) as (...args: unknown[]) => unknown;
+      const descriptor = Object.getOwnPropertyDescriptor(
+        AttendanceController.prototype,
+        'recoverMissedFinalization',
+      );
+      const perms = Reflect.getMetadata(
+        REQUIRE_PERMISSIONS_KEY,
+        descriptor!.value as object,
+      ) as string[];
+      expect(perms).toContain(PermissionKeys.ATTENDANCE_EDIT);
+
+      const mockMetrics = { absentCreatedCount: 3, totalEmployeesEvaluated: 5 };
+      (
+        attendanceService.recoverMissedFinalization as jest.Mock
+      ).mockResolvedValue(mockMetrics);
+
+      const dto = {
+        startDate: '2026-12-20',
+        endDate: '2026-12-23',
+        branchId: new Types.ObjectId().toString(),
+        reason: 'Recover missed cron window after VM maintenance',
+      };
+      const result = await controller.recoverMissedFinalization(
+        dto,
+        mockRequest,
+      );
+
+      expect(handler).toBeDefined();
+      expect(attendanceService.recoverMissedFinalization).toHaveBeenCalledWith(
+        userId,
+        dto,
+        { ipAddress: '127.0.0.1', userAgent: 'JestRunner/1.0' },
+      );
+      expect(result).toEqual({ success: true, data: mockMetrics });
+    });
+  });
+
+  describe('resolveAttendanceRecord (PATCH /:id/resolve)', () => {
+    it('enforces ATTENDANCE_EDIT permission and delegates resolution payload + client metadata', async () => {
+      const descriptor = Object.getOwnPropertyDescriptor(
+        AttendanceController.prototype,
+        'resolveAttendanceRecord',
+      );
+      const perms = Reflect.getMetadata(
+        REQUIRE_PERMISSIONS_KEY,
+        descriptor!.value as object,
+      ) as string[];
+      expect(perms).toContain(PermissionKeys.ATTENDANCE_EDIT);
+
+      const attId = new Types.ObjectId();
+      const resolvedResponse = {
+        ...mockAttendanceResponse,
+        id: attId.toString(),
+        status: AttendanceStatus.PRESENT,
+      };
+      (
+        attendanceService.resolveAttendanceRecord as jest.Mock
+      ).mockResolvedValue(resolvedResponse);
+
+      const dto = {
+        checkInTime: '2026-12-10T09:30:00+05:30',
+        checkOutTime: '2026-12-10T18:30:00+05:30',
+        workMode: WorkMode.OFFICE,
+        reason:
+          'Resolved older INCOMPLETE session after biometric verification',
+      };
+
+      const result = await controller.resolveAttendanceRecord(
+        attId,
+        dto,
+        mockRequest,
+      );
+
+      expect(attendanceService.resolveAttendanceRecord).toHaveBeenCalledWith(
+        attId,
+        userId,
+        dto,
+        { ipAddress: '127.0.0.1', userAgent: 'JestRunner/1.0' },
+      );
+      expect(result).toEqual({ success: true, data: resolvedResponse });
+    });
+  });
+
+  describe('resolveAttendanceRecord (PATCH /:id/resolve)', () => {
+    it('enforces ATTENDANCE_EDIT permission and delegates resolution payload + client metadata', async () => {
+      const descriptor = Object.getOwnPropertyDescriptor(
+        AttendanceController.prototype,
+        'resolveAttendanceRecord',
+      );
+      const perms = Reflect.getMetadata(
+        REQUIRE_PERMISSIONS_KEY,
+        descriptor!.value as object,
+      ) as string[];
+      expect(perms).toContain(PermissionKeys.ATTENDANCE_EDIT);
+
+      const attId = new Types.ObjectId();
+      const resolvedResponse = {
+        ...mockAttendanceResponse,
+        id: attId.toString(),
+        status: AttendanceStatus.PRESENT,
+      };
+      (
+        attendanceService.resolveAttendanceRecord as jest.Mock
+      ).mockResolvedValue(resolvedResponse);
+
+      const dto = {
+        checkInTime: '2026-12-10T09:30:00+05:30',
+        checkOutTime: '2026-12-10T18:30:00+05:30',
+        workMode: WorkMode.OFFICE,
+        reason:
+          'Resolved older INCOMPLETE session after biometric verification',
+      };
+
+      const result = await controller.resolveAttendanceRecord(
+        attId,
+        dto,
+        mockRequest,
+      );
+
+      expect(attendanceService.resolveAttendanceRecord).toHaveBeenCalledWith(
+        attId,
+        userId,
+        dto,
+        { ipAddress: '127.0.0.1', userAgent: 'JestRunner/1.0' },
+      );
+      expect(result).toEqual({ success: true, data: resolvedResponse });
     });
   });
 });

@@ -42,9 +42,7 @@ export default () => {
   );
   const ipSimulationEnabled = isDevelopment && ipSimulationRequested;
   const simulatedIp = ipSimulationEnabled
-    ? normalizeClientIp(
-        process.env.ATTENDANCE_SIMULATED_IP?.trim() || '122.161.64.85',
-      )
+    ? normalizeClientIp(process.env.ATTENDANCE_SIMULATED_IP?.trim())
     : null;
 
   return {
@@ -70,6 +68,10 @@ export default () => {
     attendance: {
       ipSimulationEnabled,
       simulatedIp,
+      absenceFinalizationCronEnabled: parseBooleanEnv(
+        process.env.ATTENDANCE_ABSENCE_FINALIZATION_CRON_ENABLED,
+        isProduction,
+      ),
     },
 
     database: {

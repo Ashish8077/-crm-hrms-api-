@@ -1,4 +1,5 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { ATTENDANCE_CONSTANTS } from '../constants/attendance.constant';
 import { AttendanceFinalizationService } from '../services/attendance-finalization.service';
@@ -24,7 +25,28 @@ export class AttendanceFinalizationScheduler {
 
   constructor(
     private readonly finalizationService: AttendanceFinalizationService,
+    @Optional() private readonly configService?: ConfigService,
   ) {}
+
+  isScheduledCronEnabled(): boolean {
+    const configured = this.configService?.get<boolean>(
+      'attendance.absenceFinalizationCronEnabled',
+    );
+    if (typeof configured === 'boolean') {
+      return configured;
+    }
+
+    const rawOverride =
+      process.env.ATTENDANCE_ABSENCE_FINALIZATION_CRON_ENABLED?.trim().toLowerCase();
+    if (rawOverride === 'true' || rawOverride === '1') {
+      return true;
+    }
+    if (rawOverride === 'false' || rawOverride === '0') {
+      return false;
+    }
+
+    return process.env.NODE_ENV === 'production';
+  }
 
   /**
    * Daily Absence Finalization Job.
@@ -36,6 +58,13 @@ export class AttendanceFinalizationScheduler {
     timeZone: ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE,
   })
   async handleDailyAbsenceFinalization(): Promise<void> {
+    if (!this.isScheduledCronEnabled()) {
+      this.logger.debug(
+        'Skipping daily attendance absence finalization cron (ATTENDANCE_ABSENCE_FINALIZATION_CRON_ENABLED is disabled).',
+      );
+      return;
+    }
+
     try {
       this.logger.log('Starting daily attendance absence finalization run...');
       const metrics = await this.finalizationService.finalizeAbsences();

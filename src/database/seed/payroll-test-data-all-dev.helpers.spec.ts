@@ -17,11 +17,19 @@ describe('payroll-test-data-all-dev helpers', () => {
 
     expect(() =>
       assertStrictDevSeedEnvironment({
+        nodeEnv: 'test',
+        databaseName: 'crm_hrms_dev',
+        options: { mode: 'seed', confirmed: true },
+      }),
+    ).toThrow(/development/);
+
+    expect(() =>
+      assertStrictDevSeedEnvironment({
         nodeEnv: 'development',
         databaseName: 'crm_hrms_prod',
         options: { mode: 'seed', confirmed: true },
       }),
-    ).toThrow(/crm_hrms_dev/);
+    ).toThrow(/protected database/i);
 
     expect(() =>
       assertStrictDevSeedEnvironment({

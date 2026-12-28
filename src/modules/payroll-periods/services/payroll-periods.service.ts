@@ -52,6 +52,7 @@ const HARD_BLOCKING_FINALIZATION_WARNINGS =
     'PENDING_LEAVE_CANCELLATION_RECONCILIATION',
     'UNAPPROVED_REGULARIZED_ATTENDANCE',
     'OPEN_ATTENDANCE_SESSION',
+    'INCOMPLETE_ATTENDANCE_RECORD',
   ]);
 
 const MS_PER_DAY = 86_400_000;
@@ -774,9 +775,15 @@ export class PayrollPeriodsService {
       const hasMissingAttendance = blockingCodeSet.has(
         'UNFINALIZED_MISSING_DAYS',
       );
+      const hasIncompleteAttendance = blockingCodeSet.has(
+        'INCOMPLETE_ATTENDANCE_RECORD',
+      );
+      const hasOpenSession = blockingCodeSet.has('OPEN_ATTENDANCE_SESSION');
       const remediationHint = hasMissingAttendance
         ? `Finalize attendance (or record/regularize attendance or leave for missing working days) and resolve any blocking conflicts before ${gateAction}.`
-        : 'Resolve these requests before finalization.';
+        : hasIncompleteAttendance || hasOpenSession
+          ? `Regularize or resolve all incomplete attendance records and open sessions before ${gateAction}.`
+          : 'Resolve these requests before finalization.';
 
       throw new AppError(
         ErrorCode.CONCURRENT_MODIFICATION,

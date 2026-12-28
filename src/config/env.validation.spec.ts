@@ -489,28 +489,55 @@ describe('envValidationSchema', () => {
       expect(configuration().attendance).toEqual({
         ipSimulationEnabled: false,
         simulatedIp: null,
+        absenceFinalizationCronEnabled: false,
       });
     });
 
-    it('allows simulation in development with default 122.161.64.85 or valid override IP', () => {
-      const defaultSimEnv = {
+    it('requires explicit valid ATTENDANCE_SIMULATED_IP when simulation is enabled in development without hidden default IP fallback', () => {
+      const missingSimIpEnv = {
         ...baseValidEnv,
         NODE_ENV: 'development',
         ATTENDANCE_IP_SIMULATION_ENABLED: 'true',
       };
-      expect(envValidationSchema.validate(defaultSimEnv).error).toBeUndefined();
+      expect(
+        envValidationSchema.validate(missingSimIpEnv).error?.message,
+      ).toContain('ATTENDANCE_SIMULATED_IP');
 
-      process.env = { ...defaultSimEnv } as unknown as NodeJS.ProcessEnv;
+      expect(
+        envValidationSchema.validate({
+          ...missingSimIpEnv,
+          ATTENDANCE_SIMULATED_IP: '',
+        }).error?.message,
+      ).toContain('ATTENDANCE_SIMULATED_IP');
+
+      process.env = { ...missingSimIpEnv } as unknown as NodeJS.ProcessEnv;
       delete process.env.ATTENDANCE_SIMULATED_IP;
       expect(configuration().attendance).toEqual({
         ipSimulationEnabled: true,
-        simulatedIp: '122.161.64.85',
+        simulatedIp: null,
+        absenceFinalizationCronEnabled: false,
       });
 
-      process.env.ATTENDANCE_SIMULATED_IP = '::ffff:198.51.100.40';
+      const explicitSimEnv = {
+        ...missingSimIpEnv,
+        ATTENDANCE_SIMULATED_IP: '198.51.100.40',
+      };
+      expect(
+        envValidationSchema.validate(explicitSimEnv).error,
+      ).toBeUndefined();
+
+      process.env = { ...explicitSimEnv } as unknown as NodeJS.ProcessEnv;
       expect(configuration().attendance).toEqual({
         ipSimulationEnabled: true,
         simulatedIp: '198.51.100.40',
+        absenceFinalizationCronEnabled: false,
+      });
+
+      process.env.ATTENDANCE_SIMULATED_IP = '::ffff:198.51.100.41';
+      expect(configuration().attendance).toEqual({
+        ipSimulationEnabled: true,
+        simulatedIp: '198.51.100.41',
+        absenceFinalizationCronEnabled: false,
       });
     });
 
@@ -545,6 +572,7 @@ describe('envValidationSchema', () => {
       expect(configuration().attendance).toEqual({
         ipSimulationEnabled: false,
         simulatedIp: null,
+        absenceFinalizationCronEnabled: true,
       });
     });
 
@@ -557,6 +585,125 @@ describe('envValidationSchema', () => {
           ATTENDANCE_SIMULATED_IP: 'not-an-ip',
         }).error?.message,
       ).toContain('ATTENDANCE_SIMULATED_IP');
+    });
+  });
+
+  describe('ATTENDANCE_ABSENCE_FINALIZATION_CRON_ENABLED', () => {
+    const origEnv = { ...process.env };
+
+    afterEach(() => {
+      process.env = { ...origEnv };
+    });
+
+    it('defaults to false in development and test, and true in production', () => {
+      const devValidated = envValidationSchema.validate({
+        ...baseValidEnv,
+        NODE_ENV: 'development',
+      });
+      expect(devValidated.error).toBeUndefined();
+      expect(
+        (devValidated.value as Record<string, unknown>)
+          .ATTENDANCE_ABSENCE_FINALIZATION_CRON_ENABLED,
+      ).toBe(false);
+
+      const testValidated = envValidationSchema.validate({
+        ...baseValidEnv,
+        NODE_ENV: 'test',
+      });
+      expect(testValidated.error).toBeUndefined();
+      expect(
+        (testValidated.value as Record<string, unknown>)
+          .ATTENDANCE_ABSENCE_FINALIZATION_CRON_ENABLED,
+      ).toBe(false);
+
+      const prodValidated = envValidationSchema.validate({
+        ...baseValidEnv,
+        NODE_ENV: 'production',
+        SMTP_HOST: 'smtp.sendgrid.net',
+        SMTP_USER: 'apikey',
+        SMTP_PASS: 'SG.valid',
+        APP_BASE_URL: 'https://crm.company.com',
+        EMAIL_WEBHOOK_SECRET: 'c'.repeat(32),
+      });
+      expect(prodValidated.error).toBeUndefined();
+      expect(
+        (prodValidated.value as Record<string, unknown>)
+          .ATTENDANCE_ABSENCE_FINALIZATION_CRON_ENABLED,
+      ).toBe(true);
+
+      process.env = {
+        ...baseValidEnv,
+        NODE_ENV: 'development',
+      } as unknown as NodeJS.ProcessEnv;
+      delete process.env.ATTENDANCE_ABSENCE_FINALIZATION_CRON_ENABLED;
+      expect(configuration().attendance.absenceFinalizationCronEnabled).toBe(
+        false,
+      );
+
+      process.env.NODE_ENV = 'test';
+      expect(configuration().attendance.absenceFinalizationCronEnabled).toBe(
+        false,
+      );
+
+      process.env.NODE_ENV = 'production';
+      expect(configuration().attendance.absenceFinalizationCronEnabled).toBe(
+        true,
+      );
+    });
+
+    it('honors explicit boolean overrides and rejects non-boolean values', () => {
+      const devOverride = envValidationSchema.validate({
+        ...baseValidEnv,
+        NODE_ENV: 'development',
+        ATTENDANCE_ABSENCE_FINALIZATION_CRON_ENABLED: 'true',
+      });
+      expect(devOverride.error).toBeUndefined();
+      expect(
+        (devOverride.value as Record<string, unknown>)
+          .ATTENDANCE_ABSENCE_FINALIZATION_CRON_ENABLED,
+      ).toBe(true);
+
+      const prodOverride = envValidationSchema.validate({
+        ...baseValidEnv,
+        NODE_ENV: 'production',
+        SMTP_HOST: 'smtp.sendgrid.net',
+        SMTP_USER: 'apikey',
+        SMTP_PASS: 'SG.valid',
+        APP_BASE_URL: 'https://crm.company.com',
+        EMAIL_WEBHOOK_SECRET: 'c'.repeat(32),
+        ATTENDANCE_ABSENCE_FINALIZATION_CRON_ENABLED: 'false',
+      });
+      expect(prodOverride.error).toBeUndefined();
+      expect(
+        (prodOverride.value as Record<string, unknown>)
+          .ATTENDANCE_ABSENCE_FINALIZATION_CRON_ENABLED,
+      ).toBe(false);
+
+      expect(
+        envValidationSchema.validate({
+          ...baseValidEnv,
+          NODE_ENV: 'development',
+          ATTENDANCE_ABSENCE_FINALIZATION_CRON_ENABLED: 'not-a-boolean',
+        }).error?.message,
+      ).toContain('ATTENDANCE_ABSENCE_FINALIZATION_CRON_ENABLED');
+
+      process.env = {
+        ...baseValidEnv,
+        NODE_ENV: 'development',
+        ATTENDANCE_ABSENCE_FINALIZATION_CRON_ENABLED: 'true',
+      } as unknown as NodeJS.ProcessEnv;
+      expect(configuration().attendance.absenceFinalizationCronEnabled).toBe(
+        true,
+      );
+
+      process.env = {
+        ...baseValidEnv,
+        NODE_ENV: 'production',
+        ATTENDANCE_ABSENCE_FINALIZATION_CRON_ENABLED: 'false',
+      } as unknown as NodeJS.ProcessEnv;
+      expect(configuration().attendance.absenceFinalizationCronEnabled).toBe(
+        false,
+      );
     });
   });
 });

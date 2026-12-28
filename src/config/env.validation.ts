@@ -110,7 +110,12 @@ export const envValidationSchema = Joi.object({
   }),
   APP_NAME: Joi.string().optional().allow(''),
   ATTENDANCE_IP_SIMULATION_ENABLED: Joi.boolean().default(false),
-  ATTENDANCE_SIMULATED_IP: Joi.string().allow('').default('122.161.64.85'),
+  ATTENDANCE_SIMULATED_IP: Joi.string().allow('').default(''),
+  ATTENDANCE_ABSENCE_FINALIZATION_CRON_ENABLED: Joi.boolean().when('NODE_ENV', {
+    is: 'production',
+    then: Joi.boolean().default(true),
+    otherwise: Joi.boolean().default(false),
+  }),
   QUOTATION_EMAIL_WEBHOOK_SECRET: Joi.string()
     .allow('')
     .optional()
@@ -190,10 +195,15 @@ export const envValidationSchema = Joi.object({
 
     const simulatedIpRaw = value.ATTENDANCE_SIMULATED_IP?.trim() ?? '';
     if (
-      (value.ATTENDANCE_IP_SIMULATION_ENABLED === true ||
-        simulatedIpRaw !== '') &&
+      value.ATTENDANCE_IP_SIMULATION_ENABLED === true &&
       !normalizeClientIp(simulatedIpRaw)
     ) {
+      return helpers.message({
+        custom:
+          'ATTENDANCE_SIMULATED_IP must be a valid non-empty IPv4 or IPv6 address when ATTENDANCE_IP_SIMULATION_ENABLED=true.',
+      });
+    }
+    if (simulatedIpRaw !== '' && !normalizeClientIp(simulatedIpRaw)) {
       return helpers.message({
         custom:
           'ATTENDANCE_SIMULATED_IP must be a valid IPv4 or IPv6 address when provided.',

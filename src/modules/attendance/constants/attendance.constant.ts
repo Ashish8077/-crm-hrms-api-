@@ -22,6 +22,11 @@ export enum AttendanceStatus {
   CHECKED_IN = 'CHECKED_IN',
   ON_BREAK = 'ON_BREAK',
   PRESENT = 'PRESENT',
+  /**
+   * Legacy status preserved for backward compatibility with historical DB records,
+   * reports, and payroll summaries. New punches classify as PRESENT / HALF_DAY /
+   * INCOMPLETE and record punctuality via `isLate` + `lateMinutes`.
+   */
   LATE = 'LATE',
   HALF_DAY = 'HALF_DAY',
   ABSENT = 'ABSENT',
@@ -102,6 +107,18 @@ export const ATTENDANCE_CONSTANTS = {
 
   // Attendance Regularization Guards (SLA / Payroll Lockout Window)
   REGULARIZATION_MAX_PAST_DAYS: 7,
+
+  // Bounded Missed-Cron Absence Finalization Recovery Guards
+  MAX_FINALIZATION_RECOVERY_DAYS: 31,
+  MAX_FINALIZATION_RECOVERY_LOOKBACK_DAYS: 90,
+  MAX_FINALIZATION_RECOVERY_EMPLOYEES: 200,
+  FINALIZATION_BATCH_SIZE: 100,
+
+  // HR Single-Record Attendance Resolution
+  HR_RESOLUTION_SOURCE: 'HR_SINGLE_RECORD_RESOLUTION',
+  HR_RESOLUTION_REASON_MIN_LENGTH: 5,
+  HR_RESOLUTION_REASON_MAX_LENGTH: 300,
+  HR_RESOLUTION_BREAK_NOTE_MAX_LENGTH: 200,
 } as const;
 
 export enum WorkModeRequestType {

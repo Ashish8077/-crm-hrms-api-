@@ -125,6 +125,7 @@ export interface RegularizedAttendanceUpdateInput {
   checkOutTime: Date;
   status: AttendanceStatus;
   workMode?: WorkMode;
+  breaks?: BreakSession[];
   totalBreakMinutes?: number;
   effectiveBreakMinutes?: number;
   actualWorkMinutes?: number;
@@ -135,6 +136,29 @@ export interface RegularizedAttendanceUpdateInput {
   isEarlyDeparture: boolean;
   earlyDepartureMinutes: number;
   regularizationId: Types.ObjectId | string;
+}
+
+export interface HrAttendanceResolutionUpdateInput {
+  checkInTime: Date;
+  checkOutTime: Date;
+  status: AttendanceStatus;
+  workMode: WorkMode;
+  breaks: BreakSession[];
+  totalBreakMinutes: number;
+  effectiveBreakMinutes: number;
+  actualWorkMinutes: number;
+  totalWorkMinutes: number;
+  overtimeMinutes: number;
+  isLate: boolean;
+  lateMinutes: number;
+  isEarlyDeparture: boolean;
+  earlyDepartureMinutes: number;
+  checkInSource: AttendanceSource;
+  checkOutSource: AttendanceSource;
+  resolutionSource: string;
+  resolutionReason: string;
+  resolvedBy: Types.ObjectId | string;
+  resolvedAt: Date;
 }
 
 export interface BreakSessionResponse {
@@ -193,6 +217,10 @@ export interface AttendanceResponse {
   checkOutNotes?: string;
   regularizationId: string | null;
   workModeRequestId?: string | null;
+  resolutionSource?: string | null;
+  resolutionReason?: string | null;
+  resolvedBy?: string | null;
+  resolvedAt?: string | Date | null;
   createdAt?: string | Date;
   updatedAt?: string | Date;
 }
@@ -513,6 +541,10 @@ export class AttendanceMapper {
           : new Types.ObjectId(input.regularizationId),
     };
 
+    if (input.breaks !== undefined) {
+      data.breaks = input.breaks;
+    }
+
     if (input.totalBreakMinutes !== undefined) {
       data.totalBreakMinutes = input.totalBreakMinutes;
     }
@@ -530,6 +562,41 @@ export class AttendanceMapper {
     }
 
     return data;
+  }
+
+  /**
+   * Maps HR single-record resolution calculation to persistence update dictionary.
+   */
+  static toHrResolutionUpdateData(
+    input: HrAttendanceResolutionUpdateInput,
+  ): Record<string, unknown> {
+    return {
+      checkInTime: input.checkInTime,
+      checkOutTime: input.checkOutTime,
+      status: input.status,
+      workMode: input.workMode,
+      breaks: input.breaks,
+      totalBreakMinutes: input.totalBreakMinutes,
+      effectiveBreakMinutes: input.effectiveBreakMinutes,
+      actualWorkMinutes: input.actualWorkMinutes,
+      totalWorkMinutes: input.totalWorkMinutes,
+      overtimeMinutes: input.overtimeMinutes,
+      isLate: input.isLate,
+      lateMinutes: input.lateMinutes,
+      isEarlyDeparture: input.isEarlyDeparture,
+      earlyDepartureMinutes: input.earlyDepartureMinutes,
+      checkInSource: input.checkInSource,
+      checkOutSource: input.checkOutSource,
+      checkoutNeedsReview: false,
+      checkoutReviewReason: null,
+      resolutionSource: input.resolutionSource,
+      resolutionReason: input.resolutionReason,
+      resolvedBy:
+        input.resolvedBy instanceof Types.ObjectId
+          ? input.resolvedBy
+          : new Types.ObjectId(input.resolvedBy),
+      resolvedAt: input.resolvedAt,
+    };
   }
 
   /**
@@ -608,6 +675,20 @@ export class AttendanceMapper {
         : null,
       ...(doc.workModeRequestId
         ? { workModeRequestId: doc.workModeRequestId.toString() }
+        : {}),
+      ...(doc.resolutionSource
+        ? { resolutionSource: doc.resolutionSource }
+        : {}),
+      ...(doc.resolutionReason
+        ? { resolutionReason: doc.resolutionReason }
+        : {}),
+      ...(doc.resolvedBy ? { resolvedBy: doc.resolvedBy.toString() } : {}),
+      ...(doc.resolvedAt
+        ? {
+            resolvedAt: AttendanceCalculationUtil.formatZonedISO(
+              doc.resolvedAt,
+            ),
+          }
         : {}),
       createdAt:
         AttendanceCalculationUtil.formatZonedISO(doc.createdAt) ?? undefined,

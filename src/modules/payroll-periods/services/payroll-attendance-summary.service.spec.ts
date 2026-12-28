@@ -2,6 +2,7 @@
 import { HttpStatus } from '@nestjs/common';
 import { Types } from 'mongoose';
 import { PayrollAttendanceSummaryService } from './payroll-attendance-summary.service';
+import { PayrollLeaveAttendanceResolverService } from './payroll-leave-attendance-resolver.service';
 import { PayrollPeriodRepository } from '../repositories/payroll-period.repository';
 import { PayrollPeriodLean } from '../schemas/payroll-period.schema';
 import { PayrollPeriodStatus } from '../constants/payroll-period.constant';
@@ -954,5 +955,142 @@ describe('PayrollAttendanceSummaryService', () => {
     expect(e.halfDays).toBe(0);
     expect(e.presentDays).toBe(1);
     expect(e.leaveSummary.paidLeaveDays).toBe(0.5);
+  });
+
+  it('treats 10:01-19:01 late full-day PRESENT (lateMinutes=1) as 1 present day / 0 LOP, and preserves historical stored lateMinutes', async () => {
+    payrollPeriodRepository.findById.mockResolvedValue(
+      makePeriod({
+        startDate: new Date('2026-06-01T00:00:00.000Z'),
+        endDate: new Date('2026-06-03T00:00:00.000Z'),
+      }),
+    );
+
+    const emp = makeEmployee({ employeeCode: 'EMP_LATE_FULL' });
+    employeeRepository.findForPayrollAttendanceSummary.mockResolvedValue([emp]);
+
+    attendanceRepository.aggregateForPayrollPeriod.mockResolvedValue([
+      // Day 1: 10:01-19:01 -> PRESENT with grace-adjusted lateMinutes: 1 -> 0 LOP
+      makeAttDay(emp._id, '2026-06-01', AttendanceStatus.PRESENT, {
+        isLate: true,
+        lateMinutes: 1,
+        totalWorkMinutes: 480,
+      }),
+      // Day 2: 10:01-18:30 -> HALF_DAY with isLate=true -> 0.5 LOP
+      makeAttDay(emp._id, '2026-06-02', AttendanceStatus.HALF_DAY, {
+        isLate: true,
+        lateMinutes: 1,
+        totalWorkMinutes: 449,
+      }),
+      // Day 3: Historical record storing old-semantics lateMinutes=31 on PRESENT -> preserved untouched
+      makeAttDay(emp._id, '2026-06-03', AttendanceStatus.PRESENT, {
+        isLate: true,
+        lateMinutes: 31,
+        totalWorkMinutes: 480,
+      }),
+    ]);
+
+    const res = await service.getPeriodAttendanceSummary(periodId);
+    const e = res.employees[0];
+
+    expect(e.presentDays).toBe(2);
+    expect(e.halfDays).toBe(1);
+    expect(e.lateInstanceCount).toBe(3);
+    expect(e.totalLateMinutes).toBe(33);
+
+    const resolver = new PayrollLeaveAttendanceResolverService(
+      branchRepository,
+      attendanceRepository,
+      attendanceRegularizationRepository,
+      leaveRequestRepository,
+      holidayRepository,
+      weeklyOffConfigRepository,
+    );
+    const payrollResolution = await resolver.resolveForEmployee({
+      periodStartStr: '2026-06-01',
+      periodEndStr: '2026-06-03',
+      target: {
+        employee: emp,
+        tenure: {
+          eligible: true,
+          dateOfJoiningStr: '2025-01-15',
+          effectiveExitDateStr: null,
+          effectiveTenureStart: new Date('2026-06-01T00:00:00.000Z'),
+          effectiveTenureEnd: new Date('2026-06-03T00:00:00.000Z'),
+          effectiveStartStr: '2026-06-01',
+          effectiveEndStr: '2026-06-03',
+          eligibleDays: 3,
+        },
+      },
+      now: new Date('2026-06-04T00:00:00.000Z'),
+    });
+    expect(payrollResolution.presentDays).toBe(2);
+    expect(payrollResolution.halfDays).toBe(1);
+    expect(payrollResolution.attendanceAbsenceLopDays).toBe(0.5);
+    expect(payrollResolution.totalLopDays).toBe(0.5);
+    expect(payrollResolution.totalLateMinutes).toBe(33);
+  });
+
+  it('gives 0 attendance LOP when HALF_DAY attendance is paired with approved 0.5-day leave', async () => {
+    payrollPeriodRepository.findById.mockResolvedValue(
+      makePeriod({
+        startDate: new Date('2026-06-01T00:00:00.000Z'),
+        endDate: new Date('2026-06-01T00:00:00.000Z'),
+      }),
+    );
+
+    const emp = makeEmployee({ employeeCode: 'EMP_HALF_PAIRED' });
+    employeeRepository.findForPayrollAttendanceSummary.mockResolvedValue([emp]);
+    const halfLeaveId = new Types.ObjectId();
+
+    attendanceRepository.aggregateForPayrollPeriod.mockResolvedValue([
+      makeAttDay(emp._id, '2026-06-01', AttendanceStatus.HALF_DAY, {
+        leaveRequestId: halfLeaveId,
+        totalWorkMinutes: 270,
+      }),
+    ]);
+    leaveRequestRepository.findOverlappingForEmployees.mockResolvedValue([
+      makeLeave(emp._id, '2026-06-01', '2026-06-01', {
+        _id: halfLeaveId,
+        isHalfDay: true,
+        totalDays: 0.5,
+      }),
+    ]);
+
+    const res = await service.getPeriodAttendanceSummary(periodId);
+    const e = res.employees[0];
+
+    expect(e.halfDays).toBe(1);
+    expect(e.leaveSummary.paidLeaveDays).toBe(0.5);
+
+    const resolver = new PayrollLeaveAttendanceResolverService(
+      branchRepository,
+      attendanceRepository,
+      attendanceRegularizationRepository,
+      leaveRequestRepository,
+      holidayRepository,
+      weeklyOffConfigRepository,
+    );
+    const payrollResolution = await resolver.resolveForEmployee({
+      periodStartStr: '2026-06-01',
+      periodEndStr: '2026-06-01',
+      target: {
+        employee: emp,
+        tenure: {
+          eligible: true,
+          dateOfJoiningStr: '2025-01-15',
+          effectiveExitDateStr: null,
+          effectiveTenureStart: new Date('2026-06-01T00:00:00.000Z'),
+          effectiveTenureEnd: new Date('2026-06-01T00:00:00.000Z'),
+          effectiveStartStr: '2026-06-01',
+          effectiveEndStr: '2026-06-01',
+          eligibleDays: 1,
+        },
+      },
+      now: new Date('2026-06-02T00:00:00.000Z'),
+    });
+    expect(payrollResolution.halfDays).toBe(1);
+    expect(payrollResolution.paidLeaveDays).toBe(0.5);
+    expect(payrollResolution.attendanceAbsenceLopDays).toBe(0);
+    expect(payrollResolution.totalLopDays).toBe(0);
   });
 });

@@ -378,4 +378,29 @@ describe('Attendance Strict Trusted Proxy Security (HTTP)', () => {
       await app.close();
     }
   });
+
+  it('rejects client-supplied IP/simulation spoofing fields in POST /api/v1/attendance/check-in via ValidationPipe', async () => {
+    const { app, attendanceService } = await createTestApp(
+      parseTrustedProxyConfig('loopback'),
+    );
+
+    try {
+      for (const spoofPayload of [
+        { source: AttendanceSource.WEB, isSimulatedIp: true },
+        { source: AttendanceSource.WEB, simulatedIp: '122.161.64.85' },
+        { source: AttendanceSource.WEB, checkInIp: '122.161.64.85' },
+        { source: AttendanceSource.WEB, isIpVerified: true },
+      ]) {
+        await request(app.getHttpServer())
+          .post('/api/v1/attendance/check-in')
+          .set('X-Forwarded-For', '192.168.1.150')
+          .send(spoofPayload)
+          .expect(HttpStatus.BAD_REQUEST);
+      }
+
+      expect(attendanceService.checkIn).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
 });

@@ -223,6 +223,14 @@ export class AttendanceRepository implements OnModuleInit {
       {
         _id: typeof id === 'string' ? new Types.ObjectId(id) : id,
         checkInTime: null,
+        status: {
+          $nin: [
+            AttendanceStatus.ABSENT,
+            AttendanceStatus.INCOMPLETE,
+            AttendanceStatus.PRESENT,
+            AttendanceStatus.REGULARIZED,
+          ],
+        },
         deletedAt: null,
       },
       { $set: data },
@@ -287,6 +295,31 @@ export class AttendanceRepository implements OnModuleInit {
           overtimeMinutes: 0,
         },
       },
+      { new: true, runValidators: true },
+    );
+    if (session) {
+      query.session(session);
+    }
+    return query.lean<AttendanceLean>().exec();
+  }
+
+  /**
+   * Atomically transitions an eligible ABSENT / INCOMPLETE attendance record during
+   * single-record HR resolution. Returns null if concurrently modified or deleted.
+   */
+  async resolveRecordAtomically(
+    id: Types.ObjectId | string,
+    allowedStatuses: AttendanceStatus[],
+    data: Record<string, unknown>,
+    session?: ClientSession,
+  ): Promise<AttendanceLean | null> {
+    const query = this.attendanceModel.findOneAndUpdate(
+      {
+        _id: typeof id === 'string' ? new Types.ObjectId(id) : id,
+        status: { $in: allowedStatuses },
+        deletedAt: null,
+      },
+      { $set: data },
       { new: true, runValidators: true },
     );
     if (session) {
@@ -384,7 +417,11 @@ export class AttendanceRepository implements OnModuleInit {
                 {
                   $in: [
                     '$status',
-                    [AttendanceStatus.PRESENT, AttendanceStatus.REGULARIZED],
+                    [
+                      AttendanceStatus.PRESENT,
+                      AttendanceStatus.LATE,
+                      AttendanceStatus.REGULARIZED,
+                    ],
                   ],
                 },
                 1,
@@ -409,7 +446,16 @@ export class AttendanceRepository implements OnModuleInit {
           },
           lateDays: {
             $sum: {
-              $cond: [{ $eq: ['$isLate', true] }, 1, 0],
+              $cond: [
+                {
+                  $or: [
+                    { $eq: ['$isLate', true] },
+                    { $eq: ['$status', AttendanceStatus.LATE] },
+                  ],
+                },
+                1,
+                0,
+              ],
             },
           },
           earlyDepartures: {
