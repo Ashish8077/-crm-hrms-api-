@@ -20,7 +20,10 @@ import {
   CRM_PERMISSION_KEYS,
   PermissionKeys,
 } from '../../permissions/constants/permission.constant';
-import { AuthorizationService } from '../../authorization/authorization.service';
+import {
+  AuthorizationService,
+  evaluateHrDirectoryAccess,
+} from '../../authorization/authorization.service';
 import {
   DataScope,
   isOwnerIdAllowedInScope,
@@ -152,8 +155,6 @@ export class DataScopeService {
     const isSalesHead = roleKeys.has(SystemRole.SALES_HEAD);
     const isSalesManager = roleKeys.has(SystemRole.SALES_MANAGER);
     const isSalesExecutive = roleKeys.has(SystemRole.SALES_EXECUTIVE);
-    const isHr =
-      roleKeys.has(SystemRole.HR) || roleKeys.has(SystemRole.HR_MANAGER);
 
     // 1. Unrestricted Organization Scope (Super Admin, Admin, Finance)
     if (isSuperAdmin || isAdmin || isFinance) {
@@ -165,6 +166,13 @@ export class DataScopeService {
       activeRoles,
       authPermissions,
     );
+
+    // HR access in CRM DataScope is strictly permission-driven (never role-key strings such as `hr` / `hr-manager`).
+    const effectivePermissions = authPermissions ?? permContext.permissionKeys;
+    const isHr = evaluateHrDirectoryAccess({
+      permissions: new Set(effectivePermissions),
+      hasCrmAccess: permContext.hasCrmAccess,
+    });
 
     // Verify caller itself is an active, non-deleted User account
     const callerIsActive = await this.isUserActive(callerUserId);
@@ -276,14 +284,19 @@ export class DataScopeService {
     hasManagerialCrmCapability: boolean;
     hasCrmFinancialAccess: boolean;
     permissionsLoaded: boolean;
+    permissionKeys: string[];
   } {
     let hasCrmAccess = false;
     let hasManagerialCrmCapability = false;
     let hasCrmFinancialAccess = false;
+    const permissionKeys: string[] = [];
 
     for (const perm of perms) {
       const mod = perm.module?.toLowerCase() ?? '';
       const key = perm.key?.toLowerCase() ?? '';
+      if (perm.key) {
+        permissionKeys.push(perm.key);
+      }
       if (CRM_MODULES.has(mod) || CRM_PERMISSION_KEYS.has(key)) {
         hasCrmAccess = true;
       }
@@ -307,6 +320,7 @@ export class DataScopeService {
       hasManagerialCrmCapability,
       hasCrmFinancialAccess,
       permissionsLoaded: perms.length > 0,
+      permissionKeys,
     };
   }
 
@@ -318,6 +332,7 @@ export class DataScopeService {
     hasManagerialCrmCapability: boolean;
     hasCrmFinancialAccess: boolean;
     permissionsLoaded: boolean;
+    permissionKeys: string[];
   }> {
     if (Array.isArray(authPermissions)) {
       if (authPermissions.length === 0) {
@@ -326,6 +341,7 @@ export class DataScopeService {
           hasManagerialCrmCapability: false,
           hasCrmFinancialAccess: false,
           permissionsLoaded: false,
+          permissionKeys: [],
         };
       }
       const derived = authPermissions.map((k) => {
@@ -344,6 +360,7 @@ export class DataScopeService {
         hasManagerialCrmCapability: false,
         hasCrmFinancialAccess: false,
         permissionsLoaded: false,
+        permissionKeys: [],
       };
     }
 
@@ -354,6 +371,7 @@ export class DataScopeService {
         hasManagerialCrmCapability: false,
         hasCrmFinancialAccess: false,
         permissionsLoaded: false,
+        permissionKeys: [],
       };
     }
 
@@ -373,6 +391,7 @@ export class DataScopeService {
         hasManagerialCrmCapability: false,
         hasCrmFinancialAccess: false,
         permissionsLoaded: false,
+        permissionKeys: [],
       };
     }
 
@@ -703,5 +722,122 @@ export class DataScopeService {
         };
       })
       .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /**
+   * Resolves reporting-chain approvers for an owner, preferring the nearest
+   * active upline managers whose roles match `preferredRoleKeys` (in priority
+   * order) and falling back to active org-level role holders when no upline match exists.
+   */
+  async resolveReportingApproverUserIds(
+    ownerId: Types.ObjectId,
+    preferredRoleKeys: readonly string[],
+  ): Promise<Types.ObjectId[]> {
+    if (preferredRoleKeys.length === 0) return [];
+
+    const roles = await this.roleModel
+      .find({
+        key: { $in: [...preferredRoleKeys] },
+        isActive: true,
+      })
+      .select('_id key')
+      .lean()
+      .exec();
+    if (roles.length === 0) return [];
+
+    const roleIdToKey = new Map<string, string>();
+    for (const r of roles) {
+      roleIdToKey.set(r._id.toString(), r.key);
+    }
+    const matchingRoleIds = roles.map((r) => r._id);
+
+    const uplineCandidateIds: Types.ObjectId[] = [];
+    const visitedEmpIds = new Set<string>();
+    const ownerEmp = await this.employeeModel
+      .findOne({
+        userId: ownerId,
+        employmentStatus: { $in: ActiveEmploymentStatuses },
+        deletedAt: null,
+      })
+      .select('_id reportingManagerId')
+      .lean()
+      .exec();
+
+    let nextMgrEmpId = ownerEmp?.reportingManagerId
+      ? ownerEmp.reportingManagerId.toString()
+      : null;
+
+    for (let depth = 0; depth < 8 && nextMgrEmpId; depth++) {
+      if (visitedEmpIds.has(nextMgrEmpId)) break;
+      visitedEmpIds.add(nextMgrEmpId);
+
+      const mgrEmp = await this.employeeModel
+        .findOne({
+          _id: new Types.ObjectId(nextMgrEmpId),
+          employmentStatus: { $in: ActiveEmploymentStatuses },
+          deletedAt: null,
+        })
+        .select('_id userId reportingManagerId')
+        .lean()
+        .exec();
+      if (!mgrEmp) break;
+
+      if (mgrEmp.userId && !new Types.ObjectId(mgrEmp.userId).equals(ownerId)) {
+        uplineCandidateIds.push(new Types.ObjectId(mgrEmp.userId));
+      }
+      nextMgrEmpId = mgrEmp.reportingManagerId
+        ? mgrEmp.reportingManagerId.toString()
+        : null;
+    }
+
+    if (uplineCandidateIds.length > 0) {
+      const uplineUsers = await this.userModel
+        .find({
+          _id: { $in: uplineCandidateIds },
+          roleIds: { $in: matchingRoleIds },
+          status: UserStatus.ACTIVE,
+          deletedAt: null,
+        })
+        .select('_id')
+        .lean()
+        .exec();
+      if (uplineUsers.length > 0) {
+        const activeUplineSet = new Set(
+          uplineUsers.map((u) => u._id.toString()),
+        );
+        const ordered = uplineCandidateIds.filter((id) =>
+          activeUplineSet.has(id.toString()),
+        );
+        if (ordered.length > 0) return ordered.slice(0, 5);
+      }
+    }
+
+    const fallbackUsers = await this.userModel
+      .find({
+        _id: { $ne: ownerId },
+        roleIds: { $in: matchingRoleIds },
+        status: UserStatus.ACTIVE,
+        deletedAt: null,
+      })
+      .select('_id roleIds')
+      .limit(10)
+      .lean()
+      .exec();
+
+    const byRolePriority = fallbackUsers.sort((a, b) => {
+      const rank = (u: { roleIds?: Types.ObjectId[] }) => {
+        let best = preferredRoleKeys.length;
+        for (const rid of u.roleIds ?? []) {
+          const key = roleIdToKey.get(rid.toString());
+          if (!key) continue;
+          const idx = preferredRoleKeys.indexOf(key);
+          if (idx !== -1 && idx < best) best = idx;
+        }
+        return best;
+      };
+      return rank(a) - rank(b);
+    });
+
+    return byRolePriority.slice(0, 5).map((u) => new Types.ObjectId(u._id));
   }
 }

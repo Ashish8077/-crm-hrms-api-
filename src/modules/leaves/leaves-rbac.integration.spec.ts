@@ -435,6 +435,7 @@ describe('Leaves Module Granular RBAC Integration Test Suite (29 Leaves APIs + C
       expect(requestDetailAny).toEqual([
         PermissionKeys.LEAVE_REQUESTS_VIEW_OWN,
         PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
+        PermissionKeys.LEAVE_REQUESTS_VIEW_PENDING_APPROVALS,
         PermissionKeys.LEAVE_REQUESTS_VIEW,
         PermissionKeys.LEAVES_VIEW,
       ]);
@@ -966,6 +967,60 @@ describe('Leaves Module Granular RBAC Integration Test Suite (29 Leaves APIs + C
           'cancelLeave',
         ),
       ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+    });
+
+    it('Batch 3: approveLeave and rejectLeave guards support granular and legacy HR override permissions without blurring approve vs reject boundaries', async () => {
+      await expect(
+        runGuardWithPerms(
+          new Set<string>([PermissionKeys.LEAVE_REQUESTS_APPROVE]),
+          'approveLeave',
+        ),
+      ).resolves.toBe(true);
+      await expect(
+        runGuardWithPerms(
+          new Set<string>([PermissionKeys.LEAVE_REQUESTS_APPROVE]),
+          'rejectLeave',
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      await expect(
+        runGuardWithPerms(
+          new Set<string>([PermissionKeys.LEAVE_REQUESTS_REJECT]),
+          'rejectLeave',
+        ),
+      ).resolves.toBe(true);
+      await expect(
+        runGuardWithPerms(
+          new Set<string>([PermissionKeys.LEAVE_REQUESTS_REJECT]),
+          'approveLeave',
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      for (const legacyPerm of [
+        PermissionKeys.LEAVES_APPROVE,
+        PermissionKeys.LEAVE_REQUESTS_EDIT,
+        PermissionKeys.LEAVES_EDIT,
+      ]) {
+        await expect(
+          runGuardWithPerms(new Set<string>([legacyPerm]), 'approveLeave'),
+        ).resolves.toBe(true);
+        await expect(
+          runGuardWithPerms(new Set<string>([legacyPerm]), 'rejectLeave'),
+        ).resolves.toBe(true);
+      }
+
+      for (const readonlyPerm of [
+        PermissionKeys.LEAVE_REQUESTS_VIEW,
+        PermissionKeys.LEAVES_VIEW,
+        PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
+      ]) {
+        await expect(
+          runGuardWithPerms(new Set<string>([readonlyPerm]), 'approveLeave'),
+        ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+        await expect(
+          runGuardWithPerms(new Set<string>([readonlyPerm]), 'rejectLeave'),
+        ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      }
     });
   });
 });

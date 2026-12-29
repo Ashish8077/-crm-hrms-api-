@@ -1,7 +1,11 @@
 /* eslint-disable @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/unbound-method */
 import { Test, TestingModule } from '@nestjs/testing';
 import { Types } from 'mongoose';
-import { AuthorizationService } from './authorization.service';
+import {
+  AuthorizationService,
+  evaluateHrDirectoryAccess,
+  hasGlobalAttendanceResolutionAuthority,
+} from './authorization.service';
 import {
   invalidateRequestAuthStore,
   primeRequestUserRoleIds,
@@ -838,6 +842,40 @@ describe('AuthorizationService', () => {
         },
       });
     });
+
+    it('should NOT grant hasHrmsAccess from hr-manager role key alone when combined with CRM and only employees.view', async () => {
+      const roleId = new Types.ObjectId();
+      const crmPermId = new Types.ObjectId();
+      const empViewPermId = new Types.ObjectId();
+
+      roleRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: roleId,
+          key: 'hr-manager',
+          name: 'HR Manager',
+          permissionIds: [crmPermId, empViewPermId],
+        } as any,
+      ]);
+
+      permissionRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: crmPermId,
+          module: 'deals',
+          key: 'deals.view',
+          isActive: true,
+        } as any,
+        {
+          _id: empViewPermId,
+          module: 'employees',
+          key: 'employees.view',
+          isActive: true,
+        } as any,
+      ]);
+
+      const result = await service.resolveUserAuthContext([roleId]);
+      expect(result.access.hasCrmAccess).toBe(true);
+      expect(result.access.hasHrmsAccess).toBe(false);
+    });
   });
 
   describe('Per-request authorization caching and live revocation', () => {
@@ -988,6 +1026,79 @@ describe('AuthorizationService', () => {
       });
 
       expect(roleRepository.findActiveByIds).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('hasGlobalAttendanceResolutionAuthority', () => {
+    it('grants global authority ONLY to protected super-admin (*) or explicit attendance.resolve_all permission, never by role key', () => {
+      // Super Admin with wildcard '*'
+      expect(
+        hasGlobalAttendanceResolutionAuthority({
+          roles: [
+            { id: '1', key: SystemRole.SUPER_ADMIN, name: 'Super Admin' },
+          ],
+          permissions: ['*'],
+        }),
+      ).toBe(true);
+
+      // Explicit attendance.resolve_all permission
+      expect(
+        hasGlobalAttendanceResolutionAuthority({
+          roles: [{ id: '2', key: 'global-hr', name: 'Global HR' }],
+          permissions: ['attendance.edit', 'attendance.resolve_all'],
+        }),
+      ).toBe(true);
+
+      // Spoofed wildcard '*' without protected super-admin system role MUST FAIL
+      expect(
+        hasGlobalAttendanceResolutionAuthority({
+          roles: [{ id: '3', key: 'custom-role', name: 'Custom Role' }],
+          permissions: ['*'],
+        }),
+      ).toBe(false);
+
+      // Legacy/spoofed role keys WITHOUT attendance.resolve_all MUST FAIL
+      for (const roleKey of ['admin', 'hr', 'hr-manager', 'hr_manager']) {
+        expect(
+          hasGlobalAttendanceResolutionAuthority({
+            roles: [{ id: '4', key: roleKey, name: roleKey }],
+            permissions: ['attendance.edit'],
+          }),
+        ).toBe(false);
+      }
+
+      // Multi-role union without attendance.resolve_all MUST FAIL
+      expect(
+        hasGlobalAttendanceResolutionAuthority({
+          roles: [
+            { id: '5', key: 'branch-hr', name: 'Branch HR' },
+            { id: '6', key: 'hr', name: 'HR' },
+            { id: '7', key: 'hr_manager', name: 'HR Manager' },
+          ],
+          permissions: ['attendance.edit', 'employees.view'],
+        }),
+      ).toBe(false);
+    });
+
+    it('keeps attendance.resolve_all strictly excluded from HR directory/cross-module access', () => {
+      expect(
+        evaluateHrDirectoryAccess({
+          permissions: new Set(['attendance.resolve_all']),
+          hasCrmAccess: false,
+        }),
+      ).toBe(false);
+      expect(
+        evaluateHrDirectoryAccess({
+          permissions: new Set(['attendance.resolve_all', 'employees.view']),
+          hasCrmAccess: true,
+        }),
+      ).toBe(false);
+      expect(
+        evaluateHrDirectoryAccess({
+          permissions: new Set(['onboarding.approve']),
+          hasCrmAccess: true,
+        }),
+      ).toBe(true);
     });
   });
 });

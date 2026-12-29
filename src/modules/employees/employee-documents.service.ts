@@ -18,7 +18,6 @@ import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
 import { UploadEmployeeDocumentDto } from './dto/upload-employee-document.dto';
 import { ListEmployeeDocumentsQueryDto } from './dto/list-employee-documents-query.dto';
-import { PaginationQueryDto } from '../../common/pagination/dto/pagination-query.dto';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import {
   AuditAction,
@@ -272,7 +271,7 @@ export class EmployeeDocumentsService {
 
   async listDocuments(
     employeeId: Types.ObjectId,
-    query: PaginationQueryDto,
+    query: ListEmployeeDocumentsQueryDto,
   ): Promise<PaginatedResult<EmployeeDocumentResponse>> {
     const employee = await this.employeeRepository.findById(employeeId);
     if (!employee) {

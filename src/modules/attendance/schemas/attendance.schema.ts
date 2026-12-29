@@ -258,6 +258,18 @@ export class Attendance {
   })
   workModeRequestId?: Types.ObjectId | null;
 
+  @Prop({ type: String, default: null, trim: true })
+  resolutionSource?: string | null;
+
+  @Prop({ type: String, default: null, trim: true })
+  resolutionReason?: string | null;
+
+  @Prop({ type: Types.ObjectId, ref: 'User', default: null })
+  resolvedBy?: Types.ObjectId | null;
+
+  @Prop({ type: Date, default: null })
+  resolvedAt?: Date | null;
+
   @Prop({ type: Date, default: null, index: true })
   deletedAt!: Date | null;
 
@@ -296,4 +308,9 @@ AttendanceSchema.index(
 AttendanceSchema.index(
   { status: 1, checkOutTime: 1, deletedAt: 1 },
   { name: 'ix_attendance_status_checkout' },
+);
+
+AttendanceSchema.index(
+  { attendanceDate: 1, deletedAt: 1, employeeId: 1, status: 1, isLate: 1 },
+  { name: 'ix_attendance_date_deleted_summary_cover' },
 );

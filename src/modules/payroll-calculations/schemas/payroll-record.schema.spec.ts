@@ -55,5 +55,9 @@ describe('PayrollRecordSchema - MongoDB Indexes & Decimal128 Fields', () => {
       'Decimal128',
     );
     expect(PayrollRecordSchema.path('netSalary').instance).toBe('Decimal128');
+    const branchPath = PayrollRecordSchema.path('branchId');
+    expect(branchPath).toBeDefined();
+    expect(branchPath.instance).toBe('ObjectId');
+    expect(branchPath.options).toMatchObject({ ref: 'Branch' });
   });
 });

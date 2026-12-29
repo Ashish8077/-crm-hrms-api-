@@ -1,4 +1,10 @@
-import { HttpStatus, Inject, Injectable, forwardRef } from '@nestjs/common';
+import {
+  HttpStatus,
+  Inject,
+  Injectable,
+  Optional,
+  forwardRef,
+} from '@nestjs/common';
 import { Types } from 'mongoose';
 import { PayrollPeriodRepository } from '../repositories/payroll-period.repository';
 import { PayrollSettingsRepository } from '../../payroll-configuration/repositories/payroll-settings.repository';
@@ -16,6 +22,10 @@ import {
 } from './payroll-leave-attendance-resolver.service';
 import { assertPayrollPeriodEnded } from '../utils/payroll-calendar.util';
 import { PayrollProcessingService } from '../../payroll-calculations/services/payroll-processing.service';
+import { PayrollRecordRepository } from '../../payroll-calculations/repositories/payroll-record.repository';
+import { PayrollRecordStatus } from '../../payroll-calculations/constants/payroll-calculation.constant';
+import { CrmNotificationsService } from '../../dashboard/services/crm-notifications.service';
+import { NotificationCategory } from '../../tasks/schemas/activity-notification.schema';
 import { CreatePayrollPeriodDto } from '../dto/create-payroll-period.dto';
 import { UpdatePayrollPeriodDto } from '../dto/update-payroll-period.dto';
 import { UpdatePayrollPeriodStatusDto } from '../dto/update-payroll-period-status.dto';
@@ -52,6 +62,7 @@ const HARD_BLOCKING_FINALIZATION_WARNINGS =
     'PENDING_LEAVE_CANCELLATION_RECONCILIATION',
     'UNAPPROVED_REGULARIZED_ATTENDANCE',
     'OPEN_ATTENDANCE_SESSION',
+    'INCOMPLETE_ATTENDANCE_RECORD',
   ]);
 
 const MS_PER_DAY = 86_400_000;
@@ -67,6 +78,11 @@ export class PayrollPeriodsService {
     private readonly payrollLeaveAttendanceResolver: PayrollLeaveAttendanceResolverService,
     @Inject(forwardRef(() => PayrollProcessingService))
     private readonly payrollProcessingService: PayrollProcessingService,
+    @Optional()
+    @Inject(forwardRef(() => PayrollRecordRepository))
+    private readonly payrollRecordRepository?: PayrollRecordRepository,
+    @Optional()
+    private readonly crmNotificationsService?: CrmNotificationsService,
   ) {}
 
   async create(
@@ -597,6 +613,52 @@ export class PayrollPeriodsService {
       userAgent: clientMetadata?.userAgent ?? null,
     });
 
+    if (this.crmNotificationsService) {
+      const hrRecipients =
+        await this.crmNotificationsService.resolveActiveUserIdsByPermissions([
+          PermissionKeys.PAYROLL_CALCULATIONS_VIEW,
+          PermissionKeys.PAYSLIPS_CREATE,
+        ]);
+      await this.crmNotificationsService.notifyManyUsersSafe(hrRecipients, {
+        actorUserId: actorId,
+        category: NotificationCategory.PAYROLL_PERIOD_UPDATED,
+        title: `Payroll Period ${toStatus} (${updated.periodCode})`,
+        message: `Payroll period ${updated.periodCode} transitioned from ${fromStatus} to ${toStatus}.`,
+        entityType: 'PayrollPeriod',
+        entityId: updated._id,
+        idempotencyKey: `payroll:status:${updated._id.toString()}:${toStatus}:v${updated.__v ?? 0}`,
+      });
+
+      if (
+        toStatus === PayrollPeriodStatus.FINALIZED &&
+        this.payrollRecordRepository
+      ) {
+        const summaries =
+          await this.payrollRecordRepository.findActiveSummariesByPeriod(
+            updated._id,
+          );
+        const approvedEmployeeIds = summaries
+          .filter((r) => r.status === PayrollRecordStatus.APPROVED)
+          .map((r) => r.employeeId);
+        const empUserMap =
+          await this.crmNotificationsService.resolveEmployeeUserIds(
+            approvedEmployeeIds,
+          );
+        await this.crmNotificationsService.notifyManyUsersSafe(
+          Array.from(empUserMap.values()),
+          {
+            actorUserId: actorId,
+            category: NotificationCategory.PAYSLIP_PUBLISHED,
+            title: `Payslip Available (${updated.periodCode})`,
+            message: `Payroll for period ${updated.periodCode} is finalized and your payslip is now available.`,
+            entityType: 'Payslip',
+            entityId: updated._id,
+            idempotencyKey: `payroll:emp-finalized:${updated._id.toString()}`,
+          },
+        );
+      }
+    }
+
     return PayrollPeriodMapper.toResponse(updated);
   }
 
@@ -774,9 +836,15 @@ export class PayrollPeriodsService {
       const hasMissingAttendance = blockingCodeSet.has(
         'UNFINALIZED_MISSING_DAYS',
       );
+      const hasIncompleteAttendance = blockingCodeSet.has(
+        'INCOMPLETE_ATTENDANCE_RECORD',
+      );
+      const hasOpenSession = blockingCodeSet.has('OPEN_ATTENDANCE_SESSION');
       const remediationHint = hasMissingAttendance
         ? `Finalize attendance (or record/regularize attendance or leave for missing working days) and resolve any blocking conflicts before ${gateAction}.`
-        : 'Resolve these requests before finalization.';
+        : hasIncompleteAttendance || hasOpenSession
+          ? `Regularize or resolve all incomplete attendance records and open sessions before ${gateAction}.`
+          : 'Resolve these requests before finalization.';
 
       throw new AppError(
         ErrorCode.CONCURRENT_MODIFICATION,

@@ -2580,4 +2580,104 @@ describe('PayrollCalculationService (Employee Payroll Calculation Engine)', () =
       );
     });
   });
+
+  describe('Batch 3: Immutable branchId Snapshot on Create and Recalculation', () => {
+    it('captures employee branchId (or null when unassigned) on create and active recalculateAtomically', async () => {
+      const branchAId = new Types.ObjectId();
+      const branchBId = new Types.ObjectId();
+
+      mockEmployeeLookup(makeEmployee({ branchId: branchAId }));
+      payrollRecordRepo.findByPeriodAndEmployee.mockResolvedValueOnce(null);
+      payrollRecordRepo.create.mockImplementation(
+        (input: Record<string, unknown>) =>
+          Promise.resolve({
+            _id: new Types.ObjectId(),
+            ...input,
+            createdAt: new Date(),
+            updatedAt: new Date(),
+            __v: 0,
+          }),
+      );
+
+      await service.calculateAndPersistEmployeePayroll(
+        {
+          payrollPeriodId: periodId.toString(),
+          employeeId: employeeId.toString(),
+        },
+        actorId,
+      );
+
+      expect(payrollRecordRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          employeeId,
+          branchId: branchAId,
+        }),
+        sessionMock,
+      );
+
+      // Recalculating after pre-approval transfer updates branchId on active CALCULATED record
+      const existingId = new Types.ObjectId();
+      mockEmployeeLookup(makeEmployee({ branchId: branchBId }));
+      payrollRecordRepo.findByPeriodAndEmployee.mockResolvedValueOnce({
+        _id: existingId,
+        status: PayrollRecordStatus.CALCULATED,
+        calculationVersion: 1,
+        branchId: branchAId,
+        __v: 0,
+      });
+      payrollRecordRepo.recalculateAtomically.mockImplementation(
+        (_id: unknown, _ver: unknown, input: Record<string, unknown>) =>
+          Promise.resolve({
+            _id: existingId,
+            payrollPeriodId: periodId,
+            employeeId,
+            ...input,
+            status: PayrollRecordStatus.CALCULATED,
+            calculationVersion: 2,
+            createdBy: actorId,
+            createdAt: new Date(),
+            updatedAt: new Date(),
+            __v: 1,
+          }),
+      );
+
+      await service.calculateAndPersistEmployeePayroll(
+        {
+          payrollPeriodId: periodId.toString(),
+          employeeId: employeeId.toString(),
+          recalculate: true,
+        },
+        actorId,
+      );
+
+      expect(payrollRecordRepo.recalculateAtomically).toHaveBeenCalledWith(
+        existingId,
+        0,
+        expect.objectContaining({
+          branchId: branchBId,
+        }),
+        sessionMock,
+      );
+
+      // Unassigned employee stores explicit null (not undefined)
+      mockEmployeeLookup(makeEmployee({ branchId: null }));
+      payrollRecordRepo.findByPeriodAndEmployee.mockResolvedValueOnce(null);
+
+      await service.calculateAndPersistEmployeePayroll(
+        {
+          payrollPeriodId: periodId.toString(),
+          employeeId: employeeId.toString(),
+        },
+        actorId,
+      );
+
+      expect(payrollRecordRepo.create).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          employeeId,
+          branchId: null,
+        }),
+        sessionMock,
+      );
+    });
+  });
 });

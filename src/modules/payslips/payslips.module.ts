@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { AuditLogsModule } from '../audit-logs/audit-logs.module';
 import { AuthorizationModule } from '../authorization/authorization.module';
+import { DashboardCoreModule } from '../dashboard/dashboard-core.module';
 import { BranchesModule } from '../branches/branches.module';
 import { DepartmentsModule } from '../departments/departments.module';
 import { DesignationsModule } from '../designations/designations.module';
@@ -25,6 +26,7 @@ import { PayslipsService } from './services/payslips.service';
     BranchesModule,
     AuditLogsModule,
     AuthorizationModule,
+    DashboardCoreModule,
   ],
   controllers: [PayslipsController],
   providers: [PayslipRepository, PayslipPdfRendererService, PayslipsService],

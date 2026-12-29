@@ -74,6 +74,8 @@ interface MockEmployeeRepository {
   findByUserId: jest.Mock;
   findSoftDeletedByUserId?: jest.Mock;
   hasActiveDirectReports: jest.Mock;
+  findByReportingManager?: jest.Mock;
+  getDirectReportOverview?: jest.Mock;
   clearReportingManagerForDirectReports: jest.Mock;
   updateOnboardingStatusIfEligible: jest.Mock;
 }
@@ -2519,6 +2521,53 @@ describe('EmployeesService', () => {
         expect(employeeRepo.hasActiveDirectReports).not.toHaveBeenCalled();
       });
 
+      it('computes getDirectReportOverview separating totalDirectReports from activeTeamMembers', async () => {
+        const selfEmp = { ...baseEmployee, _id: empId };
+        const subordinateActive = {
+          ...baseEmployee,
+          _id: new Types.ObjectId(),
+          employmentStatus: EmploymentStatus.ACTIVE,
+          deletedAt: null,
+        };
+        const subordinatePending = {
+          ...baseEmployee,
+          _id: new Types.ObjectId(),
+          employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+          deletedAt: null,
+        };
+        const subordinateResigned = {
+          ...baseEmployee,
+          _id: new Types.ObjectId(),
+          employmentStatus: EmploymentStatus.RESIGNED,
+          deletedAt: null,
+        };
+        employeeRepo.findByReportingManager = jest
+          .fn()
+          .mockResolvedValueOnce([
+            selfEmp,
+            subordinateActive,
+            subordinatePending,
+            subordinateResigned,
+          ]);
+
+        const overview = await service.getDirectReportOverview(empId);
+        expect(overview).toEqual({
+          totalDirectReports: 3,
+          activeTeamMembers: 1,
+          pendingApprovalEmployees: 1,
+          separatedEmployees: 1,
+        });
+
+        employeeRepo.getDirectReportOverview = jest.fn().mockResolvedValueOnce({
+          totalDirectReports: 5,
+          activeTeamMembers: 4,
+          pendingApprovalEmployees: 1,
+          separatedEmployees: 0,
+        });
+        const delegated = await service.getDirectReportOverview(empId);
+        expect(delegated.activeTeamMembers).toBe(4);
+      });
+
       it('throws 404 RESOURCE_NOT_FOUND when user has no linked employee profile', async () => {
         employeeRepo.findByUserId.mockResolvedValue(null);
 
@@ -4057,6 +4106,60 @@ describe('EmployeesService', () => {
       );
 
       expect(updated.branchId).toBe(branchB2Id.toString());
+      expect(employeeRepo.updateById).toHaveBeenCalledTimes(1);
+    });
+
+    it('F-03 Transfer Parity: blocks post transferEmployee branch change overlapping an APPROVED payroll period while allowing non-branch transfers', async () => {
+      const emp = makeEmployee({
+        userId: null,
+        teamId: null,
+      });
+      employeeRepo.findById.mockResolvedValue(emp);
+      departmentRepo.findById.mockResolvedValue({
+        _id: deptId,
+        name: 'Engineering',
+        isActive: true,
+      });
+      designationRepo.findById.mockResolvedValue({
+        _id: desigId,
+        name: 'Engineer',
+        isActive: true,
+      });
+      payrollPeriodRepo.findLockedPeriodsForEmployeeMutation.mockResolvedValue([
+        makePeriodDoc(PayrollPeriodStatus.APPROVED, '2026-06-01', '2026-06-30'),
+      ]);
+
+      await expect(
+        service.transferEmployee(
+          empId,
+          {
+            toBranchId: branchB2Id.toString(),
+            reason: 'Mid-cycle branch move',
+          },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.CONCURRENT_MODIFICATION,
+        statusCode: HttpStatus.CONFLICT,
+      });
+      expect(employeeRepo.updateById).not.toHaveBeenCalled();
+
+      employeeRepo.updateById.mockResolvedValue({
+        ...emp,
+        branchId: branchB1Id,
+      });
+
+      const unchangedBranchTransfer = await service.transferEmployee(
+        empId,
+        {
+          toBranchId: branchB1Id.toString(),
+          reason: 'Department-only confirmation',
+        },
+        actorId,
+        metadata,
+      );
+      expect(unchangedBranchTransfer.branchId).toBe(branchB1Id.toString());
       expect(employeeRepo.updateById).toHaveBeenCalledTimes(1);
     });
   });

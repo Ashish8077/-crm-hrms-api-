@@ -962,6 +962,58 @@ export class EmployeesService {
     };
   }
 
+  /**
+   * Returns direct-report headcount breakdown for an authenticated manager employee,
+   * distinguishing all non-deleted direct reports from operationally active team members.
+   */
+  async getDirectReportOverview(
+    managerEmployeeId: Types.ObjectId | string,
+  ): Promise<{
+    totalDirectReports: number;
+    activeTeamMembers: number;
+    pendingApprovalEmployees: number;
+    separatedEmployees: number;
+  }> {
+    if (typeof this.employeeRepository.getDirectReportOverview === 'function') {
+      return this.employeeRepository.getDirectReportOverview(managerEmployeeId);
+    }
+
+    const managerIdStr = managerEmployeeId.toString();
+    const rows =
+      typeof this.employeeRepository.findByReportingManager === 'function'
+        ? await this.employeeRepository.findByReportingManager(
+            managerEmployeeId,
+          )
+        : [];
+
+    let totalDirectReports = 0;
+    let activeTeamMembers = 0;
+    let pendingApprovalEmployees = 0;
+    let separatedEmployees = 0;
+
+    for (const emp of rows) {
+      if (emp.deletedAt || emp._id.toString() === managerIdStr) continue;
+      totalDirectReports += 1;
+      if (ActiveEmploymentStatuses.includes(emp.employmentStatus)) {
+        activeTeamMembers += 1;
+      } else if (emp.employmentStatus === EmploymentStatus.PENDING_APPROVAL) {
+        pendingApprovalEmployees += 1;
+      } else if (
+        emp.employmentStatus === EmploymentStatus.RESIGNED ||
+        emp.employmentStatus === EmploymentStatus.TERMINATED
+      ) {
+        separatedEmployees += 1;
+      }
+    }
+
+    return {
+      totalDirectReports,
+      activeTeamMembers,
+      pendingApprovalEmployees,
+      separatedEmployees,
+    };
+  }
+
   async getById(
     id: Types.ObjectId,
     actor?: AuthenticatedUser,
@@ -1169,7 +1221,6 @@ export class EmployeesService {
         hasHrDirectoryAccess:
           isSuperAdmin ||
           evaluateHrDirectoryAccess({
-            roleKeys,
             permissions,
             hasCrmAccess: ctx.access.hasCrmAccess,
           }),
@@ -1236,7 +1287,6 @@ export class EmployeesService {
       roleKeys,
       roleIds: effectiveRoleIds,
       hasHrDirectoryAccess: evaluateHrDirectoryAccess({
-        roleKeys,
         permissions,
         hasCrmAccess,
       }),
@@ -2369,6 +2419,14 @@ export class EmployeesService {
 
     try {
       await session.withTransaction(async (txSession: ClientSession) => {
+        const branchChanged = !toBranchId.equals(employeeBefore.branchId);
+        if (branchChanged) {
+          await this.assertBranchTransferAllowedByPayroll(
+            employeeBefore,
+            txSession,
+          );
+        }
+
         if (uniqueNewRoleIds !== undefined && employeeBefore.userId) {
           const shouldBeActiveBh = Boolean(
             assignBusinessHeadRoleId && targetUserStatus === UserStatus.ACTIVE,

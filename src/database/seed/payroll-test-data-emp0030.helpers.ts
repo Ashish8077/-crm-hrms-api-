@@ -1,5 +1,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import {
+  assertSeedWriteConfirmed,
+  assertStrictDevDatabaseIdentity,
+} from './payroll-dev-seed-guard';
 
 export const EMP0030_TEST_MARKER = '[TEST_SEED:EMP-0030:PR-2026-12]';
 export const TARGET_EMPLOYEE_CODE = 'EMP-0030';
@@ -89,38 +93,24 @@ export function parseSeedCliArgs(
 export function assertSafeSeedEnvironment(params: {
   nodeEnv?: string;
   databaseName: string;
+  mongodbUri?: string;
+  expectedDatabaseName?: string;
   options: ParsedSeedCliOptions;
 }): void {
-  const { nodeEnv, databaseName, options } = params;
+  const { nodeEnv, databaseName, mongodbUri, expectedDatabaseName, options } =
+    params;
 
-  if (nodeEnv !== 'development' && nodeEnv !== 'test') {
-    throw new Error(
-      `Refusing to run: NODE_ENV must be 'development' or 'test' (received '${String(nodeEnv ?? 'undefined')}').`,
-    );
-  }
+  assertStrictDevDatabaseIdentity({
+    nodeEnv,
+    databaseName,
+    mongodbUri,
+    expectedDatabaseName,
+  });
 
-  const normalizedDb = databaseName.trim().toLowerCase();
-  if (!normalizedDb) {
-    throw new Error(
-      'Refusing to run: resolved MongoDB database name is empty.',
-    );
-  }
-  if (normalizedDb.includes('prod')) {
-    throw new Error(
-      `Refusing to run against protected database '${databaseName}'. Production databases are strictly forbidden.`,
-    );
-  }
-  if (!/(?:dev|development|test|local|sandbox)/i.test(normalizedDb)) {
-    throw new Error(
-      `Refusing to run: database '${databaseName}' does not look like a development/test database name.`,
-    );
-  }
-
-  if (options.mode !== 'dry-run' && !options.confirmed) {
-    throw new Error(
-      `Explicit confirmation is required before writing or cleaning up data. Re-run with '--confirm' (or set CONFIRM_PAYROLL_TEST_SEED=YES), or pass '--dry-run' to inspect without writing.`,
-    );
-  }
+  assertSeedWriteConfirmed({
+    mode: options.mode,
+    confirmed: options.confirmed,
+  });
 }
 
 export function enumerateCalendarDates(

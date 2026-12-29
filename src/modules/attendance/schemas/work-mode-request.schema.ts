@@ -139,3 +139,9 @@ WorkModeRequestSchema.index(
   { employeeId: 1, createdAt: -1 },
   { name: 'ix_wmr_emp_created' },
 );
+
+// Manager direct-report pending counts & queues
+WorkModeRequestSchema.index(
+  { employeeId: 1, status: 1, deletedAt: 1, createdAt: -1 },
+  { name: 'ix_wmr_emp_status_deleted_created' },
+);

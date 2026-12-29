@@ -121,3 +121,9 @@ AttendanceRegularizationSchema.index(
   { attendanceId: 1 },
   { sparse: true, name: 'ix_regularization_attendance_id' },
 );
+
+// Index for manager direct-report pending counts & queues
+AttendanceRegularizationSchema.index(
+  { employeeId: 1, status: 1, deletedAt: 1, createdAt: -1 },
+  { name: 'ix_regularization_emp_status_deleted_created' },
+);

@@ -6,6 +6,25 @@ import { normalizeEffectiveDate } from '../../employee-salaries/constants/employ
 
 export const PAYROLL_CALCULATION_ENGINE_VERSION = '1.0.0';
 
+/**
+ * Aggregation expression that resolves a PayrollRecord's branchId from the
+ * persisted snapshot first, falling back to `emp.branchId` only when legacy
+ * documents omit the `branchId` field (`$type === 'missing'`).
+ * Explicit `null` snapshots preserve Unassigned instead of leaking future transfers.
+ */
+export const RESOLVED_PAYROLL_RECORD_BRANCH_ID_EXPR = {
+  $ifNull: [
+    {
+      $cond: {
+        if: { $ne: [{ $type: '$branchId' }, 'missing'] },
+        then: '$branchId',
+        else: '$emp.branchId',
+      },
+    },
+    null,
+  ],
+} as const;
+
 export const PAYROLL_PROCESSING_CONSTANTS = {
   DEFAULT_BATCH_SIZE: 50,
   MIN_BATCH_SIZE: 10,

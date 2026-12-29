@@ -2,6 +2,7 @@ import { Logger } from '@nestjs/common';
 import { Model } from 'mongoose';
 import { Permission } from '../../../modules/permissions/schemas/permission.schema';
 import {
+  PERMISSION_DESCRIPTIONS,
   PermissionAction,
   PermissionModule,
 } from '../../../modules/permissions/constants/permission.constant';
@@ -35,9 +36,23 @@ const {
   IMPORT,
   MANAGE,
   OVERRIDE,
+  RESOLVE_ALL,
   MANAGER_APPROVE,
   HR_APPROVE,
   REIMBURSE,
+  UPDATE,
+  REASSIGN,
+  CANCEL,
+  MONITOR,
+  CLOSE,
+  BULK,
+  SUBMIT,
+  UPLOAD,
+  DOWNLOAD,
+  FEEDBACK,
+  COMPLETE,
+  RESPOND,
+  REOPEN,
 } = PermissionAction;
 const M = PermissionModule;
 
@@ -95,7 +110,7 @@ export const PERMISSION_CATALOG: Record<PermissionModule, PermissionAction[]> =
 
     // ── HR ───────────────────────────────────────────────────────────
     [M.EMPLOYEES]: [VIEW, CREATE, EDIT, DELETE, EXPORT, ASSIGN, TRANSFER],
-    [M.ATTENDANCE]: [VIEW, CREATE, EDIT, DELETE, APPROVE, EXPORT],
+    [M.ATTENDANCE]: [VIEW, CREATE, EDIT, DELETE, APPROVE, EXPORT, RESOLVE_ALL],
     [M.LEAVES]: [VIEW, CREATE, EDIT, DELETE, APPROVE, EXPORT],
     [M.LEAVE_TYPES]: [VIEW, CREATE, EDIT, DELETE],
     [M.HOLIDAYS]: [VIEW, CREATE, EDIT, DELETE],
@@ -150,6 +165,42 @@ export const PERMISSION_CATALOG: Record<PermissionModule, PermissionAction[]> =
 
     // ── Recruitment / HR Operations ──────────────────────────────────
     [M.RECRUITMENT]: [VIEW, CREATE, EDIT, DELETE, EXPORT, ASSIGN],
+    [M.RECRUITMENT_TASKS]: [
+      VIEW,
+      CREATE,
+      UPDATE,
+      ASSIGN,
+      REASSIGN,
+      CANCEL,
+      MONITOR,
+    ],
+    [M.RECRUITMENT_CLIENTS]: [VIEW, CREATE, UPDATE, MANAGE],
+    [M.RECRUITMENT_JOBS]: [VIEW, CREATE, UPDATE, CLOSE],
+    [M.RECRUITMENT_CANDIDATES]: [VIEW, CREATE, UPDATE, IMPORT, EXPORT],
+    [M.RECRUITMENT_ASSIGNMENTS]: [VIEW, CREATE, BULK, REASSIGN],
+    [M.RECRUITMENT_CALLING]: [VIEW, SUBMIT],
+    [M.RECRUITMENT_SCREENING]: [VIEW, CREATE, UPDATE, REVIEW],
+    [M.RECRUITMENT_RESUME]: [VIEW, UPLOAD, DOWNLOAD],
+    [M.RECRUITMENT_INTERVIEWS]: [VIEW, CREATE, UPDATE, FEEDBACK],
+    [M.RECRUITMENT_FOLLOWUPS]: [
+      VIEW,
+      CREATE,
+      UPDATE,
+      ASSIGN,
+      COMPLETE,
+      REASSIGN,
+    ],
+    [M.RECRUITMENT_INTERNAL_FOLLOWUPS]: [
+      VIEW,
+      CREATE,
+      RESPOND,
+      REASSIGN,
+      CLOSE,
+      REOPEN,
+    ],
+    [M.RECRUITMENT_REPORTS]: [VIEW],
+    [M.RECRUITMENT_AUDIT]: [VIEW],
+    [M.RECRUITMENT_SETTINGS]: [MANAGE],
     [M.ONBOARDING]: [VIEW, CREATE, EDIT, APPROVE, ASSIGN],
     [M.OFFBOARDING]: [VIEW, CREATE, EDIT, APPROVE, ASSIGN],
     [M.ASSETS]: [VIEW, CREATE, EDIT, DELETE, ASSIGN, EXPORT],
@@ -212,10 +263,13 @@ export class PermissionSeed {
 
     for (const [module, actions] of Object.entries(PERMISSION_CATALOG)) {
       for (const action of actions) {
+        const key = `${module}.${action}`;
+        const description = PERMISSION_DESCRIPTIONS[key];
         permissions.push({
           module,
           action,
-          key: `${module}.${action}`,
+          key,
+          ...(description ? { description } : {}),
           isActive: true,
         });
       }

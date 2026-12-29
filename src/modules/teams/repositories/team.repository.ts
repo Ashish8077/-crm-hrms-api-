@@ -187,4 +187,31 @@ export class TeamRepository {
     }
     return query.lean().exec();
   }
+
+  async findNamesByIds(
+    ids: ReadonlyArray<Types.ObjectId | string>,
+  ): Promise<Map<string, string>> {
+    const seen = new Set<string>();
+    const uniqueIds: Types.ObjectId[] = [];
+    for (const rawId of ids) {
+      const idStr = rawId?.toString().trim();
+      if (idStr && !seen.has(idStr) && Types.ObjectId.isValid(idStr)) {
+        seen.add(idStr);
+        uniqueIds.push(new Types.ObjectId(idStr));
+      }
+    }
+    const nameMap = new Map<string, string>();
+    if (uniqueIds.length === 0) {
+      return nameMap;
+    }
+    const docs = await this.teamModel
+      .find({ _id: { $in: uniqueIds }, deletedAt: null })
+      .select('_id name')
+      .lean<Array<{ _id: Types.ObjectId; name: string }>>()
+      .exec();
+    for (const doc of docs) {
+      nameMap.set(doc._id.toString(), doc.name);
+    }
+    return nameMap;
+  }
 }

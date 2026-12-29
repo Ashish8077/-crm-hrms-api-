@@ -12,18 +12,32 @@ import {
   CRM_MODULES,
   CRM_PERMISSION_KEYS,
   HRMS_MODULES,
+  PermissionAction,
+  PermissionKey,
   PermissionKeys,
+  PermissionModule,
 } from '../permissions/constants/permission.constant';
 
-export const HR_ADMIN_ROLE_KEYS: ReadonlySet<string> = new Set<string>([
-  'super-admin',
-  'admin',
-  'hr',
-  'hr-manager',
-  'hr_manager',
-  'hr-executive',
-  'hr_executive',
-]);
+/**
+ * Evaluates whether the caller has explicit organization-wide authority to resolve
+ * attendance records across branches:
+ * - Exclusively the protected `super-admin` system role (holding wildcard `*`), OR
+ * - Explicit active `attendance.resolve_all` permission (Super Admin delegatable only).
+ * Role keys (`admin`, `hr`, `hr-manager`, `hr_manager`, etc.) are NEVER trusted for global scope.
+ */
+export function hasGlobalAttendanceResolutionAuthority(authCtx: {
+  roles: ReadonlyArray<{ id?: string; key: string; name?: string }>;
+  permissions: ReadonlyArray<string>;
+}): boolean {
+  const isProtectedSuperAdmin =
+    authCtx.roles.some(
+      (role) => role.key === (SystemRole.SUPER_ADMIN as string),
+    ) && authCtx.permissions.includes('*');
+  if (isProtectedSuperAdmin) {
+    return true;
+  }
+  return authCtx.permissions.includes(PermissionKeys.ATTENDANCE_RESOLVE_ALL);
+}
 
 export const HR_ADMIN_UNAMBIGUOUS_PERMISSIONS: ReadonlySet<string> =
   new Set<string>([
@@ -41,20 +55,21 @@ export const HR_ADMIN_UNAMBIGUOUS_PERMISSIONS: ReadonlySet<string> =
     PermissionKeys.PAYROLL_REPORTS_VIEW,
     PermissionKeys.LEAVE_BALANCES_ALLOCATE,
     PermissionKeys.LEAVE_TYPES_CREATE,
+    PermissionKey.of(PermissionModule.ONBOARDING, PermissionAction.APPROVE),
   ]);
 
+/**
+ * Permission-driven HR directory/dashboard access evaluator.
+ * Role keys (other than protected Super Admin wildcard `*`) are NEVER trusted.
+ * `attendance.resolve_all` is intentionally excluded so it remains scoped strictly
+ * to cross-branch attendance resolution.
+ */
 export function evaluateHrDirectoryAccess(input: {
-  roleKeys: Iterable<string>;
   permissions: ReadonlySet<string>;
   hasCrmAccess: boolean;
 }): boolean {
   if (input.permissions.has('*')) {
     return true;
-  }
-  for (const key of input.roleKeys) {
-    if (HR_ADMIN_ROLE_KEYS.has(key.toLowerCase())) {
-      return true;
-    }
   }
   for (const perm of input.permissions) {
     if (HR_ADMIN_UNAMBIGUOUS_PERMISSIONS.has(perm)) {
@@ -433,16 +448,20 @@ export class AuthorizationService {
   }
 
   /**
-   * Resolves CRM and HRMS module access for an authenticated user ID,
-   * reusing the per-request user role cache when available.
+   * Resolves a user's active role summaries, permissions, and CRM/HRMS module access
+   * from an authenticated user ID, reusing the per-request user role cache when available.
    */
-  async resolveUserModuleAccessByUserId(
+  async resolveUserAuthContextByUserId(
     userId: Types.ObjectId,
-  ): Promise<UserModuleAccess> {
-    const emptyAccess: UserModuleAccess = {
-      hasCrmAccess: false,
-      hasHrmsAccess: false,
-      defaultRoute: null,
+  ): Promise<UserAuthContext> {
+    const emptyContext: UserAuthContext = {
+      roles: [],
+      permissions: [],
+      access: {
+        hasCrmAccess: false,
+        hasHrmsAccess: false,
+        defaultRoute: null,
+      },
     };
 
     const store = getRequestAuthStore();
@@ -450,9 +469,9 @@ export class AuthorizationService {
     const cachedRoleIds = store?.userRoleIdsByUserId.get(userIdStr);
     if (cachedRoleIds) {
       if (!cachedRoleIds.length) {
-        return emptyAccess;
+        return emptyContext;
       }
-      return this.resolveUserModuleAccess(cachedRoleIds);
+      return this.resolveUserAuthContext(cachedRoleIds);
     }
 
     const user = await this.userRepository.findById(userId);
@@ -465,14 +484,25 @@ export class AuthorizationService {
       if (store) {
         store.userRoleIdsByUserId.set(userIdStr, []);
       }
-      return emptyAccess;
+      return emptyContext;
     }
 
     if (store) {
       store.userRoleIdsByUserId.set(userIdStr, user.roleIds);
     }
 
-    return this.resolveUserModuleAccess(user.roleIds);
+    return this.resolveUserAuthContext(user.roleIds);
+  }
+
+  /**
+   * Resolves CRM and HRMS module access for an authenticated user ID,
+   * reusing the per-request user role cache when available.
+   */
+  async resolveUserModuleAccessByUserId(
+    userId: Types.ObjectId,
+  ): Promise<UserModuleAccess> {
+    const { access } = await this.resolveUserAuthContextByUserId(userId);
+    return access;
   }
 
   /**
@@ -612,11 +642,8 @@ export class AuthorizationService {
       }
     }
 
-    const hasHrAdminRoleKey = roles.some((role) =>
-      HR_ADMIN_ROLE_KEYS.has(role.key.toLowerCase()),
-    );
     const hasHrmsAccess = hasCrmAccess
-      ? hasNonEmployeeDirectoryHrmsAccess || hasHrAdminRoleKey
+      ? hasNonEmployeeDirectoryHrmsAccess
       : hasAnyHrmsModuleAccess;
 
     // 5. Determine default route

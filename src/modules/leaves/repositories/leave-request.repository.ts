@@ -129,6 +129,22 @@ export class LeaveRequestRepository implements OnModuleInit {
     };
   }
 
+  /**
+   * Lightweight uncounted list query for Organization Calendar views where pagination metadata is not needed.
+   */
+  async findCalendarRequests(
+    filter: Record<string, unknown> = {},
+    limit: number = 5000,
+    sort: Record<string, 1 | -1> = { startDate: 1 },
+  ): Promise<LeaveRequestLean[]> {
+    return this.leaveRequestModel
+      .find({ ...filter, deletedAt: null })
+      .sort(sort)
+      .limit(limit)
+      .lean<LeaveRequestLean[]>()
+      .exec();
+  }
+
   async findPendingApprovalsByManager(
     managerEmployeeId: Types.ObjectId | string,
     page: number = 1,
@@ -271,6 +287,55 @@ export class LeaveRequestRepository implements OnModuleInit {
       deletedAt: null,
     });
     return new Set(ids.map((id: Types.ObjectId) => id.toString()));
+  }
+
+  /**
+   * Returns active-approved leave employee IDs on `dateStr` scoped to a specific team,
+   * respecting excludedDates snapshot exclusions and preserving legacy records where
+   * excludedDates is unset.
+   */
+  async findApprovedLeaveEmployeeIdsForEmployees(
+    dateStr: string,
+    employeeIds: Types.ObjectId[],
+  ): Promise<Set<string>> {
+    if (employeeIds.length === 0) {
+      return new Set<string>();
+    }
+    const docs = await this.leaveRequestModel
+      .find({
+        employeeId: { $in: employeeIds },
+        status: LeaveRequestStatus.APPROVED,
+        startDate: { $lte: dateStr },
+        endDate: { $gte: dateStr },
+        excludedDates: { $ne: dateStr },
+        deletedAt: null,
+      })
+      .select('employeeId excludedDates')
+      .lean<Array<{ employeeId: Types.ObjectId; excludedDates?: string[] }>>()
+      .exec();
+
+    const result = new Set<string>();
+    for (const doc of docs) {
+      if (!doc.excludedDates?.includes(dateStr)) {
+        result.add(doc.employeeId.toString());
+      }
+    }
+    return result;
+  }
+
+  async countPendingByEmployees(
+    employeeIds: Types.ObjectId[],
+  ): Promise<number> {
+    if (employeeIds.length === 0) {
+      return 0;
+    }
+    return this.leaveRequestModel
+      .countDocuments({
+        employeeId: { $in: employeeIds },
+        status: LeaveRequestStatus.PENDING,
+        deletedAt: null,
+      })
+      .exec();
   }
 
   /**

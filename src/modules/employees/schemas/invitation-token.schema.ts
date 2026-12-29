@@ -76,3 +76,8 @@ InvitationTokenSchema.index(
   { expiresAt: 1 },
   { expireAfterSeconds: 30 * 86400, name: 'idx_invitation_tokens_ttl' },
 );
+
+InvitationTokenSchema.index(
+  { employeeId: 1, status: 1, expiresAt: 1 },
+  { name: 'ix_invitation_tokens_emp_status_exp' },
+);

@@ -216,3 +216,9 @@ ExpenseSchema.index(
   { deletedAt: 1, expenseDate: -1, createdAt: -1 },
   { name: 'idx_expenses_deleted_date' },
 );
+
+// 5. Default newest-first HR organization directory listing (covers deletedAt: null sort)
+ExpenseSchema.index(
+  { deletedAt: 1, createdAt: -1, _id: -1 },
+  { name: 'idx_expenses_deleted_created' },
+);

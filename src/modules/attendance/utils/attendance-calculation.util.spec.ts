@@ -287,61 +287,61 @@ describe('AttendanceCalculationUtil', () => {
       expect(result.lateMinutes).toBe(0);
     });
 
-    it('should mark late if checked in 1 second after grace period boundary (15m from start)', () => {
+    it('should mark late with 0 completed whole minutes under floor policy when checked in 1 second after grace period boundary', () => {
       // 09:15:01 IST -> 03:45:01 UTC
-      // Grace period (09:15:00) exceeded -> Late from shift start (09:00:00) -> 15m 1s -> rounds to 15m
+      // Grace period (09:15:00) exceeded by 1s -> floor policy records 0 completed whole late minutes
       const checkIn = new Date('2026-10-15T03:45:01.000Z');
       const result = AttendanceCalculationUtil.calculateLate(checkIn, window);
       expect(result.isLate).toBe(true);
-      expect(result.lateMinutes).toBe(15);
+      expect(result.lateMinutes).toBe(0);
     });
 
-    it('should mark late with minutes counted from shift start (standard threshold model)', () => {
-      // 09:20:00 IST -> 03:50:00 UTC (20 minutes after 09:00 shift start)
+    it('should calculate grace-adjusted late minutes beyond gracePeriodEnd', () => {
+      // 09:20:00 IST -> 03:50:00 UTC (5 minutes beyond 09:15 grace end)
       const checkIn = new Date('2026-10-15T03:50:00.000Z');
       const result = AttendanceCalculationUtil.calculateLate(checkIn, window);
-      expect(result.isLate).toBe(true);
-      expect(result.lateMinutes).toBe(20);
-    });
-
-    it('should calculate 169 late minutes for check-in at 11:49:15 with 09:00 shift start', () => {
-      // 11:49:15 IST -> 06:19:15 UTC
-      // 11:49:15 - 09:00:00 = 2 hours 49 minutes 15 seconds = 169m 15s -> rounds to 169
-      const checkIn = new Date('2026-10-15T06:19:15.000Z');
-      const result = AttendanceCalculationUtil.calculateLate(checkIn, window);
-      expect(result.isLate).toBe(true);
-      expect(result.lateMinutes).toBe(169);
-    });
-
-    it('should support deductGracePeriod policy when explicitly configured', () => {
-      // 09:20:00 IST -> 03:50:00 UTC with grace deducted: 09:20 - 09:15 = 5m
-      const checkIn = new Date('2026-10-15T03:50:00.000Z');
-      const result = AttendanceCalculationUtil.calculateLate(
-        checkIn,
-        window,
-        true,
-      );
       expect(result.isLate).toBe(true);
       expect(result.lateMinutes).toBe(5);
     });
 
-    it('should correctly calculate late for overnight shifts from shift start', () => {
+    it('should calculate 154 grace-adjusted floor minutes for 11:49:15 check-in (09:15 grace end)', () => {
+      // 11:49:15 IST -> 06:19:15 UTC
+      // 11:49:15 - 09:15:00 = 2 hours 34 minutes 15 seconds = 154m 15s -> floor -> 154
+      const checkIn = new Date('2026-10-15T06:19:15.000Z');
+      const result = AttendanceCalculationUtil.calculateLate(checkIn, window);
+      expect(result.isLate).toBe(true);
+      expect(result.lateMinutes).toBe(154);
+    });
+
+    it('should still support legacy shift-start threshold model when deductGracePeriod is explicitly false', () => {
+      // 09:20:00 IST -> 03:50:00 UTC without deducting grace: 09:20 - 09:00 = 20m
+      const checkIn = new Date('2026-10-15T03:50:00.000Z');
+      const result = AttendanceCalculationUtil.calculateLate(
+        checkIn,
+        window,
+        false,
+      );
+      expect(result.isLate).toBe(true);
+      expect(result.lateMinutes).toBe(20);
+    });
+
+    it('should correctly calculate grace-adjusted late minutes for overnight shifts', () => {
       const nightWindow = AttendanceCalculationUtil.getShiftWindow(
         '2026-10-15',
         overnightShift,
       );
       // Shift starts 22:00 IST (16:30 UTC), grace ends 22:15 IST (16:45 UTC)
-      // Check in at 22:30 IST (17:00 UTC) -> 30 mins from shift start
+      // Check in at 22:30 IST (17:00 UTC) -> 15 mins past grace end
       const checkIn = new Date('2026-10-15T17:00:00.000Z');
       const result = AttendanceCalculationUtil.calculateLate(
         checkIn,
         nightWindow,
       );
       expect(result.isLate).toBe(true);
-      expect(result.lateMinutes).toBe(30);
+      expect(result.lateMinutes).toBe(15);
     });
 
-    it('should correctly calculate late for user scenario (10:00 start, 15m grace, 10:26:50 check-in -> 27m)', () => {
+    it('should calculate 11 grace-adjusted floor minutes for 10:26:50 check-in (10:00 start, 15m grace)', () => {
       const tenAmShift: ShiftCalculationParams = {
         ...standardShift,
         startTime: '10:00',
@@ -359,8 +359,8 @@ describe('AttendanceCalculationUtil', () => {
         tenAmWindow,
       );
       expect(result.isLate).toBe(true);
-      // 10:26:50.574 - 10:00:00 = 26m 50.574s -> rounds to 27 late minutes
-      expect(result.lateMinutes).toBe(27);
+      // 10:26:50.574 - 10:15:00 = 11m 50.574s -> floor -> 11 late minutes
+      expect(result.lateMinutes).toBe(11);
     });
 
     describe('TC-06 — Check-in around shift boundaries', () => {
@@ -410,24 +410,24 @@ describe('AttendanceCalculationUtil', () => {
         expect(result.lateMinutes).toBe(0);
       });
 
-      it('5. beyond late boundary (09:15:01 IST / 03:45:01 UTC) - 15 minutes late from shift start', () => {
+      it('5. beyond late boundary (09:15:01 IST / 03:45:01 UTC) - marked late with 0 completed whole minutes under floor policy', () => {
         const checkIn = new Date('2026-10-15T03:45:01.000Z');
         const result = AttendanceCalculationUtil.calculateLate(
           checkIn,
           shiftWin,
         );
         expect(result.isLate).toBe(true);
-        expect(result.lateMinutes).toBe(15);
+        expect(result.lateMinutes).toBe(0);
       });
 
-      it('5b. beyond late boundary (09:20:00 IST / 03:50:00 UTC) - 20 minutes late from shift start', () => {
+      it('5b. beyond late boundary (09:20:00 IST / 03:50:00 UTC) - 5 minutes late beyond grace end', () => {
         const checkIn = new Date('2026-10-15T03:50:00.000Z');
         const result = AttendanceCalculationUtil.calculateLate(
           checkIn,
           shiftWin,
         );
         expect(result.isLate).toBe(true);
-        expect(result.lateMinutes).toBe(20);
+        expect(result.lateMinutes).toBe(5);
       });
 
       it('should respect dynamic configuration if gracePeriodMinutes is 0', () => {
@@ -453,7 +453,7 @@ describe('AttendanceCalculationUtil', () => {
           ),
         ).toEqual({ isLate: false, lateMinutes: 0 });
 
-        // 1s after start: late immediately because grace is 0
+        // 1s after start: marked late immediately with 0 completed whole minutes under floor policy
         expect(
           AttendanceCalculationUtil.calculateLate(
             new Date('2026-10-15T03:30:01.000Z'),
@@ -556,11 +556,11 @@ describe('AttendanceCalculationUtil', () => {
       expect(total).toBe(60);
     });
 
-    it('should calculate total break minutes with rounding for unrounded sessions', () => {
+    it('should calculate total break minutes using FLOOR rounding for incomplete-minute sessions', () => {
       const breaks = [
         {
           startTime: new Date('2026-10-27T05:05:03.640Z'), // 10:35:03 IST
-          endTime: new Date('2026-10-27T05:08:58.562Z'), // 10:38:58 IST (3m 55s -> rounds to 4m)
+          endTime: new Date('2026-10-27T05:08:58.562Z'), // 10:38:58 IST (3m 54.922s -> floor -> 3m)
           durationMinutes: null,
           type: BreakType.LUNCH,
         },
@@ -568,12 +568,12 @@ describe('AttendanceCalculationUtil', () => {
 
       const total =
         AttendanceCalculationUtil.calculateTotalBreakMinutes(breaks);
-      expect(total).toBe(4);
+      expect(total).toBe(3);
     });
   });
 
   describe('calculateDurationMinutes and calculateDurationSeconds', () => {
-    it('should round 3 minutes 55 seconds to 4 minutes (prevent downward truncation bias)', () => {
+    it('should floor 3 minutes 54.922 seconds to 3 completed minutes', () => {
       // 10:35:03.640 IST -> 05:05:03.640 UTC
       const start = new Date('2026-10-27T05:05:03.640Z');
       // 10:38:58.562 IST -> 05:08:58.562 UTC (3m 54.922s)
@@ -582,10 +582,10 @@ describe('AttendanceCalculationUtil', () => {
         start,
         end,
       );
-      expect(minutes).toBe(4);
+      expect(minutes).toBe(3);
     });
 
-    it('should round 3 minutes 10 seconds to 3 minutes', () => {
+    it('should floor 3 minutes 10 seconds to 3 completed minutes', () => {
       const start = new Date('2026-10-27T05:00:00.000Z');
       const end = new Date('2026-10-27T05:03:10.000Z');
       const minutes = AttendanceCalculationUtil.calculateDurationMinutes(
@@ -595,14 +595,14 @@ describe('AttendanceCalculationUtil', () => {
       expect(minutes).toBe(3);
     });
 
-    it('should calculate duration in seconds correctly', () => {
+    it('should floor duration in seconds to completed whole seconds', () => {
       const start = new Date('2026-10-27T05:05:03.640Z');
       const end = new Date('2026-10-27T05:08:58.562Z');
       const seconds = AttendanceCalculationUtil.calculateDurationSeconds(
         start,
         end,
       );
-      expect(seconds).toBe(235);
+      expect(seconds).toBe(234);
     });
   });
 
@@ -984,12 +984,12 @@ describe('AttendanceCalculationUtil', () => {
       expect(win.shiftStart.toISOString()).toBe('2026-10-15T00:30:00.000Z');
       expect(win.shiftEnd.toISOString()).toBe('2026-10-15T08:30:00.000Z');
 
-      // 06:25 IST (00:55 UTC) -> late by 25m
+      // 06:25 IST (00:55 UTC) -> 10m beyond 06:15 grace end
       const late = AttendanceCalculationUtil.calculateLate(
         new Date('2026-10-15T00:55:00.000Z'),
         win,
       );
-      expect(late).toEqual({ isLate: true, lateMinutes: 25 });
+      expect(late).toEqual({ isLate: true, lateMinutes: 10 });
 
       // 13:30 IST (08:00 UTC) -> early departure by 30m
       const early = AttendanceCalculationUtil.calculateEarlyDeparture(
@@ -1122,6 +1122,795 @@ describe('AttendanceCalculationUtil', () => {
         'Asia/Kolkata',
       );
       expect(nightCutoff.toISOString()).toBe('2026-10-16T06:30:00.000Z'); // 2026-10-16 12:00 IST
+    });
+  });
+
+  describe('09:30-18:30 (30m grace, 60m break, 480m full, 240m half) Regression Matrix & Break Validation', () => {
+    const day0930Shift: ShiftCalculationParams & {
+      breakDurationMinutes: number;
+    } = {
+      startTime: '09:30',
+      endTime: '18:30',
+      isOvernight: false,
+      gracePeriodMinutes: 30,
+      breakDurationMinutes: 60,
+      minWorkMinutesForFullDay: 480,
+      minWorkMinutesForHalfDay: 240,
+      overtimeThresholdMinutes: 480,
+    };
+    const dateStr = '2026-12-16';
+    const shiftWindow = AttendanceCalculationUtil.getShiftWindow(
+      dateStr,
+      day0930Shift,
+      'Asia/Kolkata',
+    );
+    const ist = (hhmmss: string) => new Date(`${dateStr}T${hhmmss}+05:30`);
+
+    it.each([
+      ['09:29:00', false, 0],
+      ['09:30:00', false, 0],
+      ['09:45:00', false, 0],
+      ['09:59:59', false, 0],
+      ['10:00:00', false, 0],
+      ['10:00:30', true, 0],
+      ['10:00:59', true, 0],
+      ['10:01:00', true, 1],
+      ['10:01:40', true, 1],
+      ['10:05:00', true, 5],
+      ['10:15:00', true, 15],
+      ['10:30:00', true, 30],
+      ['10:31:00', true, 31],
+      ['11:00:00', true, 60],
+      ['12:30:00', true, 150],
+      ['12:30:40', true, 150],
+    ])(
+      'computes grace-adjusted floor lateMinutes for %s check-in -> isLate=%s, lateMinutes=%i',
+      (timeStr, expectedIsLate, expectedLateMinutes) => {
+        const res = AttendanceCalculationUtil.calculateLate(
+          ist(timeStr),
+          shiftWindow,
+        );
+        expect(res).toEqual({
+          isLate: expectedIsLate,
+          lateMinutes: expectedLateMinutes,
+        });
+      },
+    );
+
+    it.each([
+      {
+        label: '09:30-18:30, 60m break -> PRESENT, 0m late',
+        inTime: '09:30:00',
+        outTime: '18:30:00',
+        breakMin: 60,
+        status: AttendanceStatus.PRESENT,
+        isLate: false,
+        lateMinutes: 0,
+        totalWork: 480,
+        effectiveBreak: 60,
+        actualWork: 480,
+        earlyMin: 0,
+        otMin: 0,
+      },
+      {
+        label: '10:00-19:00, 60m break -> PRESENT, not late',
+        inTime: '10:00:00',
+        outTime: '19:00:00',
+        breakMin: 60,
+        status: AttendanceStatus.PRESENT,
+        isLate: false,
+        lateMinutes: 0,
+        totalWork: 480,
+        effectiveBreak: 60,
+        actualWork: 480,
+        earlyMin: 0,
+        otMin: 0,
+      },
+      {
+        label: '10:01-18:30, 60m break -> HALF_DAY (449m), 1m late',
+        inTime: '10:01:00',
+        outTime: '18:30:00',
+        breakMin: 60,
+        status: AttendanceStatus.HALF_DAY,
+        isLate: true,
+        lateMinutes: 1,
+        totalWork: 449,
+        effectiveBreak: 60,
+        actualWork: 449,
+        earlyMin: 0,
+        otMin: 0,
+      },
+      {
+        label: '10:01-19:01, 60m break -> PRESENT (480m), 1m late',
+        inTime: '10:01:00',
+        outTime: '19:01:00',
+        breakMin: 60,
+        status: AttendanceStatus.PRESENT,
+        isLate: true,
+        lateMinutes: 1,
+        totalWork: 480,
+        effectiveBreak: 60,
+        actualWork: 480,
+        earlyMin: 0,
+        otMin: 0,
+      },
+      {
+        label: '10:01-18:01, 60m break -> HALF_DAY (420m), 1m late, 29m early',
+        inTime: '10:01:00',
+        outTime: '18:01:00',
+        breakMin: 60,
+        status: AttendanceStatus.HALF_DAY,
+        isLate: true,
+        lateMinutes: 1,
+        totalWork: 420,
+        effectiveBreak: 60,
+        actualWork: 420,
+        earlyMin: 29,
+        otMin: 0,
+      },
+      {
+        label:
+          '10:01-19:01, 0m break -> PRESENT (480m via 60m policy floor, actualWork 540m), 1m late',
+        inTime: '10:01:00',
+        outTime: '19:01:00',
+        breakMin: 0,
+        status: AttendanceStatus.PRESENT,
+        isLate: true,
+        lateMinutes: 1,
+        totalWork: 480,
+        effectiveBreak: 60,
+        actualWork: 540,
+        earlyMin: 0,
+        otMin: 0,
+      },
+      {
+        label: '10:01-19:01, 90m break -> HALF_DAY (450m), 1m late',
+        inTime: '10:01:00',
+        outTime: '19:01:00',
+        breakMin: 90,
+        status: AttendanceStatus.HALF_DAY,
+        isLate: true,
+        lateMinutes: 1,
+        totalWork: 450,
+        effectiveBreak: 90,
+        actualWork: 450,
+        earlyMin: 0,
+        otMin: 0,
+      },
+    ])('$label', (tc) => {
+      const checkInTime = ist(tc.inTime);
+      const checkOutTime = ist(tc.outTime);
+      const late = AttendanceCalculationUtil.calculateLate(
+        checkInTime,
+        shiftWindow,
+      );
+      const metrics =
+        AttendanceCalculationUtil.evaluateCompletedAttendanceMetrics({
+          checkInTime,
+          checkOutTime,
+          shiftWindow,
+          shiftParams: day0930Shift,
+          recordedBreakMinutes: tc.breakMin,
+          breakPolicy: 'SHIFT_BASELINE_FLOOR',
+        });
+
+      expect(late).toEqual({ isLate: tc.isLate, lateMinutes: tc.lateMinutes });
+      expect(metrics.status).toBe(tc.status);
+      expect(metrics.totalBreakMinutes).toBe(tc.breakMin);
+      expect(metrics.effectiveBreakMinutes).toBe(tc.effectiveBreak);
+      expect(metrics.actualWorkMinutes).toBe(tc.actualWork);
+      expect(metrics.totalWorkMinutes).toBe(tc.totalWork);
+      expect(metrics.earlyDepartureMinutes).toBe(tc.earlyMin);
+      expect(metrics.overtimeMinutes).toBe(tc.otMin);
+    });
+
+    it('classifies exact work threshold boundaries: 480=PRESENT, 479=HALF_DAY, 240=HALF_DAY, 239=INCOMPLETE', () => {
+      expect(
+        AttendanceCalculationUtil.determineAttendanceStatus(480, day0930Shift),
+      ).toBe(AttendanceStatus.PRESENT);
+      expect(
+        AttendanceCalculationUtil.determineAttendanceStatus(479, day0930Shift),
+      ).toBe(AttendanceStatus.HALF_DAY);
+      expect(
+        AttendanceCalculationUtil.determineAttendanceStatus(240, day0930Shift),
+      ).toBe(AttendanceStatus.HALF_DAY);
+      expect(
+        AttendanceCalculationUtil.determineAttendanceStatus(239, day0930Shift),
+      ).toBe(AttendanceStatus.INCOMPLETE);
+    });
+
+    it('aggregates multiple breaks in exact milliseconds before applying FLOOR (3m20s + 3m20s = 6m40s -> 6m)', () => {
+      const total = AttendanceCalculationUtil.calculateBreakDurations([
+        {
+          startTime: new Date('2026-12-16T06:00:00.000Z'),
+          endTime: new Date('2026-12-16T06:03:20.000Z'),
+          durationMinutes: 3,
+        },
+        {
+          startTime: new Date('2026-12-16T08:00:00.000Z'),
+          endTime: new Date('2026-12-16T08:03:20.000Z'),
+          durationMinutes: 3,
+        },
+      ]);
+      expect(total.totalBreakSeconds).toBe(400);
+      expect(total.totalBreakMinutes).toBe(6);
+    });
+
+    it('finalizeBreaksForCompletion handles open, equal, invalid, overlapping, multiple-open, and idempotent re-evaluation', () => {
+      const checkout = ist('19:01:00');
+
+      const singleOpen = AttendanceCalculationUtil.finalizeBreaksForCompletion(
+        [{ startTime: ist('17:31:00'), endTime: null, durationMinutes: null }],
+        checkout,
+      );
+      expect(singleOpen.ok).toBe(true);
+      if (singleOpen.ok) {
+        expect(singleOpen.hadOpenBreak).toBe(true);
+        expect(singleOpen.breaks[0].endTime).toEqual(checkout);
+        expect(singleOpen.breaks[0].durationMinutes).toBe(90);
+
+        const idempotent =
+          AttendanceCalculationUtil.finalizeBreaksForCompletion(
+            singleOpen.breaks,
+            checkout,
+          );
+        expect(idempotent).toEqual({
+          ok: true,
+          hadOpenBreak: false,
+          breaks: singleOpen.breaks,
+        });
+      }
+
+      const equalStart = AttendanceCalculationUtil.finalizeBreaksForCompletion(
+        [{ startTime: checkout, endTime: null, durationMinutes: null }],
+        checkout,
+      );
+      expect(equalStart.ok).toBe(true);
+      if (equalStart.ok) {
+        expect(equalStart.breaks[0].durationMinutes).toBe(0);
+      }
+
+      expect(
+        AttendanceCalculationUtil.finalizeBreaksForCompletion(
+          [
+            {
+              startTime: ist('19:05:00'),
+              endTime: null,
+              durationMinutes: null,
+            },
+          ],
+          checkout,
+        ),
+      ).toEqual({ ok: false, reason: 'CHECKOUT_BEFORE_BREAK_START' });
+
+      expect(
+        AttendanceCalculationUtil.finalizeBreaksForCompletion(
+          [
+            {
+              startTime: ist('13:00:00'),
+              endTime: null,
+              durationMinutes: null,
+            },
+            {
+              startTime: ist('15:00:00'),
+              endTime: null,
+              durationMinutes: null,
+            },
+          ],
+          checkout,
+        ),
+      ).toEqual({ ok: false, reason: 'MULTIPLE_OPEN_BREAKS' });
+
+      expect(
+        AttendanceCalculationUtil.finalizeBreaksForCompletion(
+          [
+            {
+              startTime: ist('13:00:00'),
+              endTime: ist('14:00:00'),
+              durationMinutes: 60,
+            },
+            {
+              startTime: ist('13:30:00'),
+              endTime: ist('14:30:00'),
+              durationMinutes: 60,
+            },
+          ],
+          checkout,
+        ),
+      ).toEqual({ ok: false, reason: 'OVERLAPPING_BREAKS' });
+
+      expect(
+        AttendanceCalculationUtil.finalizeBreaksForCompletion(
+          [
+            {
+              startTime: ist('14:00:00'),
+              endTime: ist('13:00:00'),
+              durationMinutes: 0,
+            },
+          ],
+          checkout,
+        ),
+      ).toEqual({ ok: false, reason: 'INVALID_BREAK_INTERVAL' });
+    });
+  });
+
+  describe('Phase 7A — Overnight Shift, Multiple Timezones & DST Floor Late Calculation', () => {
+    it('applies floor lateMinutes accurately across midnight on overnight shifts', () => {
+      const nightShift: ShiftCalculationParams = {
+        startTime: '22:00',
+        endTime: '07:00',
+        isOvernight: true,
+        gracePeriodMinutes: 15,
+        minWorkMinutesForFullDay: 480,
+        minWorkMinutesForHalfDay: 240,
+        overtimeThresholdMinutes: 480,
+      };
+      const win = AttendanceCalculationUtil.getShiftWindow(
+        '2026-12-16',
+        nightShift,
+        'Asia/Kolkata',
+      );
+      // Grace deadline: 2026-12-16 22:15:00+05:30
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-12-16T22:15:00+05:30'),
+          win,
+        ),
+      ).toEqual({ isLate: false, lateMinutes: 0 });
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-12-16T22:15:59+05:30'),
+          win,
+        ),
+      ).toEqual({ isLate: true, lateMinutes: 0 });
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-12-16T22:16:00+05:30'),
+          win,
+        ),
+      ).toEqual({ isLate: true, lateMinutes: 1 });
+      // Next day 00:30:45 IST -> 2h15m45s past 22:15 -> floor = 135 (not 136)
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-12-17T00:30:45+05:30'),
+          win,
+        ),
+      ).toEqual({ isLate: true, lateMinutes: 135 });
+    });
+
+    it('preserves local grace deadline and floor rounding across timezones and US spring-forward DST', () => {
+      const dayShift: ShiftCalculationParams = {
+        startTime: '09:30',
+        endTime: '18:30',
+        isOvernight: false,
+        gracePeriodMinutes: 30,
+        minWorkMinutesForFullDay: 480,
+        minWorkMinutesForHalfDay: 240,
+        overtimeThresholdMinutes: 480,
+      };
+      // America/New_York spring-forward DST date (2026-03-08: clocks jumped 02:00 EST -> 03:00 EDT; 09:30 is UTC-4)
+      const dstWin = AttendanceCalculationUtil.getShiftWindow(
+        '2026-03-08',
+        dayShift,
+        'America/New_York',
+      );
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-03-08T10:00:00-04:00'),
+          dstWin,
+        ),
+      ).toEqual({ isLate: false, lateMinutes: 0 });
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-03-08T12:30:40-04:00'),
+          dstWin,
+        ),
+      ).toEqual({ isLate: true, lateMinutes: 150 });
+
+      // UTC branch
+      const utcWin = AttendanceCalculationUtil.getShiftWindow(
+        '2026-12-16',
+        dayShift,
+        'UTC',
+      );
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-12-16T10:00:59.999Z'),
+          utcWin,
+        ),
+      ).toEqual({ isLate: true, lateMinutes: 0 });
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-12-16T12:30:40.000Z'),
+          utcWin,
+        ),
+      ).toEqual({ isLate: true, lateMinutes: 150 });
+    });
+  });
+
+  describe('Phase 10 — Complete Attendance FLOOR Rounding Policy Matrix', () => {
+    const dayShift: ShiftCalculationParams & { breakDurationMinutes: number } =
+      {
+        startTime: '09:30',
+        endTime: '18:30',
+        isOvernight: false,
+        gracePeriodMinutes: 30,
+        breakDurationMinutes: 60,
+        minWorkMinutesForFullDay: 480,
+        minWorkMinutesForHalfDay: 240,
+        overtimeThresholdMinutes: 480,
+      };
+    const dateStr = '2026-12-16';
+    const dayWindow = AttendanceCalculationUtil.getShiftWindow(
+      dateStr,
+      dayShift,
+      'Asia/Kolkata',
+    );
+    const ist = (hhmmss: string) => new Date(`${dateStr}T${hhmmss}+05:30`);
+
+    it.each([
+      ['10:00:00.000', false, 0],
+      ['10:00:01.000', true, 0],
+      ['10:00:30.000', true, 0],
+      ['10:00:59.999', true, 0],
+      ['10:01:00.000', true, 1],
+      ['10:01:59.000', true, 1],
+      ['10:02:00.000', true, 2],
+      ['12:30:40.000', true, 150],
+    ])(
+      'Phase 3 Late arrival FLOOR: %s -> isLate=%s, lateMinutes=%i',
+      (t, expectedLate, expectedMin) => {
+        expect(
+          AttendanceCalculationUtil.calculateLate(ist(t), dayWindow),
+        ).toEqual({
+          isLate: expectedLate,
+          lateMinutes: expectedMin,
+        });
+      },
+    );
+
+    it.each([
+      ['18:30:00.000', false, 0],
+      ['18:29:59.000', true, 0],
+      ['18:29:30.000', true, 0],
+      ['18:29:01.000', true, 0],
+      ['18:29:00.000', true, 1],
+      ['14:48:20.879', true, 221],
+      ['18:45:30.000', false, 0],
+    ])(
+      'Phase 4 Early departure FLOOR: %s -> isEarlyDeparture=%s, earlyDepartureMinutes=%i',
+      (t, expectedEarly, expectedMin) => {
+        expect(
+          AttendanceCalculationUtil.calculateEarlyDeparture(ist(t), dayWindow),
+        ).toEqual({
+          isEarlyDeparture: expectedEarly,
+          earlyDepartureMinutes: expectedMin,
+        });
+      },
+    );
+
+    it('Phase 5 Break durations: aggregates exact ms before FLOOR (40s+40s -> 1m; sub-ms boundary 29.6s+29.6s -> 0m; open break ignored; midnight crossing)', () => {
+      expect(
+        AttendanceCalculationUtil.calculateDurationMinutes(
+          ist('11:00:00.000'),
+          ist('11:00:30.000'),
+        ),
+      ).toBe(0);
+      expect(
+        AttendanceCalculationUtil.calculateDurationMinutes(
+          ist('11:00:00.000'),
+          ist('11:00:59.999'),
+        ),
+      ).toBe(0);
+      expect(
+        AttendanceCalculationUtil.calculateDurationMinutes(
+          ist('11:00:00.000'),
+          ist('11:01:00.000'),
+        ),
+      ).toBe(1);
+      expect(
+        AttendanceCalculationUtil.calculateDurationMinutes(
+          ist('11:00:00.000'),
+          ist('11:01:30.000'),
+        ),
+      ).toBe(1);
+
+      // Multiple 40s breaks -> total 80s -> 1 completed minute
+      expect(
+        AttendanceCalculationUtil.calculateBreakDurations([
+          {
+            startTime: ist('11:00:00.000'),
+            endTime: ist('11:00:40.000'),
+            durationMinutes: 0,
+          },
+          {
+            startTime: ist('12:00:00.000'),
+            endTime: ist('12:00:40.000'),
+            durationMinutes: 0,
+          },
+          {
+            startTime: ist('13:00:00.000'),
+            endTime: null, // open break must NOT be included
+            durationMinutes: null,
+          },
+        ]).totalBreakMinutes,
+      ).toBe(1);
+
+      // 29.6s + 29.6s = 59.2s -> must NOT round individual seconds up to 30+30=60s (1m)
+      expect(
+        AttendanceCalculationUtil.calculateBreakDurations([
+          {
+            startTime: ist('11:00:00.000'),
+            endTime: ist('11:00:29.600'),
+          },
+          {
+            startTime: ist('12:00:00.000'),
+            endTime: ist('12:00:29.600'),
+          },
+        ]).totalBreakMinutes,
+      ).toBe(0);
+
+      // Break crossing midnight: 23:55:20 -> 00:05:10 next day = 9m 50s -> 9m
+      expect(
+        AttendanceCalculationUtil.calculateBreakDurations([
+          {
+            startTime: new Date('2026-12-16T23:55:20+05:30'),
+            endTime: new Date('2026-12-17T00:05:10+05:30'),
+          },
+        ]).totalBreakMinutes,
+      ).toBe(9);
+    });
+
+    it('Phase 6 & 4 Combined Sub-Second Worked Example (338.257s gross - 222.263s break = 115.994s net)', () => {
+      const checkIn = ist('14:42:42.622');
+      const breakStart = ist('14:44:12.493');
+      const breakEnd = ist('14:47:54.756');
+      const checkOut = ist('14:48:20.879');
+
+      const metrics =
+        AttendanceCalculationUtil.evaluateCompletedAttendanceMetrics({
+          checkInTime: checkIn,
+          checkOutTime: checkOut,
+          shiftWindow: dayWindow,
+          shiftParams: dayShift,
+          breaks: [{ startTime: breakStart, endTime: breakEnd }],
+          breakPolicy: 'SHIFT_BASELINE_FLOOR',
+        });
+
+      expect(metrics.totalBreakMinutes).toBe(3); // 222.263s -> floor 3
+      expect(metrics.effectiveBreakMinutes).toBe(3);
+      expect(metrics.actualWorkMinutes).toBe(1); // 115.994s -> floor 1
+      expect(metrics.totalWorkMinutes).toBe(1);
+      expect(metrics.earlyDepartureMinutes).toBe(221); // 18:30:00 - 14:48:20.879 = 221m 39.121s -> 221
+      expect(metrics.isEarlyDeparture).toBe(true);
+      expect(metrics.overtimeMinutes).toBe(0);
+      expect(metrics.status).toBe(AttendanceStatus.INCOMPLETE);
+    });
+
+    it('Phase 6 & 8 Working duration & threshold boundaries: prevents 239m59s -> 240m HALF_DAY and 479m59s -> 480m PRESENT', () => {
+      const runSimple = (durationMs: number, breakMs = 0) => {
+        const start = ist('09:30:00.000');
+        const end = new Date(start.getTime() + durationMs + breakMs);
+        const breaks =
+          breakMs > 0
+            ? [
+                {
+                  startTime: new Date(start.getTime() + 60 * 60 * 1000),
+                  endTime: new Date(start.getTime() + 60 * 60 * 1000 + breakMs),
+                },
+              ]
+            : [];
+        return AttendanceCalculationUtil.evaluateCompletedAttendanceMetrics({
+          checkInTime: start,
+          checkOutTime: end,
+          shiftWindow: dayWindow,
+          shiftParams: dayShift,
+          breaks,
+          breakPolicy: 'ACTUAL_RECORDED_ONLY',
+        });
+      };
+
+      expect(runSimple(45_000).totalWorkMinutes).toBe(0);
+      expect(runSimple(59_999).totalWorkMinutes).toBe(0);
+      expect(runSimple(60_000).totalWorkMinutes).toBe(1);
+      expect(runSimple(90_000).totalWorkMinutes).toBe(1);
+
+      // Avoid intermediate second-rounding promotion: 179.6s gross - 59.7s break = 119.9s net -> 1m (not 2m)
+      expect(runSimple(119_900, 59_700).totalWorkMinutes).toBe(1);
+
+      const belowHalf = runSimple(239 * 60_000 + 59_999);
+      expect(belowHalf.totalWorkMinutes).toBe(239);
+      expect(belowHalf.status).toBe(AttendanceStatus.INCOMPLETE);
+
+      const exactHalf = runSimple(240 * 60_000);
+      expect(exactHalf.totalWorkMinutes).toBe(240);
+      expect(exactHalf.status).toBe(AttendanceStatus.HALF_DAY);
+
+      const belowFull = runSimple(479 * 60_000 + 59_999);
+      expect(belowFull.totalWorkMinutes).toBe(479);
+      expect(belowFull.status).toBe(AttendanceStatus.HALF_DAY);
+
+      const exactFull = runSimple(480 * 60_000);
+      expect(exactFull.totalWorkMinutes).toBe(480);
+      expect(exactFull.status).toBe(AttendanceStatus.PRESENT);
+    });
+
+    it('Phase 7 Overtime FLOOR: below, exact, +1s, +59s, +60s, +15m45s, and overnight shift OT', () => {
+      const checkIn = ist('09:30:00.000');
+      const runWithGrossAnd60mBreak = (workPlusBreakMs: number) =>
+        AttendanceCalculationUtil.calculateWorkAndOvertime(
+          checkIn,
+          new Date(checkIn.getTime() + workPlusBreakMs + 60 * 60_000),
+          60,
+          480,
+        );
+
+      expect(
+        runWithGrossAnd60mBreak(479 * 60_000 + 59_000).overtimeMinutes,
+      ).toBe(0);
+      expect(runWithGrossAnd60mBreak(480 * 60_000).overtimeMinutes).toBe(0);
+      expect(
+        runWithGrossAnd60mBreak(480 * 60_000 + 1_000).overtimeMinutes,
+      ).toBe(0);
+      expect(
+        runWithGrossAnd60mBreak(480 * 60_000 + 59_999).overtimeMinutes,
+      ).toBe(0);
+      expect(runWithGrossAnd60mBreak(481 * 60_000).overtimeMinutes).toBe(1);
+      expect(
+        runWithGrossAnd60mBreak(495 * 60_000 + 45_000).overtimeMinutes,
+      ).toBe(15);
+      expect(
+        runWithGrossAnd60mBreak(545 * 60_000 + 50_000).overtimeMinutes,
+      ).toBe(65);
+
+      // Overnight shift 22:00-07:00 with 60m SHIFT_BASELINE_FLOOR and checkout 08:15:40 next day -> 615m40s gross - 60m = 555m40s -> 75m OT
+      const nightShift: ShiftCalculationParams & {
+        breakDurationMinutes: number;
+      } = {
+        startTime: '22:00',
+        endTime: '07:00',
+        isOvernight: true,
+        gracePeriodMinutes: 15,
+        breakDurationMinutes: 60,
+        minWorkMinutesForFullDay: 480,
+        minWorkMinutesForHalfDay: 240,
+        overtimeThresholdMinutes: 480,
+      };
+      const nightWindow = AttendanceCalculationUtil.getShiftWindow(
+        dateStr,
+        nightShift,
+        'Asia/Kolkata',
+      );
+      const nightMetrics =
+        AttendanceCalculationUtil.evaluateCompletedAttendanceMetrics({
+          checkInTime: new Date('2026-12-16T22:00:00.000+05:30'),
+          checkOutTime: new Date('2026-12-17T08:15:40.000+05:30'),
+          shiftWindow: nightWindow,
+          shiftParams: nightShift,
+          breaks: [],
+          breakPolicy: 'SHIFT_BASELINE_FLOOR',
+        });
+      expect(nightMetrics.totalWorkMinutes).toBe(555);
+      expect(nightMetrics.overtimeMinutes).toBe(75);
+      expect(nightMetrics.status).toBe(AttendanceStatus.PRESENT);
+    });
+  });
+
+  describe('General Day Shift (09:30–18:30, 30m grace) + Zero Grace + Overnight + Timezone Late Matrix', () => {
+    const generalShift: ShiftCalculationParams = {
+      startTime: '09:30',
+      endTime: '18:30',
+      isOvernight: false,
+      gracePeriodMinutes: 30,
+      minWorkMinutesForFullDay: 480,
+      minWorkMinutesForHalfDay: 240,
+      overtimeThresholdMinutes: 480,
+    };
+
+    const windowIst = AttendanceCalculationUtil.getShiftWindow(
+      '2026-12-16',
+      generalShift,
+      'Asia/Kolkata',
+    );
+
+    it.each([
+      ['09:30:00', false, 0],
+      ['09:45:00', false, 0],
+      ['10:00:00', false, 0],
+      ['10:00:30', true, 0],
+      ['10:01:00', true, 1],
+      ['10:05:00', true, 5],
+      ['10:14:00', true, 14],
+      ['11:00:00', true, 60],
+      ['13:12:00', true, 192],
+    ])(
+      'computes grace-adjusted FLOOR lateMinutes for %s IST -> isLate=%s, lateMinutes=%i',
+      (timeStr, expectedIsLate, expectedMinutes) => {
+        const checkIn = new Date(`2026-12-16T${timeStr}+05:30`);
+        expect(
+          AttendanceCalculationUtil.calculateLate(checkIn, windowIst),
+        ).toEqual({
+          isLate: expectedIsLate,
+          lateMinutes: expectedMinutes,
+        });
+      },
+    );
+
+    it('handles zero grace period (gracePeriodMinutes = 0)', () => {
+      const zeroGraceWindow = AttendanceCalculationUtil.getShiftWindow(
+        '2026-12-16',
+        { ...generalShift, gracePeriodMinutes: 0 },
+        'Asia/Kolkata',
+      );
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-12-16T09:30:00+05:30'),
+          zeroGraceWindow,
+        ),
+      ).toEqual({ isLate: false, lateMinutes: 0 });
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-12-16T09:31:00+05:30'),
+          zeroGraceWindow,
+        ),
+      ).toEqual({ isLate: true, lateMinutes: 1 });
+    });
+
+    it('handles overnight shift (22:00–07:00, 30m grace) across midnight', () => {
+      const nightWindow = AttendanceCalculationUtil.getShiftWindow(
+        '2026-12-16',
+        {
+          ...generalShift,
+          startTime: '22:00',
+          endTime: '07:00',
+          isOvernight: true,
+        },
+        'Asia/Kolkata',
+      );
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-12-16T22:30:00+05:30'),
+          nightWindow,
+        ),
+      ).toEqual({ isLate: false, lateMinutes: 0 });
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-12-16T23:30:00+05:30'),
+          nightWindow,
+        ),
+      ).toEqual({ isLate: true, lateMinutes: 60 });
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-12-17T00:15:00+05:30'),
+          nightWindow,
+        ),
+      ).toEqual({ isLate: true, lateMinutes: 105 });
+    });
+
+    it('respects branch timezones (America/New_York and UTC)', () => {
+      const nyWindow = AttendanceCalculationUtil.getShiftWindow(
+        '2026-12-16',
+        generalShift,
+        'America/New_York',
+      );
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-12-16T10:05:00-05:00'),
+          nyWindow,
+        ),
+      ).toEqual({ isLate: true, lateMinutes: 5 });
+
+      const utcWindow = AttendanceCalculationUtil.getShiftWindow(
+        '2026-12-16',
+        generalShift,
+        'UTC',
+      );
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-12-16T11:00:00.000Z'),
+          utcWindow,
+        ),
+      ).toEqual({ isLate: true, lateMinutes: 60 });
     });
   });
 });

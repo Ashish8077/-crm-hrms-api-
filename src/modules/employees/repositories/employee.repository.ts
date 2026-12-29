@@ -20,6 +20,7 @@ import { buildPaginationMeta } from '../../../common/pagination/pagination.util'
 import {
   ActiveEmploymentStatuses,
   EmploymentStatus,
+  EmploymentType,
   normalizeEmployeeCode,
 } from '../constants/employee.constant';
 import {
@@ -41,6 +42,37 @@ export interface PayrollAttendanceEmployeeProjection {
   branchId: Types.ObjectId;
   departmentId: Types.ObjectId;
   designationId: Types.ObjectId;
+}
+
+export interface ManagerTeamRosterProjection {
+  _id: Types.ObjectId;
+  employeeCode: string;
+  firstName: string;
+  lastName: string;
+  workEmail: string;
+  departmentId?: Types.ObjectId | null;
+  designationId?: Types.ObjectId | null;
+  branchId?: Types.ObjectId | null;
+  teamId?: Types.ObjectId | null;
+  employmentStatus: EmploymentStatus;
+  employmentType: EmploymentType;
+  dateOfJoining: Date;
+}
+
+export interface ManagerTeamProfileProjection extends ManagerTeamRosterProjection {
+  shiftId?: Types.ObjectId | null;
+  isRemoteAllowed?: boolean;
+}
+
+export interface TodayAttendanceEligibleEmployeeProjection {
+  _id: Types.ObjectId;
+  branchId?: Types.ObjectId | null;
+  shiftId?: Types.ObjectId | null;
+  employmentStatus: EmploymentStatus;
+  dateOfJoining: Date;
+  lastWorkingDate?: Date | null;
+  terminationDate?: Date | null;
+  resignationDate?: Date | null;
 }
 
 @Injectable()
@@ -722,6 +754,7 @@ export class EmployeeRepository {
       typeof managerId === 'string' ? new Types.ObjectId(managerId) : managerId;
     const query = this.employeeModel.exists({
       reportingManagerId: targetManagerId,
+      _id: { $ne: targetManagerId },
       employmentStatus: { $in: ActiveEmploymentStatuses },
       deletedAt: null,
     });
@@ -730,6 +763,209 @@ export class EmployeeRepository {
     }
     const found = await query.exec();
     return Boolean(found);
+  }
+
+  /**
+   * Aggregates direct-report counts for a manager across lifecycle statuses
+   * in a single indexed query via `ix_employees_manager_status_deleted`.
+   * Separates reporting-relationship total (all non-deleted direct reports) from
+   * operationally active team members (`ACTIVE` | `PROBATION` | `NOTICE_PERIOD`).
+   */
+  async getDirectReportOverview(
+    managerId: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<{
+    totalDirectReports: number;
+    activeTeamMembers: number;
+    pendingApprovalEmployees: number;
+    separatedEmployees: number;
+  }> {
+    const targetManagerId =
+      typeof managerId === 'string' ? new Types.ObjectId(managerId) : managerId;
+
+    const aggregate = this.employeeModel.aggregate<{
+      _id: EmploymentStatus;
+      count: number;
+    }>([
+      {
+        $match: {
+          reportingManagerId: targetManagerId,
+          _id: { $ne: targetManagerId },
+          deletedAt: null,
+        },
+      },
+      {
+        $group: {
+          _id: '$employmentStatus',
+          count: { $sum: 1 },
+        },
+      },
+    ]);
+    if (session) {
+      aggregate.session(session);
+    }
+    const rows = await aggregate.exec();
+
+    let totalDirectReports = 0;
+    let activeTeamMembers = 0;
+    let pendingApprovalEmployees = 0;
+    let separatedEmployees = 0;
+
+    for (const row of rows) {
+      const count = Number(row.count || 0);
+      totalDirectReports += count;
+      if (ActiveEmploymentStatuses.includes(row._id)) {
+        activeTeamMembers += count;
+      } else if (row._id === EmploymentStatus.PENDING_APPROVAL) {
+        pendingApprovalEmployees += count;
+      } else if (
+        row._id === EmploymentStatus.RESIGNED ||
+        row._id === EmploymentStatus.TERMINATED
+      ) {
+        separatedEmployees += count;
+      }
+    }
+
+    return {
+      totalDirectReports,
+      activeTeamMembers,
+      pendingApprovalEmployees,
+      separatedEmployees,
+    };
+  }
+
+  /**
+   * Checks whether the manager has at least one non-deleted direct report
+   * regardless of employment status (excluding self-references).
+   */
+  async hasDirectReports(
+    managerId: Types.ObjectId | string,
+    session?: ClientSession,
+  ): Promise<boolean> {
+    const targetManagerId =
+      typeof managerId === 'string' ? new Types.ObjectId(managerId) : managerId;
+    const query = this.employeeModel.exists({
+      reportingManagerId: targetManagerId,
+      _id: { $ne: targetManagerId },
+      deletedAt: null,
+    });
+    if (session) {
+      query.session(session);
+    }
+    const found = await query.exec();
+    return Boolean(found);
+  }
+
+  /**
+   * Returns paginated, allowlisted direct-report roster items strictly scoped
+   * to the manager using `ix_employees_manager_status_deleted`.
+   */
+  async findDirectReportsPaginated(
+    managerId: Types.ObjectId | string,
+    options: {
+      page?: number;
+      limit?: number;
+      search?: string;
+      employmentStatus?: EmploymentStatus;
+      departmentId?: string;
+    } = {},
+  ): Promise<PaginatedResult<ManagerTeamRosterProjection>> {
+    const targetManagerId =
+      typeof managerId === 'string' ? new Types.ObjectId(managerId) : managerId;
+    const page = Math.max(1, options.page ?? 1);
+    const limit = Math.min(100, Math.max(1, options.limit ?? 25));
+
+    const query: Record<string, unknown> = {
+      reportingManagerId: targetManagerId,
+      _id: { $ne: targetManagerId },
+      deletedAt: null,
+    };
+
+    if (options.employmentStatus) {
+      query.employmentStatus = options.employmentStatus;
+    }
+
+    if (options.departmentId && Types.ObjectId.isValid(options.departmentId)) {
+      query.departmentId = new Types.ObjectId(options.departmentId);
+    }
+
+    const searchOrClauses = this.buildSearchOrClauses(options.search, {
+      includeEmail: true,
+    });
+    if (searchOrClauses) {
+      query.$or = searchOrClauses;
+    }
+
+    const [data, total] = await Promise.all([
+      this.employeeModel
+        .find(query)
+        .select(
+          '_id employeeCode firstName lastName workEmail departmentId designationId branchId teamId employmentStatus employmentType dateOfJoining',
+        )
+        .sort({ firstName: 1, lastName: 1, _id: 1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean<ManagerTeamRosterProjection[]>()
+        .exec(),
+      this.employeeModel.countDocuments(query).exec(),
+    ]);
+
+    return {
+      data,
+      meta: buildPaginationMeta(total, page, limit),
+    };
+  }
+
+  /**
+   * Returns distinct non-null department ObjectIds referenced by a manager's
+   * non-deleted direct reports so roster filter options stay manager-scoped.
+   */
+  async findDistinctDirectReportDepartmentIds(
+    managerId: Types.ObjectId | string,
+  ): Promise<Types.ObjectId[]> {
+    const targetManagerId =
+      typeof managerId === 'string' ? new Types.ObjectId(managerId) : managerId;
+    const rawIds = await this.employeeModel
+      .distinct('departmentId', {
+        reportingManagerId: targetManagerId,
+        _id: { $ne: targetManagerId },
+        deletedAt: null,
+      })
+      .exec();
+
+    return rawIds.filter((id): id is Types.ObjectId => Boolean(id));
+  }
+
+  /**
+   * Fetches an allowlisted operational profile projection strictly if the target
+   * is a non-deleted direct report of `managerId` (and not the manager self-record).
+   */
+  async findDirectReportProfileById(
+    managerId: Types.ObjectId | string,
+    employeeId: Types.ObjectId | string,
+  ): Promise<ManagerTeamProfileProjection | null> {
+    const targetManagerId =
+      typeof managerId === 'string' ? new Types.ObjectId(managerId) : managerId;
+    const targetEmployeeId =
+      typeof employeeId === 'string'
+        ? new Types.ObjectId(employeeId)
+        : employeeId;
+
+    if (targetEmployeeId.equals(targetManagerId)) {
+      return null;
+    }
+
+    return this.employeeModel
+      .findOne({
+        _id: targetEmployeeId,
+        reportingManagerId: targetManagerId,
+        deletedAt: null,
+      })
+      .select(
+        '_id employeeCode firstName lastName workEmail departmentId designationId branchId teamId shiftId employmentStatus employmentType dateOfJoining isRemoteAllowed',
+      )
+      .lean<ManagerTeamProfileProjection | null>()
+      .exec();
   }
 
   /**
@@ -811,11 +1047,15 @@ export class EmployeeRepository {
     branchId?: Types.ObjectId | string,
     minDate?: Date,
     session?: ClientSession,
+    employeeIds?: Types.ObjectId[],
   ): Promise<EmployeeLean[]> {
     const query: Record<string, any> = { deletedAt: null };
     if (branchId) {
       query.branchId =
         typeof branchId === 'string' ? new Types.ObjectId(branchId) : branchId;
+    }
+    if (employeeIds && employeeIds.length > 0) {
+      query._id = { $in: employeeIds };
     }
     if (minDate) {
       query.$or = [
@@ -838,6 +1078,25 @@ export class EmployeeRepository {
       mongooseQuery.session(session);
     }
     return mongooseQuery.lean<EmployeeLean[]>().exec();
+  }
+
+  /**
+   * Lightweight projected query for org-wide Today's Attendance Summary.
+   * Fetches only fields needed for shift, timezone, and tenure evaluation.
+   */
+  async findEligibleForTodaySummary(): Promise<
+    TodayAttendanceEligibleEmployeeProjection[]
+  > {
+    return this.employeeModel
+      .find({
+        deletedAt: null,
+        employmentStatus: { $in: ActiveEmploymentStatuses },
+      })
+      .select(
+        '_id branchId shiftId employmentStatus dateOfJoining lastWorkingDate terminationDate resignationDate',
+      )
+      .lean<TodayAttendanceEligibleEmployeeProjection[]>()
+      .exec();
   }
 
   /**
@@ -1123,130 +1382,101 @@ export class EmployeeRepository {
     completed: number;
     pendingInvite: number;
   }> {
-    const rows = await this.employeeModel.aggregate<{
-      awaitingHrApproval: number;
-      inProgress: number;
-      completed: number;
-      pendingInvite: number;
-    }>([
-      { $match: { deletedAt: null } },
-      {
-        $lookup: {
-          from: 'invitation_tokens',
-          let: { empId: '$_id', empStatus: '$onboardingStatus' },
-          pipeline: [
-            {
-              $match: {
-                status: InvitationTokenStatus.PENDING,
-                expiresAt: { $gt: now },
-                $expr: {
-                  $and: [
-                    {
-                      $in: [
-                        '$$empStatus',
-                        [
-                          OnboardingStatus.PENDING_INVITE,
-                          OnboardingStatus.INVITED,
+    const [statusRows, pendingInviteRows] = await Promise.all([
+      this.employeeModel.aggregate<{
+        awaitingHrApproval: number;
+        inProgress: number;
+        completed: number;
+      }>([
+        { $match: { deletedAt: null } },
+        {
+          $group: {
+            _id: null,
+            awaitingHrApproval: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      {
+                        $eq: ['$onboardingStatus', OnboardingStatus.COMPLETED],
+                      },
+                      {
+                        $eq: [
+                          '$employmentStatus',
+                          EmploymentStatus.PENDING_APPROVAL,
                         ],
-                      ],
-                    },
-                    { $eq: ['$employeeId', '$$empId'] },
-                  ],
-                },
+                      },
+                      {
+                        $or: [
+                          { $eq: ['$onboardingChecklist.verifiedAt', null] },
+                          { $not: ['$onboardingChecklist.verifiedAt'] },
+                        ],
+                      },
+                    ],
+                  },
+                  1,
+                  0,
+                ],
               },
             },
-            { $limit: 1 },
-            { $project: { _id: 1 } },
-          ],
-          as: 'activePendingTokens',
-        },
-      },
-      {
-        $group: {
-          _id: null,
-          awaitingHrApproval: {
-            $sum: {
-              $cond: [
-                {
-                  $and: [
-                    { $eq: ['$onboardingStatus', OnboardingStatus.COMPLETED] },
-                    {
-                      $eq: [
-                        '$employmentStatus',
-                        EmploymentStatus.PENDING_APPROVAL,
-                      ],
-                    },
-                    {
-                      $or: [
-                        { $eq: ['$onboardingChecklist.verifiedAt', null] },
-                        { $not: ['$onboardingChecklist.verifiedAt'] },
-                      ],
-                    },
-                  ],
-                },
-                1,
-                0,
-              ],
+            inProgress: {
+              $sum: {
+                $cond: [
+                  { $eq: ['$onboardingStatus', OnboardingStatus.IN_PROGRESS] },
+                  1,
+                  0,
+                ],
+              },
             },
-          },
-          inProgress: {
-            $sum: {
-              $cond: [
-                { $eq: ['$onboardingStatus', OnboardingStatus.IN_PROGRESS] },
-                1,
-                0,
-              ],
-            },
-          },
-          completed: {
-            $sum: {
-              $cond: [
-                { $eq: ['$onboardingStatus', OnboardingStatus.COMPLETED] },
-                1,
-                0,
-              ],
-            },
-          },
-          pendingInvite: {
-            $sum: {
-              $cond: [
-                {
-                  $and: [
-                    {
-                      $in: [
-                        '$onboardingStatus',
-                        [
-                          OnboardingStatus.PENDING_INVITE,
-                          OnboardingStatus.INVITED,
-                        ],
-                      ],
-                    },
-                    { $gt: [{ $size: '$activePendingTokens' }, 0] },
-                  ],
-                },
-                1,
-                0,
-              ],
+            completed: {
+              $sum: {
+                $cond: [
+                  { $eq: ['$onboardingStatus', OnboardingStatus.COMPLETED] },
+                  1,
+                  0,
+                ],
+              },
             },
           },
         },
-      },
+      ]),
+      this.employeeModel.aggregate<{ pendingInvite: number }>([
+        {
+          $match: {
+            deletedAt: null,
+            onboardingStatus: {
+              $in: [OnboardingStatus.PENDING_INVITE, OnboardingStatus.INVITED],
+            },
+          },
+        },
+        {
+          $lookup: {
+            from: 'invitation_tokens',
+            localField: '_id',
+            foreignField: 'employeeId',
+            pipeline: [
+              {
+                $match: {
+                  status: InvitationTokenStatus.PENDING,
+                  expiresAt: { $gt: now },
+                },
+              },
+              { $limit: 1 },
+              { $project: { _id: 1 } },
+            ],
+            as: 'activePendingTokens',
+          },
+        },
+        { $match: { 'activePendingTokens.0': { $exists: true } } },
+        { $count: 'pendingInvite' },
+      ]),
     ]);
 
-    if (!rows || rows.length === 0) {
-      return {
-        awaitingHrApproval: 0,
-        inProgress: 0,
-        completed: 0,
-        pendingInvite: 0,
-      };
-    }
-
     return {
-      awaitingHrApproval: rows[0].awaitingHrApproval || 0,
-      inProgress: rows[0].inProgress || 0,
-      completed: rows[0].completed || 0,
-      pendingInvite: rows[0].pendingInvite || 0,
+      awaitingHrApproval: statusRows[0]?.awaitingHrApproval || 0,
+      inProgress: statusRows[0]?.inProgress || 0,
+      completed: statusRows[0]?.completed || 0,
+      pendingInvite: pendingInviteRows[0]?.pendingInvite || 0,
     };
   }
 }

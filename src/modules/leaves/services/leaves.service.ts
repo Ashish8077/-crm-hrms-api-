@@ -87,6 +87,8 @@ import { CalendarQueryDto } from '../dto/calendar-query.dto';
 import { OrganizationCalendarQueryDto } from '../dto/organization-calendar-query.dto';
 import { PayrollPeriodRepository } from '../../payroll-periods/repositories/payroll-period.repository';
 import { ProcessCarryForwardDto } from '../dto/process-carry-forward.dto';
+import { CrmNotificationsService } from '../../dashboard/services/crm-notifications.service';
+import { NotificationCategory } from '../../tasks/schemas/activity-notification.schema';
 
 export interface ClientMetadata {
   ipAddress: string | null;
@@ -113,6 +115,8 @@ export class LeavesService {
     @InjectConnection() private readonly connection: Connection,
     @Optional() private readonly weeklyOffService?: WeeklyOffService,
     @Optional() private readonly payrollPeriodRepo?: PayrollPeriodRepository,
+    @Optional()
+    private readonly crmNotificationsService?: CrmNotificationsService,
   ) {}
 
   // ===========================================================================
@@ -1326,6 +1330,18 @@ export class LeavesService {
           s,
         );
       });
+
+      await this.crmNotificationsService?.notifyUserSafe({
+        recipientUserId: employee.userId,
+        actorUserId: actorId,
+        category: NotificationCategory.LEAVE_BALANCE_UPDATED,
+        title: `Leave Allocated (${dto.year})`,
+        message: `${dto.days} day(s) of ${leaveType.name} allocated for ${dto.year}.`,
+        entityType: 'LeaveBalance',
+        entityId: balance._id,
+        idempotencyKey: `leave:alloc:${balance._id.toString()}`,
+      });
+
       return [balance];
     } catch (error: unknown) {
       if (this.isMongoDuplicateKeyError(error)) {
@@ -1521,6 +1537,18 @@ export class LeavesService {
           s,
         );
       });
+
+      await this.crmNotificationsService?.notifyUserSafe({
+        recipientUserId: employee.userId,
+        actorUserId: actorId,
+        category: NotificationCategory.LEAVE_BALANCE_UPDATED,
+        title: `Leave Balance Updated (${dto.year})`,
+        message: `Your ${leaveType.name} balance for ${dto.year} was ${dto.adjustmentType === 'CREDIT' ? 'credited' : 'debited'} by ${dto.days} day(s).`,
+        entityType: 'LeaveBalance',
+        entityId: updatedBalance._id,
+        idempotencyKey: `leave:adj:${updatedBalance._id.toString()}:${updatedBalance.updatedAt?.getTime() ?? Date.now()}`,
+      });
+
       return updatedBalance;
     } finally {
       await session.endSession();
@@ -2036,6 +2064,23 @@ export class LeavesService {
         );
       });
 
+      if (this.crmNotificationsService) {
+        const approvers =
+          await this.crmNotificationsService.resolveManagerAndApproverUserIds({
+            reportingManagerEmployeeId: employee.reportingManagerId,
+            fallbackPermissionKeys: [PermissionKeys.LEAVE_REQUESTS_APPROVE],
+          });
+        await this.crmNotificationsService.notifyManyUsersSafe(approvers, {
+          actorUserId: userId,
+          category: NotificationCategory.LEAVE_REQUEST,
+          title: `Leave Request (${dto.startDate} to ${dto.endDate})`,
+          message: `New leave request (${calcResult.totalDays} day(s)) awaiting review.`,
+          entityType: 'LeaveRequest',
+          entityId: createdRequest._id,
+          idempotencyKey: `leave:req:${createdRequest._id.toString()}`,
+        });
+      }
+
       return createdRequest;
     } finally {
       await session.endSession();
@@ -2289,10 +2334,15 @@ export class LeavesService {
           !currentEmployee.deletedAt &&
           ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus);
         const hasTeamViewPermission = isActiveManager
-          ? await this.authorizationService.hasPermission(
+          ? (await this.authorizationService.hasPermission(
               actorId,
               PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
-            )
+            )) ||
+            (request.status === LeaveRequestStatus.PENDING &&
+              (await this.authorizationService.hasPermission(
+                actorId,
+                PermissionKeys.LEAVE_REQUESTS_VIEW_PENDING_APPROVALS,
+              )))
           : false;
         const isTargetActive = Boolean(
           targetEmployee &&
@@ -2335,6 +2385,17 @@ export class LeavesService {
     }
 
     const currentEmployee = await this.getEmployeeForUser(userId);
+    if (
+      currentEmployee.deletedAt ||
+      (currentEmployee.employmentStatus !== undefined &&
+        !ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus))
+    ) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Active linked employee profile required to view pending leave approvals',
+        HttpStatus.FORBIDDEN,
+      );
+    }
     const page = query.page || 1;
     const limit = query.limit || 20;
 
@@ -2391,6 +2452,87 @@ export class LeavesService {
     };
   }
 
+  /**
+   * Authorizes pending leave approval/rejection without allowing team-scoped
+   * reporting managers to bypass direct-report isolation.
+   * Org-wide override requires legacy admin/edit override permissions OR the
+   * granular decision permission paired with an explicit org-wide leave HR scope permission.
+   */
+  private async resolveLeaveDecisionAuthorization(params: {
+    actorId: Types.ObjectId;
+    currentEmployee: EmployeeLean | null;
+    targetEmployee: EmployeeLean;
+    actionPermission: string;
+  }): Promise<{ isAuthorized: boolean; isReportingManager: boolean }> {
+    const { actorId, currentEmployee, targetEmployee, actionPermission } =
+      params;
+
+    const isActorActive =
+      !currentEmployee ||
+      (!currentEmployee.deletedAt &&
+        ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus));
+    if (!isActorActive) {
+      return { isAuthorized: false, isReportingManager: false };
+    }
+
+    const isTargetOperational = ActiveEmploymentStatuses.includes(
+      targetEmployee.employmentStatus,
+    );
+
+    const isReportingManager = Boolean(
+      currentEmployee &&
+      isTargetOperational &&
+      targetEmployee.reportingManagerId &&
+      targetEmployee.reportingManagerId.toString() ===
+        currentEmployee._id.toString(),
+    );
+
+    const hasLegacyOrgOverride =
+      (await this.authorizationService.hasPermission(
+        actorId,
+        PermissionKeys.LEAVES_APPROVE,
+      )) ||
+      (await this.authorizationService.hasPermission(
+        actorId,
+        PermissionKeys.LEAVE_REQUESTS_EDIT,
+      )) ||
+      (await this.authorizationService.hasPermission(
+        actorId,
+        PermissionKeys.LEAVES_EDIT,
+      ));
+
+    if (hasLegacyOrgOverride) {
+      return { isAuthorized: true, isReportingManager };
+    }
+
+    let hasGranularHrOverride = false;
+    const hasGranularAction = await this.authorizationService.hasPermission(
+      actorId,
+      actionPermission,
+    );
+    if (hasGranularAction) {
+      const orgLeaveHrScopePerms = [
+        PermissionKeys.LEAVE_REQUESTS_VIEW,
+        PermissionKeys.LEAVES_VIEW,
+        PermissionKeys.LEAVE_BALANCES_ALLOCATE,
+        PermissionKeys.LEAVE_BALANCES_ADJUST,
+        PermissionKeys.LEAVE_BALANCES_CARRY_FORWARD,
+        PermissionKeys.LEAVE_CALENDAR_VIEW_ORGANIZATION,
+      ];
+      for (const perm of orgLeaveHrScopePerms) {
+        if (await this.authorizationService.hasPermission(actorId, perm)) {
+          hasGranularHrOverride = true;
+          break;
+        }
+      }
+    }
+
+    return {
+      isAuthorized: isReportingManager || hasGranularHrOverride,
+      isReportingManager,
+    };
+  }
+
   async approveLeave(
     actorId: Types.ObjectId,
     requestId: Types.ObjectId,
@@ -2429,36 +2571,15 @@ export class LeavesService {
       );
     }
 
-    // Guard: Active Actor, Reporting Manager, or Org-Wide HR Override (LEAVES_APPROVE / EDIT)
-    const isActorActive =
-      !currentEmployee ||
-      (!currentEmployee.deletedAt &&
-        ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus));
-
-    const isReportingManager = Boolean(
-      currentEmployee &&
-      isActorActive &&
-      targetEmployee.reportingManagerId &&
-      targetEmployee.reportingManagerId.toString() ===
-        currentEmployee._id.toString(),
-    );
-
-    const hasOrgOverridePermission =
-      isActorActive &&
-      ((await this.authorizationService.hasPermission(
+    const { isAuthorized, isReportingManager } =
+      await this.resolveLeaveDecisionAuthorization({
         actorId,
-        PermissionKeys.LEAVES_APPROVE,
-      )) ||
-        (await this.authorizationService.hasPermission(
-          actorId,
-          PermissionKeys.LEAVE_REQUESTS_EDIT,
-        )) ||
-        (await this.authorizationService.hasPermission(
-          actorId,
-          PermissionKeys.LEAVES_EDIT,
-        )));
+        currentEmployee,
+        targetEmployee,
+        actionPermission: PermissionKeys.LEAVE_REQUESTS_APPROVE,
+      });
 
-    if (!isReportingManager && !hasOrgOverridePermission) {
+    if (!isAuthorized) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
         'Only the assigned reporting manager or authorized HR can approve leave requests',
@@ -2693,6 +2814,18 @@ export class LeavesService {
           s,
         );
       });
+
+      await this.crmNotificationsService?.notifyUserSafe({
+        recipientUserId: targetEmployee.userId,
+        actorUserId: actorId,
+        category: NotificationCategory.LEAVE_REQUEST,
+        title: `Leave Approved (${request.startDate} to ${request.endDate})`,
+        message: `Your leave request (${request.startDate} to ${request.endDate}) has been approved.`,
+        entityType: 'LeaveRequest',
+        entityId: updatedRequest._id,
+        idempotencyKey: `leave:app:${updatedRequest._id.toString()}`,
+      });
+
       return updatedRequest;
     } finally {
       await session.endSession();
@@ -2737,35 +2870,15 @@ export class LeavesService {
       );
     }
 
-    const isActorActive =
-      !currentEmployee ||
-      (!currentEmployee.deletedAt &&
-        ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus));
-
-    const isReportingManager = Boolean(
-      currentEmployee &&
-      isActorActive &&
-      targetEmployee.reportingManagerId &&
-      targetEmployee.reportingManagerId.toString() ===
-        currentEmployee._id.toString(),
-    );
-
-    const hasOrgOverridePermission =
-      isActorActive &&
-      ((await this.authorizationService.hasPermission(
+    const { isAuthorized, isReportingManager } =
+      await this.resolveLeaveDecisionAuthorization({
         actorId,
-        PermissionKeys.LEAVES_APPROVE,
-      )) ||
-        (await this.authorizationService.hasPermission(
-          actorId,
-          PermissionKeys.LEAVE_REQUESTS_EDIT,
-        )) ||
-        (await this.authorizationService.hasPermission(
-          actorId,
-          PermissionKeys.LEAVES_EDIT,
-        )));
+        currentEmployee,
+        targetEmployee,
+        actionPermission: PermissionKeys.LEAVE_REQUESTS_REJECT,
+      });
 
-    if (!isReportingManager && !hasOrgOverridePermission) {
+    if (!isAuthorized) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
         'Only the assigned reporting manager or authorized HR can reject leave requests',
@@ -2836,6 +2949,18 @@ export class LeavesService {
           s,
         );
       });
+
+      await this.crmNotificationsService?.notifyUserSafe({
+        recipientUserId: targetEmployee.userId,
+        actorUserId: actorId,
+        category: NotificationCategory.LEAVE_REQUEST,
+        title: `Leave Rejected (${request.startDate} to ${request.endDate})`,
+        message: `Your leave request (${request.startDate} to ${request.endDate}) was rejected.`,
+        entityType: 'LeaveRequest',
+        entityId: updatedRequest._id,
+        idempotencyKey: `leave:rej:${updatedRequest._id.toString()}`,
+      });
+
       return updatedRequest;
     } finally {
       await session.endSession();
@@ -2976,6 +3101,35 @@ export class LeavesService {
             s,
           );
         });
+
+        if (this.crmNotificationsService) {
+          const approvers =
+            await this.crmNotificationsService.resolveManagerAndApproverUserIds(
+              {
+                reportingManagerEmployeeId: request.reportingManagerId,
+                fallbackPermissionKeys: [PermissionKeys.LEAVE_REQUESTS_APPROVE],
+              },
+            );
+          const notifyIds = [...approvers];
+          if (!isOwner) {
+            const empMap =
+              await this.crmNotificationsService.resolveEmployeeUserIds([
+                request.employeeId,
+              ]);
+            const empUserId = empMap.get(request.employeeId.toString());
+            if (empUserId) notifyIds.push(empUserId);
+          }
+          await this.crmNotificationsService.notifyManyUsersSafe(notifyIds, {
+            actorUserId: userId,
+            category: NotificationCategory.LEAVE_REQUEST,
+            title: `Leave Request Cancelled (${request.startDate} to ${request.endDate})`,
+            message: `Pending leave request (${request.startDate} to ${request.endDate}) was cancelled.`,
+            entityType: 'LeaveRequest',
+            entityId: cancelled._id,
+            idempotencyKey: `leave:cancel:pending:${cancelled._id.toString()}`,
+          });
+        }
+
         return cancelled;
       } finally {
         await session.endSession();
@@ -3061,6 +3215,35 @@ export class LeavesService {
             s,
           );
         });
+
+        if (this.crmNotificationsService) {
+          const approvers =
+            await this.crmNotificationsService.resolveManagerAndApproverUserIds(
+              {
+                reportingManagerEmployeeId: request.reportingManagerId,
+                fallbackPermissionKeys: [PermissionKeys.LEAVE_REQUESTS_APPROVE],
+              },
+            );
+          const notifyIds = [...approvers];
+          if (!isOwner) {
+            const empMap =
+              await this.crmNotificationsService.resolveEmployeeUserIds([
+                request.employeeId,
+              ]);
+            const empUserId = empMap.get(request.employeeId.toString());
+            if (empUserId) notifyIds.push(empUserId);
+          }
+          await this.crmNotificationsService.notifyManyUsersSafe(notifyIds, {
+            actorUserId: userId,
+            category: NotificationCategory.LEAVE_REQUEST,
+            title: `Approved Leave Cancelled (${request.startDate} to ${request.endDate})`,
+            message: `Approved leave (${request.startDate} to ${request.endDate}) was cancelled.`,
+            entityType: 'LeaveRequest',
+            entityId: cancelled._id,
+            idempotencyKey: `leave:cancel:approved:${cancelled._id.toString()}`,
+          });
+        }
+
         return cancelled;
       } finally {
         await session.endSession();
@@ -3128,6 +3311,29 @@ export class LeavesService {
             s,
           );
         });
+
+        if (this.crmNotificationsService) {
+          const approvers =
+            await this.crmNotificationsService.resolveManagerAndApproverUserIds(
+              {
+                reportingManagerEmployeeId: request.reportingManagerId,
+                alwaysIncludePermissionKeys: [
+                  PermissionKeys.LEAVE_BALANCES_ADJUST,
+                  PermissionKeys.LEAVE_REQUESTS_APPROVE,
+                ],
+              },
+            );
+          await this.crmNotificationsService.notifyManyUsersSafe(approvers, {
+            actorUserId: userId,
+            category: NotificationCategory.LEAVE_REQUEST,
+            title: `Leave Cancellation Reconciliation Required`,
+            message: `Leave cancellation requested (${request.startDate} to ${request.endDate}) requires HR reconciliation.`,
+            entityType: 'LeaveRequest',
+            entityId: requested._id,
+            idempotencyKey: `leave:cancel-req:${requested._id.toString()}`,
+          });
+        }
+
         return requested;
       } finally {
         await session.endSession();
@@ -3318,6 +3524,18 @@ export class LeavesService {
             s,
           );
         });
+
+        await this.crmNotificationsService?.notifyUserSafe({
+          recipientUserId: targetEmployee.userId,
+          actorUserId: actorId,
+          category: NotificationCategory.LEAVE_REQUEST,
+          title: `Leave Cancellation Rejected (${request.startDate} to ${request.endDate})`,
+          message: `Your leave cancellation request (${request.startDate} to ${request.endDate}) was rejected.`,
+          entityType: 'LeaveRequest',
+          entityId: rejected._id,
+          idempotencyKey: `leave:reconcile:reject:${rejected._id.toString()}`,
+        });
+
         return rejected;
       } finally {
         await session.endSession();
@@ -3867,6 +4085,18 @@ export class LeavesService {
           s,
         );
       });
+
+      await this.crmNotificationsService?.notifyUserSafe({
+        recipientUserId: targetEmployee.userId,
+        actorUserId: actorId,
+        category: NotificationCategory.LEAVE_REQUEST,
+        title: `Leave Cancellation Reconciled (${request.startDate} to ${request.endDate})`,
+        message: `Your leave cancellation request (${request.startDate} to ${request.endDate}) was reconciled (${totalRefundedDays} day(s) refunded).`,
+        entityType: 'LeaveRequest',
+        entityId: reconciledRequest._id,
+        idempotencyKey: `leave:reconcile:approve:${reconciledRequest._id.toString()}`,
+      });
+
       return reconciledRequest;
     } finally {
       await session.endSession();
@@ -4315,30 +4545,43 @@ export class LeavesService {
       );
     }
 
-    const matchedEmployeeIds = await this.employeeRepo.findIdsByFilter({
-      branchId: query.branchId,
-      departmentId: query.departmentId,
-    });
+    const hasScopeFilter = Boolean(query.branchId || query.departmentId);
+    const matchedEmployeeIds = hasScopeFilter
+      ? await this.employeeRepo.findIdsByFilter({
+          branchId: query.branchId,
+          departmentId: query.departmentId,
+        })
+      : null;
 
-    const [leavesResult, holidays] = await Promise.all([
-      matchedEmployeeIds.length > 0
-        ? this.leaveRequestRepo.findList(
-            {
-              employeeId: { $in: matchedEmployeeIds },
-              startDate: { $lte: query.endDate },
-              endDate: { $gte: query.startDate },
-              status: {
-                $in: [
-                  LeaveRequestStatus.PENDING,
-                  LeaveRequestStatus.APPROVED,
-                  LeaveRequestStatus.CANCELLATION_REQUESTED,
-                ],
-              },
-            },
-            1,
-            5000,
-          )
-        : Promise.resolve({ data: [] }),
+    const calendarFilter: Record<string, unknown> = {
+      ...(matchedEmployeeIds
+        ? { employeeId: { $in: matchedEmployeeIds } }
+        : {}),
+      startDate: { $lte: query.endDate },
+      endDate: { $gte: query.startDate },
+      status: {
+        $in: [
+          LeaveRequestStatus.PENDING,
+          LeaveRequestStatus.APPROVED,
+          LeaveRequestStatus.CANCELLATION_REQUESTED,
+        ],
+      },
+    };
+
+    const fetchLeaves = (): Promise<LeaveRequestLean[]> => {
+      if (matchedEmployeeIds && matchedEmployeeIds.length === 0) {
+        return Promise.resolve([]);
+      }
+      if (typeof this.leaveRequestRepo.findCalendarRequests === 'function') {
+        return this.leaveRequestRepo.findCalendarRequests(calendarFilter, 5000);
+      }
+      return this.leaveRequestRepo
+        .findList(calendarFilter, 1, 5000)
+        .then((res) => res.data);
+    };
+
+    const [rawLeaves, holidays] = await Promise.all([
+      fetchLeaves(),
       this.holidayRepo.findApplicableHolidays(
         query.startDate,
         query.endDate,
@@ -4346,13 +4589,21 @@ export class LeavesService {
       ),
     ]);
 
+    const leavesWithSummaries = await attachEmployeeSummaries(
+      rawLeaves,
+      this.employeeRepo,
+    );
+
+    const leaves =
+      !hasScopeFilter &&
+      typeof this.employeeRepo.findSummariesByIds === 'function'
+        ? leavesWithSummaries.filter((entry) => Boolean(entry.employee))
+        : leavesWithSummaries;
+
     return {
       startDate: query.startDate,
       endDate: query.endDate,
-      leaves: await attachEmployeeSummaries(
-        leavesResult.data,
-        this.employeeRepo,
-      ),
+      leaves,
       holidays,
     };
   }
@@ -5071,5 +5322,14 @@ export class LeavesService {
    */
   async getLeaveOverviewSummary(now?: Date) {
     return this.leaveRequestRepo.getLeaveOverviewSummary(now);
+  }
+
+  /**
+   * Returns count of PENDING leave requests scoped to a manager's active direct reports.
+   */
+  async getPendingTeamLeaveCount(
+    directReportIds: Types.ObjectId[],
+  ): Promise<number> {
+    return this.leaveRequestRepo.countPendingByEmployees(directReportIds);
   }
 }

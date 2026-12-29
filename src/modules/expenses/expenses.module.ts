@@ -3,6 +3,7 @@ import { MongooseModule } from '@nestjs/mongoose';
 import { AuditLogsModule } from '../audit-logs/audit-logs.module';
 import { AuthorizationModule } from '../authorization/authorization.module';
 import { BranchesModule } from '../branches/branches.module';
+import { DashboardCoreModule } from '../dashboard/dashboard-core.module';
 import { EmployeesModule } from '../employees/employees.module';
 import { Employee, EmployeeSchema } from '../employees/schemas/employee.schema';
 import { PayrollConfigurationModule } from '../payroll-configuration/payroll-configuration.module';
@@ -22,6 +23,7 @@ import { ExpensesService } from './services/expenses.service';
     PayrollConfigurationModule,
     AuthorizationModule,
     AuditLogsModule,
+    DashboardCoreModule,
   ],
   controllers: [ExpensesController],
   providers: [ExpenseRepository, ExpensesService],

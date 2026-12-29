@@ -27,6 +27,19 @@ export const ActiveEmploymentStatuses = [
 ];
 
 /**
+ * Centralized operational eligibility predicate for HRMS workflows.
+ * Operational team rosters and new manager approvals require ACTIVE, PROBATION,
+ * or NOTICE_PERIOD employment statuses.
+ */
+export function isActiveEmploymentStatus(
+  status?: EmploymentStatus | string | null,
+): boolean {
+  return Boolean(
+    status && ActiveEmploymentStatuses.includes(status as EmploymentStatus),
+  );
+}
+
+/**
  * Employment statuses allowed to access read-only ESS identity, documents,
  * salary assignment, and dashboard metadata when the caller holds HRMS access.
  * Rejects unsupported/inactive states such as 'inactive' or 'suspended'.

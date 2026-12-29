@@ -223,6 +223,14 @@ export class AttendanceRepository implements OnModuleInit {
       {
         _id: typeof id === 'string' ? new Types.ObjectId(id) : id,
         checkInTime: null,
+        status: {
+          $nin: [
+            AttendanceStatus.ABSENT,
+            AttendanceStatus.INCOMPLETE,
+            AttendanceStatus.PRESENT,
+            AttendanceStatus.REGULARIZED,
+          ],
+        },
         deletedAt: null,
       },
       { $set: data },
@@ -287,6 +295,31 @@ export class AttendanceRepository implements OnModuleInit {
           overtimeMinutes: 0,
         },
       },
+      { new: true, runValidators: true },
+    );
+    if (session) {
+      query.session(session);
+    }
+    return query.lean<AttendanceLean>().exec();
+  }
+
+  /**
+   * Atomically transitions an eligible ABSENT / INCOMPLETE attendance record during
+   * single-record HR resolution. Returns null if concurrently modified or deleted.
+   */
+  async resolveRecordAtomically(
+    id: Types.ObjectId | string,
+    allowedStatuses: AttendanceStatus[],
+    data: Record<string, unknown>,
+    session?: ClientSession,
+  ): Promise<AttendanceLean | null> {
+    const query = this.attendanceModel.findOneAndUpdate(
+      {
+        _id: typeof id === 'string' ? new Types.ObjectId(id) : id,
+        status: { $in: allowedStatuses },
+        deletedAt: null,
+      },
+      { $set: data },
       { new: true, runValidators: true },
     );
     if (session) {
@@ -384,7 +417,11 @@ export class AttendanceRepository implements OnModuleInit {
                 {
                   $in: [
                     '$status',
-                    [AttendanceStatus.PRESENT, AttendanceStatus.REGULARIZED],
+                    [
+                      AttendanceStatus.PRESENT,
+                      AttendanceStatus.LATE,
+                      AttendanceStatus.REGULARIZED,
+                    ],
                   ],
                 },
                 1,
@@ -409,7 +446,16 @@ export class AttendanceRepository implements OnModuleInit {
           },
           lateDays: {
             $sum: {
-              $cond: [{ $eq: ['$isLate', true] }, 1, 0],
+              $cond: [
+                {
+                  $or: [
+                    { $eq: ['$isLate', true] },
+                    { $eq: ['$status', AttendanceStatus.LATE] },
+                  ],
+                },
+                1,
+                0,
+              ],
             },
           },
           earlyDepartures: {
@@ -756,6 +802,7 @@ export class AttendanceRepository implements OnModuleInit {
       employeeId: Types.ObjectId;
       attendanceDate: string;
       status: AttendanceStatus;
+      isLate?: boolean;
     }>
   > {
     if (attendanceDates.length === 0) return [];
@@ -764,14 +811,81 @@ export class AttendanceRepository implements OnModuleInit {
         attendanceDate: { $in: attendanceDates },
         deletedAt: null,
       })
-      .select('employeeId attendanceDate status')
+      .select('employeeId attendanceDate status isLate')
       .lean<
         Array<{
           employeeId: Types.ObjectId;
           attendanceDate: string;
           status: AttendanceStatus;
+          isLate?: boolean;
         }>
       >()
+      .exec();
+  }
+
+  /**
+   * Queries daily attendance status and late flag scoped strictly to specific employees
+   * (e.g. a manager's active direct reports), leveraging uq_attendance_emp_date.
+   */
+  async findTeamDailyStatusesByDates(
+    employeeIds: Types.ObjectId[],
+    attendanceDates: string[],
+  ): Promise<
+    Array<{
+      employeeId: Types.ObjectId;
+      attendanceDate: string;
+      status: AttendanceStatus;
+      isLate?: boolean;
+      checkInTime?: Date | null;
+      leaveRequestId?: Types.ObjectId | null;
+    }>
+  > {
+    if (employeeIds.length === 0 || attendanceDates.length === 0) {
+      return [];
+    }
+    return this.attendanceModel
+      .find({
+        employeeId: { $in: employeeIds },
+        attendanceDate: { $in: attendanceDates },
+        deletedAt: null,
+      })
+      .select(
+        'employeeId attendanceDate status isLate checkInTime leaveRequestId',
+      )
+      .lean<
+        Array<{
+          employeeId: Types.ObjectId;
+          attendanceDate: string;
+          status: AttendanceStatus;
+          isLate?: boolean;
+          checkInTime?: Date | null;
+          leaveRequestId?: Types.ObjectId | null;
+        }>
+      >()
+      .exec();
+  }
+
+  /**
+   * Queries projected attendance operational details strictly for a manager's
+   * active direct reports without exposing geolocation, IP, device metadata, or notes.
+   */
+  async findTeamDailyDetailsByDates(
+    employeeIds: Types.ObjectId[],
+    attendanceDates: string[],
+  ): Promise<AttendanceLean[]> {
+    if (employeeIds.length === 0 || attendanceDates.length === 0) {
+      return [];
+    }
+    return this.attendanceModel
+      .find({
+        employeeId: { $in: employeeIds },
+        attendanceDate: { $in: attendanceDates },
+        deletedAt: null,
+      })
+      .select(
+        'employeeId attendanceDate status workMode shiftSnapshot checkInTime checkOutTime isLate lateMinutes breaks totalBreakMinutes leaveRequestId',
+      )
+      .lean<AttendanceLean[]>()
       .exec();
   }
 

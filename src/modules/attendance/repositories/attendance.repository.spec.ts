@@ -3,7 +3,12 @@ import { HttpStatus } from '@nestjs/common';
 import { Model, Types } from 'mongoose';
 import { AttendanceRepository } from './attendance.repository';
 import { Attendance } from '../schemas/attendance.schema';
-import { AttendanceStatus } from '../constants/attendance.constant';
+import {
+  AttendanceStatus,
+  RegularizationStatus,
+} from '../constants/attendance.constant';
+import { AttendanceRegularizationRepository } from './attendance-regularization.repository';
+import { ActiveEmploymentStatuses } from '../../employees/constants/employee.constant';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
 
@@ -80,6 +85,7 @@ describe('AttendanceRepository - Daily HR Dashboard methods', () => {
           employeeId: empId,
           attendanceDate: '2026-11-30',
           status: AttendanceStatus.CHECKED_IN,
+          isLate: true,
         },
       ];
       const exec = jest.fn().mockResolvedValue(expectedRows);
@@ -96,7 +102,9 @@ describe('AttendanceRepository - Daily HR Dashboard methods', () => {
         attendanceDate: { $in: ['2026-11-30', '2026-12-01'] },
         deletedAt: null,
       });
-      expect(select).toHaveBeenCalledWith('employeeId attendanceDate status');
+      expect(select).toHaveBeenCalledWith(
+        'employeeId attendanceDate status isLate',
+      );
       expect(result).toEqual(expectedRows);
     });
   });
@@ -285,5 +293,281 @@ describe('AttendanceRepository - Daily HR Dashboard methods', () => {
       expect(updateArg.$set.deletedAt).toBeInstanceOf(Date);
       expect(optionsArg).toEqual({ session: undefined });
     });
+  });
+
+  describe('findTeamDailyStatusesByDates', () => {
+    const empA = new Types.ObjectId();
+    const empB = new Types.ObjectId();
+
+    it('returns empty array without hitting MongoDB when employeeIds or dates are empty', async () => {
+      mockAttendanceModel.find = jest.fn();
+
+      expect(
+        await repository.findTeamDailyStatusesByDates([], ['2026-12-22']),
+      ).toEqual([]);
+      expect(await repository.findTeamDailyStatusesByDates([empA], [])).toEqual(
+        [],
+      );
+      expect(mockAttendanceModel.find).not.toHaveBeenCalled();
+    });
+
+    it('queries only specified team employeeIds and projects status and isLate', async () => {
+      const selectMock = jest.fn().mockReturnValue({
+        lean: jest.fn().mockReturnValue({
+          exec: jest.fn().mockResolvedValue([
+            {
+              employeeId: empA,
+              attendanceDate: '2026-12-22',
+              status: AttendanceStatus.CHECKED_IN,
+              isLate: true,
+            },
+            {
+              employeeId: empB,
+              attendanceDate: '2026-12-22',
+              status: AttendanceStatus.PRESENT,
+              isLate: false,
+            },
+          ]),
+        }),
+      });
+      mockAttendanceModel.find = jest.fn().mockReturnValue({
+        select: selectMock,
+      });
+
+      const res = await repository.findTeamDailyStatusesByDates(
+        [empA, empB],
+        ['2026-12-22'],
+      );
+
+      expect(mockAttendanceModel.find).toHaveBeenCalledWith({
+        employeeId: { $in: [empA, empB] },
+        attendanceDate: { $in: ['2026-12-22'] },
+        deletedAt: null,
+      });
+      expect(selectMock).toHaveBeenCalledWith(
+        'employeeId attendanceDate status isLate checkInTime leaveRequestId',
+      );
+      expect(res).toHaveLength(2);
+      expect(res[0].isLate).toBe(true);
+    });
+  });
+
+  describe('getMonthlySummary — LATE status and payable-day parity', () => {
+    it('includes PRESENT, LATE, and REGULARIZED in presentDays and counts lateDays without double-counting', async () => {
+      const empId = new Types.ObjectId();
+      (mockAttendanceModel.aggregate as jest.Mock).mockReturnValue({
+        exec: jest.fn().mockResolvedValue([
+          {
+            totalRecords: 4,
+            presentDays: 3,
+            halfDays: 1,
+            absentDays: 0,
+            incompleteDays: 0,
+            lateDays: 2,
+            earlyDepartures: 0,
+            totalWorkingMinutes: 1740,
+            totalOvertimeMinutes: 0,
+            totalBreakMinutes: 240,
+          },
+        ]),
+      });
+
+      const summary = await repository.getMonthlySummary(
+        empId,
+        '2026-12-01',
+        '2026-12-31',
+      );
+
+      expect(mockAttendanceModel.aggregate).toHaveBeenCalledTimes(1);
+      const mockAggregateCalls = (mockAttendanceModel.aggregate as jest.Mock)
+        .mock.calls as Array<[Array<Record<string, unknown>>]>;
+      const pipeline = mockAggregateCalls[0][0];
+      const groupStage = (pipeline[1] as { $group: Record<string, unknown> })
+        .$group;
+      expect(JSON.stringify(groupStage.presentDays)).toContain(
+        AttendanceStatus.LATE,
+      );
+      expect(JSON.stringify(groupStage.presentDays)).toContain(
+        AttendanceStatus.PRESENT,
+      );
+      expect(JSON.stringify(groupStage.presentDays)).toContain(
+        AttendanceStatus.REGULARIZED,
+      );
+      expect(JSON.stringify(groupStage.presentDays)).not.toContain(
+        AttendanceStatus.HALF_DAY,
+      );
+      expect(JSON.stringify(groupStage.lateDays)).toContain(
+        AttendanceStatus.LATE,
+      );
+
+      expect(summary.presentDays).toBe(3);
+      expect(summary.halfDays).toBe(1);
+      expect(summary.lateDays).toBe(2);
+    });
+  });
+
+  describe('updateCheckInForExistingLeave (atomic check-in guard)', () => {
+    it('excludes terminal/ABSENT/INCOMPLETE statuses in Mongo findOneAndUpdate predicate', async () => {
+      const attId = new Types.ObjectId();
+      const execMock = jest.fn().mockResolvedValue(null);
+      mockAttendanceModel.findOneAndUpdate = jest.fn().mockReturnValue({
+        session: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnValue({ exec: execMock }),
+      });
+
+      const res = await repository.updateCheckInForExistingLeave(attId, {
+        status: AttendanceStatus.CHECKED_IN,
+        checkInTime: new Date('2026-12-28T04:00:00.000Z'),
+      });
+
+      expect(res).toBeNull();
+      expect(mockAttendanceModel.findOneAndUpdate).toHaveBeenCalledWith(
+        {
+          _id: attId,
+          checkInTime: null,
+          status: {
+            $nin: [
+              AttendanceStatus.ABSENT,
+              AttendanceStatus.INCOMPLETE,
+              AttendanceStatus.PRESENT,
+              AttendanceStatus.REGULARIZED,
+            ],
+          },
+          deletedAt: null,
+        },
+        {
+          $set: {
+            status: AttendanceStatus.CHECKED_IN,
+            checkInTime: new Date('2026-12-28T04:00:00.000Z'),
+          },
+        },
+        { new: true, runValidators: true },
+      );
+    });
+  });
+
+  describe('resolveRecordAtomically', () => {
+    it('atomically matches only allowedStatuses and deletedAt: null with session', async () => {
+      const attId = new Types.ObjectId();
+      const mockSession = {} as never;
+      const sessionMock = jest.fn().mockReturnThis();
+      const execMock = jest.fn().mockResolvedValue(null);
+      mockAttendanceModel.findOneAndUpdate = jest.fn().mockReturnValue({
+        session: sessionMock,
+        lean: jest.fn().mockReturnValue({ exec: execMock }),
+      });
+
+      const updatePayload = { status: AttendanceStatus.PRESENT };
+      const res = await repository.resolveRecordAtomically(
+        attId,
+        [AttendanceStatus.ABSENT, AttendanceStatus.INCOMPLETE],
+        updatePayload,
+        mockSession,
+      );
+
+      expect(res).toBeNull();
+      expect(mockAttendanceModel.findOneAndUpdate).toHaveBeenCalledWith(
+        {
+          _id: attId,
+          status: {
+            $in: [AttendanceStatus.ABSENT, AttendanceStatus.INCOMPLETE],
+          },
+          deletedAt: null,
+        },
+        { $set: updatePayload },
+        { new: true, runValidators: true },
+      );
+      expect(sessionMock).toHaveBeenCalledWith(mockSession);
+    });
+  });
+
+  describe('resolveRecordAtomically', () => {
+    it('atomically matches only allowedStatuses and deletedAt: null with session', async () => {
+      const attId = new Types.ObjectId();
+      const mockSession = {} as never;
+      const sessionMock = jest.fn().mockReturnThis();
+      const execMock = jest.fn().mockResolvedValue(null);
+      mockAttendanceModel.findOneAndUpdate = jest.fn().mockReturnValue({
+        session: sessionMock,
+        lean: jest.fn().mockReturnValue({ exec: execMock }),
+      });
+
+      const updatePayload = { status: AttendanceStatus.PRESENT };
+      const res = await repository.resolveRecordAtomically(
+        attId,
+        [AttendanceStatus.ABSENT, AttendanceStatus.INCOMPLETE],
+        updatePayload,
+        mockSession,
+      );
+
+      expect(res).toBeNull();
+      expect(mockAttendanceModel.findOneAndUpdate).toHaveBeenCalledWith(
+        {
+          _id: attId,
+          status: {
+            $in: [AttendanceStatus.ABSENT, AttendanceStatus.INCOMPLETE],
+          },
+          deletedAt: null,
+        },
+        { $set: updatePayload },
+        { new: true, runValidators: true },
+      );
+      expect(sessionMock).toHaveBeenCalledWith(mockSession);
+    });
+  });
+});
+
+describe('AttendanceRegularizationRepository - countPendingOrgEligible', () => {
+  it('aggregates distinct pending regularizations filtered to eligible non-deleted employees', async () => {
+    const execAgg = jest.fn().mockResolvedValue([{ total: 4 }]);
+    const mockRegModel = {
+      aggregate: jest.fn().mockReturnValue({ exec: execAgg }),
+    };
+
+    const regRepo = new AttendanceRegularizationRepository(mockRegModel as any);
+    const total = await regRepo.countPendingOrgEligible();
+
+    expect(total).toBe(4);
+    expect(mockRegModel.aggregate).toHaveBeenCalledWith([
+      {
+        $match: {
+          status: RegularizationStatus.PENDING,
+          deletedAt: null,
+        },
+      },
+      {
+        $lookup: {
+          from: 'employees',
+          let: { empId: '$employeeId' },
+          pipeline: [
+            {
+              $match: {
+                $expr: { $eq: ['$_id', '$$empId'] },
+                deletedAt: null,
+                employmentStatus: { $in: [...ActiveEmploymentStatuses] },
+              },
+            },
+            { $project: { _id: 1 } },
+          ],
+          as: 'eligibleEmployee',
+        },
+      },
+      {
+        $match: {
+          'eligibleEmployee.0': { $exists: true },
+        },
+      },
+      {
+        $group: {
+          _id: {
+            employeeId: '$employeeId',
+            attendanceDate: '$attendanceDate',
+          },
+        },
+      },
+      {
+        $count: 'total',
+      },
+    ]);
   });
 });

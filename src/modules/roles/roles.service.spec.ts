@@ -1140,6 +1140,9 @@ describe('RolesService — Role Management & Superadmin Protection', () => {
       };
 
       roleRepository.findById.mockResolvedValue(activeRole);
+      permissionRepository.findByIds.mockResolvedValue([
+        { _id: perm1Id, key: 'attendance.view_own' } as never,
+      ]);
       roleRepository.setDefaultRole.mockResolvedValue(updatedRole);
 
       const result = await service.setDefaultRole(
@@ -1568,6 +1571,124 @@ describe('RolesService — Role Management & Superadmin Protection', () => {
       ).rejects.toThrow(AppError);
 
       expect(roleRepository.createCustomRole).not.toHaveBeenCalled();
+    });
+
+    it('rejects non-Super Admin attempts to create, add, modify, or setDefault roles with attendance.resolve_all', async () => {
+      const resolveAllPermId = new Types.ObjectId();
+
+      // 1. Non-Super Admin create() with attendance.resolve_all -> 403
+      roleRepository.findByKey.mockResolvedValue(null);
+      permissionRepository.findActiveByIds.mockResolvedValueOnce([
+        {
+          _id: resolveAllPermId,
+          key: 'attendance.resolve_all',
+          isActive: true,
+        } as any,
+      ]);
+      await expect(
+        service.create(
+          {
+            name: 'Spoofed Global HR',
+            key: 'hr_manager',
+            permissionIds: [resolveAllPermId],
+          },
+          actorId,
+          hrAdminMeta,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      // 2. Non-Super Admin updatePermissions() adding attendance.resolve_all -> 403
+      roleRepository.findById.mockResolvedValue({
+        _id: targetCustomRoleId,
+        key: 'branch_hr',
+        name: 'Branch HR',
+        isSystemRole: false,
+        isDefault: false,
+        isActive: true,
+        permissionIds: [heldEmpPermId],
+      } as any);
+      permissionRepository.findByIds.mockResolvedValueOnce([
+        { _id: heldEmpPermId, key: 'employees.view', isActive: true } as any,
+      ]);
+      permissionRepository.findActiveByIds.mockResolvedValueOnce([
+        {
+          _id: resolveAllPermId,
+          key: 'attendance.resolve_all',
+          isActive: true,
+        } as any,
+      ]);
+      await expect(
+        service.updatePermissions(
+          targetCustomRoleId,
+          { addPermissionIds: [resolveAllPermId] },
+          actorId,
+          hrAdminMeta,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      // 3. Non-Super Admin modifying/deleting/deactivating a role that already holds attendance.resolve_all -> 403
+      roleRepository.findById.mockResolvedValue({
+        _id: targetCustomRoleId,
+        key: 'global_hr_resolver',
+        name: 'Global HR Resolver',
+        isSystemRole: false,
+        isDefault: false,
+        isActive: true,
+        permissionIds: [resolveAllPermId],
+      } as any);
+      permissionRepository.findByIds.mockResolvedValue([
+        {
+          _id: resolveAllPermId,
+          key: 'attendance.resolve_all',
+          isActive: true,
+        } as any,
+      ]);
+
+      await expect(
+        service.updateStatus(
+          targetCustomRoleId,
+          { isActive: false },
+          actorId,
+          hrAdminMeta,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      await expect(
+        service.delete(targetCustomRoleId, actorId, hrAdminMeta),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      // 4. Even Super Admin cannot mark a role holding attendance.resolve_all as isDefault=true -> 403
+      const superAdminMeta = {
+        ...hrAdminMeta,
+        actorRoleIds: [superAdminRoleId],
+      };
+      roleRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: superAdminRoleId,
+          key: SystemRole.SUPER_ADMIN,
+          name: 'Super Admin',
+          isActive: true,
+          permissionIds: [],
+        } as any,
+      ]);
+      await expect(
+        service.setDefaultRole(targetCustomRoleId, actorId, superAdminMeta),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
     });
   });
 });

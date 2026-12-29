@@ -351,6 +351,21 @@ export class LeadsService {
     }
 
     await this.bumpAnalyticsEpoch();
+    if (result!.ownerId && !result!.ownerId.equals(actorId)) {
+      const leadLabel = this.formatLeadLabel(result!);
+      const contactDetail = result!.email || result!.phone;
+      await this.crmNotificationsService?.notifyUserSafe({
+        recipientUserId: result!.ownerId,
+        actorUserId: actorId,
+        category: NotificationCategory.LEAD_ASSIGNED,
+        title: `Lead Assigned: ${leadLabel}`,
+        message: contactDetail
+          ? `A lead (${contactDetail}) has been assigned to you.`
+          : 'A lead has been assigned to you.',
+        entityType: 'Lead',
+        entityId: result!._id,
+      });
+    }
     return LeadMapper.toResponse(result!);
   }
 

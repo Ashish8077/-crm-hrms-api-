@@ -1,4 +1,4 @@
-import { HttpStatus, Injectable, Logger } from '@nestjs/common';
+import { HttpStatus, Injectable, Logger, Optional } from '@nestjs/common';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
 import { ClientSession, Connection, Model, Types } from 'mongoose';
 import { AppError } from '../../../common/errors/app-error';
@@ -37,10 +37,14 @@ import {
   StorageOperationType,
 } from '../../storage/schemas/failed-storage-operation.schema';
 import { StorageService } from '../../storage/storage.service';
+import { CrmNotificationsService } from '../../dashboard/services/crm-notifications.service';
+import { NotificationCategory } from '../../tasks/schemas/activity-notification.schema';
 import {
   EXPENSE_CONSTANTS,
   ExpenseApprovalDecision,
   ExpenseStatus,
+  type ExpenseSortField,
+  type ExpenseSortOrder,
 } from '../constants/expense.constant';
 import {
   CreateExpenseDto,
@@ -76,6 +80,8 @@ export class ExpensesService {
     private readonly storageService: StorageService,
     @InjectModel(FailedStorageOperation.name)
     private readonly failedStorageModel: Model<FailedStorageOperationDocument>,
+    @Optional()
+    private readonly crmNotificationsService?: CrmNotificationsService,
   ) {}
 
   async submitExpense(
@@ -164,6 +170,22 @@ export class ExpensesService {
       throw error;
     }
 
+    if (this.crmNotificationsService && employee.reportingManagerId) {
+      const approvers =
+        await this.crmNotificationsService.resolveManagerAndApproverUserIds({
+          reportingManagerEmployeeId: employee.reportingManagerId,
+        });
+      await this.crmNotificationsService.notifyManyUsersSafe(approvers, {
+        actorUserId: actorUserId,
+        category: NotificationCategory.EXPENSE_CLAIM,
+        title: `Expense Claim Submitted (${created.category})`,
+        message: `New expense claim (${created.category}) submitted for manager review.`,
+        entityType: 'Expense',
+        entityId: created._id,
+        idempotencyKey: `exp:sub:${created._id.toString()}`,
+      });
+    }
+
     return ExpenseMapper.toResponse(created);
   }
 
@@ -177,12 +199,20 @@ export class ExpensesService {
       employeeId: employee._id.toHexString(),
       status: query.status,
     });
+    const sortOptions = this.extractSortOptions(query);
 
-    const result = await this.expenseRepository.findPaginated(
-      filter,
-      query.page ?? EXPENSE_CONSTANTS.DEFAULT_PAGE,
-      this.clampLimit(query.limit),
-    );
+    const result = sortOptions
+      ? await this.expenseRepository.findPaginated(
+          filter,
+          query.page ?? EXPENSE_CONSTANTS.DEFAULT_PAGE,
+          this.clampLimit(query.limit),
+          sortOptions,
+        )
+      : await this.expenseRepository.findPaginated(
+          filter,
+          query.page ?? EXPENSE_CONSTANTS.DEFAULT_PAGE,
+          this.clampLimit(query.limit),
+        );
 
     return {
       data: result.data.map((doc) => ExpenseMapper.toResponse(doc)),
@@ -408,6 +438,22 @@ export class ExpensesService {
         clientMetadata?.requestId,
       );
     }
+
+    if (this.crmNotificationsService && existing.reportingManagerId) {
+      const approvers =
+        await this.crmNotificationsService.resolveManagerAndApproverUserIds({
+          reportingManagerEmployeeId: existing.reportingManagerId,
+        });
+      await this.crmNotificationsService.notifyManyUsersSafe(approvers, {
+        actorUserId,
+        category: NotificationCategory.EXPENSE_CLAIM,
+        title: `Expense Claim Cancelled (${existing.category})`,
+        message: `A pending expense claim (${existing.category}) was cancelled by the employee.`,
+        entityType: 'Expense',
+        entityId: existing._id,
+        idempotencyKey: `exp:cancel:${existing._id.toString()}`,
+      });
+    }
   }
 
   async listManagerPendingExpenses(
@@ -454,23 +500,30 @@ export class ExpensesService {
       allowedEmployeeIds = [requestedId];
     }
 
-    const filter = this.buildListFilter({
-      category: query.category,
-      startDate: query.startDate,
-      endDate: query.endDate,
-      search: query.search,
-      status: ExpenseStatus.PENDING_MANAGER_APPROVAL,
-    });
-    filter.employeeId = { $in: allowedEmployeeIds };
-
-    const result = await this.expenseRepository.findPaginated(
-      filter,
-      page,
-      limit,
+    const filter = await this.buildListFilterWithEmployeeSearch(
+      {
+        category: query.category,
+        startDate: query.startDate,
+        endDate: query.endDate,
+        search: query.search,
+        status: ExpenseStatus.PENDING_MANAGER_APPROVAL,
+      },
+      allowedEmployeeIds,
     );
+    filter.employeeId = { $in: allowedEmployeeIds };
+    const sortOptions = this.extractSortOptions(query);
+
+    const result = sortOptions
+      ? await this.expenseRepository.findPaginated(
+          filter,
+          page,
+          limit,
+          sortOptions,
+        )
+      : await this.expenseRepository.findPaginated(filter, page, limit);
 
     return {
-      data: result.data.map((doc) => ExpenseMapper.toResponse(doc)),
+      data: await this.mapExpensesWithEmployeeContext(result.data),
       meta: result.meta,
     };
   }
@@ -501,6 +554,14 @@ export class ExpensesService {
         ErrorCode.RESOURCE_NOT_FOUND,
         'Expense claim employee profile not found.',
         HttpStatus.NOT_FOUND,
+      );
+    }
+
+    if (!ActiveEmploymentStatuses.includes(claimEmployee.employmentStatus)) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Manager approval is only permitted for active direct reports. Separated or pending-approval employee claims remain preserved for HR review.',
+        HttpStatus.FORBIDDEN,
       );
     }
 
@@ -602,25 +663,68 @@ export class ExpensesService {
       return transitioned;
     });
 
-    return ExpenseMapper.toResponse(updated);
+    if (this.crmNotificationsService) {
+      await this.crmNotificationsService.notifyUserSafe({
+        recipientUserId: claimEmployee.userId,
+        actorUserId: actorUserId,
+        category: NotificationCategory.EXPENSE_CLAIM,
+        title:
+          decision === ExpenseApprovalDecision.APPROVE
+            ? `Expense Approved by Manager (${updated.category})`
+            : `Expense Rejected by Manager (${updated.category})`,
+        message:
+          decision === ExpenseApprovalDecision.APPROVE
+            ? `Your expense claim (${updated.category}) passed manager review and is awaiting HR approval.`
+            : `Your expense claim (${updated.category}) was rejected during manager review.`,
+        entityType: 'Expense',
+        entityId: updated._id,
+        idempotencyKey: `exp:mgr:${decision.toLowerCase()}:emp:${updated._id.toString()}`,
+      });
+
+      if (decision === ExpenseApprovalDecision.APPROVE) {
+        const hrApprovers =
+          await this.crmNotificationsService.resolveActiveUserIdsByPermissions([
+            PermissionKeys.EXPENSES_HR_APPROVE,
+          ]);
+        await this.crmNotificationsService.notifyManyUsersSafe(hrApprovers, {
+          actorUserId,
+          category: NotificationCategory.EXPENSE_CLAIM,
+          title: `Expense Claim Awaiting HR Review (${updated.category})`,
+          message: `An expense claim (${updated.category}) requires HR approval.`,
+          entityType: 'Expense',
+          entityId: updated._id,
+          idempotencyKey: `exp:mgr-app:hr:${updated._id.toString()}`,
+        });
+      }
+    }
+
+    return (await this.mapExpensesWithEmployeeContext([updated]))[0];
   }
 
   async listHrPendingExpenses(
     query: ListHrPendingExpensesQueryDto,
   ): Promise<PaginatedResult<ExpenseResponseDto>> {
-    const filter = this.buildListFilter({
+    const filter = await this.buildListFilterWithEmployeeSearch({
       ...query,
       status: ExpenseStatus.PENDING_HR_APPROVAL,
     });
+    const sortOptions = this.extractSortOptions(query);
 
-    const result = await this.expenseRepository.findPaginated(
-      filter,
-      query.page ?? EXPENSE_CONSTANTS.DEFAULT_PAGE,
-      this.clampLimit(query.limit),
-    );
+    const result = sortOptions
+      ? await this.expenseRepository.findPaginated(
+          filter,
+          query.page ?? EXPENSE_CONSTANTS.DEFAULT_PAGE,
+          this.clampLimit(query.limit),
+          sortOptions,
+        )
+      : await this.expenseRepository.findPaginated(
+          filter,
+          query.page ?? EXPENSE_CONSTANTS.DEFAULT_PAGE,
+          this.clampLimit(query.limit),
+        );
 
     return {
-      data: result.data.map((doc) => ExpenseMapper.toResponse(doc)),
+      data: await this.mapExpensesWithEmployeeContext(result.data),
       meta: result.meta,
     };
   }
@@ -728,7 +832,42 @@ export class ExpensesService {
       return transitioned;
     });
 
-    return ExpenseMapper.toResponse(updated);
+    if (this.crmNotificationsService) {
+      await this.crmNotificationsService.notifyUserSafe({
+        recipientUserId: claimEmployee.userId,
+        actorUserId,
+        category: NotificationCategory.EXPENSE_CLAIM,
+        title:
+          decision === ExpenseApprovalDecision.APPROVE
+            ? `Expense Approved by HR (${updated.category})`
+            : `Expense Rejected by HR (${updated.category})`,
+        message:
+          decision === ExpenseApprovalDecision.APPROVE
+            ? `Your expense claim (${updated.category}) received final HR approval.`
+            : `Your expense claim (${updated.category}) was rejected during HR review.`,
+        entityType: 'Expense',
+        entityId: updated._id,
+        idempotencyKey: `exp:hr:${decision.toLowerCase()}:emp:${updated._id.toString()}`,
+      });
+
+      if (decision === ExpenseApprovalDecision.APPROVE) {
+        const financeUsers =
+          await this.crmNotificationsService.resolveActiveUserIdsByPermissions([
+            PermissionKeys.EXPENSES_REIMBURSE,
+          ]);
+        await this.crmNotificationsService.notifyManyUsersSafe(financeUsers, {
+          actorUserId,
+          category: NotificationCategory.EXPENSE_CLAIM,
+          title: `Expense Ready for Reimbursement (${updated.category})`,
+          message: `Approved expense claim (${updated.category}) is queued for reimbursement.`,
+          entityType: 'Expense',
+          entityId: updated._id,
+          idempotencyKey: `exp:hr-app:fin:${updated._id.toString()}`,
+        });
+      }
+    }
+
+    return (await this.mapExpensesWithEmployeeContext([updated]))[0];
   }
 
   async markReimbursed(
@@ -873,21 +1012,48 @@ export class ExpensesService {
       return transitioned;
     });
 
-    return ExpenseMapper.toResponse(updated);
+    if (this.crmNotificationsService) {
+      const empMap = await this.crmNotificationsService.resolveEmployeeUserIds([
+        updated.employeeId,
+      ]);
+      const empUserId = empMap.get(updated.employeeId.toString());
+      if (empUserId) {
+        await this.crmNotificationsService.notifyUserSafe({
+          recipientUserId: empUserId,
+          actorUserId,
+          category: NotificationCategory.EXPENSE_CLAIM,
+          title: `Expense Reimbursed (${updated.category})`,
+          message: `Your expense claim (${updated.category}) reimbursement status is now PAID.`,
+          entityType: 'Expense',
+          entityId: updated._id,
+          idempotencyKey: `exp:paid:emp:${updated._id.toString()}`,
+        });
+      }
+    }
+
+    return (await this.mapExpensesWithEmployeeContext([updated]))[0];
   }
 
   async listExpenses(
     query: ListExpensesQueryDto,
   ): Promise<PaginatedResult<ExpenseResponseDto>> {
-    const filter = this.buildListFilter(query);
-    const result = await this.expenseRepository.findPaginated(
-      filter,
-      query.page ?? EXPENSE_CONSTANTS.DEFAULT_PAGE,
-      this.clampLimit(query.limit),
-    );
+    const filter = await this.buildListFilterWithEmployeeSearch(query);
+    const sortOptions = this.extractSortOptions(query);
+    const result = sortOptions
+      ? await this.expenseRepository.findPaginated(
+          filter,
+          query.page ?? EXPENSE_CONSTANTS.DEFAULT_PAGE,
+          this.clampLimit(query.limit),
+          sortOptions,
+        )
+      : await this.expenseRepository.findPaginated(
+          filter,
+          query.page ?? EXPENSE_CONSTANTS.DEFAULT_PAGE,
+          this.clampLimit(query.limit),
+        );
 
     return {
-      data: result.data.map((doc) => ExpenseMapper.toResponse(doc)),
+      data: await this.mapExpensesWithEmployeeContext(result.data),
       meta: result.meta,
     };
   }
@@ -899,7 +1065,48 @@ export class ExpensesService {
   ): Promise<ExpenseResponseDto> {
     const expense = await this.requireExpense(expenseId);
     await this.authorizeExpenseReadAccess(actorUserId, roleIds, expense);
-    return ExpenseMapper.toResponse(expense);
+    return (await this.mapExpensesWithEmployeeContext([expense]))[0];
+  }
+
+  private async mapExpensesWithEmployeeContext(
+    docs: ExpenseLean[],
+  ): Promise<ExpenseResponseDto[]> {
+    if (docs.length === 0) {
+      return [];
+    }
+    if (
+      typeof this.expenseRepository.findEmployeeDisplayInfoByIds !== 'function'
+    ) {
+      return docs.map((doc) => ExpenseMapper.toResponse(doc));
+    }
+
+    const employeeIds = docs.map((doc) => doc.employeeId);
+    const employeeInfoMap =
+      await this.expenseRepository.findEmployeeDisplayInfoByIds(employeeIds);
+
+    const branchIds = Array.from(employeeInfoMap.values())
+      .map((info) => info.branchId)
+      .filter((id): id is string => Boolean(id));
+    const branchNameMap =
+      branchIds.length > 0 &&
+      typeof this.branchRepository?.findNamesByIds === 'function'
+        ? await this.branchRepository.findNamesByIds(branchIds)
+        : new Map<string, string>();
+
+    return docs.map((doc) => {
+      const empInfo = employeeInfoMap.get(doc.employeeId.toHexString());
+      if (!empInfo) {
+        return ExpenseMapper.toResponse(doc);
+      }
+      return ExpenseMapper.toResponse(doc, {
+        employeeCode: empInfo.employeeCode,
+        employeeName: empInfo.employeeName,
+        branchId: empInfo.branchId,
+        branchName: empInfo.branchId
+          ? (branchNameMap.get(empInfo.branchId) ?? null)
+          : null,
+      });
+    });
   }
 
   async getExpenseReceiptDownloadUrl(
@@ -1303,6 +1510,56 @@ export class ExpensesService {
     return settings?.currency ?? EXPENSE_CONSTANTS.DEFAULT_CURRENCY;
   }
 
+  private extractSortOptions(query: {
+    sortBy?: ExpenseSortField;
+    sortOrder?: ExpenseSortOrder;
+  }): { sortBy?: ExpenseSortField; sortOrder?: ExpenseSortOrder } | undefined {
+    if (!query.sortBy && !query.sortOrder) {
+      return undefined;
+    }
+    return {
+      ...(query.sortBy ? { sortBy: query.sortBy } : {}),
+      ...(query.sortOrder ? { sortOrder: query.sortOrder } : {}),
+    };
+  }
+
+  private async buildListFilterWithEmployeeSearch(
+    query: {
+      status?: ExpenseStatus;
+      employeeId?: string;
+      category?: string;
+      startDate?: string;
+      endDate?: string;
+      search?: string;
+    },
+    candidateEmployeeIds?: ReadonlyArray<Types.ObjectId>,
+  ): Promise<Record<string, unknown>> {
+    const filter = this.buildListFilter(query);
+
+    if (
+      query.search &&
+      query.search.trim().length > 0 &&
+      typeof this.expenseRepository.findEmployeeIdsBySearch === 'function'
+    ) {
+      const scopeIds =
+        candidateEmployeeIds ??
+        (query.employeeId ? [new Types.ObjectId(query.employeeId)] : undefined);
+      const matchedEmployeeIds =
+        await this.expenseRepository.findEmployeeIdsBySearch(
+          query.search,
+          scopeIds,
+        );
+      if (matchedEmployeeIds.length > 0 && Array.isArray(filter.$or)) {
+        filter.$or = [
+          ...(filter.$or as Record<string, unknown>[]),
+          { employeeId: { $in: matchedEmployeeIds } },
+        ];
+      }
+    }
+
+    return filter;
+  }
+
   private buildListFilter(query: {
     status?: ExpenseStatus;
     employeeId?: string;
@@ -1455,6 +1712,22 @@ export class ExpensesService {
    */
   async getOrgExpenseSummary() {
     return this.expenseRepository.getOrgExpenseSummary();
+  }
+
+  /**
+   * Counts pending Stage-1 manager expense approvals across active direct reports.
+   */
+  async getPendingManagerExpenseCount(
+    managerEmployeeId: Types.ObjectId,
+    directReportIdsInput?: Types.ObjectId[],
+  ): Promise<number> {
+    const directReportIds =
+      directReportIdsInput ??
+      (await this.expenseRepository.findDirectReportEmployeeIds(
+        managerEmployeeId,
+      ));
+    if (directReportIds.length === 0) return 0;
+    return this.expenseRepository.countPendingByEmployees(directReportIds);
   }
 
   private async runInTransaction<T>(

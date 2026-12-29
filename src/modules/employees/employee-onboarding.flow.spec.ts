@@ -26,6 +26,8 @@ import {
 import { OnboardingStatus } from './constants/onboarding.constant';
 import { EmployeeDocumentCategory } from './constants/employee-document.constant';
 import { GlobalExceptionFilter } from '../../common/filters/global-exception.filter';
+import { AppError } from '../../common/errors/app-error';
+import { ErrorCode } from '../../common/errors/error-codes';
 import * as fileSigUtil from '../../common/utils/file-signature.util';
 import { EmployeeStatusHistoryRepository } from './repositories/employee-status-history.repository';
 import { UserRepository } from '../users/repositories/user.repository';
@@ -38,6 +40,9 @@ describe('Employee Onboarding End-to-End HTTP Flow (8-Step Journey)', () => {
   let employeeDocumentRepoMock: jest.Mocked<EmployeeDocumentRepository>;
   let storageServiceMock: jest.Mocked<StorageService>;
   let authorizationServiceMock: jest.Mocked<AuthorizationService>;
+  let employeesServiceMock: {
+    assertHrDirectoryAccessForActor: jest.Mock<Promise<void>, [any]>;
+  };
 
   const employeeUserId = new Types.ObjectId();
   const employeeRoleIds = [new Types.ObjectId()];
@@ -217,6 +222,10 @@ describe('Employee Onboarding End-to-End HTTP Flow (8-Step Journey)', () => {
       }),
     } as any;
 
+    employeesServiceMock = {
+      assertHrDirectoryAccessForActor: jest.fn().mockResolvedValue(undefined),
+    };
+
     const auditLogsServiceMock = {
       createAuditLog: jest.fn().mockResolvedValue({}),
     };
@@ -254,7 +263,7 @@ describe('Employee Onboarding End-to-End HTTP Flow (8-Step Journey)', () => {
         { provide: AuditLogsService, useValue: auditLogsServiceMock },
         { provide: AuthorizationService, useValue: authorizationServiceMock },
         { provide: getConnectionToken(), useValue: connectionMock },
-        { provide: EmployeesService, useValue: {} },
+        { provide: EmployeesService, useValue: employeesServiceMock },
         { provide: EmployeeDocumentsService, useValue: {} },
       ],
     }).compile();
@@ -323,6 +332,35 @@ describe('Employee Onboarding End-to-End HTTP Flow (8-Step Journey)', () => {
       deletedAt: null,
     };
     persistedDocuments = [];
+    employeesServiceMock.assertHrDirectoryAccessForActor.mockReset();
+    employeesServiceMock.assertHrDirectoryAccessForActor.mockResolvedValue(
+      undefined,
+    );
+  });
+
+  it('enforces HR directory access authorization on onboarding approval endpoints', async () => {
+    employeesServiceMock.assertHrDirectoryAccessForActor.mockRejectedValueOnce(
+      new AppError(
+        ErrorCode.FORBIDDEN,
+        'HR employee directory access is restricted to authorized HR personnel',
+        HttpStatus.FORBIDDEN,
+      ),
+    );
+
+    const res = await request(app.getHttpServer())
+      .patch(`/api/v1/employees/${employeeId.toString()}/onboarding/approve`)
+      .send({ employmentStatus: AllowedOnboardingApprovalStatus.ACTIVE })
+      .expect(HttpStatus.FORBIDDEN);
+
+    expect(res.body.success).toBe(false);
+    expect(
+      employeesServiceMock.assertHrDirectoryAccessForActor,
+    ).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userId: employeeUserId,
+        roleIds: employeeRoleIds,
+      }),
+    );
   });
 
   it('executes the full 8-step onboarding journey end-to-end', async () => {

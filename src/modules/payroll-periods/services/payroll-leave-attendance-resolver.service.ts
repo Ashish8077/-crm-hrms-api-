@@ -478,14 +478,28 @@ export class PayrollLeaveAttendanceResolverService {
       totalWorkMinutes += bucket.totalWorkMinutes;
       totalBreakMinutes += bucket.totalBreakMinutes;
       totalOvertimeMinutes += bucket.overtimeMinutes;
-      totalLateMinutes += bucket.lateMinutes;
-      totalEarlyDepartureMinutes += bucket.earlyDepartureMinutes;
 
-      if (bucket.isLate || bucket.status === AttendanceStatus.LATE) {
-        lateInstanceCount++;
-      }
-      if (bucket.isEarlyDeparture) {
-        earlyDepartureCount++;
+      const { isWeeklyOff, isHoliday } = resolveBranchDayStatus(
+        branchIdStr,
+        bucket.attendanceDate,
+        calendarLookup,
+        branchDayCache,
+      );
+      if (!isWeeklyOff && !isHoliday) {
+        totalLateMinutes += bucket.lateMinutes;
+        totalEarlyDepartureMinutes += bucket.earlyDepartureMinutes;
+
+        if (bucket.isLate || bucket.status === AttendanceStatus.LATE) {
+          lateInstanceCount++;
+        }
+        if (bucket.isEarlyDeparture) {
+          earlyDepartureCount++;
+        }
+      } else {
+        totalEarlyDepartureMinutes += bucket.earlyDepartureMinutes;
+        if (bucket.isEarlyDeparture) {
+          earlyDepartureCount++;
+        }
       }
     }
 

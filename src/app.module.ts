@@ -32,6 +32,7 @@ import { PayrollCalculationsModule } from './modules/payroll-calculations/payrol
 import { PayslipsModule } from './modules/payslips/payslips.module';
 import { PayrollReportingModule } from './modules/payroll-reporting/payroll-reporting.module';
 import { ExpensesModule } from './modules/expenses/expenses.module';
+import { RecruitmentModule } from './modules/recruitment/recruitment.module';
 import { LeadsModule } from './modules/leads/leads.module';
 import { CompaniesModule } from './modules/companies/companies.module';
 import { ContactsModule } from './modules/contacts/contacts.module';
@@ -107,6 +108,7 @@ import { RequestAuthContextMiddleware } from './modules/authorization/authorizat
     PayslipsModule,
     PayrollReportingModule,
     ExpensesModule,
+    RecruitmentModule,
   ],
   controllers: [AppController],
   providers: [

@@ -43,10 +43,12 @@ describe('HR Dashboard Integration & Security (GET /api/v1/dashboard/hr)', () =>
   const mockEmployeesService = {
     getEmploymentStatusSummary: jest.fn(),
     getOnboardingOverviewSummary: jest.fn(),
+    assertHrDirectoryAccessForActor: jest.fn(),
   };
 
   const mockAttendanceService = {
     getTodayOrgAttendanceSummary: jest.fn(),
+    getPendingOrgRegularizationCount: jest.fn(),
   };
 
   const mockLeavesService = {
@@ -79,6 +81,7 @@ describe('HR Dashboard Integration & Security (GET /api/v1/dashboard/hr)', () =>
       onLeave: 3,
       absentFinalized: 0,
       notCheckedIn: 5,
+      late: 2,
     },
     leaveOverview: {
       pendingApprovals: 2,
@@ -113,10 +116,14 @@ describe('HR Dashboard Integration & Security (GET /api/v1/dashboard/hr)', () =>
         { currency: 'USD', amount: '250.00' },
       ],
     },
+    pendingRegularizations: 4,
   };
 
   beforeEach(async () => {
     jest.clearAllMocks();
+    mockEmployeesService.assertHrDirectoryAccessForActor.mockResolvedValue(
+      undefined,
+    );
 
     const module: TestingModule = await Test.createTestingModule({
       controllers: [HrDashboardController],
@@ -143,18 +150,23 @@ describe('HR Dashboard Integration & Security (GET /api/v1/dashboard/hr)', () =>
     hrmsAccessGuard = module.get<HrmsAccessGuard>(HrmsAccessGuard);
   });
 
-  const createMockContext = (
+  const createMockRequest = (
     userId: Types.ObjectId = mockUserId,
     roleIds: Types.ObjectId[] = [mockRoleId],
-  ) => {
-    const request: AuthenticatedRequest = {
+  ): AuthenticatedRequest =>
+    ({
       user: {
         userId,
         roleIds,
         sessionId: new Types.ObjectId(),
       },
-    } as unknown as AuthenticatedRequest;
+    }) as unknown as AuthenticatedRequest;
 
+  const createMockContext = (
+    userId: Types.ObjectId = mockUserId,
+    roleIds: Types.ObjectId[] = [mockRoleId],
+    request: AuthenticatedRequest = createMockRequest(userId, roleIds),
+  ) => {
     return {
       getHandler: () => controller.getHrDashboard,
       getClass: () => HrDashboardController,
@@ -172,7 +184,8 @@ describe('HR Dashboard Integration & Security (GET /api/v1/dashboard/hr)', () =>
         employmentStatus: EmploymentStatus.ACTIVE,
       });
 
-      const context = createMockContext();
+      const req = createMockRequest();
+      const context = createMockContext(mockUserId, [mockRoleId], req);
 
       const permAllowed = await permissionsGuard.canActivate(context);
       expect(permAllowed).toBe(true);
@@ -189,6 +202,9 @@ describe('HR Dashboard Integration & Security (GET /api/v1/dashboard/hr)', () =>
       );
       mockAttendanceService.getTodayOrgAttendanceSummary.mockResolvedValue(
         mockHrDashboardData.todayAttendance,
+      );
+      mockAttendanceService.getPendingOrgRegularizationCount.mockResolvedValue(
+        mockHrDashboardData.pendingRegularizations,
       );
       mockLeavesService.getLeaveOverviewSummary.mockResolvedValue(
         mockHrDashboardData.leaveOverview,
@@ -221,23 +237,91 @@ describe('HR Dashboard Integration & Security (GET /api/v1/dashboard/hr)', () =>
         mockHrDashboardData.expenseOverview,
       );
 
-      const response = await controller.getHrDashboard();
+      const response = await controller.getHrDashboard(req);
+      expect(
+        mockEmployeesService.assertHrDirectoryAccessForActor,
+      ).toHaveBeenCalledWith(req.user);
       expect(response.success).toBe(true);
       expect(response.data.employeeOverview.totalEmployees).toBe(50);
       expect(response.data.expenseOverview.currency).toBe('INR');
     });
 
-    it('allows access for an Admin user who has no linked employee record (system administrator)', async () => {
+    it('rejects unauthenticated requests with 401 UNAUTHORIZED', async () => {
+      await expect(controller.getHrDashboard(undefined)).rejects.toMatchObject({
+        code: ErrorCode.UNAUTHORIZED,
+        statusCode: HttpStatus.UNAUTHORIZED,
+      });
+      expect(
+        mockEmployeesService.assertHrDirectoryAccessForActor,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('rejects CRM Business Head or attendance.resolve_all-only caller holding employees.view with 403 FORBIDDEN', async () => {
+      mockAuthorizationService.hasPermissions.mockResolvedValue(true);
+      mockEmployeeRepo.findByUserId.mockResolvedValue({
+        _id: new Types.ObjectId(),
+        employmentStatus: EmploymentStatus.ACTIVE,
+      });
+      mockEmployeesService.assertHrDirectoryAccessForActor.mockRejectedValue(
+        new AppError(
+          ErrorCode.FORBIDDEN,
+          'HR directory access required',
+          HttpStatus.FORBIDDEN,
+        ),
+      );
+
+      const req = createMockRequest();
+      const context = createMockContext(mockUserId, [mockRoleId], req);
+      expect(await permissionsGuard.canActivate(context)).toBe(true);
+      expect(await hrmsAccessGuard.canActivate(context)).toBe(true);
+
+      await expect(controller.getHrDashboard(req)).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+      expect(
+        mockEmployeesService.getEmploymentStatusSummary,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('allows access for a Super Admin user who has no linked employee record (system administrator)', async () => {
       mockAuthorizationService.hasPermissions.mockResolvedValue(true);
       mockEmployeeRepo.findByUserId.mockResolvedValue(null);
 
-      const context = createMockContext();
+      const req = createMockRequest();
+      const context = createMockContext(mockUserId, [mockRoleId], req);
 
       const permAllowed = await permissionsGuard.canActivate(context);
       expect(permAllowed).toBe(true);
 
       const hrmsAllowed = await hrmsAccessGuard.canActivate(context);
       expect(hrmsAllowed).toBe(true);
+
+      mockEmployeesService.getEmploymentStatusSummary.mockResolvedValue(
+        mockHrDashboardData.employeeOverview,
+      );
+      mockAttendanceService.getTodayOrgAttendanceSummary.mockResolvedValue(
+        mockHrDashboardData.todayAttendance,
+      );
+      mockAttendanceService.getPendingOrgRegularizationCount.mockResolvedValue(
+        mockHrDashboardData.pendingRegularizations,
+      );
+      mockLeavesService.getLeaveOverviewSummary.mockResolvedValue(
+        mockHrDashboardData.leaveOverview,
+      );
+      mockEmployeesService.getOnboardingOverviewSummary.mockResolvedValue(
+        mockHrDashboardData.onboardingOverview,
+      );
+      mockPayrollPeriodRepository.findList.mockResolvedValue({
+        data: [],
+        meta: { total: 0 },
+      });
+      mockExpensesService.getOrgExpenseSummary.mockResolvedValue(
+        mockHrDashboardData.expenseOverview,
+      );
+
+      const response = await controller.getHrDashboard(req);
+      expect(response.success).toBe(true);
     });
 
     it('rejects access with FORBIDDEN if the user lacks employees.view permission', async () => {
@@ -309,10 +393,14 @@ describe('HR Dashboard Integration & Security (GET /api/v1/dashboard/hr)', () =>
         present: 0,
         currentlyCheckedIn: 0,
         onBreak: 0,
+        late: 0,
         onLeave: 0,
         absentFinalized: 0,
         notCheckedIn: 0,
       });
+      mockAttendanceService.getPendingOrgRegularizationCount.mockResolvedValue(
+        0,
+      );
       mockLeavesService.getLeaveOverviewSummary.mockResolvedValue({
         pendingApprovals: 0,
         approvedThisMonth: 0,
@@ -337,10 +425,12 @@ describe('HR Dashboard Integration & Security (GET /api/v1/dashboard/hr)', () =>
         currency: 'INR',
       });
 
-      const response = await controller.getHrDashboard();
+      const response = await controller.getHrDashboard(createMockRequest());
       expect(response.success).toBe(true);
       expect(response.data.payrollOverview).toBeNull();
       expect(response.data.employeeOverview.totalEmployees).toBe(0);
+      expect(response.data.todayAttendance.late).toBe(0);
+      expect(response.data.pendingRegularizations).toBe(0);
       expect(
         response.data.expenseOverview.totalPendingReimbursementAmount,
       ).toBe('0.00');

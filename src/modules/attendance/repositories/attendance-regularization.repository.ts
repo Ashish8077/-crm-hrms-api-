@@ -8,6 +8,7 @@ import {
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
 import { RegularizationStatus } from '../constants/attendance.constant';
+import { ActiveEmploymentStatuses } from '../../employees/constants/employee.constant';
 
 export type AttendanceRegularizationLean = AttendanceRegularization & {
   _id: Types.ObjectId;
@@ -147,5 +148,71 @@ export class AttendanceRegularizationRepository {
         }>
       >()
       .exec();
+  }
+
+  async countPendingByEmployees(
+    employeeIds: Types.ObjectId[],
+  ): Promise<number> {
+    if (employeeIds.length === 0) {
+      return 0;
+    }
+    return this.regularizationModel
+      .countDocuments({
+        employeeId: { $in: employeeIds },
+        status: RegularizationStatus.PENDING,
+        deletedAt: null,
+      })
+      .exec();
+  }
+
+  /**
+   * Counts distinct pending attendance regularization requests across the organization
+   * for active, non-deleted employees. Covered by ix_regularization_status_created_deleted.
+   */
+  async countPendingOrgEligible(): Promise<number> {
+    const rows = await this.regularizationModel
+      .aggregate<{ total: number }>([
+        {
+          $match: {
+            status: RegularizationStatus.PENDING,
+            deletedAt: null,
+          },
+        },
+        {
+          $lookup: {
+            from: 'employees',
+            let: { empId: '$employeeId' },
+            pipeline: [
+              {
+                $match: {
+                  $expr: { $eq: ['$_id', '$$empId'] },
+                  deletedAt: null,
+                  employmentStatus: { $in: [...ActiveEmploymentStatuses] },
+                },
+              },
+              { $project: { _id: 1 } },
+            ],
+            as: 'eligibleEmployee',
+          },
+        },
+        {
+          $match: {
+            'eligibleEmployee.0': { $exists: true },
+          },
+        },
+        {
+          $group: {
+            _id: {
+              employeeId: '$employeeId',
+              attendanceDate: '$attendanceDate',
+            },
+          },
+        },
+        {
+          $count: 'total',
+        },
+      ])
+      .exec();
+    return rows[0]?.total ?? 0;
   }
 }

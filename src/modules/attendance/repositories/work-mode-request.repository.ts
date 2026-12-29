@@ -176,4 +176,19 @@ export class WorkModeRequestRepository {
 
     return query.lean<WorkModeRequestLean>().exec();
   }
+
+  async countPendingByEmployees(
+    employeeIds: Types.ObjectId[],
+  ): Promise<number> {
+    if (employeeIds.length === 0) {
+      return 0;
+    }
+    return this.workModeRequestModel
+      .countDocuments({
+        employeeId: { $in: employeeIds },
+        status: WorkModeRequestStatus.PENDING,
+        deletedAt: null,
+      })
+      .exec();
+  }
 }

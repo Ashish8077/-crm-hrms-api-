@@ -990,6 +990,94 @@ export class WeeklyOffService {
   }
 
   /**
+   * Evaluates weekly-off status across multiple `(branchId, dateStr)` pairs using a
+   * single batched repository query and resolving branch override -> company default ->
+   * system default in memory identically to `getEffectiveConfig`.
+   */
+  async evaluateWeeklyOffsForBranchDates(
+    branchDates: ReadonlyArray<{
+      key: string;
+      branchId?: Types.ObjectId | string | null;
+      dateStr: string;
+    }>,
+  ): Promise<Map<string, boolean>> {
+    const result = new Map<string, boolean>();
+    if (branchDates.length === 0) {
+      return result;
+    }
+
+    let minDate = branchDates[0].dateStr;
+    let maxDate = branchDates[0].dateStr;
+    for (const entry of branchDates) {
+      if (entry.dateStr < minDate) minDate = entry.dateStr;
+      if (entry.dateStr > maxDate) maxDate = entry.dateStr;
+    }
+
+    const activeConfigs =
+      await this.weeklyOffRepository.findActiveEffectiveInRange(
+        minDate,
+        maxDate,
+      );
+
+    const companyConfigs: WeeklyOffConfigLean[] = [];
+    const branchConfigsById = new Map<string, WeeklyOffConfigLean[]>();
+    for (const cfg of activeConfigs) {
+      if (!cfg.branchId) {
+        companyConfigs.push(cfg);
+      } else {
+        const bIdStr = cfg.branchId.toString();
+        const existingList = branchConfigsById.get(bIdStr);
+        if (existingList) {
+          existingList.push(cfg);
+        } else {
+          branchConfigsById.set(bIdStr, [cfg]);
+        }
+      }
+    }
+
+    const findMatchedConfig = (
+      configs: WeeklyOffConfigLean[] | undefined,
+      dateStr: string,
+    ): WeeklyOffConfigLean | undefined =>
+      configs?.find(
+        (cfg) =>
+          cfg.effectiveFrom <= dateStr &&
+          (cfg.effectiveTo === null ||
+            cfg.effectiveTo === undefined ||
+            cfg.effectiveTo >= dateStr),
+      );
+
+    for (const entry of branchDates) {
+      const normalizedBranchId =
+        entry.branchId && Types.ObjectId.isValid(entry.branchId.toString())
+          ? entry.branchId.toString()
+          : null;
+
+      const matchedBranchCfg = normalizedBranchId
+        ? findMatchedConfig(
+            branchConfigsById.get(normalizedBranchId),
+            entry.dateStr,
+          )
+        : undefined;
+      const matchedCompanyCfg = matchedBranchCfg
+        ? undefined
+        : findMatchedConfig(companyConfigs, entry.dateStr);
+
+      const rules =
+        matchedBranchCfg?.days ??
+        matchedCompanyCfg?.days ??
+        WEEKLY_OFF_CONSTANTS.DEFAULT_WEEKLY_OFF_DAYS;
+
+      result.set(
+        entry.key,
+        WeeklyOffCalculationUtil.isDateWeeklyOff(entry.dateStr, rules),
+      );
+    }
+
+    return result;
+  }
+
+  /**
    * Evaluates all calendar dates in a date range [startDate, endDate] and returns
    * a Set of dates (YYYY-MM-DD) that are configured weekly offs for the specified branch.
    * Uses a single batch repository query and resolves branch -> company -> system fallback in memory.

@@ -190,3 +190,9 @@ LeaveRequestSchema.index(
   { status: 1, startDate: 1, endDate: 1, deletedAt: 1 },
   { name: 'ix_leave_requests_status_dates' },
 );
+
+// Index for Manager Direct-Report Pending Counts & Queues
+LeaveRequestSchema.index(
+  { employeeId: 1, status: 1, deletedAt: 1, createdAt: -1 },
+  { name: 'ix_leave_requests_emp_status_deleted_created' },
+);

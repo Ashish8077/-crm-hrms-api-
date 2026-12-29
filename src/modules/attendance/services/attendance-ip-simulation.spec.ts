@@ -182,6 +182,7 @@ describe('AttendanceService Development IP Simulation', () => {
 
     return {
       service: module.get(AttendanceService),
+      branchRepo: module.get<jest.Mocked<BranchRepository>>(BranchRepository),
       attendanceRepo:
         module.get<jest.Mocked<AttendanceRepository>>(AttendanceRepository),
       auditLogsService:
@@ -398,5 +399,134 @@ describe('AttendanceService Development IP Simulation', () => {
       code: ErrorCode.FORBIDDEN,
       statusCode: HttpStatus.FORBIDDEN,
     });
+  });
+
+  it('fails closed across check-in/check-out/breaks when actual client IP cannot be detected even in dev simulation mode', async () => {
+    const { service, attendanceRepo } = await createServiceWithConfig({
+      nodeEnv: 'development',
+      ipSimulationEnabled: true,
+      simulatedIp: '122.161.64.85',
+    });
+    attendanceRepo.findActiveSessionByEmployee.mockResolvedValue(null);
+    attendanceRepo.findByEmployeeAndDate.mockResolvedValue(null);
+
+    for (const missingIp of [null, '', 'not-an-ip']) {
+      await expect(
+        service.checkIn(
+          actorUserId,
+          { source: AttendanceSource.WEB },
+          { ipAddress: missingIp, userAgent: 'Mozilla/5.0' },
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+    }
+
+    const activeCheckedIn = {
+      _id: attendanceId,
+      employeeId,
+      attendanceDate: '2026-12-16',
+      status: AttendanceStatus.CHECKED_IN,
+      workMode: WorkMode.OFFICE,
+      checkInTime: new Date('2026-12-16T04:00:00.000Z'),
+      breaks: [],
+      shiftSnapshot: {
+        name: 'General',
+        code: 'GEN',
+        startTime: '09:30',
+        endTime: '18:30',
+        isOvernight: false,
+        gracePeriodMinutes: 30,
+        breakDurationMinutes: 60,
+        minWorkMinutesForFullDay: 480,
+        minWorkMinutesForHalfDay: 240,
+        overtimeThresholdMinutes: 480,
+      },
+    } as unknown as AttendanceLean;
+
+    attendanceRepo.findByEmployeeAndDate.mockResolvedValue(activeCheckedIn);
+    attendanceRepo.findActiveSessionByEmployee.mockResolvedValue(
+      activeCheckedIn,
+    );
+
+    await expect(
+      service.startBreak(
+        actorUserId,
+        {},
+        { ipAddress: null, userAgent: 'Mozilla/5.0' },
+      ),
+    ).rejects.toMatchObject({
+      code: ErrorCode.FORBIDDEN,
+      statusCode: HttpStatus.FORBIDDEN,
+    });
+
+    await expect(
+      service.checkOut(
+        actorUserId,
+        {},
+        { ipAddress: null, userAgent: 'Mozilla/5.0' },
+      ),
+    ).rejects.toMatchObject({
+      code: ErrorCode.FORBIDDEN,
+      statusCode: HttpStatus.FORBIDDEN,
+    });
+  });
+
+  it('keeps GPS_ONLY verification independent from dev IP simulation (isIpVerified=false, no simulated IP flag)', async () => {
+    const gpsBranch = {
+      _id: branchId,
+      name: 'Noida GPS Branch',
+      timezone: 'Asia/Kolkata',
+      verificationMode: OfficeVerificationMode.GPS_ONLY,
+      enforceIpCheck: false,
+      allowedIps: [],
+      latitude: 28.5355,
+      longitude: 77.391,
+      radiusMeters: 100,
+    } as unknown as Branch;
+
+    const { service, branchRepo, attendanceRepo } =
+      await createServiceWithConfig({
+        nodeEnv: 'development',
+        ipSimulationEnabled: true,
+        simulatedIp: '122.161.64.85',
+      });
+    branchRepo.findById.mockResolvedValue(gpsBranch);
+    attendanceRepo.findActiveSessionByEmployee.mockResolvedValue(null);
+    attendanceRepo.findByEmployeeAndDate.mockResolvedValue(null);
+    attendanceRepo.create.mockImplementation((data) =>
+      Promise.resolve({
+        ...(data as AttendanceLean),
+        _id: attendanceId,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }),
+    );
+
+    const res = await service.checkIn(
+      actorUserId,
+      {
+        source: AttendanceSource.MOBILE,
+        location: {
+          latitude: 28.5355,
+          longitude: 77.391,
+          accuracyMeters: 12,
+        },
+      },
+      { ipAddress: '192.168.1.5', userAgent: 'Mozilla/5.0' },
+    );
+
+    expect(attendanceRepo.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        checkInIp: '192.168.1.5',
+      }),
+      expect.anything(),
+    );
+    expect(res.checkInLocation?.isGeofenceVerified).toBe(true);
+    expect(res.checkInLocation?.isWithinGeofence).toBe(true);
+    expect(res.checkInLocation?.isIpVerified).toBe(false);
+    expect(res.checkInLocation?.isSimulatedIp).toBeUndefined();
+    expect(res.checkInLocation?.simulatedIp).toBeUndefined();
   });
 });
