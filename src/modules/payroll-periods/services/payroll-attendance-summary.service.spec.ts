@@ -1093,4 +1093,164 @@ describe('PayrollAttendanceSummaryService', () => {
     expect(payrollResolution.attendanceAbsenceLopDays).toBe(0);
     expect(payrollResolution.totalLopDays).toBe(0);
   });
+
+  it('does not count Sunday/weekly-off/holiday records in lateInstanceCount or totalLateMinutes and clears INCOMPLETE_ATTENDANCE_RECORD once resolved', async () => {
+    const branchId = new Types.ObjectId();
+    const empId = new Types.ObjectId();
+    const emp: PayrollAttendanceEmployeeProjection = {
+      _id: empId,
+      employeeCode: 'EMP_OFF_1',
+      firstName: 'Ravi',
+      lastName: 'Verma',
+      departmentId: new Types.ObjectId(),
+      designationId: new Types.ObjectId(),
+      branchId,
+      employmentStatus: EmploymentStatus.ACTIVE,
+      dateOfJoining: new Date('2025-01-01T00:00:00.000Z'),
+      lastWorkingDate: null,
+      terminationDate: null,
+    };
+
+    branchRepository.findByIds.mockResolvedValue([
+      {
+        _id: branchId,
+        name: 'HO',
+        timezone: 'Asia/Kolkata',
+      } as never,
+    ]);
+    holidayRepository.findActiveInRange.mockResolvedValue([
+      {
+        _id: new Types.ObjectId(),
+        name: 'Christmas',
+        date: '2026-12-25',
+        type: HolidayType.PUBLIC,
+        branchId: null,
+      } as never,
+    ]);
+    weeklyOffConfigRepository.findActiveEffectiveInRange.mockResolvedValue([]);
+
+    // Scenario 1: Unresolved INCOMPLETE on Sunday (with stale isLate=true) -> emits INCOMPLETE_ATTENDANCE_RECORD blocker, 0 lateInstanceCount
+    attendanceRepository.aggregateForPayrollPeriod.mockResolvedValueOnce([
+      {
+        employeeId: empId,
+        attendanceDate: '2026-12-27',
+        recordCount: 1,
+        status: AttendanceStatus.INCOMPLETE,
+        statuses: [AttendanceStatus.INCOMPLETE],
+        isLate: true,
+        lateMinutes: 60,
+        isEarlyDeparture: false,
+        earlyDepartureMinutes: 0,
+        totalWorkMinutes: 0,
+        totalBreakMinutes: 0,
+        overtimeMinutes: 0,
+        regularizationId: null,
+        leaveRequestId: null,
+        checkInTime: new Date('2026-12-27T05:30:00.000Z'),
+      },
+      {
+        employeeId: empId,
+        attendanceDate: '2026-12-25',
+        recordCount: 1,
+        status: AttendanceStatus.PRESENT,
+        statuses: [AttendanceStatus.PRESENT],
+        isLate: true,
+        lateMinutes: 30,
+        isEarlyDeparture: false,
+        earlyDepartureMinutes: 0,
+        totalWorkMinutes: 480,
+        totalBreakMinutes: 60,
+        overtimeMinutes: 0,
+        regularizationId: null,
+        leaveRequestId: null,
+        checkInTime: new Date('2026-12-25T05:00:00.000Z'),
+      },
+    ]);
+    leaveRequestRepository.findOverlappingForEmployees.mockResolvedValue([]);
+
+    const resolver = new PayrollLeaveAttendanceResolverService(
+      branchRepository,
+      attendanceRepository,
+      attendanceRegularizationRepository,
+      leaveRequestRepository,
+      holidayRepository,
+      weeklyOffConfigRepository,
+    );
+
+    const target = {
+      employee: emp,
+      tenure: {
+        eligible: true as const,
+        dateOfJoiningStr: '2025-01-01',
+        effectiveExitDateStr: null,
+        effectiveTenureStart: new Date('2026-12-25T00:00:00.000Z'),
+        effectiveTenureEnd: new Date('2026-12-27T00:00:00.000Z'),
+        effectiveStartStr: '2026-12-25',
+        effectiveEndStr: '2026-12-27',
+        eligibleDays: 3,
+      },
+    };
+
+    const blockedRes = await resolver.resolveForEmployee({
+      periodStartStr: '2026-12-25',
+      periodEndStr: '2026-12-27',
+      target,
+      now: new Date('2026-12-28T10:00:00.000Z'),
+    });
+    expect(blockedRes.warnings).toContain('INCOMPLETE_ATTENDANCE_RECORD');
+    expect(blockedRes.incompleteDates).toEqual(['2026-12-27']);
+    expect(blockedRes.lateInstanceCount).toBe(0);
+    expect(blockedRes.totalLateMinutes).toBe(0);
+    expect(blockedRes.totalLopDays).toBe(0);
+
+    // Scenario 2: After HR resolution to PRESENT -> blocker cleared
+    attendanceRepository.aggregateForPayrollPeriod.mockResolvedValueOnce([
+      {
+        employeeId: empId,
+        attendanceDate: '2026-12-27',
+        recordCount: 1,
+        status: AttendanceStatus.PRESENT,
+        statuses: [AttendanceStatus.PRESENT],
+        isLate: false,
+        lateMinutes: 0,
+        isEarlyDeparture: false,
+        earlyDepartureMinutes: 0,
+        totalWorkMinutes: 480,
+        totalBreakMinutes: 60,
+        overtimeMinutes: 0,
+        regularizationId: null,
+        leaveRequestId: null,
+        checkInTime: new Date('2026-12-27T05:30:00.000Z'),
+      },
+      {
+        employeeId: empId,
+        attendanceDate: '2026-12-25',
+        recordCount: 1,
+        status: AttendanceStatus.PRESENT,
+        statuses: [AttendanceStatus.PRESENT],
+        isLate: false,
+        lateMinutes: 0,
+        isEarlyDeparture: false,
+        earlyDepartureMinutes: 0,
+        totalWorkMinutes: 480,
+        totalBreakMinutes: 60,
+        overtimeMinutes: 0,
+        regularizationId: null,
+        leaveRequestId: null,
+        checkInTime: new Date('2026-12-25T05:00:00.000Z'),
+      },
+    ]);
+
+    const resolvedRes = await resolver.resolveForEmployee({
+      periodStartStr: '2026-12-25',
+      periodEndStr: '2026-12-27',
+      target,
+      now: new Date('2026-12-28T10:00:00.000Z'),
+    });
+    expect(resolvedRes.warnings).not.toContain('INCOMPLETE_ATTENDANCE_RECORD');
+    expect(resolvedRes.incompleteDates).toEqual([]);
+    expect(resolvedRes.presentDays).toBe(2);
+    expect(resolvedRes.lateInstanceCount).toBe(0);
+    expect(resolvedRes.totalLopDays).toBe(0);
+  });
 });

@@ -85,6 +85,8 @@ export interface CheckOutUpdateInput {
   actualWorkMinutes?: number;
   totalWorkMinutes: number;
   overtimeMinutes: number;
+  isLate?: boolean;
+  lateMinutes?: number;
   isEarlyDeparture: boolean;
   earlyDepartureMinutes: number;
   dto?: CheckOutDto;
@@ -182,6 +184,17 @@ export interface ShiftSnapshotResponse {
   overtimeThresholdMinutes: number;
 }
 
+export type AttendanceOffDayType =
+  'WEEKLY_OFF' | 'HOLIDAY' | 'WEEKLY_OFF_AND_HOLIDAY';
+
+export interface AttendanceOffDayContextResponse {
+  isWeeklyOff: boolean;
+  isHoliday: boolean;
+  offDayType: AttendanceOffDayType;
+  holidayName?: string | null;
+  holidayType?: string | null;
+}
+
 export interface AttendanceResponse {
   id: string;
   employeeId: string;
@@ -221,6 +234,7 @@ export interface AttendanceResponse {
   resolutionReason?: string | null;
   resolvedBy?: string | null;
   resolvedAt?: string | Date | null;
+  offDayContext?: AttendanceOffDayContextResponse;
   createdAt?: string | Date;
   updatedAt?: string | Date;
 }
@@ -438,6 +452,14 @@ export class AttendanceMapper {
         input.dto?.source ?? input.checkOutSource ?? AttendanceSource.WEB,
     };
 
+    if (input.isLate !== undefined) {
+      data.isLate = input.isLate;
+    }
+
+    if (input.lateMinutes !== undefined) {
+      data.lateMinutes = input.lateMinutes;
+    }
+
     if (input.effectiveBreakMinutes !== undefined) {
       data.effectiveBreakMinutes = input.effectiveBreakMinutes;
     }
@@ -549,6 +571,14 @@ export class AttendanceMapper {
       data.totalBreakMinutes = input.totalBreakMinutes;
     }
 
+    if (input.isLate !== undefined) {
+      data.isLate = input.isLate;
+    }
+
+    if (input.lateMinutes !== undefined) {
+      data.lateMinutes = input.lateMinutes;
+    }
+
     if (input.effectiveBreakMinutes !== undefined) {
       data.effectiveBreakMinutes = input.effectiveBreakMinutes;
     }
@@ -605,6 +635,7 @@ export class AttendanceMapper {
   static toResponse(
     doc: AttendanceLean,
     employeeSummary?: EmployeeSummaryDto,
+    offDayContext?: AttendanceOffDayContextResponse,
   ): AttendanceResponse {
     const resolvedEmployee =
       employeeSummary ??
@@ -690,6 +721,7 @@ export class AttendanceMapper {
             ),
           }
         : {}),
+      ...(offDayContext ? { offDayContext } : {}),
       createdAt:
         AttendanceCalculationUtil.formatZonedISO(doc.createdAt) ?? undefined,
       updatedAt:
@@ -700,9 +732,14 @@ export class AttendanceMapper {
   static toResponseList(
     attendances: AttendanceLean[],
     employeeMap?: Map<string, EmployeeSummaryDto>,
+    offDayContextMap?: Map<string, AttendanceOffDayContextResponse>,
   ): AttendanceResponse[] {
     return attendances.map((a) =>
-      AttendanceMapper.toResponse(a, employeeMap?.get(a.employeeId.toString())),
+      AttendanceMapper.toResponse(
+        a,
+        employeeMap?.get(a.employeeId.toString()),
+        offDayContextMap?.get(a._id.toString()),
+      ),
     );
   }
 

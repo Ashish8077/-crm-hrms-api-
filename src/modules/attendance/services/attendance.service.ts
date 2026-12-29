@@ -100,6 +100,8 @@ import {
 } from '../dto/resolve-attendance-record.dto';
 import {
   AttendanceMapper,
+  AttendanceOffDayContextResponse,
+  AttendanceOffDayType,
   AttendanceResponse,
   ShiftSnapshotSource,
   TodayAttendanceStatusResponse,
@@ -113,7 +115,10 @@ import { ErrorCode } from '../../../common/errors/error-codes';
 import { ClientMetadata } from '../../../common/types/client-metadata.type';
 import { PaginatedResult } from '../../../common/pagination/types/pagination.types';
 import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
-import { AuthorizationService } from '../../authorization/authorization.service';
+import {
+  AuthorizationService,
+  hasGlobalHrAdminAuthority,
+} from '../../authorization/authorization.service';
 import { PermissionKeys } from '../../permissions/constants/permission.constant';
 import { ManagerTeamAttendanceCategory } from '../../dashboard/dto/manager-team-attendance-query.dto';
 import type {
@@ -1626,9 +1631,18 @@ export class AttendanceService {
     let isHalfDayCheckIn = false;
     let halfDaySessionToWork: HalfDaySession | null = null;
 
+    // Normalize legacy attendanceType to workMode once up front
+    if (!dto.workMode && dto.attendanceType) {
+      dto.workMode =
+        dto.attendanceType === 'REGULAR'
+          ? WorkMode.OFFICE
+          : (dto.attendanceType as WorkMode);
+    }
+
     // Overnight Shift Anchor Resolution:
     // If shift is overnight and `now` falls in yesterday's overnight shift window,
-    // attribute post-midnight check-in to yesterday before validating today's records.
+    // attribute post-midnight check-in to yesterday before validating today's records,
+    // UNLESS yesterday was a weekly off / mandatory holiday without explicit authorization.
     if (shift && shift.isOvernight) {
       const yesterdayDate = AttendanceCalculationUtil.getPreviousDateString(
         calendarAttendanceDate,
@@ -1669,17 +1683,47 @@ export class AttendanceService {
             employee._id,
             yesterdayDate,
           );
+        const yesterdayOffCtx = await this.resolveOffDayContext(
+          yesterdayDate,
+          employee.branchId,
+        );
 
         if (yesterdayRecord && yesterdayRecord.checkInTime === null) {
-          attendanceDate = yesterdayDate;
-          existing = yesterdayRecord;
+          if (
+            !yesterdayOffCtx.isOffDay ||
+            yesterdayRecord.status === AttendanceStatus.HALF_DAY
+          ) {
+            attendanceDate = yesterdayDate;
+            existing = yesterdayRecord;
+          }
         } else if (
           !yesterdayRecord &&
           (!todayRecord || todayRecord.checkInTime === null)
         ) {
-          // Next day having ON_LEAVE / no punch must not block yesterday's overnight shift check-in
-          attendanceDate = yesterdayDate;
-          existing = null;
+          const isRemoteRequestedForYesterday =
+            dto.workMode === WorkMode.WORK_FROM_HOME ||
+            dto.workMode === WorkMode.ON_DUTY;
+          let hasExplicitYesterdayAuthorization = false;
+          if (
+            yesterdayOffCtx.isOffDay &&
+            isRemoteRequestedForYesterday &&
+            dto.workMode &&
+            this.workModeRequestService
+          ) {
+            const approvedYesterdayReq =
+              await this.workModeRequestService.findApprovedRequestForAttendance(
+                employee._id,
+                yesterdayDate,
+                dto.workMode,
+              );
+            hasExplicitYesterdayAuthorization = Boolean(approvedYesterdayReq);
+          }
+
+          if (!yesterdayOffCtx.isOffDay || hasExplicitYesterdayAuthorization) {
+            // Next day having ON_LEAVE / no punch must not block yesterday's overnight shift check-in
+            attendanceDate = yesterdayDate;
+            existing = null;
+          }
         }
       }
     }
@@ -1744,14 +1788,6 @@ export class AttendanceService {
       } else if (existing.status === AttendanceStatus.HALF_DAY) {
         isHalfDayCheckIn = true;
       }
-    }
-
-    // Normalize legacy attendanceType to workMode if workMode was not specified
-    if (!dto.workMode && dto.attendanceType) {
-      dto.workMode =
-        dto.attendanceType === 'REGULAR'
-          ? WorkMode.OFFICE
-          : (dto.attendanceType as WorkMode);
     }
 
     // 3. Validate workMode authorization (WFH and ON_DUTY strictly require DB-verified approved request for employee & date)
@@ -1875,17 +1911,24 @@ export class AttendanceService {
       );
     }
 
-    // 5. Snapshot shift and compute late marking (respecting branch timezone and half-day sessions)
+    // 5. Snapshot shift and compute late marking (skipping scheduled-day late penalties on weekly offs & mandatory holidays)
     const shiftWindow = AttendanceCalculationUtil.getShiftWindow(
       attendanceDate,
       shiftParams,
       branchTimezone,
     );
+    const checkInOffDayCtx = await this.resolveOffDayContext(
+      attendanceDate,
+      employee.branchId,
+    );
 
     let isLate = false;
     let lateMinutes = 0;
 
-    if (isHalfDayCheckIn) {
+    if (checkInOffDayCtx.isOffDay) {
+      isLate = false;
+      lateMinutes = 0;
+    } else if (isHalfDayCheckIn) {
       const shiftDurationMs =
         shiftWindow.shiftEnd.getTime() - shiftWindow.shiftStart.getTime();
       const shiftMidpoint = new Date(
@@ -2174,10 +2217,13 @@ export class AttendanceService {
       outOfWindowErrorMessage: `Entered punch times do not align with resolved shift ${shift.name} (${shift.code}, ${shift.startTime}–${shift.endTime}). Verify the attendance times or select an explicit Shift Override.`,
     });
 
-    const lateCalc = AttendanceCalculationUtil.calculateLate(
-      checkInTime,
-      shiftWindow,
+    const manualOffDayCtx = await this.resolveOffDayContext(
+      dto.attendanceDate,
+      targetEmployee.branchId,
     );
+    const lateCalc = manualOffDayCtx.isOffDay
+      ? { isLate: false, lateMinutes: 0 }
+      : AttendanceCalculationUtil.calculateLate(checkInTime, shiftWindow);
 
     let totalBreakMinutes = 0;
     let effectiveBreakMinutes: number | undefined;
@@ -2482,6 +2528,10 @@ export class AttendanceService {
       shiftParams,
       branchTimezone,
     );
+    const checkOutOffDayCtx = await this.resolveOffDayContext(
+      attendance.attendanceDate,
+      employee.branchId,
+    );
     const halfDayLeaveCtx = await this.resolveApprovedHalfDayLeaveContext(
       employee._id,
       attendance.attendanceDate,
@@ -2545,6 +2595,9 @@ export class AttendanceService {
           actualWorkMinutes: workCalc.actualWorkMinutes,
           totalWorkMinutes: workCalc.totalWorkMinutes,
           overtimeMinutes: workCalc.overtimeMinutes,
+          ...(checkOutOffDayCtx.isOffDay
+            ? { isLate: false, lateMinutes: 0 }
+            : {}),
           isEarlyDeparture: earlyCalc.isEarlyDeparture,
           earlyDepartureMinutes: earlyCalc.earlyDepartureMinutes,
           dto,
@@ -2982,7 +3035,12 @@ export class AttendanceService {
       query.endDate,
     );
 
-    return AttendanceMapper.toResponseList(records);
+    const offDayContextMap = await this.fetchOffDayContextMap(records);
+    return AttendanceMapper.toResponseList(
+      records,
+      undefined,
+      offDayContextMap,
+    );
   }
 
   /**
@@ -3672,6 +3730,128 @@ export class AttendanceService {
     };
   }
 
+  private async resolveOffDayContext(
+    attendanceDate: string,
+    branchId?: Types.ObjectId | null,
+  ): Promise<{
+    isWeeklyOff: boolean;
+    isHoliday: boolean;
+    isOffDay: boolean;
+    offDayContext?: AttendanceOffDayContextResponse;
+  }> {
+    const isWeeklyOff =
+      this.weeklyOffService &&
+      typeof this.weeklyOffService.isWeeklyOff === 'function'
+        ? await this.weeklyOffService.isWeeklyOff(attendanceDate, branchId)
+        : AttendanceCalculationUtil.isWeeklyOff(attendanceDate);
+
+    let mandatoryHolidays: Array<{
+      name: string;
+      type?: string | null;
+      branchId?: Types.ObjectId | null;
+      isActive: boolean;
+      deletedAt?: Date | null;
+    }> = [];
+
+    if (
+      this.holidayRepository &&
+      typeof this.holidayRepository.findApplicableHolidays === 'function'
+    ) {
+      const applicable = await this.holidayRepository.findApplicableHolidays(
+        attendanceDate,
+        attendanceDate,
+        branchId,
+      );
+      mandatoryHolidays = applicable.filter(
+        (h) => h.isActive && !h.deletedAt && isMandatoryHolidayType(h.type),
+      );
+    }
+
+    const branchHoliday = branchId
+      ? mandatoryHolidays.find(
+          (h) => h.branchId && h.branchId.toString() === branchId.toString(),
+        )
+      : undefined;
+    const effectiveHoliday = branchHoliday ?? mandatoryHolidays[0] ?? null;
+    const isHoliday = Boolean(effectiveHoliday);
+    const isOffDay = isWeeklyOff || isHoliday;
+
+    if (!isOffDay) {
+      return {
+        isWeeklyOff: false,
+        isHoliday: false,
+        isOffDay: false,
+      };
+    }
+
+    const offDayType: AttendanceOffDayType =
+      isWeeklyOff && isHoliday
+        ? 'WEEKLY_OFF_AND_HOLIDAY'
+        : isWeeklyOff
+          ? 'WEEKLY_OFF'
+          : 'HOLIDAY';
+
+    return {
+      isWeeklyOff,
+      isHoliday,
+      isOffDay: true,
+      offDayContext: {
+        isWeeklyOff,
+        isHoliday,
+        offDayType,
+        ...(effectiveHoliday
+          ? {
+              holidayName: effectiveHoliday.name,
+              holidayType: effectiveHoliday.type ?? null,
+            }
+          : {}),
+      },
+    };
+  }
+
+  private async fetchOffDayContextMap(
+    records: ReadonlyArray<{
+      _id: Types.ObjectId;
+      employeeId: Types.ObjectId;
+      attendanceDate: string;
+    }>,
+  ): Promise<Map<string, AttendanceOffDayContextResponse> | undefined> {
+    if (records.length === 0) {
+      return undefined;
+    }
+
+    let empBranchMap = new Map<string, Types.ObjectId>();
+    if (
+      typeof this.employeeRepository.findBranchIdsByEmployeeIds === 'function'
+    ) {
+      empBranchMap = await this.employeeRepository.findBranchIdsByEmployeeIds(
+        records.map((r) => r.employeeId),
+      );
+    }
+
+    const cache = new Map<string, AttendanceOffDayContextResponse | null>();
+    const contextMap = new Map<string, AttendanceOffDayContextResponse>();
+
+    for (const rec of records) {
+      const branchId = empBranchMap.get(rec.employeeId.toString()) ?? null;
+      const cacheKey = `${branchId ? branchId.toString() : 'default'}:${rec.attendanceDate}`;
+      let resolved = cache.get(cacheKey);
+      if (resolved === undefined) {
+        const ctx = await this.resolveOffDayContext(
+          rec.attendanceDate,
+          branchId,
+        );
+        resolved = ctx.offDayContext ?? null;
+        cache.set(cacheKey, resolved);
+      }
+      if (resolved) {
+        contextMap.set(rec._id.toString(), resolved);
+      }
+    }
+
+    return contextMap.size > 0 ? contextMap : undefined;
+  }
+
   private async fetchEmployeeSummaryMap(
     records: ReadonlyArray<{ employeeId: Types.ObjectId }>,
   ) {
@@ -3880,10 +4060,16 @@ export class AttendanceService {
           halfDayLeaveCtx.halfDaySession,
         );
 
-        const lateCalc = AttendanceCalculationUtil.calculateLate(
-          effectiveCheckIn,
-          baseShiftWindow,
+        const regOffDayCtx = await this.resolveOffDayContext(
+          regularization.attendanceDate,
+          requestedEmployee.branchId,
         );
+        const lateCalc = regOffDayCtx.isOffDay
+          ? { isLate: false, lateMinutes: 0 }
+          : AttendanceCalculationUtil.calculateLate(
+              effectiveCheckIn,
+              baseShiftWindow,
+            );
 
         const workCalc =
           AttendanceCalculationUtil.evaluateCompletedAttendanceMetrics({
@@ -4226,10 +4412,17 @@ export class AttendanceService {
       limit,
     );
 
-    const employeeMap = await this.fetchEmployeeSummaryMap(result.data);
+    const [employeeMap, offDayContextMap] = await Promise.all([
+      this.fetchEmployeeSummaryMap(result.data),
+      this.fetchOffDayContextMap(result.data),
+    ]);
 
     return {
-      data: AttendanceMapper.toResponseList(result.data, employeeMap),
+      data: AttendanceMapper.toResponseList(
+        result.data,
+        employeeMap,
+        offDayContextMap,
+      ),
       meta: result.meta,
     };
   }
@@ -5662,18 +5855,6 @@ export class AttendanceService {
       );
     }
 
-    const allowedOriginalStatuses: AttendanceStatus[] = [
-      AttendanceStatus.ABSENT,
-      AttendanceStatus.INCOMPLETE,
-    ];
-    if (!allowedOriginalStatuses.includes(attendance.status)) {
-      throw new AppError(
-        ErrorCode.CONCURRENT_MODIFICATION,
-        `Only ABSENT or INCOMPLETE attendance records can be resolved via HR resolution. Current status: ${attendance.status}`,
-        HttpStatus.CONFLICT,
-      );
-    }
-
     const targetEmployee = await this.employeeRepository.findById(
       attendance.employeeId,
     );
@@ -5683,6 +5864,58 @@ export class AttendanceService {
         'Target employee not found',
         HttpStatus.NOT_FOUND,
       );
+    }
+
+    const actorEmployee = await this.employeeRepository.findByUserId(actorId);
+    const isSelfByUserId =
+      targetEmployee.userId?.toString() === actorId.toString();
+    const isSelfByEmployeeId =
+      actorEmployee?._id.toString() === targetEmployee._id.toString();
+    if (isSelfByUserId || isSelfByEmployeeId) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Self-resolution of your own attendance record is not permitted.',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const actorAuthContext =
+      typeof this.authorizationService.resolveUserAuthContextByUserId ===
+      'function'
+        ? await this.authorizationService.resolveUserAuthContextByUserId(
+            actorId,
+          )
+        : null;
+    const isGlobalHrAdmin = actorAuthContext
+      ? hasGlobalHrAdminAuthority(actorAuthContext)
+      : false;
+
+    if (!isGlobalHrAdmin) {
+      const actorHasActiveBranch = Boolean(
+        actorEmployee &&
+        !actorEmployee.deletedAt &&
+        ActiveEmploymentStatuses.includes(actorEmployee.employmentStatus) &&
+        actorEmployee.branchId,
+      );
+      if (!actorHasActiveBranch) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Authorized branch assignment or global HR administrator access is required to resolve attendance records.',
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      if (
+        !targetEmployee.branchId ||
+        targetEmployee.branchId.toString() !==
+          actorEmployee!.branchId.toString()
+      ) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          'Cross-branch access denied: attendance record employee belongs to a different branch than your authorized scope.',
+          HttpStatus.FORBIDDEN,
+        );
+      }
     }
 
     if (dto.branchId) {
@@ -5697,6 +5930,17 @@ export class AttendanceService {
       }
 
       if (
+        !isGlobalHrAdmin &&
+        actorEmployee?.branchId?.toString() !== requestedBranchId.toString()
+      ) {
+        throw new AppError(
+          ErrorCode.FORBIDDEN,
+          `Cross-branch access denied: requested branch ${requestedBranchId.toString()} is outside your authorized scope.`,
+          HttpStatus.FORBIDDEN,
+        );
+      }
+
+      if (
         targetEmployee.branchId?.toString() !== requestedBranchId.toString()
       ) {
         throw new AppError(
@@ -5705,6 +5949,18 @@ export class AttendanceService {
           HttpStatus.FORBIDDEN,
         );
       }
+    }
+
+    const allowedOriginalStatuses: AttendanceStatus[] = [
+      AttendanceStatus.ABSENT,
+      AttendanceStatus.INCOMPLETE,
+    ];
+    if (!allowedOriginalStatuses.includes(attendance.status)) {
+      throw new AppError(
+        ErrorCode.CONCURRENT_MODIFICATION,
+        `Only ABSENT or INCOMPLETE attendance records can be resolved via HR resolution. Current status: ${attendance.status}`,
+        HttpStatus.CONFLICT,
+      );
     }
 
     const { timezone: branchTimezone } =
@@ -5823,10 +6079,16 @@ export class AttendanceService {
           halfDayLeaveCtx.halfDaySession,
         );
 
-        const lateCalc = AttendanceCalculationUtil.calculateLate(
-          checkInTime,
-          baseShiftWindow,
+        const resolveOffDayCtx = await this.resolveOffDayContext(
+          attendance.attendanceDate,
+          targetEmployee.branchId,
         );
+        const lateCalc = resolveOffDayCtx.isOffDay
+          ? { isLate: false, lateMinutes: 0 }
+          : AttendanceCalculationUtil.calculateLate(
+              checkInTime,
+              baseShiftWindow,
+            );
         const workCalc =
           AttendanceCalculationUtil.evaluateCompletedAttendanceMetrics({
             checkInTime,
@@ -5916,6 +6178,11 @@ export class AttendanceService {
                 effectiveBreakMinutes: attendance.effectiveBreakMinutes ?? null,
                 actualWorkMinutes: attendance.actualWorkMinutes ?? null,
                 totalWorkMinutes: attendance.totalWorkMinutes ?? 0,
+                isLate: attendance.isLate ?? false,
+                lateMinutes: attendance.lateMinutes ?? 0,
+                overtimeMinutes: attendance.overtimeMinutes ?? 0,
+                isEarlyDeparture: attendance.isEarlyDeparture ?? false,
+                earlyDepartureMinutes: attendance.earlyDepartureMinutes ?? 0,
               },
               after: {
                 status: updated.status,
@@ -5932,6 +6199,11 @@ export class AttendanceService {
                 effectiveBreakMinutes: updated.effectiveBreakMinutes ?? null,
                 actualWorkMinutes: updated.actualWorkMinutes ?? null,
                 totalWorkMinutes: updated.totalWorkMinutes ?? 0,
+                isLate: updated.isLate ?? false,
+                lateMinutes: updated.lateMinutes ?? 0,
+                overtimeMinutes: updated.overtimeMinutes ?? 0,
+                isEarlyDeparture: updated.isEarlyDeparture ?? false,
+                earlyDepartureMinutes: updated.earlyDepartureMinutes ?? 0,
               },
             },
           },
@@ -5942,6 +6214,14 @@ export class AttendanceService {
       await session.endSession();
     }
 
-    return AttendanceMapper.toResponse(updatedRecord);
+    const [employeeMap, offDayContextMap] = await Promise.all([
+      this.fetchEmployeeSummaryMap([updatedRecord]),
+      this.fetchOffDayContextMap([updatedRecord]),
+    ]);
+    return AttendanceMapper.toResponse(
+      updatedRecord,
+      employeeMap?.get(updatedRecord.employeeId.toString()),
+      offDayContextMap?.get(updatedRecord._id.toString()),
+    );
   }
 }

@@ -825,6 +825,23 @@ describe('AttendanceService Workflow (Real MongoDB + Controlled Clocks)', () => 
     const permSpy = jest
       .spyOn(authService, 'hasPermission')
       .mockResolvedValue(true);
+    const authCtxSpy = jest
+      .spyOn(authService, 'resolveUserAuthContextByUserId')
+      .mockResolvedValue({
+        roles: [
+          {
+            id: new Types.ObjectId().toString(),
+            key: 'hr-manager',
+            name: 'HR Manager',
+          },
+        ],
+        permissions: ['attendance.edit'],
+        access: {
+          hasCrmAccess: false,
+          hasHrmsAccess: true,
+          defaultRoute: '/hrms',
+        },
+      });
 
     jest.useFakeTimers(FAKE_TIMERS_OPTIONS);
     jest.setSystemTime(new Date('2026-12-28T06:00:00.000Z'));
@@ -923,10 +940,122 @@ describe('AttendanceService Workflow (Real MongoDB + Controlled Clocks)', () => 
       expect(auditCount).toBe(2);
     } finally {
       permSpy.mockRestore();
+      authCtxSpy.mockRestore();
       await connection!.collection('audit_logs').deleteMany({
         targetId: {
           $in: [oldAbsentDoc._id, oldIncompleteDoc._id, lockedAbsentDoc._id],
         },
+      });
+    }
+  });
+
+  it('produces identical grace-adjusted FLOOR lateMinutes across Check-In, MongoDB, HR listReports, Manager getTeamTodayAttendanceEmployees, and ESS getTodayStatus', async () => {
+    const branch = await factory.createBranch({ timezone: 'Asia/Kolkata' });
+    const managerEmp = await factory.createEmployee({
+      branchId: branch._id,
+      userId: new Types.ObjectId(),
+      dateOfJoining: new Date('2026-01-01T00:00:00.000Z'),
+    });
+    const shift = await factory.createShift({
+      startTime: '09:30',
+      endTime: '18:30',
+      gracePeriodMinutes: 30,
+      minWorkMinutesForFullDay: 480,
+      minWorkMinutesForHalfDay: 240,
+      overtimeThresholdMinutes: 480,
+    });
+
+    const cases = [
+      { hhmmss: '10:05:00', expectedLateMinutes: 5 },
+      { hhmmss: '11:00:00', expectedLateMinutes: 60 },
+      { hhmmss: '13:12:00', expectedLateMinutes: 192 },
+    ];
+
+    const hrActorId = new Types.ObjectId();
+    const authService =
+      moduleRef!.get<AuthorizationService>(AuthorizationService);
+    const permSpy = jest
+      .spyOn(authService, 'hasPermission')
+      .mockResolvedValue(true);
+    const authCtxSpy = jest
+      .spyOn(authService, 'resolveUserAuthContextByUserId')
+      .mockResolvedValue({
+        roles: [
+          {
+            id: new Types.ObjectId().toString(),
+            key: 'hr-manager',
+            name: 'HR Manager',
+          },
+        ],
+        permissions: ['attendance.edit'],
+        access: {
+          hasCrmAccess: false,
+          hasHrmsAccess: true,
+          defaultRoute: '/hrms',
+        },
+      });
+
+    jest.useFakeTimers(FAKE_TIMERS_OPTIONS);
+    try {
+      for (const testCase of cases) {
+        const empUserId = new Types.ObjectId();
+        const emp = await factory.createEmployee({
+          branchId: branch._id,
+          shiftId: shift._id,
+          reportingManagerId: managerEmp._id,
+          userId: empUserId,
+          dateOfJoining: new Date('2026-01-01T00:00:00.000Z'),
+        });
+
+        const checkInInstant = new Date(`2026-12-16T${testCase.hhmmss}+05:30`);
+        jest.setSystemTime(checkInInstant);
+
+        const checkedIn = await attendanceService.checkIn(
+          empUserId,
+          { source: AttendanceSource.WEB, workMode: WorkMode.OFFICE },
+          { ipAddress: '192.168.10.10', userAgent: 'JestRealDb/1.0' },
+        );
+        expect(checkedIn.isLate).toBe(true);
+        expect(checkedIn.lateMinutes).toBe(testCase.expectedLateMinutes);
+
+        const storedDoc = await models.attendanceModel
+          .findOne({ employeeId: emp._id, attendanceDate: '2026-12-16' })
+          .lean()
+          .exec();
+        expect(storedDoc?.lateMinutes).toBe(testCase.expectedLateMinutes);
+
+        const hrReports = await attendanceService.listReports(hrActorId, {
+          employeeId: emp._id.toString(),
+          startDate: '2026-12-16',
+          endDate: '2026-12-16',
+        });
+        expect(hrReports.data).toHaveLength(1);
+        expect(hrReports.data[0].lateMinutes).toBe(
+          testCase.expectedLateMinutes,
+        );
+
+        const managerTeam =
+          await attendanceService.getTeamTodayAttendanceEmployees(
+            managerEmp._id,
+            { search: emp.employeeCode },
+            { targetDate: '2026-12-16', referenceNow: checkInInstant },
+          );
+        expect(managerTeam.items).toHaveLength(1);
+        expect(managerTeam.items[0].item.lateMinutes).toBe(
+          testCase.expectedLateMinutes,
+        );
+
+        const essToday = await attendanceService.getTodayStatus(empUserId);
+        expect(essToday.attendance?.lateMinutes).toBe(
+          testCase.expectedLateMinutes,
+        );
+      }
+    } finally {
+      permSpy.mockRestore();
+      authCtxSpy.mockRestore();
+      await connection!.collection('audit_logs').deleteMany({
+        action: 'ATTENDANCE_CHECK_IN',
+        'details.attendanceDate': '2026-12-16',
       });
     }
   });

@@ -1795,4 +1795,122 @@ describe('AttendanceCalculationUtil', () => {
       expect(nightMetrics.status).toBe(AttendanceStatus.PRESENT);
     });
   });
+
+  describe('General Day Shift (09:30–18:30, 30m grace) + Zero Grace + Overnight + Timezone Late Matrix', () => {
+    const generalShift: ShiftCalculationParams = {
+      startTime: '09:30',
+      endTime: '18:30',
+      isOvernight: false,
+      gracePeriodMinutes: 30,
+      minWorkMinutesForFullDay: 480,
+      minWorkMinutesForHalfDay: 240,
+      overtimeThresholdMinutes: 480,
+    };
+
+    const windowIst = AttendanceCalculationUtil.getShiftWindow(
+      '2026-12-16',
+      generalShift,
+      'Asia/Kolkata',
+    );
+
+    it.each([
+      ['09:30:00', false, 0],
+      ['09:45:00', false, 0],
+      ['10:00:00', false, 0],
+      ['10:00:30', true, 0],
+      ['10:01:00', true, 1],
+      ['10:05:00', true, 5],
+      ['10:14:00', true, 14],
+      ['11:00:00', true, 60],
+      ['13:12:00', true, 192],
+    ])(
+      'computes grace-adjusted FLOOR lateMinutes for %s IST -> isLate=%s, lateMinutes=%i',
+      (timeStr, expectedIsLate, expectedMinutes) => {
+        const checkIn = new Date(`2026-12-16T${timeStr}+05:30`);
+        expect(
+          AttendanceCalculationUtil.calculateLate(checkIn, windowIst),
+        ).toEqual({
+          isLate: expectedIsLate,
+          lateMinutes: expectedMinutes,
+        });
+      },
+    );
+
+    it('handles zero grace period (gracePeriodMinutes = 0)', () => {
+      const zeroGraceWindow = AttendanceCalculationUtil.getShiftWindow(
+        '2026-12-16',
+        { ...generalShift, gracePeriodMinutes: 0 },
+        'Asia/Kolkata',
+      );
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-12-16T09:30:00+05:30'),
+          zeroGraceWindow,
+        ),
+      ).toEqual({ isLate: false, lateMinutes: 0 });
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-12-16T09:31:00+05:30'),
+          zeroGraceWindow,
+        ),
+      ).toEqual({ isLate: true, lateMinutes: 1 });
+    });
+
+    it('handles overnight shift (22:00–07:00, 30m grace) across midnight', () => {
+      const nightWindow = AttendanceCalculationUtil.getShiftWindow(
+        '2026-12-16',
+        {
+          ...generalShift,
+          startTime: '22:00',
+          endTime: '07:00',
+          isOvernight: true,
+        },
+        'Asia/Kolkata',
+      );
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-12-16T22:30:00+05:30'),
+          nightWindow,
+        ),
+      ).toEqual({ isLate: false, lateMinutes: 0 });
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-12-16T23:30:00+05:30'),
+          nightWindow,
+        ),
+      ).toEqual({ isLate: true, lateMinutes: 60 });
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-12-17T00:15:00+05:30'),
+          nightWindow,
+        ),
+      ).toEqual({ isLate: true, lateMinutes: 105 });
+    });
+
+    it('respects branch timezones (America/New_York and UTC)', () => {
+      const nyWindow = AttendanceCalculationUtil.getShiftWindow(
+        '2026-12-16',
+        generalShift,
+        'America/New_York',
+      );
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-12-16T10:05:00-05:00'),
+          nyWindow,
+        ),
+      ).toEqual({ isLate: true, lateMinutes: 5 });
+
+      const utcWindow = AttendanceCalculationUtil.getShiftWindow(
+        '2026-12-16',
+        generalShift,
+        'UTC',
+      );
+      expect(
+        AttendanceCalculationUtil.calculateLate(
+          new Date('2026-12-16T11:00:00.000Z'),
+          utcWindow,
+        ),
+      ).toEqual({ isLate: true, lateMinutes: 60 });
+    });
+  });
 });
