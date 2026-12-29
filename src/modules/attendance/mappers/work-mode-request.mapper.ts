@@ -61,8 +61,12 @@ export class WorkModeRequestMapper {
       attachmentUrl: doc.attachmentUrl ?? null,
       status: doc.status,
       appliedAt:
-        AttendanceCalculationUtil.formatZonedISO(doc.appliedAt) ??
-        doc.appliedAt.toISOString(),
+        AttendanceCalculationUtil.formatZonedISO(
+          doc.appliedAt ?? doc.createdAt,
+        ) ??
+        doc.appliedAt ??
+        doc.createdAt ??
+        '',
       reviewedBy: doc.reviewedBy ? doc.reviewedBy.toString() : null,
       reviewedAt: AttendanceCalculationUtil.formatZonedISO(
         doc.reviewedAt ?? null,
@@ -76,7 +80,7 @@ export class WorkModeRequestMapper {
         ...(entry.remarks ? { remarks: entry.remarks } : {}),
         timestamp:
           AttendanceCalculationUtil.formatZonedISO(entry.timestamp) ??
-          entry.timestamp.toISOString(),
+          entry.timestamp,
         isOverride: Boolean(entry.isOverride),
       })),
       createdAt:

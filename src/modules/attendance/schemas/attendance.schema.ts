@@ -258,6 +258,18 @@ export class Attendance {
   })
   workModeRequestId?: Types.ObjectId | null;
 
+  @Prop({ type: String, default: null, trim: true })
+  resolutionSource?: string | null;
+
+  @Prop({ type: String, default: null, trim: true })
+  resolutionReason?: string | null;
+
+  @Prop({ type: Types.ObjectId, ref: 'User', default: null })
+  resolvedBy?: Types.ObjectId | null;
+
+  @Prop({ type: Date, default: null })
+  resolvedAt?: Date | null;
+
   @Prop({ type: Date, default: null, index: true })
   deletedAt!: Date | null;
 

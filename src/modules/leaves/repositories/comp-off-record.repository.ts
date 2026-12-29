@@ -597,4 +597,19 @@ export class CompOffRepository implements OnModuleInit {
     );
     return query.lean<CompOffRecordLean>().exec();
   }
+
+  async countPendingByEmployees(
+    employeeIds: Types.ObjectId[],
+  ): Promise<number> {
+    if (employeeIds.length === 0) {
+      return 0;
+    }
+    return this.compOffModel
+      .countDocuments({
+        employeeId: { $in: employeeIds },
+        status: CompOffStatus.PENDING,
+        deletedAt: null,
+      })
+      .exec();
+  }
 }

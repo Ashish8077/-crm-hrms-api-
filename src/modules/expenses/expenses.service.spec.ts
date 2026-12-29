@@ -1551,6 +1551,25 @@ describe('ExpensesService (Unit)', () => {
         expect(result).toEqual(mockSummary);
         expect(mockExpenseRepo.getOrgExpenseSummary).toHaveBeenCalledTimes(1);
       });
+
+      it('blocks manager approval on RESIGNED/TERMINATED subordinate claims', async () => {
+        const expense = baseExpenseDoc();
+        mockExpenseRepo.findById.mockResolvedValueOnce(expense);
+        mockEmployeeRepo.findByUserId.mockResolvedValueOnce(activeManager);
+        mockEmployeeRepo.findById.mockResolvedValueOnce({
+          ...activeEmployee,
+          employmentStatus: EmploymentStatus.RESIGNED,
+        });
+
+        await expect(
+          service.processManagerApproval(managerUserId, expense._id, {
+            decision: ExpenseApprovalDecision.APPROVE,
+          }),
+        ).rejects.toMatchObject({
+          statusCode: HttpStatus.FORBIDDEN,
+          code: ErrorCode.FORBIDDEN,
+        });
+      });
     });
 
     describe('Lifecycle & Read/Download Hardening (Phase 7)', () => {

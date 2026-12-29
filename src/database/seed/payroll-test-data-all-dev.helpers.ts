@@ -1,5 +1,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import {
+  assertSeedWriteConfirmed,
+  assertStrictDevDatabaseIdentity,
+} from './payroll-dev-seed-guard';
 
 export const ALL_DEV_SEED_MARKER = '[TEST_SEED:ALL_DEV:PR-2026-12]';
 export const TARGET_YEAR = 2026;
@@ -115,28 +119,24 @@ export function parseAllDevSeedArgs(
 export function assertStrictDevSeedEnvironment(params: {
   nodeEnv?: string;
   databaseName: string;
+  mongodbUri?: string;
+  expectedDatabaseName?: string;
   options: ParsedAllDevSeedArgs;
 }): void {
-  const { nodeEnv, databaseName, options } = params;
+  const { nodeEnv, databaseName, mongodbUri, expectedDatabaseName, options } =
+    params;
 
-  if (nodeEnv !== 'development') {
-    throw new Error(
-      `Refusing to run: NODE_ENV must be 'development' (received '${String(nodeEnv ?? 'undefined')}').`,
-    );
-  }
+  assertStrictDevDatabaseIdentity({
+    nodeEnv,
+    databaseName,
+    mongodbUri,
+    expectedDatabaseName,
+  });
 
-  const normalizedDb = databaseName.trim();
-  if (normalizedDb !== 'crm_hrms_dev') {
-    throw new Error(
-      `Refusing to run: target database must be 'crm_hrms_dev' (received '${normalizedDb || 'empty'}').`,
-    );
-  }
-
-  if (options.mode !== 'dry-run' && !options.confirmed) {
-    throw new Error(
-      `Explicit confirmation required for '${options.mode}'. Pass '--confirm' or set CONFIRM_PAYROLL_TEST_SEED=YES, or use '--dry-run'.`,
-    );
-  }
+  assertSeedWriteConfirmed({
+    mode: options.mode,
+    confirmed: options.confirmed,
+  });
 }
 
 export function enumerateCalendarDates(

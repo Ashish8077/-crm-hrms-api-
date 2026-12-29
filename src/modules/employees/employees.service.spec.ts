@@ -74,6 +74,8 @@ interface MockEmployeeRepository {
   findByUserId: jest.Mock;
   findSoftDeletedByUserId?: jest.Mock;
   hasActiveDirectReports: jest.Mock;
+  findByReportingManager?: jest.Mock;
+  getDirectReportOverview?: jest.Mock;
   clearReportingManagerForDirectReports: jest.Mock;
   updateOnboardingStatusIfEligible: jest.Mock;
 }
@@ -2517,6 +2519,53 @@ describe('EmployeesService', () => {
         const resignedProfile = await service.getOwnProfile(actorUserId);
         expect(resignedProfile.hasDirectReports).toBe(false);
         expect(employeeRepo.hasActiveDirectReports).not.toHaveBeenCalled();
+      });
+
+      it('computes getDirectReportOverview separating totalDirectReports from activeTeamMembers', async () => {
+        const selfEmp = { ...baseEmployee, _id: empId };
+        const subordinateActive = {
+          ...baseEmployee,
+          _id: new Types.ObjectId(),
+          employmentStatus: EmploymentStatus.ACTIVE,
+          deletedAt: null,
+        };
+        const subordinatePending = {
+          ...baseEmployee,
+          _id: new Types.ObjectId(),
+          employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+          deletedAt: null,
+        };
+        const subordinateResigned = {
+          ...baseEmployee,
+          _id: new Types.ObjectId(),
+          employmentStatus: EmploymentStatus.RESIGNED,
+          deletedAt: null,
+        };
+        employeeRepo.findByReportingManager = jest
+          .fn()
+          .mockResolvedValueOnce([
+            selfEmp,
+            subordinateActive,
+            subordinatePending,
+            subordinateResigned,
+          ]);
+
+        const overview = await service.getDirectReportOverview(empId);
+        expect(overview).toEqual({
+          totalDirectReports: 3,
+          activeTeamMembers: 1,
+          pendingApprovalEmployees: 1,
+          separatedEmployees: 1,
+        });
+
+        employeeRepo.getDirectReportOverview = jest.fn().mockResolvedValueOnce({
+          totalDirectReports: 5,
+          activeTeamMembers: 4,
+          pendingApprovalEmployees: 1,
+          separatedEmployees: 0,
+        });
+        const delegated = await service.getDirectReportOverview(empId);
+        expect(delegated.activeTeamMembers).toBe(4);
       });
 
       it('throws 404 RESOURCE_NOT_FOUND when user has no linked employee profile', async () => {

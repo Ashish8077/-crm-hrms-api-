@@ -2334,10 +2334,15 @@ export class LeavesService {
           !currentEmployee.deletedAt &&
           ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus);
         const hasTeamViewPermission = isActiveManager
-          ? await this.authorizationService.hasPermission(
+          ? (await this.authorizationService.hasPermission(
               actorId,
               PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
-            )
+            )) ||
+            (request.status === LeaveRequestStatus.PENDING &&
+              (await this.authorizationService.hasPermission(
+                actorId,
+                PermissionKeys.LEAVE_REQUESTS_VIEW_PENDING_APPROVALS,
+              )))
           : false;
         const isTargetActive = Boolean(
           targetEmployee &&
@@ -2380,6 +2385,17 @@ export class LeavesService {
     }
 
     const currentEmployee = await this.getEmployeeForUser(userId);
+    if (
+      currentEmployee.deletedAt ||
+      (currentEmployee.employmentStatus !== undefined &&
+        !ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus))
+    ) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'Active linked employee profile required to view pending leave approvals',
+        HttpStatus.FORBIDDEN,
+      );
+    }
     const page = query.page || 1;
     const limit = query.limit || 20;
 
@@ -2474,15 +2490,19 @@ export class LeavesService {
       );
     }
 
-    // Guard: Active Actor, Reporting Manager, or Org-Wide HR Override (LEAVES_APPROVE / EDIT)
+    // Guard: Active Actor, Operational Target for Reporting Manager, or Org-Wide HR Override (LEAVES_APPROVE / EDIT)
     const isActorActive =
       !currentEmployee ||
       (!currentEmployee.deletedAt &&
         ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus));
+    const isTargetOperational = ActiveEmploymentStatuses.includes(
+      targetEmployee.employmentStatus,
+    );
 
     const isReportingManager = Boolean(
       currentEmployee &&
       isActorActive &&
+      isTargetOperational &&
       targetEmployee.reportingManagerId &&
       targetEmployee.reportingManagerId.toString() ===
         currentEmployee._id.toString(),
@@ -2798,10 +2818,14 @@ export class LeavesService {
       !currentEmployee ||
       (!currentEmployee.deletedAt &&
         ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus));
+    const isTargetOperational = ActiveEmploymentStatuses.includes(
+      targetEmployee.employmentStatus,
+    );
 
     const isReportingManager = Boolean(
       currentEmployee &&
       isActorActive &&
+      isTargetOperational &&
       targetEmployee.reportingManagerId &&
       targetEmployee.reportingManagerId.toString() ===
         currentEmployee._id.toString(),
@@ -5245,5 +5269,14 @@ export class LeavesService {
    */
   async getLeaveOverviewSummary(now?: Date) {
     return this.leaveRequestRepo.getLeaveOverviewSummary(now);
+  }
+
+  /**
+   * Returns count of PENDING leave requests scoped to a manager's active direct reports.
+   */
+  async getPendingTeamLeaveCount(
+    directReportIds: Types.ObjectId[],
+  ): Promise<number> {
+    return this.leaveRequestRepo.countPendingByEmployees(directReportIds);
   }
 }

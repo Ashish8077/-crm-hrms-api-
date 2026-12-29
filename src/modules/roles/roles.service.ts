@@ -185,6 +185,17 @@ export class RolesService {
     }
     this.assertCanDelegatePermissions(actorAuthority, validatedPermissions);
 
+    if (
+      dto.isDefault &&
+      validatedPermissions.some((p) => isProtectedRolePermissionKey(p.key))
+    ) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        'A role holding protected governance or cross-branch global permissions cannot be set as the default employee role',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
     const roleData = RoleMapper.toCreateRole(dto, uniquePermissionIds);
 
     const newRole = await this.connection.transaction(
@@ -306,11 +317,17 @@ export class RolesService {
         );
         await this.assertCanModifyTargetRole(actorAuthority, role, session);
 
-        if (data.isDefault === true && !role.isActive) {
-          throw new AppError(
-            ErrorCode.VALIDATION_ERROR,
-            'Cannot set an inactive role as default employee role',
-            HttpStatus.BAD_REQUEST,
+        if (data.isDefault === true) {
+          if (!role.isActive) {
+            throw new AppError(
+              ErrorCode.VALIDATION_ERROR,
+              'Cannot set an inactive role as default employee role',
+              HttpStatus.BAD_REQUEST,
+            );
+          }
+          await this.assertRoleHasNoProtectedPermissions(
+            role.permissionIds || [],
+            session,
           );
         }
 
@@ -490,6 +507,12 @@ export class RolesService {
                 actorId,
                 addedPermissionIds,
               );
+              if (role.isDefault) {
+                await this.assertRoleHasNoProtectedPermissions(
+                  addedPermissionIds,
+                  session,
+                );
+              }
             }
 
             const updated = await this.roleRepository.updateCustomRole(
@@ -795,6 +818,11 @@ export class RolesService {
           );
         }
 
+        await this.assertRoleHasNoProtectedPermissions(
+          role.permissionIds || [],
+          session,
+        );
+
         if (role.isDefault) {
           return role;
         }
@@ -1060,6 +1088,29 @@ export class RolesService {
       throw new AppError(
         ErrorCode.FORBIDDEN,
         `Only Super Admin can modify roles holding protected permission '${holdsProtected.key}'`,
+        HttpStatus.FORBIDDEN,
+      );
+    }
+  }
+
+  private async assertRoleHasNoProtectedPermissions(
+    permissionIds: Types.ObjectId[],
+    session?: ClientSession,
+  ): Promise<void> {
+    if (!permissionIds.length) {
+      return;
+    }
+    const perms = await this.permissionRepository.findByIds(
+      permissionIds,
+      session,
+    );
+    const protectedPerm = perms.find((p) =>
+      isProtectedRolePermissionKey(p.key),
+    );
+    if (protectedPerm) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        `A role holding protected permission '${protectedPerm.key}' cannot be used as the default employee role`,
         HttpStatus.FORBIDDEN,
       );
     }

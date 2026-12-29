@@ -903,6 +903,7 @@ describe('EmployeeRepository - updateOnboardingStatusIfEligible', () => {
         (mockEmployeeModel as unknown as { exists: jest.Mock }).exists,
       ).toHaveBeenCalledWith({
         reportingManagerId: managerId,
+        _id: { $ne: managerId },
         employmentStatus: { $in: ActiveEmploymentStatuses },
         deletedAt: null,
       });
@@ -1023,6 +1024,161 @@ describe('EmployeeRepository - updateOnboardingStatusIfEligible', () => {
         strength: 2,
       });
       expect(mockQuery.session).toHaveBeenCalledWith(mockSession);
+    });
+  });
+
+  describe('getDirectReportOverview', () => {
+    it('separates totalDirectReports across all non-deleted statuses from activeTeamMembers (ACTIVE/PROBATION/NOTICE_PERIOD)', async () => {
+      const managerId = new Types.ObjectId();
+      const mockAggregate = {
+        session: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue([
+          { _id: EmploymentStatus.ACTIVE, count: 4 },
+          { _id: EmploymentStatus.PROBATION, count: 2 },
+          { _id: EmploymentStatus.NOTICE_PERIOD, count: 1 },
+          { _id: EmploymentStatus.PENDING_APPROVAL, count: 3 },
+          { _id: EmploymentStatus.RESIGNED, count: 2 },
+          { _id: EmploymentStatus.TERMINATED, count: 1 },
+        ]),
+      };
+      (mockEmployeeModel as unknown as { aggregate: jest.Mock }).aggregate =
+        jest.fn().mockReturnValue(mockAggregate);
+
+      const summary = await repository.getDirectReportOverview(managerId);
+
+      expect(summary).toEqual({
+        totalDirectReports: 13,
+        activeTeamMembers: 7,
+        pendingApprovalEmployees: 3,
+        separatedEmployees: 3,
+      });
+      expect(
+        (mockEmployeeModel as unknown as { aggregate: jest.Mock }).aggregate,
+      ).toHaveBeenCalledWith([
+        {
+          $match: {
+            reportingManagerId: managerId,
+            _id: { $ne: managerId },
+            deletedAt: null,
+          },
+        },
+        {
+          $group: {
+            _id: '$employmentStatus',
+            count: { $sum: 1 },
+          },
+        },
+      ]);
+    });
+  });
+
+  describe('Manager My Team repository queries', () => {
+    it('hasDirectReports checks non-deleted direct reports excluding self', async () => {
+      const managerId = new Types.ObjectId();
+      const mockExistsQuery = {
+        session: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue({ _id: new Types.ObjectId() }),
+      };
+      (mockEmployeeModel as unknown as { exists: jest.Mock }).exists = jest
+        .fn()
+        .mockReturnValue(mockExistsQuery);
+
+      const result = await repository.hasDirectReports(managerId);
+      expect(result).toBe(true);
+      expect(
+        (mockEmployeeModel as unknown as { exists: jest.Mock }).exists,
+      ).toHaveBeenCalledWith({
+        reportingManagerId: managerId,
+        _id: { $ne: managerId },
+        deletedAt: null,
+      });
+    });
+
+    it('findDirectReportsPaginated applies manager scope, search regex escaping, filters, allowlist projection, and max limit 100', async () => {
+      const managerId = new Types.ObjectId();
+      const deptId = new Types.ObjectId();
+      const mockFindChain = {
+        select: jest.fn().mockReturnThis(),
+        sort: jest.fn().mockReturnThis(),
+        skip: jest.fn().mockReturnThis(),
+        limit: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue([]),
+      };
+      const mockCountChain = {
+        exec: jest.fn().mockResolvedValue(0),
+      };
+      let capturedQuery: Record<string, unknown> = {};
+      (mockEmployeeModel.find as jest.Mock).mockImplementation(
+        (q: Record<string, unknown>) => {
+          capturedQuery = q;
+          return mockFindChain;
+        },
+      );
+      (
+        mockEmployeeModel as unknown as { countDocuments: jest.Mock }
+      ).countDocuments = jest.fn().mockReturnValue(mockCountChain);
+
+      const res = await repository.findDirectReportsPaginated(managerId, {
+        page: 2,
+        limit: 250,
+        search: '  a.b+c  ',
+        employmentStatus: EmploymentStatus.RESIGNED,
+        departmentId: deptId.toString(),
+      });
+
+      expect(capturedQuery).toMatchObject({
+        reportingManagerId: managerId,
+        _id: { $ne: managerId },
+        deletedAt: null,
+        employmentStatus: EmploymentStatus.RESIGNED,
+        departmentId: deptId,
+      });
+      expect(capturedQuery.$or).toEqual(
+        expect.arrayContaining([
+          {
+            employeeCode: {
+              $regex: 'a\\.b\\+c',
+              $options: 'i',
+            },
+          },
+        ]),
+      );
+      expect(mockFindChain.select).toHaveBeenCalledWith(
+        '_id employeeCode firstName lastName workEmail departmentId designationId branchId teamId employmentStatus employmentType dateOfJoining',
+      );
+      expect(mockFindChain.sort).toHaveBeenCalledWith({
+        firstName: 1,
+        lastName: 1,
+        _id: 1,
+      });
+      expect(mockFindChain.skip).toHaveBeenCalledWith(100);
+      expect(mockFindChain.limit).toHaveBeenCalledWith(100);
+      expect(res.meta).toMatchObject({ page: 2, limit: 100, total: 0 });
+    });
+
+    it('findDirectReportProfileById rejects self without querying and projects only safe fields', async () => {
+      const managerId = new Types.ObjectId();
+      const targetId = new Types.ObjectId();
+      const findOneMock = jest.fn().mockReturnValue({
+        select: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue(null),
+      });
+      (mockEmployeeModel as unknown as { findOne: jest.Mock }).findOne =
+        findOneMock;
+
+      expect(
+        await repository.findDirectReportProfileById(managerId, managerId),
+      ).toBeNull();
+      expect(findOneMock).not.toHaveBeenCalled();
+
+      await repository.findDirectReportProfileById(managerId, targetId);
+      expect(findOneMock).toHaveBeenCalledWith({
+        _id: targetId,
+        reportingManagerId: managerId,
+        deletedAt: null,
+      });
     });
   });
 });

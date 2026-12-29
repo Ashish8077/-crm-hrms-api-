@@ -124,3 +124,9 @@ CompOffRecordSchema.index(
   { employeeId: 1, status: 1, expiryDate: 1 },
   { name: 'ix_comp_off_emp_status_expiry' },
 );
+
+// Compound index for Manager direct-report pending counts & queues
+CompOffRecordSchema.index(
+  { employeeId: 1, status: 1, deletedAt: 1, createdAt: -1 },
+  { name: 'ix_comp_off_emp_status_deleted_created' },
+);

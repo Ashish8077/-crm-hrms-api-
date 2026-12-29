@@ -41,11 +41,27 @@ describe('payroll-test-data-emp0030.helpers', () => {
 
     expect(() =>
       assertSafeSeedEnvironment({
+        nodeEnv: 'test',
+        databaseName: 'crm_hrms_dev',
+        options: { mode: 'seed', confirmed: true, runOrgWorkflow: false },
+      }),
+    ).toThrow(/NODE_ENV/);
+
+    expect(() =>
+      assertSafeSeedEnvironment({
         nodeEnv: 'development',
         databaseName: 'company_live_cluster',
         options: { mode: 'seed', confirmed: true, runOrgWorkflow: false },
       }),
-    ).toThrow(/development\/test/i);
+    ).toThrow(/protected database/i);
+
+    expect(() =>
+      assertSafeSeedEnvironment({
+        nodeEnv: 'development',
+        databaseName: 'crm_hrms_staging',
+        options: { mode: 'seed', confirmed: true, runOrgWorkflow: false },
+      }),
+    ).toThrow(/crm_hrms_dev/i);
   });
 
   it('requires explicit --confirm for seed and cleanup, while allowing --dry-run without --confirm', () => {

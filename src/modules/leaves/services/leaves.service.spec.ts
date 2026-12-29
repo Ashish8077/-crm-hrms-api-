@@ -10876,4 +10876,35 @@ describe('LeavesService', () => {
       expect(updated.isActive).toBe(false);
     });
   });
+
+  describe('Manager separated-subordinate & pending details policy (Batch 1)', () => {
+    it('blocks reporting manager from approving leave of RESIGNED employee while allowing PENDING_APPROVALS details view for active direct reports', async () => {
+      leaveRequestRepo.findById.mockResolvedValueOnce(pendingRequest);
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      employeeRepo.findById.mockResolvedValueOnce({
+        ...mockEmployee,
+        employmentStatus: EmploymentStatus.RESIGNED,
+      });
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.approveLeave(managerUserId, requestId, {}),
+      ).rejects.toMatchObject({
+        code: ErrorCode.FORBIDDEN,
+        statusCode: HttpStatus.FORBIDDEN,
+      });
+
+      leaveRequestRepo.findById.mockResolvedValueOnce(pendingRequest);
+      employeeRepo.findById.mockResolvedValueOnce(mockEmployee);
+      employeeRepo.findByUserId.mockResolvedValueOnce(mockManager);
+      authorizationService.hasPermission.mockImplementation((_id, perm) =>
+        Promise.resolve(
+          perm === PermissionKeys.LEAVE_REQUESTS_VIEW_PENDING_APPROVALS,
+        ),
+      );
+
+      const detail = await service.getRequestById(managerUserId, requestId);
+      expect(detail._id).toEqual(requestId);
+    });
+  });
 });

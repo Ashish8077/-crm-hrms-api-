@@ -67,6 +67,7 @@ import {
   TARGET_PERIOD_START,
   TARGET_YEAR,
 } from './payroll-test-data-emp0030.helpers';
+import { assertPreBootstrapDevSeedSafety } from './payroll-dev-seed-guard';
 
 interface RunCounters {
   createdAttendance: number;
@@ -301,6 +302,13 @@ async function runCleanup(params: {
 async function bootstrap(): Promise<void> {
   const logger = new Logger('Emp0030PayrollSeed');
   const options = parseSeedCliArgs(process.argv.slice(2));
+  assertPreBootstrapDevSeedSafety({
+    mode: options.mode,
+    confirmed: options.confirmed,
+    nodeEnv: process.env.NODE_ENV,
+    cwd: getRepoRootDir(),
+    processEnv: process.env,
+  });
   const app = await NestFactory.createApplicationContext(AppModule, {
     logger: ['log', 'warn', 'error'],
   });
@@ -311,6 +319,7 @@ async function bootstrap(): Promise<void> {
     assertSafeSeedEnvironment({
       nodeEnv: process.env.NODE_ENV,
       databaseName,
+      mongodbUri: process.env.MONGODB_URI,
       options,
     });
 

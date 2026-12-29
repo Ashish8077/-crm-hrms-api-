@@ -58,6 +58,16 @@ export interface ShiftWindow {
   gracePeriodEnd: Date;
 }
 
+export type BreakCompletionValidationFailureReason =
+  | 'MULTIPLE_OPEN_BREAKS'
+  | 'CHECKOUT_BEFORE_BREAK_START'
+  | 'INVALID_BREAK_INTERVAL'
+  | 'OVERLAPPING_BREAKS';
+
+export type BreakCompletionResult<T> =
+  | { ok: true; breaks: T[]; hadOpenBreak: boolean }
+  | { ok: false; reason: BreakCompletionValidationFailureReason };
+
 export class AttendanceCalculationUtil {
   private static readonly dateFormatterCache = new Map<
     string,
@@ -406,55 +416,60 @@ export class AttendanceCalculationUtil {
   }
 
   /**
-   * Calculates the rounded duration in minutes between two timestamps.
-   * Uses Math.round to avoid downward floor truncation bias (e.g. 3m 55s rounds to 4m, not 3m).
+   * Calculates completed whole minutes between two timestamps using FLOOR rounding.
    */
   static calculateDurationMinutes(start: Date, end: Date): number {
     const diffMs = Math.max(0, end.getTime() - start.getTime());
-    return Math.round(diffMs / (60 * 1000));
+    return Math.floor(diffMs / (60 * 1000));
   }
 
   /**
-   * Calculates the exact duration in seconds between two timestamps.
+   * Calculates completed whole seconds between two timestamps using FLOOR rounding.
    */
   static calculateDurationSeconds(start: Date, end: Date): number {
     const diffMs = Math.max(0, end.getTime() - start.getTime());
-    return Math.round(diffMs / 1000);
+    return Math.floor(diffMs / 1000);
   }
 
   /**
-   * Calculates late marking and late minutes relative to shift start and grace period.
+   * Calculates late marking and late minutes relative to shift grace-period end.
    *
-   * Standard Production Rule (Threshold Model):
-   * A grace period is an attendance threshold (buffer), NOT a deduction from penalty minutes.
-   * - If checkInTime <= gracePeriodEnd: employee is NOT late (isLate: false, lateMinutes: 0).
-   * - If checkInTime > gracePeriodEnd: employee IS late (isLate: true), and late minutes are
-   *   measured from the official shift start time (e.g. 10:26:50 check-in for a 10:00:00 shift
-   *   with 15m grace is measured from 10:00:00, yielding 27 rounded minutes).
+   * Grace-Adjusted Floor Policy (Default, deductGracePeriod = true):
+   * - If checkInTime <= gracePeriodEnd: employee is NOT late (`isLate: false, lateMinutes: 0`).
+   * - If checkInTime > gracePeriodEnd: employee IS late (`isLate: true`), and `lateMinutes`
+   *   counts completed whole minutes beyond `gracePeriodEnd` using `Math.floor`
+   *   (e.g. 10:00:30 past 10:00:00 -> `isLate: true, lateMinutes: 0`;
+   *   10:01:40 -> `lateMinutes: 1`; 12:30:40 -> `lateMinutes: 150`).
+   *
+   * Legacy Threshold Model (opt-in via `deductGracePeriod = false`):
+   * - Measures rounded minutes from `shiftStart` when `checkInTime > gracePeriodEnd`.
    *
    * @param checkInTime - Actual check-in timestamp
    * @param shiftWindow - Shift window with shiftStart, shiftEnd, gracePeriodEnd
-   * @param deductGracePeriod - When true, subtracts grace period from late penalty (deduction model).
-   *                            Defaults to false (standard threshold model).
+   * @param deductGracePeriod - When true (default), counts floored whole minutes past `gracePeriodEnd`.
+   *                            When false, counts rounded minutes from `shiftStart`.
    */
   static calculateLate(
     checkInTime: Date,
     shiftWindow: ShiftWindow,
-    deductGracePeriod: boolean = false,
+    deductGracePeriod: boolean = true,
   ): { isLate: boolean; lateMinutes: number } {
     if (checkInTime.getTime() > shiftWindow.gracePeriodEnd.getTime()) {
-      const baseTime = deductGracePeriod
-        ? shiftWindow.gracePeriodEnd.getTime()
-        : shiftWindow.shiftStart.getTime();
-      const diffMs = checkInTime.getTime() - baseTime;
-      const lateMinutes = Math.max(0, Math.round(diffMs / (60 * 1000)));
+      if (deductGracePeriod) {
+        const diffMs =
+          checkInTime.getTime() - shiftWindow.gracePeriodEnd.getTime();
+        const lateMinutes = Math.max(0, Math.floor(diffMs / (60 * 1000)));
+        return { isLate: true, lateMinutes };
+      }
+      const diffMs = checkInTime.getTime() - shiftWindow.shiftStart.getTime();
+      const lateMinutes = Math.max(0, Math.floor(diffMs / (60 * 1000)));
       return { isLate: true, lateMinutes };
     }
     return { isLate: false, lateMinutes: 0 };
   }
 
   /**
-   * Calculates early departure relative to shift end using standard rounding.
+   * Calculates early departure relative to shift end using FLOOR rounding (completed whole minutes).
    */
   static calculateEarlyDeparture(
     checkOutTime: Date,
@@ -464,7 +479,7 @@ export class AttendanceCalculationUtil {
       const diffMs = shiftWindow.shiftEnd.getTime() - checkOutTime.getTime();
       const earlyDepartureMinutes = Math.max(
         0,
-        Math.round(diffMs / (60 * 1000)),
+        Math.floor(diffMs / (60 * 1000)),
       );
       return { isEarlyDeparture: true, earlyDepartureMinutes };
     }
@@ -472,7 +487,80 @@ export class AttendanceCalculationUtil {
   }
 
   /**
-   * Calculates total break duration in both exact seconds and rounded minutes across all closed breaks.
+   * Validates break intervals and deterministically closes at most one unclosed break
+   * (`endTime === null`) using `checkOutTime`. Idempotent when all breaks are already closed.
+   */
+  static finalizeBreaksForCompletion<
+    T extends {
+      startTime: Date;
+      endTime: Date | null;
+      durationMinutes?: number | null;
+    },
+  >(breaks: ReadonlyArray<T>, checkOutTime: Date): BreakCompletionResult<T> {
+    const openIndices: number[] = [];
+    for (let i = 0; i < breaks.length; i++) {
+      if (!breaks[i].endTime) {
+        openIndices.push(i);
+      }
+    }
+
+    if (openIndices.length > 1) {
+      return { ok: false, reason: 'MULTIPLE_OPEN_BREAKS' };
+    }
+
+    const hadOpenBreak = openIndices.length === 1;
+    const checkOutMs = checkOutTime.getTime();
+    const resolvedBreaks: T[] = breaks.map((entry, idx) => {
+      if (!entry.endTime) {
+        if (idx === openIndices[0] && checkOutMs < entry.startTime.getTime()) {
+          return entry;
+        }
+        return {
+          ...entry,
+          endTime: checkOutTime,
+          durationMinutes: this.calculateDurationMinutes(
+            entry.startTime,
+            checkOutTime,
+          ),
+        };
+      }
+      return entry;
+    });
+
+    if (hadOpenBreak) {
+      const openBreak = breaks[openIndices[0]];
+      if (checkOutMs < openBreak.startTime.getTime()) {
+        return { ok: false, reason: 'CHECKOUT_BEFORE_BREAK_START' };
+      }
+    }
+
+    for (const entry of resolvedBreaks) {
+      if (
+        !entry.endTime ||
+        isNaN(entry.startTime.getTime()) ||
+        isNaN(entry.endTime.getTime()) ||
+        entry.endTime.getTime() < entry.startTime.getTime()
+      ) {
+        return { ok: false, reason: 'INVALID_BREAK_INTERVAL' };
+      }
+    }
+
+    const sorted = [...resolvedBreaks].sort(
+      (a, b) => a.startTime.getTime() - b.startTime.getTime(),
+    );
+    for (let i = 1; i < sorted.length; i++) {
+      if (sorted[i].startTime.getTime() < sorted[i - 1].endTime!.getTime()) {
+        return { ok: false, reason: 'OVERLAPPING_BREAKS' };
+      }
+    }
+
+    return { ok: true, breaks: resolvedBreaks, hadOpenBreak };
+  }
+
+  /**
+   * Aggregates all completed break durations in exact milliseconds and converts to
+   * whole minutes using FLOOR rounding (`Math.floor(totalBreakMs / 60000)`).
+   * Incomplete breaks (`endTime === null`) are excluded.
    */
   static calculateBreakDurations(
     breaks: Array<{
@@ -480,20 +568,25 @@ export class AttendanceCalculationUtil {
       endTime: Date | null;
       durationMinutes?: number | null;
     }>,
-  ): { totalBreakSeconds: number; totalBreakMinutes: number } {
-    let totalBreakSeconds = 0;
+  ): {
+    totalBreakMs: number;
+    totalBreakSeconds: number;
+    totalBreakMinutes: number;
+  } {
+    let totalBreakMs = 0;
     for (const b of breaks) {
       if (b.endTime) {
         const diffMs = Math.max(0, b.endTime.getTime() - b.startTime.getTime());
-        totalBreakSeconds += Math.round(diffMs / 1000);
+        totalBreakMs += diffMs;
       }
     }
-    const totalBreakMinutes = Math.round(totalBreakSeconds / 60);
-    return { totalBreakSeconds, totalBreakMinutes };
+    const totalBreakSeconds = Math.floor(totalBreakMs / 1000);
+    const totalBreakMinutes = Math.floor(totalBreakMs / (60 * 1000));
+    return { totalBreakMs, totalBreakSeconds, totalBreakMinutes };
   }
 
   /**
-   * Calculates total duration in minutes of closed breaks using standard rounding.
+   * Calculates total duration in completed whole minutes across all closed breaks using FLOOR rounding.
    */
   static calculateTotalBreakMinutes(
     breaks: Array<{
@@ -506,15 +599,19 @@ export class AttendanceCalculationUtil {
   }
 
   /**
-   * Calculates net working minutes and overtime minutes using high-precision second-level math.
-   * Converts gross duration and break duration to total seconds first, subtracts break seconds,
-   * and divides by 60 with Math.round() to avoid multi-step truncation/rounding errors.
+   * Calculates gross work, net work, and overtime using exact millisecond subtraction
+   * and converts to completed whole minutes via FLOOR rounding only at output boundaries.
    */
   static calculateWorkAndOvertime(
     checkInTime: Date,
     checkOutTime: Date,
     totalBreakDuration:
-      number | { totalBreakSeconds: number; totalBreakMinutes?: number },
+      | number
+      | {
+          totalBreakMs?: number;
+          totalBreakSeconds: number;
+          totalBreakMinutes?: number;
+        },
     overtimeThresholdMinutes: number,
   ): {
     totalGrossMinutes: number;
@@ -526,28 +623,38 @@ export class AttendanceCalculationUtil {
     overtimeMinutes: number;
   } {
     const grossMs = Math.max(0, checkOutTime.getTime() - checkInTime.getTime());
-    const totalGrossSeconds = Math.round(grossMs / 1000);
-    const totalGrossMinutes = Math.round(totalGrossSeconds / 60);
+    const totalGrossSeconds = Math.floor(grossMs / 1000);
+    const totalGrossMinutes = Math.floor(grossMs / (60 * 1000));
+
+    const totalBreakMs =
+      typeof totalBreakDuration === 'object' && totalBreakDuration !== null
+        ? typeof totalBreakDuration.totalBreakMs === 'number'
+          ? Math.max(0, totalBreakDuration.totalBreakMs)
+          : Math.max(0, totalBreakDuration.totalBreakSeconds * 1000)
+        : Math.max(0, totalBreakDuration) * 60 * 1000;
 
     const totalBreakSeconds =
       typeof totalBreakDuration === 'object' && totalBreakDuration !== null
         ? totalBreakDuration.totalBreakSeconds
-        : Math.round(totalBreakDuration * 60);
+        : Math.floor(totalBreakMs / 1000);
 
     const totalBreakMinutes =
       typeof totalBreakDuration === 'object' &&
       totalBreakDuration !== null &&
       typeof totalBreakDuration.totalBreakMinutes === 'number'
         ? totalBreakDuration.totalBreakMinutes
-        : Math.round(totalBreakSeconds / 60);
+        : Math.floor(totalBreakMs / (60 * 1000));
 
-    // High precision: Net Work Seconds = Gross Seconds - Break Seconds
-    const totalWorkSeconds = Math.max(0, totalGrossSeconds - totalBreakSeconds);
-    const totalWorkMinutes = Math.round(totalWorkSeconds / 60);
+    // Exact millisecond subtraction before converting to whole minutes with FLOOR
+    const totalWorkMs = Math.max(0, grossMs - totalBreakMs);
+    const totalWorkSeconds = Math.floor(totalWorkMs / 1000);
+    const totalWorkMinutes = Math.floor(totalWorkMs / (60 * 1000));
 
+    const overtimeThresholdMs =
+      Math.max(0, overtimeThresholdMinutes) * 60 * 1000;
     const overtimeMinutes =
-      totalWorkMinutes > overtimeThresholdMinutes
-        ? totalWorkMinutes - overtimeThresholdMinutes
+      totalWorkMs > overtimeThresholdMs
+        ? Math.floor((totalWorkMs - overtimeThresholdMs) / (60 * 1000))
         : 0;
 
     return {
@@ -580,24 +687,32 @@ export class AttendanceCalculationUtil {
     params: EvaluateShiftCompletionParams,
   ): EvaluatedShiftCompletionMetrics {
     const breakDurations = this.calculateBreakDurations(params.breaks ?? []);
-    const recordedBreakSeconds =
+    const recordedBreakMs =
       typeof params.recordedBreakMinutes === 'number'
         ? Math.max(
-            breakDurations.totalBreakSeconds,
-            Math.round(Math.max(0, params.recordedBreakMinutes) * 60),
+            breakDurations.totalBreakMs,
+            Math.max(0, params.recordedBreakMinutes) * 60 * 1000,
           )
-        : breakDurations.totalBreakSeconds;
-    const actualBreakMinutes = Math.round(recordedBreakSeconds / 60);
+        : breakDurations.totalBreakMs;
+    const recordedBreakSeconds = Math.floor(recordedBreakMs / 1000);
+    const actualBreakMinutes = Math.floor(recordedBreakMs / (60 * 1000));
 
-    const grossSeconds = this.calculateDurationSeconds(
-      params.checkInTime,
-      params.checkOutTime,
+    const grossMs = Math.max(
+      0,
+      params.checkOutTime.getTime() - params.checkInTime.getTime(),
     );
-    const actualWorkSeconds = Math.max(0, grossSeconds - recordedBreakSeconds);
-    const actualWorkMinutes = Math.round(actualWorkSeconds / 60);
+    const actualWorkMs = Math.max(0, grossMs - recordedBreakMs);
+    const actualWorkSeconds = Math.floor(actualWorkMs / 1000);
+    const actualWorkMinutes = Math.floor(actualWorkMs / (60 * 1000));
 
     let effectiveBreakDuration:
-      number | { totalBreakSeconds: number; totalBreakMinutes?: number } = {
+      | number
+      | {
+          totalBreakMs: number;
+          totalBreakSeconds: number;
+          totalBreakMinutes?: number;
+        } = {
+      totalBreakMs: recordedBreakMs,
       totalBreakSeconds: recordedBreakSeconds,
       totalBreakMinutes: actualBreakMinutes,
     };
@@ -606,23 +721,22 @@ export class AttendanceCalculationUtil {
       const shiftBreakMinutes =
         params.shiftParams.breakDurationMinutes ??
         ATTENDANCE_CONSTANTS.DEFAULT_BREAK_DURATION_MINUTES;
-      const shiftBreakSeconds = Math.round(shiftBreakMinutes * 60);
+      const shiftBreakMs = Math.max(0, shiftBreakMinutes * 60 * 1000);
+      const shiftBreakSeconds = Math.floor(shiftBreakMs / 1000);
       const floorEligibilityMinutes = Math.min(
         params.shiftParams.minWorkMinutesForFullDay,
         params.shiftParams.minWorkMinutesForHalfDay + shiftBreakMinutes,
       );
-      const floorEligibilitySeconds = Math.max(
+      const floorEligibilityMs = Math.max(
         0,
-        Math.round(floorEligibilityMinutes * 60),
+        floorEligibilityMinutes * 60 * 1000,
       );
 
-      if (
-        grossSeconds >= floorEligibilitySeconds &&
-        shiftBreakSeconds > recordedBreakSeconds
-      ) {
+      if (grossMs >= floorEligibilityMs && shiftBreakMs > recordedBreakMs) {
         effectiveBreakDuration = {
+          totalBreakMs: shiftBreakMs,
           totalBreakSeconds: shiftBreakSeconds,
-          totalBreakMinutes: shiftBreakMinutes,
+          totalBreakMinutes: Math.floor(shiftBreakMs / (60 * 1000)),
         };
       }
     }

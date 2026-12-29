@@ -36,6 +36,33 @@ export class DepartmentRepository {
     return query.lean().exec();
   }
 
+  async findNamesByIds(
+    ids: ReadonlyArray<Types.ObjectId | string>,
+  ): Promise<Map<string, string>> {
+    const uniqueIds: Types.ObjectId[] = [];
+    const seen = new Set<string>();
+    for (const rawId of ids) {
+      const idStr = rawId?.toString().trim();
+      if (idStr && !seen.has(idStr) && Types.ObjectId.isValid(idStr)) {
+        seen.add(idStr);
+        uniqueIds.push(new Types.ObjectId(idStr));
+      }
+    }
+    const nameMap = new Map<string, string>();
+    if (uniqueIds.length === 0) {
+      return nameMap;
+    }
+    const docs = await this.departmentModel
+      .find({ _id: { $in: uniqueIds }, deletedAt: null })
+      .select('_id name')
+      .lean<Array<{ _id: Types.ObjectId; name: string }>>()
+      .exec();
+    for (const doc of docs) {
+      nameMap.set(doc._id.toString(), doc.name);
+    }
+    return nameMap;
+  }
+
   /**
    * Acquires a document-level write lock on an active, non-deleted department within a transaction
    * without modifying business fields or timestamps.

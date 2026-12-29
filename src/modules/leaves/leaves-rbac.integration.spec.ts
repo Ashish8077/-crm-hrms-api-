@@ -435,6 +435,7 @@ describe('Leaves Module Granular RBAC Integration Test Suite (29 Leaves APIs + C
       expect(requestDetailAny).toEqual([
         PermissionKeys.LEAVE_REQUESTS_VIEW_OWN,
         PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
+        PermissionKeys.LEAVE_REQUESTS_VIEW_PENDING_APPROVALS,
         PermissionKeys.LEAVE_REQUESTS_VIEW,
         PermissionKeys.LEAVES_VIEW,
       ]);

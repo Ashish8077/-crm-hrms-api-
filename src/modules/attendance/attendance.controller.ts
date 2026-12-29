@@ -40,6 +40,8 @@ import { ListAttendanceQueryDto } from './dto/list-attendance-query.dto';
 import { AttendanceCalendarQueryDto } from './dto/attendance-calendar-query.dto';
 import { AttendanceSummaryQueryDto } from './dto/attendance-summary-query.dto';
 import { ListRegularizationQueryDto } from './dto/list-regularization-query.dto';
+import { RecoverMissedFinalizationDto } from './dto/recover-missed-finalization.dto';
+import { ResolveAttendanceRecordDto } from './dto/resolve-attendance-record.dto';
 import { RegularizationStatus } from './constants/attendance.constant';
 import { AppError } from '../../common/errors/app-error';
 import { ErrorCode } from '../../common/errors/error-codes';
@@ -165,6 +167,30 @@ export class AttendanceController {
     return { success: true, data: result };
   }
 
+  @Post('finalization/recover')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'HR/Admin bounded recovery for missed daily absence-finalization dates',
+  })
+  @ApiOkResponse({
+    description: 'Bounded absence finalization recovery completed.',
+  })
+  @RequirePermissions(PermissionKeys.ATTENDANCE_EDIT)
+  async recoverMissedFinalization(
+    @Body() dto: RecoverMissedFinalizationDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = extractClientIp(request);
+    const userAgent = request.headers['user-agent'] ?? null;
+    const result = await this.attendanceService.recoverMissedFinalization(
+      request.user.userId,
+      dto,
+      { ipAddress, userAgent },
+    );
+    return { success: true, data: result };
+  }
+
   // ── 2. Attendance Management & Calendar ────────────────────────────
 
   @Get('calendar')
@@ -245,6 +271,7 @@ export class AttendanceController {
   @ApiOkResponse({ description: 'Paginated regularization requests.' })
   @RequireAnyPermission(
     PermissionKeys.ATTENDANCE_VIEW,
+    PermissionKeys.ATTENDANCE_APPROVE,
     PermissionKeys.ATTENDANCE_CREATE,
   )
   async listRegularizations(
@@ -380,5 +407,36 @@ export class AttendanceController {
       `Invalid target status: ${dto.status}. Only APPROVED or REJECTED are permitted.`,
       HttpStatus.BAD_REQUEST,
     );
+  }
+
+  @Patch(':id/resolve')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'HR/Admin single-record resolution for eligible ABSENT or INCOMPLETE attendance records',
+  })
+  @ApiParam({
+    name: 'id',
+    description: 'Attendance Record ID',
+    type: String,
+  })
+  @ApiOkResponse({
+    description: 'Attendance record resolved successfully.',
+  })
+  @RequirePermissions(PermissionKeys.ATTENDANCE_EDIT)
+  async resolveAttendanceRecord(
+    @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
+    @Body() dto: ResolveAttendanceRecordDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    const ipAddress = extractClientIp(request);
+    const userAgent = request.headers['user-agent'] ?? null;
+    const result = await this.attendanceService.resolveAttendanceRecord(
+      id,
+      request.user.userId,
+      dto,
+      { ipAddress, userAgent },
+    );
+    return { success: true, data: result };
   }
 }

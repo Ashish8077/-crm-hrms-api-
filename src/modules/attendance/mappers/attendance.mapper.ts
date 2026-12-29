@@ -85,6 +85,8 @@ export interface CheckOutUpdateInput {
   actualWorkMinutes?: number;
   totalWorkMinutes: number;
   overtimeMinutes: number;
+  isLate?: boolean;
+  lateMinutes?: number;
   isEarlyDeparture: boolean;
   earlyDepartureMinutes: number;
   dto?: CheckOutDto;
@@ -125,6 +127,7 @@ export interface RegularizedAttendanceUpdateInput {
   checkOutTime: Date;
   status: AttendanceStatus;
   workMode?: WorkMode;
+  breaks?: BreakSession[];
   totalBreakMinutes?: number;
   effectiveBreakMinutes?: number;
   actualWorkMinutes?: number;
@@ -135,6 +138,29 @@ export interface RegularizedAttendanceUpdateInput {
   isEarlyDeparture: boolean;
   earlyDepartureMinutes: number;
   regularizationId: Types.ObjectId | string;
+}
+
+export interface HrAttendanceResolutionUpdateInput {
+  checkInTime: Date;
+  checkOutTime: Date;
+  status: AttendanceStatus;
+  workMode: WorkMode;
+  breaks: BreakSession[];
+  totalBreakMinutes: number;
+  effectiveBreakMinutes: number;
+  actualWorkMinutes: number;
+  totalWorkMinutes: number;
+  overtimeMinutes: number;
+  isLate: boolean;
+  lateMinutes: number;
+  isEarlyDeparture: boolean;
+  earlyDepartureMinutes: number;
+  checkInSource: AttendanceSource;
+  checkOutSource: AttendanceSource;
+  resolutionSource: string;
+  resolutionReason: string;
+  resolvedBy: Types.ObjectId | string;
+  resolvedAt: Date;
 }
 
 export interface BreakSessionResponse {
@@ -156,6 +182,17 @@ export interface ShiftSnapshotResponse {
   minWorkMinutesForFullDay: number;
   minWorkMinutesForHalfDay: number;
   overtimeThresholdMinutes: number;
+}
+
+export type AttendanceOffDayType =
+  'WEEKLY_OFF' | 'HOLIDAY' | 'WEEKLY_OFF_AND_HOLIDAY';
+
+export interface AttendanceOffDayContextResponse {
+  isWeeklyOff: boolean;
+  isHoliday: boolean;
+  offDayType: AttendanceOffDayType;
+  holidayName?: string | null;
+  holidayType?: string | null;
 }
 
 export interface AttendanceResponse {
@@ -193,6 +230,11 @@ export interface AttendanceResponse {
   checkOutNotes?: string;
   regularizationId: string | null;
   workModeRequestId?: string | null;
+  resolutionSource?: string | null;
+  resolutionReason?: string | null;
+  resolvedBy?: string | null;
+  resolvedAt?: string | Date | null;
+  offDayContext?: AttendanceOffDayContextResponse;
   createdAt?: string | Date;
   updatedAt?: string | Date;
 }
@@ -410,6 +452,14 @@ export class AttendanceMapper {
         input.dto?.source ?? input.checkOutSource ?? AttendanceSource.WEB,
     };
 
+    if (input.isLate !== undefined) {
+      data.isLate = input.isLate;
+    }
+
+    if (input.lateMinutes !== undefined) {
+      data.lateMinutes = input.lateMinutes;
+    }
+
     if (input.effectiveBreakMinutes !== undefined) {
       data.effectiveBreakMinutes = input.effectiveBreakMinutes;
     }
@@ -513,8 +563,20 @@ export class AttendanceMapper {
           : new Types.ObjectId(input.regularizationId),
     };
 
+    if (input.breaks !== undefined) {
+      data.breaks = input.breaks;
+    }
+
     if (input.totalBreakMinutes !== undefined) {
       data.totalBreakMinutes = input.totalBreakMinutes;
+    }
+
+    if (input.isLate !== undefined) {
+      data.isLate = input.isLate;
+    }
+
+    if (input.lateMinutes !== undefined) {
+      data.lateMinutes = input.lateMinutes;
     }
 
     if (input.effectiveBreakMinutes !== undefined) {
@@ -533,11 +595,47 @@ export class AttendanceMapper {
   }
 
   /**
+   * Maps HR single-record resolution calculation to persistence update dictionary.
+   */
+  static toHrResolutionUpdateData(
+    input: HrAttendanceResolutionUpdateInput,
+  ): Record<string, unknown> {
+    return {
+      checkInTime: input.checkInTime,
+      checkOutTime: input.checkOutTime,
+      status: input.status,
+      workMode: input.workMode,
+      breaks: input.breaks,
+      totalBreakMinutes: input.totalBreakMinutes,
+      effectiveBreakMinutes: input.effectiveBreakMinutes,
+      actualWorkMinutes: input.actualWorkMinutes,
+      totalWorkMinutes: input.totalWorkMinutes,
+      overtimeMinutes: input.overtimeMinutes,
+      isLate: input.isLate,
+      lateMinutes: input.lateMinutes,
+      isEarlyDeparture: input.isEarlyDeparture,
+      earlyDepartureMinutes: input.earlyDepartureMinutes,
+      checkInSource: input.checkInSource,
+      checkOutSource: input.checkOutSource,
+      checkoutNeedsReview: false,
+      checkoutReviewReason: null,
+      resolutionSource: input.resolutionSource,
+      resolutionReason: input.resolutionReason,
+      resolvedBy:
+        input.resolvedBy instanceof Types.ObjectId
+          ? input.resolvedBy
+          : new Types.ObjectId(input.resolvedBy),
+      resolvedAt: input.resolvedAt,
+    };
+  }
+
+  /**
    * Maps an Attendance entity/lean document to an API response DTO.
    */
   static toResponse(
     doc: AttendanceLean,
     employeeSummary?: EmployeeSummaryDto,
+    offDayContext?: AttendanceOffDayContextResponse,
   ): AttendanceResponse {
     const resolvedEmployee =
       employeeSummary ??
@@ -609,6 +707,21 @@ export class AttendanceMapper {
       ...(doc.workModeRequestId
         ? { workModeRequestId: doc.workModeRequestId.toString() }
         : {}),
+      ...(doc.resolutionSource
+        ? { resolutionSource: doc.resolutionSource }
+        : {}),
+      ...(doc.resolutionReason
+        ? { resolutionReason: doc.resolutionReason }
+        : {}),
+      ...(doc.resolvedBy ? { resolvedBy: doc.resolvedBy.toString() } : {}),
+      ...(doc.resolvedAt
+        ? {
+            resolvedAt: AttendanceCalculationUtil.formatZonedISO(
+              doc.resolvedAt,
+            ),
+          }
+        : {}),
+      ...(offDayContext ? { offDayContext } : {}),
       createdAt:
         AttendanceCalculationUtil.formatZonedISO(doc.createdAt) ?? undefined,
       updatedAt:
@@ -619,9 +732,14 @@ export class AttendanceMapper {
   static toResponseList(
     attendances: AttendanceLean[],
     employeeMap?: Map<string, EmployeeSummaryDto>,
+    offDayContextMap?: Map<string, AttendanceOffDayContextResponse>,
   ): AttendanceResponse[] {
     return attendances.map((a) =>
-      AttendanceMapper.toResponse(a, employeeMap?.get(a.employeeId.toString())),
+      AttendanceMapper.toResponse(
+        a,
+        employeeMap?.get(a.employeeId.toString()),
+        offDayContextMap?.get(a._id.toString()),
+      ),
     );
   }
 

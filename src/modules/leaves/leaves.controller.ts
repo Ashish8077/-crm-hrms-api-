@@ -604,6 +604,7 @@ export class LeavesController {
   @RequireAnyPermission(
     PermissionKeys.LEAVE_REQUESTS_VIEW_OWN,
     PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
+    PermissionKeys.LEAVE_REQUESTS_VIEW_PENDING_APPROVALS,
     PermissionKeys.LEAVE_REQUESTS_VIEW,
     PermissionKeys.LEAVES_VIEW,
   )

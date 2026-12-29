@@ -148,4 +148,19 @@ export class AttendanceRegularizationRepository {
       >()
       .exec();
   }
+
+  async countPendingByEmployees(
+    employeeIds: Types.ObjectId[],
+  ): Promise<number> {
+    if (employeeIds.length === 0) {
+      return 0;
+    }
+    return this.regularizationModel
+      .countDocuments({
+        employeeId: { $in: employeeIds },
+        status: RegularizationStatus.PENDING,
+        deletedAt: null,
+      })
+      .exec();
+  }
 }
