@@ -25,6 +25,21 @@ export enum ExpenseApprovalDecision {
   REJECT = 'REJECT',
 }
 
+export const EXPENSE_SORT_FIELDS = [
+  'createdAt',
+  'expenseDate',
+  'amount',
+  'status',
+  'title',
+  'category',
+] as const;
+
+export type ExpenseSortField = (typeof EXPENSE_SORT_FIELDS)[number];
+
+export const EXPENSE_SORT_ORDERS = ['asc', 'desc'] as const;
+
+export type ExpenseSortOrder = (typeof EXPENSE_SORT_ORDERS)[number];
+
 export const EXPENSE_CONSTANTS = {
   TITLE_MIN_LENGTH: 3,
   TITLE_MAX_LENGTH: 150,

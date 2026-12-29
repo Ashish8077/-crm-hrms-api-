@@ -802,6 +802,7 @@ export class AttendanceRepository implements OnModuleInit {
       employeeId: Types.ObjectId;
       attendanceDate: string;
       status: AttendanceStatus;
+      isLate?: boolean;
     }>
   > {
     if (attendanceDates.length === 0) return [];
@@ -810,12 +811,13 @@ export class AttendanceRepository implements OnModuleInit {
         attendanceDate: { $in: attendanceDates },
         deletedAt: null,
       })
-      .select('employeeId attendanceDate status')
+      .select('employeeId attendanceDate status isLate')
       .lean<
         Array<{
           employeeId: Types.ObjectId;
           attendanceDate: string;
           status: AttendanceStatus;
+          isLate?: boolean;
         }>
       >()
       .exec();

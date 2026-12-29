@@ -43,6 +43,8 @@ import {
   EXPENSE_CONSTANTS,
   ExpenseApprovalDecision,
   ExpenseStatus,
+  type ExpenseSortField,
+  type ExpenseSortOrder,
 } from '../constants/expense.constant';
 import {
   CreateExpenseDto,
@@ -197,12 +199,20 @@ export class ExpensesService {
       employeeId: employee._id.toHexString(),
       status: query.status,
     });
+    const sortOptions = this.extractSortOptions(query);
 
-    const result = await this.expenseRepository.findPaginated(
-      filter,
-      query.page ?? EXPENSE_CONSTANTS.DEFAULT_PAGE,
-      this.clampLimit(query.limit),
-    );
+    const result = sortOptions
+      ? await this.expenseRepository.findPaginated(
+          filter,
+          query.page ?? EXPENSE_CONSTANTS.DEFAULT_PAGE,
+          this.clampLimit(query.limit),
+          sortOptions,
+        )
+      : await this.expenseRepository.findPaginated(
+          filter,
+          query.page ?? EXPENSE_CONSTANTS.DEFAULT_PAGE,
+          this.clampLimit(query.limit),
+        );
 
     return {
       data: result.data.map((doc) => ExpenseMapper.toResponse(doc)),
@@ -490,23 +500,30 @@ export class ExpensesService {
       allowedEmployeeIds = [requestedId];
     }
 
-    const filter = this.buildListFilter({
-      category: query.category,
-      startDate: query.startDate,
-      endDate: query.endDate,
-      search: query.search,
-      status: ExpenseStatus.PENDING_MANAGER_APPROVAL,
-    });
-    filter.employeeId = { $in: allowedEmployeeIds };
-
-    const result = await this.expenseRepository.findPaginated(
-      filter,
-      page,
-      limit,
+    const filter = await this.buildListFilterWithEmployeeSearch(
+      {
+        category: query.category,
+        startDate: query.startDate,
+        endDate: query.endDate,
+        search: query.search,
+        status: ExpenseStatus.PENDING_MANAGER_APPROVAL,
+      },
+      allowedEmployeeIds,
     );
+    filter.employeeId = { $in: allowedEmployeeIds };
+    const sortOptions = this.extractSortOptions(query);
+
+    const result = sortOptions
+      ? await this.expenseRepository.findPaginated(
+          filter,
+          page,
+          limit,
+          sortOptions,
+        )
+      : await this.expenseRepository.findPaginated(filter, page, limit);
 
     return {
-      data: result.data.map((doc) => ExpenseMapper.toResponse(doc)),
+      data: await this.mapExpensesWithEmployeeContext(result.data),
       meta: result.meta,
     };
   }
@@ -681,25 +698,33 @@ export class ExpensesService {
       }
     }
 
-    return ExpenseMapper.toResponse(updated);
+    return (await this.mapExpensesWithEmployeeContext([updated]))[0];
   }
 
   async listHrPendingExpenses(
     query: ListHrPendingExpensesQueryDto,
   ): Promise<PaginatedResult<ExpenseResponseDto>> {
-    const filter = this.buildListFilter({
+    const filter = await this.buildListFilterWithEmployeeSearch({
       ...query,
       status: ExpenseStatus.PENDING_HR_APPROVAL,
     });
+    const sortOptions = this.extractSortOptions(query);
 
-    const result = await this.expenseRepository.findPaginated(
-      filter,
-      query.page ?? EXPENSE_CONSTANTS.DEFAULT_PAGE,
-      this.clampLimit(query.limit),
-    );
+    const result = sortOptions
+      ? await this.expenseRepository.findPaginated(
+          filter,
+          query.page ?? EXPENSE_CONSTANTS.DEFAULT_PAGE,
+          this.clampLimit(query.limit),
+          sortOptions,
+        )
+      : await this.expenseRepository.findPaginated(
+          filter,
+          query.page ?? EXPENSE_CONSTANTS.DEFAULT_PAGE,
+          this.clampLimit(query.limit),
+        );
 
     return {
-      data: result.data.map((doc) => ExpenseMapper.toResponse(doc)),
+      data: await this.mapExpensesWithEmployeeContext(result.data),
       meta: result.meta,
     };
   }
@@ -842,7 +867,7 @@ export class ExpensesService {
       }
     }
 
-    return ExpenseMapper.toResponse(updated);
+    return (await this.mapExpensesWithEmployeeContext([updated]))[0];
   }
 
   async markReimbursed(
@@ -1006,21 +1031,29 @@ export class ExpensesService {
       }
     }
 
-    return ExpenseMapper.toResponse(updated);
+    return (await this.mapExpensesWithEmployeeContext([updated]))[0];
   }
 
   async listExpenses(
     query: ListExpensesQueryDto,
   ): Promise<PaginatedResult<ExpenseResponseDto>> {
-    const filter = this.buildListFilter(query);
-    const result = await this.expenseRepository.findPaginated(
-      filter,
-      query.page ?? EXPENSE_CONSTANTS.DEFAULT_PAGE,
-      this.clampLimit(query.limit),
-    );
+    const filter = await this.buildListFilterWithEmployeeSearch(query);
+    const sortOptions = this.extractSortOptions(query);
+    const result = sortOptions
+      ? await this.expenseRepository.findPaginated(
+          filter,
+          query.page ?? EXPENSE_CONSTANTS.DEFAULT_PAGE,
+          this.clampLimit(query.limit),
+          sortOptions,
+        )
+      : await this.expenseRepository.findPaginated(
+          filter,
+          query.page ?? EXPENSE_CONSTANTS.DEFAULT_PAGE,
+          this.clampLimit(query.limit),
+        );
 
     return {
-      data: result.data.map((doc) => ExpenseMapper.toResponse(doc)),
+      data: await this.mapExpensesWithEmployeeContext(result.data),
       meta: result.meta,
     };
   }
@@ -1032,7 +1065,48 @@ export class ExpensesService {
   ): Promise<ExpenseResponseDto> {
     const expense = await this.requireExpense(expenseId);
     await this.authorizeExpenseReadAccess(actorUserId, roleIds, expense);
-    return ExpenseMapper.toResponse(expense);
+    return (await this.mapExpensesWithEmployeeContext([expense]))[0];
+  }
+
+  private async mapExpensesWithEmployeeContext(
+    docs: ExpenseLean[],
+  ): Promise<ExpenseResponseDto[]> {
+    if (docs.length === 0) {
+      return [];
+    }
+    if (
+      typeof this.expenseRepository.findEmployeeDisplayInfoByIds !== 'function'
+    ) {
+      return docs.map((doc) => ExpenseMapper.toResponse(doc));
+    }
+
+    const employeeIds = docs.map((doc) => doc.employeeId);
+    const employeeInfoMap =
+      await this.expenseRepository.findEmployeeDisplayInfoByIds(employeeIds);
+
+    const branchIds = Array.from(employeeInfoMap.values())
+      .map((info) => info.branchId)
+      .filter((id): id is string => Boolean(id));
+    const branchNameMap =
+      branchIds.length > 0 &&
+      typeof this.branchRepository?.findNamesByIds === 'function'
+        ? await this.branchRepository.findNamesByIds(branchIds)
+        : new Map<string, string>();
+
+    return docs.map((doc) => {
+      const empInfo = employeeInfoMap.get(doc.employeeId.toHexString());
+      if (!empInfo) {
+        return ExpenseMapper.toResponse(doc);
+      }
+      return ExpenseMapper.toResponse(doc, {
+        employeeCode: empInfo.employeeCode,
+        employeeName: empInfo.employeeName,
+        branchId: empInfo.branchId,
+        branchName: empInfo.branchId
+          ? (branchNameMap.get(empInfo.branchId) ?? null)
+          : null,
+      });
+    });
   }
 
   async getExpenseReceiptDownloadUrl(
@@ -1434,6 +1508,56 @@ export class ExpensesService {
     }
     const settings = await this.payrollSettingsRepository.findActive();
     return settings?.currency ?? EXPENSE_CONSTANTS.DEFAULT_CURRENCY;
+  }
+
+  private extractSortOptions(query: {
+    sortBy?: ExpenseSortField;
+    sortOrder?: ExpenseSortOrder;
+  }): { sortBy?: ExpenseSortField; sortOrder?: ExpenseSortOrder } | undefined {
+    if (!query.sortBy && !query.sortOrder) {
+      return undefined;
+    }
+    return {
+      ...(query.sortBy ? { sortBy: query.sortBy } : {}),
+      ...(query.sortOrder ? { sortOrder: query.sortOrder } : {}),
+    };
+  }
+
+  private async buildListFilterWithEmployeeSearch(
+    query: {
+      status?: ExpenseStatus;
+      employeeId?: string;
+      category?: string;
+      startDate?: string;
+      endDate?: string;
+      search?: string;
+    },
+    candidateEmployeeIds?: ReadonlyArray<Types.ObjectId>,
+  ): Promise<Record<string, unknown>> {
+    const filter = this.buildListFilter(query);
+
+    if (
+      query.search &&
+      query.search.trim().length > 0 &&
+      typeof this.expenseRepository.findEmployeeIdsBySearch === 'function'
+    ) {
+      const scopeIds =
+        candidateEmployeeIds ??
+        (query.employeeId ? [new Types.ObjectId(query.employeeId)] : undefined);
+      const matchedEmployeeIds =
+        await this.expenseRepository.findEmployeeIdsBySearch(
+          query.search,
+          scopeIds,
+        );
+      if (matchedEmployeeIds.length > 0 && Array.isArray(filter.$or)) {
+        filter.$or = [
+          ...(filter.$or as Record<string, unknown>[]),
+          { employeeId: { $in: matchedEmployeeIds } },
+        ];
+      }
+    }
+
+    return filter;
   }
 
   private buildListFilter(query: {

@@ -20,7 +20,10 @@ import {
   CRM_PERMISSION_KEYS,
   PermissionKeys,
 } from '../../permissions/constants/permission.constant';
-import { AuthorizationService } from '../../authorization/authorization.service';
+import {
+  AuthorizationService,
+  evaluateHrDirectoryAccess,
+} from '../../authorization/authorization.service';
 import {
   DataScope,
   isOwnerIdAllowedInScope,
@@ -152,8 +155,6 @@ export class DataScopeService {
     const isSalesHead = roleKeys.has(SystemRole.SALES_HEAD);
     const isSalesManager = roleKeys.has(SystemRole.SALES_MANAGER);
     const isSalesExecutive = roleKeys.has(SystemRole.SALES_EXECUTIVE);
-    const isHr =
-      roleKeys.has(SystemRole.HR) || roleKeys.has(SystemRole.HR_MANAGER);
 
     // 1. Unrestricted Organization Scope (Super Admin, Admin, Finance)
     if (isSuperAdmin || isAdmin || isFinance) {
@@ -165,6 +166,13 @@ export class DataScopeService {
       activeRoles,
       authPermissions,
     );
+
+    // HR access in CRM DataScope is strictly permission-driven (never role-key strings such as `hr` / `hr-manager`).
+    const effectivePermissions = authPermissions ?? permContext.permissionKeys;
+    const isHr = evaluateHrDirectoryAccess({
+      permissions: new Set(effectivePermissions),
+      hasCrmAccess: permContext.hasCrmAccess,
+    });
 
     // Verify caller itself is an active, non-deleted User account
     const callerIsActive = await this.isUserActive(callerUserId);
@@ -276,14 +284,19 @@ export class DataScopeService {
     hasManagerialCrmCapability: boolean;
     hasCrmFinancialAccess: boolean;
     permissionsLoaded: boolean;
+    permissionKeys: string[];
   } {
     let hasCrmAccess = false;
     let hasManagerialCrmCapability = false;
     let hasCrmFinancialAccess = false;
+    const permissionKeys: string[] = [];
 
     for (const perm of perms) {
       const mod = perm.module?.toLowerCase() ?? '';
       const key = perm.key?.toLowerCase() ?? '';
+      if (perm.key) {
+        permissionKeys.push(perm.key);
+      }
       if (CRM_MODULES.has(mod) || CRM_PERMISSION_KEYS.has(key)) {
         hasCrmAccess = true;
       }
@@ -307,6 +320,7 @@ export class DataScopeService {
       hasManagerialCrmCapability,
       hasCrmFinancialAccess,
       permissionsLoaded: perms.length > 0,
+      permissionKeys,
     };
   }
 
@@ -318,6 +332,7 @@ export class DataScopeService {
     hasManagerialCrmCapability: boolean;
     hasCrmFinancialAccess: boolean;
     permissionsLoaded: boolean;
+    permissionKeys: string[];
   }> {
     if (Array.isArray(authPermissions)) {
       if (authPermissions.length === 0) {
@@ -326,6 +341,7 @@ export class DataScopeService {
           hasManagerialCrmCapability: false,
           hasCrmFinancialAccess: false,
           permissionsLoaded: false,
+          permissionKeys: [],
         };
       }
       const derived = authPermissions.map((k) => {
@@ -344,6 +360,7 @@ export class DataScopeService {
         hasManagerialCrmCapability: false,
         hasCrmFinancialAccess: false,
         permissionsLoaded: false,
+        permissionKeys: [],
       };
     }
 
@@ -354,6 +371,7 @@ export class DataScopeService {
         hasManagerialCrmCapability: false,
         hasCrmFinancialAccess: false,
         permissionsLoaded: false,
+        permissionKeys: [],
       };
     }
 
@@ -373,6 +391,7 @@ export class DataScopeService {
         hasManagerialCrmCapability: false,
         hasCrmFinancialAccess: false,
         permissionsLoaded: false,
+        permissionKeys: [],
       };
     }
 

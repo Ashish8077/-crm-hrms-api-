@@ -15,7 +15,6 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import { EmployeeDocumentsService } from './employee-documents.service';
 import { UploadEmployeeDocumentDto } from './dto/upload-employee-document.dto';
-import { PaginationQueryDto } from '../../common/pagination/dto/pagination-query.dto';
 import {
   ApiTags,
   ApiOperation,
@@ -70,7 +69,10 @@ import {
   PermissionKeys,
 } from '../permissions/constants/permission.constant';
 import { ParseObjectIdPipe } from '@nestjs/mongoose';
-import type { AuthenticatedRequest } from '../auth/types/auth-request.type';
+import type {
+  AuthenticatedRequest,
+  AuthenticatedUser,
+} from '../auth/types/auth-request.type';
 
 @ApiTags('Employees')
 @ApiBearerAuth('access-token')
@@ -85,6 +87,20 @@ export class EmployeesController {
     private readonly employeeOnboardingService: EmployeeOnboardingService,
   ) {}
 
+  private async assertHrDirectoryActor(
+    request?: AuthenticatedRequest,
+  ): Promise<AuthenticatedUser> {
+    if (!request?.user?.userId) {
+      throw new AppError(
+        ErrorCode.UNAUTHORIZED,
+        'Authentication required',
+        HttpStatus.UNAUTHORIZED,
+      );
+    }
+    await this.employeesService.assertHrDirectoryAccessForActor(request.user);
+    return request.user;
+  }
+
   @Post()
   @ApiOperation({ summary: 'Create a new employee' })
   @ApiCreatedResponse({
@@ -97,13 +113,13 @@ export class EmployeesController {
     @Body() dto: CreateEmployeeDto,
     @Req() request: AuthenticatedRequest,
   ) {
+    const actor = await this.assertHrDirectoryActor(request);
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    const employee = await this.employeesService.create(
-      dto,
-      request.user.userId,
-      { ipAddress, userAgent },
-    );
+    const employee = await this.employeesService.create(dto, actor.userId, {
+      ipAddress,
+      userAgent,
+    });
     return { success: true, data: employee };
   }
 
@@ -117,7 +133,8 @@ export class EmployeesController {
     @Query() query: ListEmployeesQueryDto,
     @Req() request?: AuthenticatedRequest,
   ) {
-    const result = await this.employeesService.list(query, request?.user);
+    const actor = await this.assertHrDirectoryActor(request);
+    const result = await this.employeesService.list(query, actor);
     return { success: true, data: result.data, meta: result.meta };
   }
 
@@ -155,8 +172,11 @@ export class EmployeesController {
     @Req() request?: AuthenticatedRequest,
   ) {
     if (!request?.user?.userId) {
-      const result = await this.employeesService.lookup(query);
-      return { success: true, data: result.data, meta: result.meta };
+      throw new AppError(
+        ErrorCode.UNAUTHORIZED,
+        'Authentication required',
+        HttpStatus.UNAUTHORIZED,
+      );
     }
     const result = await this.employeesService.lookupForActor(
       request.user.userId,
@@ -435,7 +455,8 @@ export class EmployeesController {
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Req() request?: AuthenticatedRequest,
   ) {
-    const employee = await this.employeesService.getById(id, request?.user);
+    const actor = await this.assertHrDirectoryActor(request);
+    const employee = await this.employeesService.getById(id, actor);
     return { success: true, data: employee };
   }
 
@@ -456,11 +477,7 @@ export class EmployeesController {
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Req() request?: AuthenticatedRequest,
   ) {
-    if (request?.user) {
-      await this.employeesService.assertHrDirectoryAccessForActor?.(
-        request.user,
-      );
-    }
+    await this.assertHrDirectoryActor(request);
     const result =
       await this.employeeOnboardingService.getAdminEmployeeOnboarding(id);
     return { success: true, data: result };
@@ -484,12 +501,13 @@ export class EmployeesController {
     @Body() dto: ApproveOnboardingDto,
     @Req() request: AuthenticatedRequest,
   ) {
+    const actor = await this.assertHrDirectoryActor(request);
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
     const result = await this.employeeOnboardingService.approveOnboarding(
       id,
       dto,
-      request.user.userId,
+      actor.userId,
       { ipAddress, userAgent },
     );
     return { success: true, data: result };
@@ -513,12 +531,13 @@ export class EmployeesController {
     @Body() dto: RejectOnboardingDto,
     @Req() request: AuthenticatedRequest,
   ) {
+    const actor = await this.assertHrDirectoryActor(request);
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
     const result = await this.employeeOnboardingService.rejectOnboarding(
       id,
       dto,
-      request.user.userId,
+      actor.userId,
       { ipAddress, userAgent },
     );
     return { success: true, data: result };
@@ -538,14 +557,13 @@ export class EmployeesController {
     @Body() dto: UpdateEmployeeDto,
     @Req() request: AuthenticatedRequest,
   ) {
+    const actor = await this.assertHrDirectoryActor(request);
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    const employee = await this.employeesService.update(
-      id,
-      dto,
-      request.user.userId,
-      { ipAddress, userAgent },
-    );
+    const employee = await this.employeesService.update(id, dto, actor.userId, {
+      ipAddress,
+      userAgent,
+    });
     return { success: true, data: employee };
   }
 
@@ -564,10 +582,8 @@ export class EmployeesController {
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Req() request?: AuthenticatedRequest,
   ) {
-    const bankDetails = await this.employeesService.getBankDetails(
-      id,
-      request?.user,
-    );
+    const actor = await this.assertHrDirectoryActor(request);
+    const bankDetails = await this.employeesService.getBankDetails(id, actor);
     return { success: true, data: bankDetails };
   }
 
@@ -585,12 +601,13 @@ export class EmployeesController {
     @Body() dto: SubmitBankDetailsDto,
     @Req() request: AuthenticatedRequest,
   ) {
+    const actor = await this.assertHrDirectoryActor(request);
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
     const bankDetails = await this.employeesService.updateBankDetails(
       id,
       dto,
-      request.user.userId,
+      actor.userId,
       { ipAddress, userAgent },
     );
     return { success: true, data: bankDetails };
@@ -610,12 +627,13 @@ export class EmployeesController {
     @Body() dto: UpdateEmploymentStatusDto,
     @Req() request: AuthenticatedRequest,
   ) {
+    const actor = await this.assertHrDirectoryActor(request);
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
     const employee = await this.employeesService.updateStatus(
       id,
       dto,
-      request.user.userId,
+      actor.userId,
       { ipAddress, userAgent },
     );
     return { success: true, data: employee };
@@ -633,10 +651,11 @@ export class EmployeesController {
     @Query() query: GetEmployeeStatusHistoryQueryDto,
     @Req() request?: AuthenticatedRequest,
   ) {
+    const actor = await this.assertHrDirectoryActor(request);
     const result = await this.employeesService.getStatusHistory(
       id,
       query,
-      request?.user,
+      actor,
     );
     return { success: true, data: result.data, meta: result.meta };
   }
@@ -733,9 +752,10 @@ export class EmployeesController {
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Req() request: AuthenticatedRequest,
   ) {
+    const actor = await this.assertHrDirectoryActor(request);
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    await this.employeesService.delete(id, request.user.userId, {
+    await this.employeesService.delete(id, actor.userId, {
       ipAddress,
       userAgent,
     });
@@ -800,11 +820,12 @@ export class EmployeesController {
     @Body() dto: UploadEmployeeDocumentDto,
     @Req() request: AuthenticatedRequest,
   ) {
+    const actor = await this.assertHrDirectoryActor(request);
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
     const document = await this.employeeDocumentsService.uploadDocument(
       id,
-      request.user.userId,
+      actor.userId,
       file,
       dto,
       { ipAddress, userAgent },
@@ -821,8 +842,10 @@ export class EmployeesController {
   )
   async listDocuments(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
-    @Query() query: PaginationQueryDto,
+    @Query() query: ListEmployeeDocumentsQueryDto,
+    @Req() request?: AuthenticatedRequest,
   ) {
+    await this.assertHrDirectoryActor(request);
     const result = await this.employeeDocumentsService.listDocuments(id, query);
     return { success: true, data: result.data, meta: result.meta };
   }
@@ -840,12 +863,13 @@ export class EmployeesController {
     @Param('documentId', ParseObjectIdPipe) documentId: Types.ObjectId,
     @Req() request: AuthenticatedRequest,
   ) {
+    const actor = await this.assertHrDirectoryActor(request);
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
     const result = await this.employeeDocumentsService.getDocumentDownloadUrl(
       id,
       documentId,
-      request.user.userId,
+      actor.userId,
       { ipAddress, userAgent },
     );
     return { success: true, data: result };
@@ -864,12 +888,13 @@ export class EmployeesController {
     @Param('documentId', ParseObjectIdPipe) documentId: Types.ObjectId,
     @Req() request: AuthenticatedRequest,
   ) {
+    const actor = await this.assertHrDirectoryActor(request);
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
     await this.employeeDocumentsService.deleteDocument(
       id,
       documentId,
-      request.user.userId,
+      actor.userId,
       { ipAddress, userAgent },
     );
     return { success: true, message: 'Document successfully deleted' };
@@ -889,11 +914,12 @@ export class EmployeesController {
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Req() request: AuthenticatedRequest,
   ) {
+    const actor = await this.assertHrDirectoryActor(request);
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
     const result = await this.employeesService.inviteEmployee(
       id,
-      request.user.userId,
+      actor.userId,
       { ipAddress, userAgent },
     );
     return {
@@ -920,13 +946,13 @@ export class EmployeesController {
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Req() request: AuthenticatedRequest,
   ) {
+    const actor = await this.assertHrDirectoryActor(request);
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    const result = await this.employeesService.resendInvite(
-      id,
-      request.user.userId,
-      { ipAddress, userAgent },
-    );
+    const result = await this.employeesService.resendInvite(id, actor.userId, {
+      ipAddress,
+      userAgent,
+    });
     return {
       success: true,
       data: result,
@@ -951,13 +977,13 @@ export class EmployeesController {
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Req() request: AuthenticatedRequest,
   ) {
+    const actor = await this.assertHrDirectoryActor(request);
     const ipAddress = request.ip ?? null;
     const userAgent = request.headers['user-agent'] ?? null;
-    const result = await this.employeesService.revokeInvite(
-      id,
-      request.user.userId,
-      { ipAddress, userAgent },
-    );
+    const result = await this.employeesService.revokeInvite(id, actor.userId, {
+      ipAddress,
+      userAgent,
+    });
     return {
       success: true,
       data: result,

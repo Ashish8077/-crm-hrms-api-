@@ -261,4 +261,103 @@ describe('ExpenseRepository - getOrgExpenseSummary (HR Dashboard)', () => {
     expect(pendingCount).toBe(3);
     expect(await repository.countPendingByEmployees([])).toBe(0);
   });
+
+  it('findEmployeeDisplayInfoByIds batches unique employee projections for HR directory enrichment', async () => {
+    const emp1 = new Types.ObjectId();
+    const branch1 = new Types.ObjectId();
+    const execFind = jest.fn().mockResolvedValue([
+      {
+        _id: emp1,
+        employeeCode: 'WEB/2026/01',
+        firstName: 'Asha',
+        lastName: 'Rao',
+        branchId: branch1,
+      },
+    ]);
+    const leanFind = jest.fn().mockReturnValue({ exec: execFind });
+    const selectFind = jest.fn().mockReturnValue({ lean: leanFind });
+    const findEmpMock = jest.fn().mockReturnValue({ select: selectFind });
+    (mockEmployeeModel as unknown as { find: jest.Mock }).find = findEmpMock;
+
+    const map = await repository.findEmployeeDisplayInfoByIds([emp1, emp1]);
+
+    expect(findEmpMock).toHaveBeenCalledWith({ _id: { $in: [emp1] } });
+    expect(selectFind).toHaveBeenCalledWith(
+      '_id employeeCode firstName lastName branchId',
+    );
+    expect(map.get(emp1.toHexString())).toEqual({
+      employeeCode: 'WEB/2026/01',
+      employeeName: 'Asha Rao',
+      branchId: branch1.toHexString(),
+    });
+  });
+
+  it('findPaginated applies allowlisted server-side sort specs with deterministic _id tie-breakers', async () => {
+    const execFind = jest.fn().mockResolvedValue([]);
+    const leanFind = jest.fn().mockReturnValue({ exec: execFind });
+    const limitFind = jest.fn().mockReturnValue({ lean: leanFind });
+    const skipFind = jest.fn().mockReturnValue({ limit: limitFind });
+    const sortFind = jest.fn().mockReturnValue({ skip: skipFind });
+    (mockExpenseModel as unknown as { find: jest.Mock }).find = jest
+      .fn()
+      .mockReturnValue({ sort: sortFind });
+    (
+      mockExpenseModel as unknown as { countDocuments: jest.Mock }
+    ).countDocuments = jest
+      .fn()
+      .mockReturnValue({ exec: jest.fn().mockResolvedValue(0) });
+
+    await repository.findPaginated({}, 2, 20, {
+      sortBy: 'amount',
+      sortOrder: 'asc',
+    });
+    expect(sortFind).toHaveBeenCalledWith({
+      amount: 1,
+      createdAt: -1,
+      _id: -1,
+    });
+    expect(skipFind).toHaveBeenCalledWith(20);
+    expect(limitFind).toHaveBeenCalledWith(20);
+
+    await repository.findPaginated({}, 1, 10, {
+      sortBy: 'expenseDate',
+      sortOrder: 'desc',
+    });
+    expect(sortFind).toHaveBeenCalledWith({
+      expenseDate: -1,
+      createdAt: -1,
+      _id: -1,
+    });
+  });
+
+  it('findEmployeeIdsBySearch matches first/last name, employeeCode, and multi-token names while respecting candidate scoping', async () => {
+    const emp1 = new Types.ObjectId();
+    const scopedCandidate = new Types.ObjectId();
+    const execFind = jest.fn().mockResolvedValue([{ _id: emp1 }]);
+    const leanFind = jest.fn().mockReturnValue({ exec: execFind });
+    const limitFind = jest.fn().mockReturnValue({ lean: leanFind });
+    const selectFind = jest.fn().mockReturnValue({ limit: limitFind });
+    const findEmpMock = jest.fn().mockReturnValue({ select: selectFind });
+    (mockEmployeeModel as unknown as { find: jest.Mock }).find = findEmpMock;
+
+    expect(await repository.findEmployeeIdsBySearch('   ')).toEqual([]);
+    expect(await repository.findEmployeeIdsBySearch('Asha', [])).toEqual([]);
+
+    const ids = await repository.findEmployeeIdsBySearch('Asha Rao', [
+      scopedCandidate,
+    ]);
+    expect(ids).toEqual([emp1]);
+    expect(findEmpMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        _id: { $in: [scopedCandidate] },
+        $or: expect.arrayContaining([
+          expect.objectContaining({ firstName: expect.any(Object) }),
+          expect.objectContaining({ employeeCode: expect.any(Object) }),
+          expect.objectContaining({ $and: expect.any(Array) }),
+        ]),
+      }),
+    );
+    expect(selectFind).toHaveBeenCalledWith('_id');
+    expect(limitFind).toHaveBeenCalledWith(1000);
+  });
 });

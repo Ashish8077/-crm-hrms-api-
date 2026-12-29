@@ -12,18 +12,11 @@ import {
   CRM_MODULES,
   CRM_PERMISSION_KEYS,
   HRMS_MODULES,
+  PermissionAction,
+  PermissionKey,
   PermissionKeys,
+  PermissionModule,
 } from '../permissions/constants/permission.constant';
-
-export const HR_ADMIN_ROLE_KEYS: ReadonlySet<string> = new Set<string>([
-  'super-admin',
-  'admin',
-  'hr',
-  'hr-manager',
-  'hr_manager',
-  'hr-executive',
-  'hr_executive',
-]);
 
 /**
  * Evaluates whether the caller has explicit organization-wide authority to resolve
@@ -62,20 +55,21 @@ export const HR_ADMIN_UNAMBIGUOUS_PERMISSIONS: ReadonlySet<string> =
     PermissionKeys.PAYROLL_REPORTS_VIEW,
     PermissionKeys.LEAVE_BALANCES_ALLOCATE,
     PermissionKeys.LEAVE_TYPES_CREATE,
+    PermissionKey.of(PermissionModule.ONBOARDING, PermissionAction.APPROVE),
   ]);
 
+/**
+ * Permission-driven HR directory/dashboard access evaluator.
+ * Role keys (other than protected Super Admin wildcard `*`) are NEVER trusted.
+ * `attendance.resolve_all` is intentionally excluded so it remains scoped strictly
+ * to cross-branch attendance resolution.
+ */
 export function evaluateHrDirectoryAccess(input: {
-  roleKeys: Iterable<string>;
   permissions: ReadonlySet<string>;
   hasCrmAccess: boolean;
 }): boolean {
   if (input.permissions.has('*')) {
     return true;
-  }
-  for (const key of input.roleKeys) {
-    if (HR_ADMIN_ROLE_KEYS.has(key.toLowerCase())) {
-      return true;
-    }
   }
   for (const perm of input.permissions) {
     if (HR_ADMIN_UNAMBIGUOUS_PERMISSIONS.has(perm)) {
@@ -648,11 +642,8 @@ export class AuthorizationService {
       }
     }
 
-    const hasHrAdminRoleKey = roles.some((role) =>
-      HR_ADMIN_ROLE_KEYS.has(role.key.toLowerCase()),
-    );
     const hasHrmsAccess = hasCrmAccess
-      ? hasNonEmployeeDirectoryHrmsAccess || hasHrAdminRoleKey
+      ? hasNonEmployeeDirectoryHrmsAccess
       : hasAnyHrmsModuleAccess;
 
     // 5. Determine default route

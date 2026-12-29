@@ -135,6 +135,55 @@ describe('PayrollRecordRepository', () => {
     expect(res?.calculationVersion).toBe(2);
   });
 
+  it('captures explicit branchId on create and active recalculateAtomically without touching undefined branchId', async () => {
+    const branchId = new Types.ObjectId();
+    const updatedDoc = {
+      ...mockLeanDoc,
+      branchId,
+      calculationVersion: 2,
+      __v: 1,
+    };
+    const chain = createQueryChain(updatedDoc);
+    (mockModel.findOneAndUpdate as jest.Mock).mockReturnValue(chain);
+
+    const created = await repository.create({
+      payrollPeriodId: periodId,
+      employeeId,
+      branchId: null,
+      salaryAssignmentId: mockLeanDoc.salaryAssignmentId,
+      salaryStructureId: mockLeanDoc.salaryStructureId,
+      calculationSnapshot: mockLeanDoc.calculationSnapshot,
+      grossEarnings: mockLeanDoc.grossEarnings,
+      totalDeductions: mockLeanDoc.totalDeductions,
+      employerContributions: mockLeanDoc.employerContributions,
+      netSalary: mockLeanDoc.netSalary,
+      status: PayrollRecordStatus.CALCULATED,
+      calculatedAt: new Date(),
+      calculationVersion: 1,
+      createdBy: actorId,
+      updatedBy: actorId,
+    });
+    expect(created.branchId).toBeNull();
+
+    await repository.recalculateAtomically(recordId, 0, {
+      branchId,
+      salaryAssignmentId: mockLeanDoc.salaryAssignmentId,
+      salaryStructureId: mockLeanDoc.salaryStructureId,
+      calculationSnapshot: mockLeanDoc.calculationSnapshot,
+      grossEarnings: mockLeanDoc.grossEarnings,
+      totalDeductions: mockLeanDoc.totalDeductions,
+      employerContributions: mockLeanDoc.employerContributions,
+      netSalary: mockLeanDoc.netSalary,
+      calculatedAt: new Date(),
+      updatedBy: actorId,
+    });
+
+    const findOneAndUpdateCalls = (mockModel.findOneAndUpdate as jest.Mock).mock
+      .calls as Array<[unknown, { $set?: { branchId?: unknown } }]>;
+    const lastUpdatePayload = findOneAndUpdateCalls.at(-1)?.[1];
+    expect(lastUpdatePayload?.$set?.branchId).toEqual(branchId);
+  });
+
   it('isDuplicateKeyError identifies MongoDB E11000 errors accurately', () => {
     expect(repository.isDuplicateKeyError({ code: 11000 })).toBe(true);
     expect(

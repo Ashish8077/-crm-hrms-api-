@@ -365,13 +365,12 @@ describe('Employees HR Access Isolation, Sales Hierarchy Transfers & RBAC Guard 
   });
 
   describe('Scenario 1: Business Head HR Data Isolation vs HR / Mixed Users', () => {
-    it('evaluates Business Head with employees.view + employees.transfer as hasHrmsAccess=false while retaining HR for pure HR, HR Manager & mixed HR+Sales', async () => {
+    it('evaluates Business Head with employees.view + employees.transfer as hasHrmsAccess=false and never trusts role keys alone', async () => {
       const bhCtx = await authService.resolveUserAuthContext([bhRoleId]);
       expect(bhCtx.access.hasCrmAccess).toBe(true);
       expect(bhCtx.access.hasHrmsAccess).toBe(false);
       expect(
         evaluateHrDirectoryAccess({
-          roleKeys: bhCtx.roles.map((r) => r.key),
           permissions: new Set(bhCtx.permissions),
           hasCrmAccess: bhCtx.access.hasCrmAccess,
         }),
@@ -381,7 +380,6 @@ describe('Employees HR Access Isolation, Sales Hierarchy Transfers & RBAC Guard 
       expect(hrCtx.access.hasHrmsAccess).toBe(true);
       expect(
         evaluateHrDirectoryAccess({
-          roleKeys: hrCtx.roles.map((r) => r.key),
           permissions: new Set(hrCtx.permissions),
           hasCrmAccess: hrCtx.access.hasCrmAccess,
         }),
@@ -392,7 +390,6 @@ describe('Employees HR Access Isolation, Sales Hierarchy Transfers & RBAC Guard 
       expect(mixedCtx.access.hasHrmsAccess).toBe(true);
       expect(
         evaluateHrDirectoryAccess({
-          roleKeys: mixedCtx.roles.map((r) => r.key),
           permissions: new Set(mixedCtx.permissions),
           hasCrmAccess: mixedCtx.access.hasCrmAccess,
         }),
@@ -401,7 +398,6 @@ describe('Employees HR Access Isolation, Sales Hierarchy Transfers & RBAC Guard 
       // Overlapping ESS/Manager perms do NOT unlock HR directory when combined with CRM
       expect(
         evaluateHrDirectoryAccess({
-          roleKeys: ['sales-manager'],
           permissions: new Set([
             PermissionKeys.EMPLOYEES_VIEW,
             PermissionKeys.ATTENDANCE_VIEW,
@@ -411,11 +407,24 @@ describe('Employees HR Access Isolation, Sales Hierarchy Transfers & RBAC Guard 
         }),
       ).toBe(false);
 
-      // Explicitly granted HR Manager role always gets HR directory access
+      // Role keys like hr-manager do NOT bypass permission checks when combined with CRM and only employees.view
       expect(
         evaluateHrDirectoryAccess({
-          roleKeys: ['hr-manager'],
           permissions: new Set([PermissionKeys.EMPLOYEES_VIEW]),
+          hasCrmAccess: true,
+        }),
+      ).toBe(false);
+
+      // Explicit onboarding.approve or wildcard '*' unlocks HR directory; attendance.resolve_all alone does NOT
+      expect(
+        evaluateHrDirectoryAccess({
+          permissions: new Set([PermissionKeys.ATTENDANCE_RESOLVE_ALL]),
+          hasCrmAccess: false,
+        }),
+      ).toBe(false);
+      expect(
+        evaluateHrDirectoryAccess({
+          permissions: new Set(['*']),
           hasCrmAccess: true,
         }),
       ).toBe(true);
@@ -456,6 +465,82 @@ describe('Employees HR Access Isolation, Sales Hierarchy Transfers & RBAC Guard 
           user: bhCaller,
         } as never),
       ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      await expect(
+        employeesController.listDocuments(empTargetId, {}, {
+          user: bhCaller,
+        } as never),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      await expect(
+        employeesController.downloadDocument(
+          empTargetId,
+          new Types.ObjectId(),
+          {
+            user: bhCaller,
+            ip: '127.0.0.1',
+            headers: {},
+          } as never,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      await expect(
+        employeesController.create(
+          {} as never,
+          {
+            user: bhCaller,
+            ip: '127.0.0.1',
+            headers: {},
+          } as never,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      await expect(
+        employeesController.update(empTargetId, {}, {
+          user: bhCaller,
+          ip: '127.0.0.1',
+          headers: {},
+        } as never),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      await expect(
+        employeesController.delete(empTargetId, {
+          user: bhCaller,
+          ip: '127.0.0.1',
+          headers: {},
+        } as never),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      await expect(
+        employeesController.approveOnboarding(
+          empTargetId,
+          {} as never,
+          {
+            user: bhCaller,
+            ip: '127.0.0.1',
+            headers: {},
+          } as never,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      await expect(
+        employeesController.rejectOnboarding(
+          empTargetId,
+          {} as never,
+          {
+            user: bhCaller,
+            ip: '127.0.0.1',
+            headers: {},
+          } as never,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      await expect(
+        employeesController.lookup(
+          { page: 1, limit: 20, purpose: EmployeeLookupPurpose.DIRECTORY },
+          undefined,
+        ),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.UNAUTHORIZED });
 
       for (const purpose of [
         EmployeeLookupPurpose.DIRECTORY,

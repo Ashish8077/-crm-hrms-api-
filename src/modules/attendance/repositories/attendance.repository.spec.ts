@@ -3,7 +3,12 @@ import { HttpStatus } from '@nestjs/common';
 import { Model, Types } from 'mongoose';
 import { AttendanceRepository } from './attendance.repository';
 import { Attendance } from '../schemas/attendance.schema';
-import { AttendanceStatus } from '../constants/attendance.constant';
+import {
+  AttendanceStatus,
+  RegularizationStatus,
+} from '../constants/attendance.constant';
+import { AttendanceRegularizationRepository } from './attendance-regularization.repository';
+import { ActiveEmploymentStatuses } from '../../employees/constants/employee.constant';
 import { AppError } from '../../../common/errors/app-error';
 import { ErrorCode } from '../../../common/errors/error-codes';
 
@@ -80,6 +85,7 @@ describe('AttendanceRepository - Daily HR Dashboard methods', () => {
           employeeId: empId,
           attendanceDate: '2026-11-30',
           status: AttendanceStatus.CHECKED_IN,
+          isLate: true,
         },
       ];
       const exec = jest.fn().mockResolvedValue(expectedRows);
@@ -96,7 +102,9 @@ describe('AttendanceRepository - Daily HR Dashboard methods', () => {
         attendanceDate: { $in: ['2026-11-30', '2026-12-01'] },
         deletedAt: null,
       });
-      expect(select).toHaveBeenCalledWith('employeeId attendanceDate status');
+      expect(select).toHaveBeenCalledWith(
+        'employeeId attendanceDate status isLate',
+      );
       expect(result).toEqual(expectedRows);
     });
   });
@@ -506,5 +514,60 @@ describe('AttendanceRepository - Daily HR Dashboard methods', () => {
       );
       expect(sessionMock).toHaveBeenCalledWith(mockSession);
     });
+  });
+});
+
+describe('AttendanceRegularizationRepository - countPendingOrgEligible', () => {
+  it('aggregates distinct pending regularizations filtered to eligible non-deleted employees', async () => {
+    const execAgg = jest.fn().mockResolvedValue([{ total: 4 }]);
+    const mockRegModel = {
+      aggregate: jest.fn().mockReturnValue({ exec: execAgg }),
+    };
+
+    const regRepo = new AttendanceRegularizationRepository(mockRegModel as any);
+    const total = await regRepo.countPendingOrgEligible();
+
+    expect(total).toBe(4);
+    expect(mockRegModel.aggregate).toHaveBeenCalledWith([
+      {
+        $match: {
+          status: RegularizationStatus.PENDING,
+          deletedAt: null,
+        },
+      },
+      {
+        $lookup: {
+          from: 'employees',
+          let: { empId: '$employeeId' },
+          pipeline: [
+            {
+              $match: {
+                $expr: { $eq: ['$_id', '$$empId'] },
+                deletedAt: null,
+                employmentStatus: { $in: [...ActiveEmploymentStatuses] },
+              },
+            },
+            { $project: { _id: 1 } },
+          ],
+          as: 'eligibleEmployee',
+        },
+      },
+      {
+        $match: {
+          'eligibleEmployee.0': { $exists: true },
+        },
+      },
+      {
+        $group: {
+          _id: {
+            employeeId: '$employeeId',
+            attendanceDate: '$attendanceDate',
+          },
+        },
+      },
+      {
+        $count: 'total',
+      },
+    ]);
   });
 });

@@ -504,6 +504,7 @@ describe('ExpensesModule — Real MongoDB Integration, Workflow, RBAC & Concurre
         'idx_expenses_status_created',
         'idx_expenses_emp_status_created',
         'idx_expenses_deleted_date',
+        'idx_expenses_deleted_created',
       ]),
     );
   });
@@ -542,16 +543,34 @@ describe('ExpensesModule — Real MongoDB Integration, Workflow, RBAC & Concurre
     );
     expect(submitBody.data.receipt).not.toHaveProperty('fileKey');
 
-    // 2. Manager queue contains emp1 claim (and NOT emp2's claims)
+    // 2. Manager queue contains emp1 claim with batched employee & branch display context (and NOT emp2's claims)
     const mgrQueueRes = await request(server)
       .get('/api/v1/expenses/manager/pending')
       .set('Cookie', manager1Cookie)
       .query({ employeeId: emp1._id.toHexString() })
       .expect(HttpStatus.OK);
     const mgrQueueBody = mgrQueueRes.body as ApiListBody<ExpenseResponseDto>;
-    expect(mgrQueueBody.data.some((item) => item.id === createdId)).toBe(true);
+    const mgrQueuedClaim = mgrQueueBody.data.find(
+      (item) => item.id === createdId,
+    );
+    expect(mgrQueuedClaim).toBeDefined();
+    expect(mgrQueuedClaim).toMatchObject({
+      id: createdId,
+      employeeId: emp1._id.toHexString(),
+      employeeCode: emp1.employeeCode,
+      employeeName: `${emp1.firstName} ${emp1.lastName}`.trim(),
+      branchId: emp1.branchId?.toHexString(),
+      branchName: `HQ_${runTag}`,
+    });
 
-    // 3. Manager approves -> PENDING_HR_APPROVAL (backend-managed version, no client version)
+    // Tampered employeeId belonging to unrelated manager returns 403
+    await request(server)
+      .get('/api/v1/expenses/manager/pending')
+      .set('Cookie', manager1Cookie)
+      .query({ employeeId: emp2._id.toHexString() })
+      .expect(HttpStatus.FORBIDDEN);
+
+    // 3. Manager approves -> PENDING_HR_APPROVAL (backend-managed version, with enriched display fields)
     const mgrApproveRes = await request(server)
       .patch(`/api/v1/expenses/${createdId}/manager-approval`)
       .set('Cookie', manager1Cookie)
@@ -567,6 +586,12 @@ describe('ExpensesModule — Real MongoDB Integration, Workflow, RBAC & Concurre
     expect(mgrApproveBody.data.managerApproval?.actionBy).toBe(
       manager1UserId.toHexString(),
     );
+    expect(mgrApproveBody.data).toMatchObject({
+      employeeCode: emp1.employeeCode,
+      employeeName: `${emp1.firstName} ${emp1.lastName}`.trim(),
+      branchId: emp1.branchId?.toHexString(),
+      branchName: `HQ_${runTag}`,
+    });
 
     // 4. HR queue lists claim
     const hrQueueRes = await request(server)
@@ -1723,6 +1748,122 @@ describe('ExpensesModule — Real MongoDB Integration, Workflow, RBAC & Concurre
       await request(server)
         .get(`/api/v1/expenses/my/${histDoc._id.toHexString()}`)
         .set('Cookie', emp1Cookie)
+        .expect(HttpStatus.FORBIDDEN);
+    });
+
+    it('supports HR organization search (employee name, code, title, description), combined filters, and server-side sorting', async () => {
+      const server = app!.getHttpServer();
+      const emp1UserId = emp1.userId as Types.ObjectId;
+      const emp2UserId = emp2.userId as Types.ObjectId;
+      const expDate1 = shiftCalendarDays(todayStr(), -1);
+      const expDate2 = todayStr();
+
+      const claimA = await expenseModel.create({
+        employeeId: emp1._id,
+        reportingManagerId: manager1._id,
+        title: `HR_SORT_A_${runTag}`,
+        category: ExpenseCategory.TRAVEL,
+        description: `Airport shuttle ${runTag}`,
+        amount: Types.Decimal128.fromString('950.00'),
+        currency: 'INR',
+        expenseDate: new Date(`${expDate1}T00:00:00.000Z`),
+        status: ExpenseStatus.PENDING_HR_APPROVAL,
+        createdBy: emp1UserId,
+        updatedBy: emp1UserId,
+      });
+      const claimB = await expenseModel.create({
+        employeeId: emp2._id,
+        reportingManagerId: manager2._id,
+        title: `HR_SORT_B_${runTag}`,
+        category: ExpenseCategory.MEALS,
+        description: `Team working dinner ${runTag}`,
+        amount: Types.Decimal128.fromString('250.00'),
+        currency: 'INR',
+        expenseDate: new Date(`${expDate2}T00:00:00.000Z`),
+        status: ExpenseStatus.APPROVED,
+        createdBy: emp2UserId,
+        updatedBy: emp2UserId,
+      });
+      const softDeleted = await expenseModel.create({
+        employeeId: emp1._id,
+        reportingManagerId: manager1._id,
+        title: `HR_SOFT_DEL_${runTag}`,
+        category: ExpenseCategory.TRAVEL,
+        amount: Types.Decimal128.fromString('9999.00'),
+        currency: 'INR',
+        expenseDate: new Date(`${expDate2}T00:00:00.000Z`),
+        status: ExpenseStatus.PENDING_HR_APPROVAL,
+        deletedAt: new Date(),
+        deletedBy: emp1UserId,
+        createdBy: emp1UserId,
+        updatedBy: emp1UserId,
+      });
+      createdExpenseIds.push(claimA._id, claimB._id, softDeleted._id);
+
+      // 1. Search by employeeCode returns matched employee claims only
+      const codeSearchRes = await request(server)
+        .get('/api/v1/expenses')
+        .query({
+          search: emp1.employeeCode,
+          startDate: expDate1,
+          endDate: expDate2,
+        })
+        .set('Cookie', hrViewerCookie)
+        .expect(HttpStatus.OK);
+      const codeBody = codeSearchRes.body as ApiListBody<ExpenseResponseDto>;
+      const codeIds = codeBody.data.map((d) => d.id);
+      expect(codeIds).toContain(claimA._id.toHexString());
+      expect(codeIds).not.toContain(softDeleted._id.toHexString());
+      expect(codeBody.data[0].employeeCode).toBe(emp1.employeeCode);
+
+      // 2. Search by employee firstName + combined category filter + HR pending queue
+      const pendingEmpSearchRes = await request(server)
+        .get('/api/v1/expenses/hr/pending')
+        .query({
+          search: emp1.firstName,
+          category: ExpenseCategory.TRAVEL,
+          startDate: expDate1,
+          endDate: expDate2,
+        })
+        .set('Cookie', hrApproverCookie)
+        .expect(HttpStatus.OK);
+      const pendingBody =
+        pendingEmpSearchRes.body as ApiListBody<ExpenseResponseDto>;
+      expect(pendingBody.data.map((d) => d.id)).toContain(
+        claimA._id.toHexString(),
+      );
+      expect(pendingBody.data.map((d) => d.id)).not.toContain(
+        claimB._id.toHexString(),
+      );
+
+      // 3. Server-side numeric sorting on Decimal128 amount (asc vs desc) across filtered scope
+      const ascRes = await request(server)
+        .get('/api/v1/expenses')
+        .query({
+          search: `HR_SORT_`,
+          startDate: expDate1,
+          endDate: expDate2,
+          sortBy: 'amount',
+          sortOrder: 'asc',
+        })
+        .set('Cookie', hrViewerCookie)
+        .expect(HttpStatus.OK);
+      const ascBody = ascRes.body as ApiListBody<ExpenseResponseDto>;
+      const scopedAscIds = ascBody.data.map((d) => d.id);
+      expect(scopedAscIds.indexOf(claimB._id.toHexString())).toBeLessThan(
+        scopedAscIds.indexOf(claimA._id.toHexString()),
+      );
+
+      // 4. Rejects startDate > endDate and blocks unauthorized caller
+      await request(server)
+        .get('/api/v1/expenses')
+        .query({ startDate: expDate2, endDate: expDate1 })
+        .set('Cookie', hrViewerCookie)
+        .expect(HttpStatus.BAD_REQUEST);
+
+      await request(server)
+        .get('/api/v1/expenses')
+        .set('Cookie', noPermsCookie)
         .expect(HttpStatus.FORBIDDEN);
     });
   });

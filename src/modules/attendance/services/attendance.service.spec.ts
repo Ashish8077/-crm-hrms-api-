@@ -2612,6 +2612,199 @@ describe('AttendanceService', () => {
         }),
       ).rejects.toThrow(AppError);
     });
+
+    it('should allow unlinked HR/Super Admin with ATTENDANCE_VIEW to view target employee calendar', async () => {
+      const adminUserId = new Types.ObjectId();
+      employeeRepo.findByUserId.mockResolvedValue(null);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      authorizationService.hasPermission.mockResolvedValue(true);
+      attendanceRepo.findCalendar.mockResolvedValue([mockAttendance]);
+
+      const result = await service.getCalendar(adminUserId, {
+        employeeId: employeeId.toString(),
+        startDate: '2026-10-01',
+        endDate: '2026-10-31',
+      });
+
+      expect(result).toHaveLength(1);
+      expect(attendanceRepo.findCalendar).toHaveBeenCalledWith(
+        employeeId,
+        '2026-10-01',
+        '2026-10-31',
+      );
+    });
+
+    it('should return 404 when unlinked HR/Super Admin omits employeeId in getCalendar', async () => {
+      const adminUserId = new Types.ObjectId();
+      employeeRepo.findByUserId.mockResolvedValue(null);
+
+      await expect(
+        service.getCalendar(adminUserId, {
+          startDate: '2026-10-01',
+          endDate: '2026-10-31',
+        }),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.NOT_FOUND,
+        message: 'Employee profile not found for authenticated user',
+      });
+      expect(attendanceRepo.findCalendar).not.toHaveBeenCalled();
+    });
+
+    it('should return 404 when unlinked HR/Super Admin queries non-existent employeeId in getCalendar', async () => {
+      const adminUserId = new Types.ObjectId();
+      employeeRepo.findByUserId.mockResolvedValue(null);
+      employeeRepo.findById.mockResolvedValue(null);
+      authorizationService.hasPermission.mockResolvedValue(true);
+
+      await expect(
+        service.getCalendar(adminUserId, {
+          employeeId: new Types.ObjectId().toString(),
+          startDate: '2026-10-01',
+          endDate: '2026-10-31',
+        }),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.NOT_FOUND,
+        message: 'Target employee not found',
+      });
+    });
+
+    it('should reject unlinked user without ATTENDANCE_VIEW from viewing target employee calendar with FORBIDDEN', async () => {
+      const unlinkedUserId = new Types.ObjectId();
+      employeeRepo.findByUserId.mockResolvedValue(null);
+      authorizationService.hasPermission.mockResolvedValue(false);
+
+      await expect(
+        service.getCalendar(unlinkedUserId, {
+          employeeId: new Types.ObjectId().toString(),
+          startDate: '2026-10-01',
+          endDate: '2026-10-31',
+        }),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.FORBIDDEN,
+        message: 'Insufficient permission to view employee attendance calendar',
+      });
+      expect(employeeRepo.findById).not.toHaveBeenCalled();
+      expect(attendanceRepo.findCalendar).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('getMonthlySummary', () => {
+    const sampleSummary = {
+      totalRecords: 22,
+      presentDays: 20,
+      halfDays: 1,
+      absentDays: 1,
+      incompleteDays: 0,
+      lateDays: 2,
+      earlyDepartures: 0,
+      totalWorkingMinutes: 9600,
+      totalOvertimeMinutes: 60,
+      totalBreakMinutes: 600,
+    };
+
+    it('should allow employee to view own monthly summary without employeeId', async () => {
+      employeeRepo.findByUserId.mockResolvedValue(mockEmployee);
+      attendanceRepo.getMonthlySummary.mockResolvedValue(sampleSummary);
+
+      const result = await service.getMonthlySummary(actorUserId, {
+        year: 2026,
+        month: 10,
+      });
+
+      expect(result.presentDays).toBe(20);
+      expect(attendanceRepo.getMonthlySummary).toHaveBeenCalledWith(
+        mockEmployee._id,
+        '2026-10-01',
+        '2026-10-31',
+      );
+    });
+
+    it('should allow unlinked HR/Super Admin with ATTENDANCE_VIEW to view target employee summary', async () => {
+      const adminUserId = new Types.ObjectId();
+      employeeRepo.findByUserId.mockResolvedValue(null);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      authorizationService.hasPermission.mockResolvedValue(true);
+      attendanceRepo.getMonthlySummary.mockResolvedValue(sampleSummary);
+
+      const result = await service.getMonthlySummary(adminUserId, {
+        employeeId: employeeId.toString(),
+        year: 2026,
+        month: 10,
+      });
+
+      expect(result.totalRecords).toBe(22);
+      expect(attendanceRepo.getMonthlySummary).toHaveBeenCalledWith(
+        employeeId,
+        '2026-10-01',
+        '2026-10-31',
+      );
+    });
+
+    it('should return 404 when unlinked HR/Super Admin omits employeeId in getMonthlySummary', async () => {
+      const adminUserId = new Types.ObjectId();
+      employeeRepo.findByUserId.mockResolvedValue(null);
+
+      await expect(
+        service.getMonthlySummary(adminUserId, {
+          year: 2026,
+          month: 10,
+        }),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.NOT_FOUND,
+        message: 'Employee profile not found for authenticated user',
+      });
+    });
+
+    it('should return 404 when unlinked HR/Super Admin queries non-existent employeeId in getMonthlySummary', async () => {
+      const adminUserId = new Types.ObjectId();
+      employeeRepo.findByUserId.mockResolvedValue(null);
+      employeeRepo.findById.mockResolvedValue(null);
+      authorizationService.hasPermission.mockResolvedValue(true);
+
+      await expect(
+        service.getMonthlySummary(adminUserId, {
+          employeeId: new Types.ObjectId().toString(),
+          year: 2026,
+          month: 10,
+        }),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.NOT_FOUND,
+        message: 'Target employee not found',
+      });
+    });
+
+    it('should allow reporting manager to view direct report monthly summary and reject unrelated employees', async () => {
+      employeeRepo.findByUserId.mockResolvedValue(mockManagerEmployee);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      authorizationService.hasPermission.mockResolvedValue(false);
+      attendanceRepo.getMonthlySummary.mockResolvedValue(sampleSummary);
+
+      const managerResult = await service.getMonthlySummary(managerUserId, {
+        employeeId: employeeId.toString(),
+        year: 2026,
+        month: 10,
+      });
+      expect(managerResult.presentDays).toBe(20);
+
+      const unrelatedUser = new Types.ObjectId();
+      const unrelatedEmployee = {
+        ...mockEmployee,
+        _id: new Types.ObjectId(),
+        userId: unrelatedUser,
+      };
+      employeeRepo.findByUserId.mockResolvedValue(unrelatedEmployee);
+
+      await expect(
+        service.getMonthlySummary(unrelatedUser, {
+          employeeId: employeeId.toString(),
+          year: 2026,
+          month: 10,
+        }),
+      ).rejects.toMatchObject({
+        statusCode: HttpStatus.FORBIDDEN,
+        message: 'Insufficient permission to view employee attendance summary',
+      });
+    });
   });
 
   describe('createRegularization', () => {
@@ -8014,6 +8207,7 @@ describe('AttendanceService', () => {
         employeeId: Types.ObjectId;
         attendanceDate: string;
         status: AttendanceStatus;
+        isLate?: boolean;
       }>;
       approvedLeavesByDate?: Map<string, Set<string>>;
       holidaysByBranchDate?: Map<string, HolidayLean[]>;
@@ -8419,6 +8613,367 @@ describe('AttendanceService', () => {
       expect(sameCalDiffHours.currentlyCheckedIn).toBe(1);
       expect(sameCalDiffHours.onLeave).toBe(0);
       expect(sameCalDiffHours.notCheckedIn).toBe(1);
+    });
+
+    it('counts todayAttendance.late from LATE and isLate working records without duplicates and excludes deleted/ineligible employees', async () => {
+      const eLateCheckedIn = createTestEmployee();
+      const eLateOnBreak = createTestEmployee();
+      const eLateStatus = createTestEmployee();
+      const ePresentLateFlag = createTestEmployee();
+      const eOnTime = createTestEmployee();
+      const ineligibleResignedId = new Types.ObjectId();
+
+      setupBatchMocks({
+        employees: [
+          eLateCheckedIn,
+          eLateOnBreak,
+          eLateStatus,
+          ePresentLateFlag,
+          eOnTime,
+        ],
+        attendanceRecords: [
+          {
+            employeeId: eLateCheckedIn._id,
+            attendanceDate: '2026-12-01',
+            status: AttendanceStatus.CHECKED_IN,
+            isLate: true,
+          },
+          // Duplicate for same employee must not double-count
+          {
+            employeeId: eLateCheckedIn._id,
+            attendanceDate: '2026-12-01',
+            status: AttendanceStatus.LATE,
+            isLate: true,
+          },
+          {
+            employeeId: eLateOnBreak._id,
+            attendanceDate: '2026-12-01',
+            status: AttendanceStatus.ON_BREAK,
+            isLate: true,
+          },
+          {
+            employeeId: eLateStatus._id,
+            attendanceDate: '2026-12-01',
+            status: AttendanceStatus.LATE,
+            isLate: false,
+          },
+          {
+            employeeId: ePresentLateFlag._id,
+            attendanceDate: '2026-12-01',
+            status: AttendanceStatus.PRESENT,
+            isLate: true,
+          },
+          {
+            employeeId: eOnTime._id,
+            attendanceDate: '2026-12-01',
+            status: AttendanceStatus.PRESENT,
+            isLate: false,
+          },
+          // Deleted / resigned employee must be excluded completely
+          {
+            employeeId: ineligibleResignedId,
+            attendanceDate: '2026-12-01',
+            status: AttendanceStatus.LATE,
+            isLate: true,
+          },
+        ],
+      });
+
+      const result = await service.getTodayOrgAttendanceSummary(
+        '2026-12-01',
+        new Date('2026-12-01T12:00:00.000+05:30'),
+      );
+
+      expect(result.currentlyCheckedIn).toBe(1);
+      expect(result.onBreak).toBe(1);
+      expect(result.present).toBe(3); // eLateStatus + ePresentLateFlag + eOnTime
+      expect(result.late).toBe(4); // eLateCheckedIn + eLateOnBreak + eLateStatus + ePresentLateFlag
+    });
+
+    it('delegates pending organization regularization count to repository countPendingOrgEligible', async () => {
+      (regularizationRepo as any).countPendingOrgEligible = jest
+        .fn()
+        .mockResolvedValue(7);
+
+      const count = await service.getPendingOrgRegularizationCount();
+      expect(count).toBe(7);
+      expect(
+        (regularizationRepo as any).countPendingOrgEligible,
+      ).toHaveBeenCalledTimes(1);
+    });
+
+    it('prefers findEligibleForTodaySummary over findEligibleForFinalization when implemented', async () => {
+      const dayShift = createTestShift({
+        startTime: '09:00',
+        endTime: '18:00',
+        gracePeriodMinutes: 15,
+        isOvernight: false,
+      });
+      const branchId = new Types.ObjectId();
+      const projectedEmp = {
+        _id: new Types.ObjectId(),
+        branchId,
+        shiftId: dayShift._id,
+        employmentStatus: EmploymentStatus.ACTIVE,
+        dateOfJoining: new Date('2024-01-01T00:00:00.000Z'),
+      };
+
+      setupBatchMocks({
+        employees: [],
+        branches: [
+          {
+            _id: branchId,
+            name: 'HQ Branch',
+            timezone: 'Asia/Kolkata',
+            isActive: true,
+          },
+        ],
+        shifts: new Map([[dayShift._id.toString(), dayShift]]),
+        attendanceRecords: [],
+      });
+
+      const typedEmployeeRepo = employeeRepo as unknown as {
+        findEligibleForTodaySummary?: unknown;
+      };
+      const prevFindEligibleForTodaySummary =
+        typedEmployeeRepo.findEligibleForTodaySummary;
+      const findEligibleForTodaySummaryMock = jest
+        .fn()
+        .mockResolvedValue([projectedEmp]);
+      typedEmployeeRepo.findEligibleForTodaySummary =
+        findEligibleForTodaySummaryMock;
+
+      try {
+        const result = await service.getTodayOrgAttendanceSummary(
+          '2026-12-01',
+          new Date('2026-12-01T10:00:00.000+05:30'),
+        );
+
+        expect(findEligibleForTodaySummaryMock).toHaveBeenCalledTimes(1);
+        expect(
+          (employeeRepo as any).findEligibleForFinalization,
+        ).not.toHaveBeenCalled();
+        expect(result.notCheckedIn).toBe(1);
+      } finally {
+        typedEmployeeRepo.findEligibleForTodaySummary =
+          prevFindEligibleForTodaySummary;
+      }
+    });
+
+    it('memoizes shift window and repeated joining-date lookups per request across employees sharing timezone and shift', async () => {
+      const dayShift = createTestShift({
+        startTime: '09:00',
+        endTime: '18:00',
+        gracePeriodMinutes: 15,
+        isOvernight: false,
+      });
+      const branchId = new Types.ObjectId();
+      const sharedJoiningDate = new Date('2024-01-01T00:00:00.000Z');
+      const futureJoiningDate = new Date('2026-12-15T00:00:00.000Z');
+
+      const employees = [
+        createTestEmployee({
+          branchId,
+          shiftId: dayShift._id,
+          dateOfJoining: sharedJoiningDate,
+        }),
+        createTestEmployee({
+          branchId,
+          shiftId: dayShift._id,
+          dateOfJoining: sharedJoiningDate,
+        }),
+        createTestEmployee({
+          branchId,
+          shiftId: dayShift._id,
+          dateOfJoining: sharedJoiningDate,
+        }),
+        createTestEmployee({
+          branchId,
+          shiftId: dayShift._id,
+          dateOfJoining: sharedJoiningDate,
+        }),
+        createTestEmployee({
+          branchId,
+          shiftId: dayShift._id,
+          dateOfJoining: futureJoiningDate,
+        }),
+      ];
+
+      setupBatchMocks({
+        employees,
+        branches: [
+          {
+            _id: branchId,
+            name: 'HQ Branch',
+            timezone: 'Asia/Kolkata',
+            isActive: true,
+          },
+        ],
+        shifts: new Map([[dayShift._id.toString(), dayShift]]),
+        attendanceRecords: [
+          {
+            employeeId: employees[0]._id,
+            attendanceDate: '2026-12-01',
+            status: AttendanceStatus.PRESENT,
+            isLate: false,
+          },
+        ],
+      });
+
+      const getShiftWindowSpy = jest.spyOn(
+        AttendanceCalculationUtil,
+        'getShiftWindow',
+      );
+      const getAttendanceDateStringSpy = jest.spyOn(
+        AttendanceCalculationUtil,
+        'getAttendanceDateString',
+      );
+
+      try {
+        const result = await service.getTodayOrgAttendanceSummary(
+          '2026-12-01',
+          new Date('2026-12-01T10:00:00.000+05:30'),
+        );
+
+        expect(result.present).toBe(1);
+        expect(result.notCheckedIn).toBe(3); // 4 active in-tenure minus 1 present; 1 future joiner excluded
+        expect(getShiftWindowSpy).toHaveBeenCalledTimes(1);
+        expect(getAttendanceDateStringSpy).toHaveBeenCalledTimes(2); // sharedJoiningDate + futureJoiningDate only
+      } finally {
+        getShiftWindowSpy.mockRestore();
+        getAttendanceDateStringSpy.mockRestore();
+      }
+    });
+
+    it('batches weekly-off and mandatory holiday evaluations across multiple branches with one query each when batch methods exist', async () => {
+      const dayShift = createTestShift({
+        startTime: '09:00',
+        endTime: '18:00',
+        gracePeriodMinutes: 15,
+        isOvernight: false,
+      });
+      const workingBranchId = new Types.ObjectId();
+      const branchHolidayId = new Types.ObjectId();
+      const optionalHolidayBranchId = new Types.ObjectId();
+      const weeklyOffBranchId = new Types.ObjectId();
+
+      const employees = [
+        createTestEmployee({
+          branchId: workingBranchId,
+          shiftId: dayShift._id,
+        }),
+        createTestEmployee({
+          branchId: branchHolidayId,
+          shiftId: dayShift._id,
+        }),
+        createTestEmployee({
+          branchId: optionalHolidayBranchId,
+          shiftId: dayShift._id,
+        }),
+        createTestEmployee({
+          branchId: weeklyOffBranchId,
+          shiftId: dayShift._id,
+        }),
+      ];
+
+      setupBatchMocks({
+        employees,
+        branches: [
+          {
+            _id: workingBranchId,
+            name: 'Working Branch',
+            timezone: 'Asia/Kolkata',
+            isActive: true,
+          },
+          {
+            _id: branchHolidayId,
+            name: 'Holiday Branch',
+            timezone: 'Asia/Kolkata',
+            isActive: true,
+          },
+          {
+            _id: optionalHolidayBranchId,
+            name: 'Optional Holiday Branch',
+            timezone: 'Asia/Kolkata',
+            isActive: true,
+          },
+          {
+            _id: weeklyOffBranchId,
+            name: 'Weekly Off Branch',
+            timezone: 'Asia/Kolkata',
+            isActive: true,
+          },
+        ],
+        shifts: new Map([[dayShift._id.toString(), dayShift]]),
+        attendanceRecords: [],
+      });
+
+      const batchWeeklyOffMock = jest.fn(
+        (entries: Array<{ key: string; branchId?: Types.ObjectId | null }>) => {
+          const map = new Map<string, boolean>();
+          for (const entry of entries) {
+            map.set(
+              entry.key,
+              Boolean(
+                entry.branchId &&
+                entry.branchId.toString() === weeklyOffBranchId.toString(),
+              ),
+            );
+          }
+          return Promise.resolve(map);
+        },
+      );
+      (service as any).weeklyOffService.evaluateWeeklyOffsForBranchDates =
+        batchWeeklyOffMock;
+
+      const typedHolidayRepo = holidayRepo as unknown as {
+        findActiveHolidaysForDates?: unknown;
+      };
+      const prevFindActiveHolidaysForDates =
+        typedHolidayRepo?.findActiveHolidaysForDates;
+      const batchHolidaysMock = jest.fn().mockResolvedValue([
+        {
+          date: '2026-12-01',
+          branchId: branchHolidayId,
+          type: HolidayType.REGIONAL,
+          isActive: true,
+          deletedAt: null,
+        },
+        {
+          date: '2026-12-01',
+          branchId: optionalHolidayBranchId,
+          type: HolidayType.OPTIONAL,
+          isActive: true,
+          deletedAt: null,
+        },
+      ]);
+      if (holidayRepo) {
+        typedHolidayRepo.findActiveHolidaysForDates = batchHolidaysMock;
+      }
+
+      try {
+        const result = await service.getTodayOrgAttendanceSummary(
+          '2026-12-01',
+          new Date('2026-12-01T10:00:00.000+05:30'),
+        );
+
+        // workingBranch (1) + optionalHolidayBranch (1) = 2 notCheckedIn; branchHoliday + weeklyOffBranch excluded
+        expect(result.notCheckedIn).toBe(2);
+        expect(batchWeeklyOffMock).toHaveBeenCalledTimes(1);
+        expect(
+          (service as any).weeklyOffService.isWeeklyOff,
+        ).not.toHaveBeenCalled();
+        if (holidayRepo) {
+          expect(batchHolidaysMock).toHaveBeenCalledTimes(1);
+          expect(batchHolidaysMock).toHaveBeenCalledWith(['2026-12-01']);
+          expect(holidayRepo.findApplicableHolidays).not.toHaveBeenCalled();
+        }
+      } finally {
+        if (holidayRepo) {
+          typedHolidayRepo.findActiveHolidaysForDates =
+            prevFindActiveHolidaysForDates;
+        }
+      }
     });
   });
 

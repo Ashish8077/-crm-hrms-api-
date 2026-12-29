@@ -72,6 +72,9 @@ describe('EmployeesController', () => {
 
   beforeEach(async () => {
     jest.clearAllMocks();
+    mockEmployeesService.assertHrDirectoryAccessForActor.mockResolvedValue(
+      undefined,
+    );
 
     const module: TestingModule = await Test.createTestingModule({
       controllers: [EmployeesController],
@@ -461,12 +464,88 @@ describe('EmployeesController', () => {
         mockAdminResult,
       );
 
-      const result = await controller.getEmployeeOnboarding(empId);
+      const req = {
+        user: { userId: new Types.ObjectId(), roleIds: [] },
+      } as unknown as AuthenticatedRequest;
+      const result = await controller.getEmployeeOnboarding(empId, req);
 
+      expect(
+        mockEmployeesService.assertHrDirectoryAccessForActor,
+      ).toHaveBeenCalledWith(req.user);
       expect(
         mockEmployeeOnboardingService.getAdminEmployeeOnboarding,
       ).toHaveBeenCalledWith(empId);
       expect(result).toEqual({ success: true, data: mockAdminResult });
+    });
+
+    it('fails closed with 401 UNAUTHORIZED when request.user is missing on HR directory endpoints', async () => {
+      const empId = new Types.ObjectId();
+      const docId = new Types.ObjectId();
+
+      await expect(
+        controller.getEmployeeOnboarding(empId, undefined),
+      ).rejects.toMatchObject({ statusCode: 401 });
+      await expect(
+        controller.listDocuments(empId, {}, undefined),
+      ).rejects.toMatchObject({ statusCode: 401 });
+      await expect(
+        controller.downloadDocument(empId, docId, {} as AuthenticatedRequest),
+      ).rejects.toMatchObject({ statusCode: 401 });
+      await expect(controller.lookup({}, undefined)).rejects.toMatchObject({
+        statusCode: 401,
+      });
+      expect(mockEmployeesService.lookup).not.toHaveBeenCalled();
+    });
+
+    it('enforces assertHrDirectoryAccessForActor on HR document, onboarding mutation, and employee CRUD endpoints', async () => {
+      const empId = new Types.ObjectId();
+      const docId = new Types.ObjectId();
+      const actorId = new Types.ObjectId();
+      const req = {
+        user: { userId: actorId, roleIds: [] },
+        ip: '127.0.0.1',
+        headers: { 'user-agent': 'Jest' },
+      } as unknown as AuthenticatedRequest;
+
+      mockEmployeesService.create.mockResolvedValue({ id: empId.toString() });
+      mockEmployeesService.delete.mockResolvedValue({ deleted: true });
+      mockEmployeeDocumentsService.listDocuments.mockResolvedValue({
+        data: [],
+        meta: { total: 0, page: 1, limit: 10, totalPages: 0 },
+      });
+      mockEmployeeDocumentsService.getDocumentDownloadUrl.mockResolvedValue({
+        url: 'https://signed.example/doc',
+      });
+      mockEmployeeDocumentsService.uploadDocument.mockResolvedValue({
+        id: docId.toString(),
+      });
+      mockEmployeeDocumentsService.deleteDocument.mockResolvedValue({
+        deleted: true,
+      });
+
+      await controller.create({} as never, req);
+      await controller.delete(empId, req);
+      await controller.listDocuments(
+        empId,
+        { page: 1, limit: 10, category: EmployeeDocumentCategory.SALARY_SLIP },
+        req,
+      );
+      expect(mockEmployeeDocumentsService.listDocuments).toHaveBeenCalledWith(
+        empId,
+        { page: 1, limit: 10, category: EmployeeDocumentCategory.SALARY_SLIP },
+      );
+      await controller.downloadDocument(empId, docId, req);
+      await controller.uploadDocument(
+        empId,
+        { buffer: Buffer.from('x') } as Express.Multer.File,
+        {} as never,
+        req,
+      );
+      await controller.deleteDocument(empId, docId, req);
+
+      expect(
+        mockEmployeesService.assertHrDirectoryAccessForActor,
+      ).toHaveBeenCalledTimes(6);
     });
   });
 

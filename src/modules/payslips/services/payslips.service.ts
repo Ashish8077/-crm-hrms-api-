@@ -124,7 +124,10 @@ export class PayslipsService {
       previousFileKey = existingPayslip.fileKey;
     }
 
-    const orgInfo = await this.resolveOrganizationDisplayInfo(employeeId);
+    const orgInfo = await this.resolveOrganizationDisplayInfo(
+      employeeId,
+      record.branchId,
+    );
     const renderData = PayslipMapper.buildRenderData(period, record, orgInfo);
     const pdfBuffer = await this.pdfRendererService.renderPdfBuffer(renderData);
 
@@ -586,6 +589,7 @@ export class PayslipsService {
 
   private async resolveOrganizationDisplayInfo(
     employeeId: Types.ObjectId,
+    snapshotBranchId?: Types.ObjectId | null,
   ): Promise<PayslipOrganizationInfo> {
     const companyName =
       this.configService?.get<string>('app.companyName') ?? null;
@@ -596,6 +600,9 @@ export class PayslipsService {
     if (!employee) {
       return { companyName, companyAddress };
     }
+
+    const effectiveBranchId =
+      snapshotBranchId !== undefined ? snapshotBranchId : employee.branchId;
 
     const [dept, designation, branch] = await Promise.all([
       employee.departmentId
@@ -608,8 +615,8 @@ export class PayslipsService {
             .findById(employee.designationId)
             .catch(() => null)
         : Promise.resolve(null),
-      employee.branchId
-        ? this.branchRepository.findById(employee.branchId).catch(() => null)
+      effectiveBranchId
+        ? this.branchRepository.findById(effectiveBranchId).catch(() => null)
         : Promise.resolve(null),
     ]);
 

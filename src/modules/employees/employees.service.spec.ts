@@ -4108,6 +4108,60 @@ describe('EmployeesService', () => {
       expect(updated.branchId).toBe(branchB2Id.toString());
       expect(employeeRepo.updateById).toHaveBeenCalledTimes(1);
     });
+
+    it('F-03 Transfer Parity: blocks post transferEmployee branch change overlapping an APPROVED payroll period while allowing non-branch transfers', async () => {
+      const emp = makeEmployee({
+        userId: null,
+        teamId: null,
+      });
+      employeeRepo.findById.mockResolvedValue(emp);
+      departmentRepo.findById.mockResolvedValue({
+        _id: deptId,
+        name: 'Engineering',
+        isActive: true,
+      });
+      designationRepo.findById.mockResolvedValue({
+        _id: desigId,
+        name: 'Engineer',
+        isActive: true,
+      });
+      payrollPeriodRepo.findLockedPeriodsForEmployeeMutation.mockResolvedValue([
+        makePeriodDoc(PayrollPeriodStatus.APPROVED, '2026-06-01', '2026-06-30'),
+      ]);
+
+      await expect(
+        service.transferEmployee(
+          empId,
+          {
+            toBranchId: branchB2Id.toString(),
+            reason: 'Mid-cycle branch move',
+          },
+          actorId,
+          metadata,
+        ),
+      ).rejects.toMatchObject({
+        code: ErrorCode.CONCURRENT_MODIFICATION,
+        statusCode: HttpStatus.CONFLICT,
+      });
+      expect(employeeRepo.updateById).not.toHaveBeenCalled();
+
+      employeeRepo.updateById.mockResolvedValue({
+        ...emp,
+        branchId: branchB1Id,
+      });
+
+      const unchangedBranchTransfer = await service.transferEmployee(
+        empId,
+        {
+          toBranchId: branchB1Id.toString(),
+          reason: 'Department-only confirmation',
+        },
+        actorId,
+        metadata,
+      );
+      expect(unchangedBranchTransfer.branchId).toBe(branchB1Id.toString());
+      expect(employeeRepo.updateById).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('update hardening & Edit Employee edge cases', () => {

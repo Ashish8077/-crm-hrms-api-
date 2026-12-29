@@ -23,13 +23,23 @@ function formatMoney(
     .toFixed(precision);
 }
 
+export interface ExpenseEmployeeDisplayContext {
+  employeeCode: string | null;
+  employeeName: string | null;
+  branchId: string | null;
+  branchName: string | null;
+}
+
 export class ExpenseMapper {
   /**
    * Maps persisted Expense document to API DTO.
    * Deliberately omits internal receipt.fileKey so storage keys never leak to clients.
    */
-  static toResponse(doc: ExpenseLean): ExpenseResponseDto {
-    return {
+  static toResponse(
+    doc: ExpenseLean,
+    employeeContext?: ExpenseEmployeeDisplayContext,
+  ): ExpenseResponseDto {
+    const base: ExpenseResponseDto = {
       id: doc._id.toHexString(),
       employeeId: doc.employeeId.toHexString(),
       reportingManagerId: doc.reportingManagerId
@@ -87,6 +97,18 @@ export class ExpenseMapper {
       createdAt: formatIsoTimestamp(doc.createdAt),
       updatedAt: formatIsoTimestamp(doc.updatedAt),
       version: doc.__v ?? 0,
+    };
+
+    if (!employeeContext) {
+      return base;
+    }
+
+    return {
+      ...base,
+      employeeCode: employeeContext.employeeCode,
+      employeeName: employeeContext.employeeName,
+      branchId: employeeContext.branchId,
+      branchName: employeeContext.branchName,
     };
   }
 }

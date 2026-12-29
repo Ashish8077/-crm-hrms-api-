@@ -1669,6 +1669,235 @@ describe('ExpensesService (Unit)', () => {
           ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
         }
       });
+
+      it('enriches HR listExpenses and listHrPendingExpenses responses with batched employee and branch display info', async () => {
+        const branchId = new Types.ObjectId();
+        const doc = baseExpenseDoc({
+          status: ExpenseStatus.PENDING_HR_APPROVAL,
+        });
+        mockExpenseRepo.findPaginated.mockResolvedValueOnce({
+          data: [doc],
+          meta: { total: 1, page: 1, limit: 20, totalPages: 1 },
+        });
+        const findDisplayMock = jest.fn().mockResolvedValue(
+          new Map([
+            [
+              doc.employeeId.toHexString(),
+              {
+                employeeCode: 'EMP/2026/01',
+                employeeName: 'Ravi Kumar',
+                branchId: branchId.toHexString(),
+              },
+            ],
+          ]),
+        );
+        const findBranchesMock = jest
+          .fn()
+          .mockResolvedValue(new Map([[branchId.toHexString(), 'HQ Mumbai']]));
+        const expenseRepoExt = mockExpenseRepo as unknown as {
+          findEmployeeDisplayInfoByIds?: jest.Mock;
+        };
+        const branchRepoExt = mockBranchRepo as unknown as {
+          findNamesByIds?: jest.Mock;
+        };
+        expenseRepoExt.findEmployeeDisplayInfoByIds = findDisplayMock;
+        branchRepoExt.findNamesByIds = findBranchesMock;
+
+        try {
+          const res = await service.listExpenses({
+            page: 1,
+            limit: 20,
+            status: ExpenseStatus.PENDING_HR_APPROVAL,
+          });
+
+          expect(res.data).toHaveLength(1);
+          expect(res.data[0]).toMatchObject({
+            id: doc._id.toHexString(),
+            employeeCode: 'EMP/2026/01',
+            employeeName: 'Ravi Kumar',
+            branchId: branchId.toHexString(),
+            branchName: 'HQ Mumbai',
+          });
+          expect(findDisplayMock).toHaveBeenCalledWith([doc.employeeId]);
+          expect(findBranchesMock).toHaveBeenCalledWith([
+            branchId.toHexString(),
+          ]);
+        } finally {
+          delete expenseRepoExt.findEmployeeDisplayInfoByIds;
+          delete branchRepoExt.findNamesByIds;
+        }
+      });
+
+      it('enriches listManagerPendingExpenses and processManagerApproval in batch (no N+1) and blocks tampered employeeId', async () => {
+        const branchId = new Types.ObjectId();
+        const directReport2Id = new Types.ObjectId();
+        const unrelatedEmpId = new Types.ObjectId();
+        const doc1 = baseExpenseDoc({
+          employeeId: employeeId,
+          status: ExpenseStatus.PENDING_MANAGER_APPROVAL,
+        });
+        const doc2 = baseExpenseDoc({
+          employeeId: directReport2Id,
+          status: ExpenseStatus.PENDING_MANAGER_APPROVAL,
+        });
+
+        mockEmployeeRepo.findByUserId.mockResolvedValue(activeManager);
+        mockExpenseRepo.findDirectReportEmployeeIds.mockResolvedValue([
+          employeeId,
+          directReport2Id,
+        ]);
+        mockExpenseRepo.findPaginated.mockResolvedValueOnce({
+          data: [doc1, doc2],
+          meta: { total: 2, page: 1, limit: 20, totalPages: 1 },
+        });
+
+        const findDisplayMock = jest.fn().mockResolvedValue(
+          new Map([
+            [
+              employeeId.toHexString(),
+              {
+                employeeCode: 'ENG/2026/01',
+                employeeName: 'Alice Verma',
+                branchId: branchId.toHexString(),
+              },
+            ],
+            [
+              directReport2Id.toHexString(),
+              {
+                employeeCode: 'ENG/2026/02',
+                employeeName: 'Bob Singh',
+                branchId: branchId.toHexString(),
+              },
+            ],
+          ]),
+        );
+        const findBranchesMock = jest
+          .fn()
+          .mockResolvedValue(
+            new Map([[branchId.toHexString(), 'Pune Tech Park']]),
+          );
+
+        const expenseRepoExt = mockExpenseRepo as unknown as {
+          findEmployeeDisplayInfoByIds?: jest.Mock;
+        };
+        const branchRepoExt = mockBranchRepo as unknown as {
+          findNamesByIds?: jest.Mock;
+        };
+        expenseRepoExt.findEmployeeDisplayInfoByIds = findDisplayMock;
+        branchRepoExt.findNamesByIds = findBranchesMock;
+
+        try {
+          const listRes = await service.listManagerPendingExpenses(
+            managerUserId,
+            { page: 1, limit: 20 },
+          );
+          expect(listRes.data).toHaveLength(2);
+          expect(listRes.data[0]).toMatchObject({
+            employeeCode: 'ENG/2026/01',
+            employeeName: 'Alice Verma',
+            branchId: branchId.toHexString(),
+            branchName: 'Pune Tech Park',
+          });
+          expect(listRes.data[1]).toMatchObject({
+            employeeCode: 'ENG/2026/02',
+            employeeName: 'Bob Singh',
+            branchId: branchId.toHexString(),
+            branchName: 'Pune Tech Park',
+          });
+          // Strictly 1 batched employee query and 1 batched branch query regardless of row count
+          expect(findDisplayMock).toHaveBeenCalledTimes(1);
+          expect(findDisplayMock).toHaveBeenCalledWith([
+            employeeId,
+            directReport2Id,
+          ]);
+          expect(findBranchesMock).toHaveBeenCalledTimes(1);
+
+          // Tampered unrelated employeeId rejected with 403
+          await expect(
+            service.listManagerPendingExpenses(managerUserId, {
+              employeeId: unrelatedEmpId.toHexString(),
+            }),
+          ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+          // Manager approval response also includes batched employee & branch fields
+          mockExpenseRepo.findById.mockResolvedValueOnce(doc1);
+          mockEmployeeRepo.findById.mockResolvedValueOnce(activeEmployee);
+          mockExpenseRepo.transitionStatusAtomically.mockResolvedValueOnce({
+            ...doc1,
+            status: ExpenseStatus.PENDING_HR_APPROVAL,
+            __v: 1,
+          });
+          const approvedRes = await service.processManagerApproval(
+            managerUserId,
+            doc1._id,
+            { decision: ExpenseApprovalDecision.APPROVE, remarks: 'OK' },
+          );
+          expect(approvedRes.status).toBe(ExpenseStatus.PENDING_HR_APPROVAL);
+          expect(approvedRes).toMatchObject({
+            employeeCode: 'ENG/2026/01',
+            employeeName: 'Alice Verma',
+            branchId: branchId.toHexString(),
+            branchName: 'Pune Tech Park',
+          });
+        } finally {
+          delete expenseRepoExt.findEmployeeDisplayInfoByIds;
+          delete branchRepoExt.findNamesByIds;
+        }
+      });
+
+      it('includes matched employee IDs in HR and Manager search filters and forwards sortBy/sortOrder to repository', async () => {
+        const matchedId = new Types.ObjectId();
+        const findBySearchMock = jest.fn().mockResolvedValue([matchedId]);
+        const expenseRepoExt = mockExpenseRepo as unknown as {
+          findEmployeeIdsBySearch?: jest.Mock;
+        };
+        expenseRepoExt.findEmployeeIdsBySearch = findBySearchMock;
+
+        mockExpenseRepo.findPaginated.mockResolvedValue({
+          data: [],
+          meta: { total: 0, page: 1, limit: 20, totalPages: 0 },
+        });
+
+        try {
+          await service.listExpenses({
+            page: 1,
+            limit: 20,
+            search: '  EMP/2026  ',
+            sortBy: 'amount',
+            sortOrder: 'asc',
+          });
+
+          expect(findBySearchMock).toHaveBeenCalledWith(
+            '  EMP/2026  ',
+            undefined,
+          );
+          const firstCall = mockExpenseRepo.findPaginated.mock.calls[0] as [
+            { $or?: Array<{ employeeId?: { $in: Types.ObjectId[] } }> },
+            number,
+            number,
+            { sortBy?: string; sortOrder?: string } | undefined,
+          ];
+          expect(firstCall[0].$or).toEqual(
+            expect.arrayContaining([{ employeeId: { $in: [matchedId] } }]),
+          );
+          expect(firstCall[1]).toBe(1);
+          expect(firstCall[2]).toBe(20);
+          expect(firstCall[3]).toEqual({ sortBy: 'amount', sortOrder: 'asc' });
+
+          mockEmployeeRepo.findByUserId.mockResolvedValue(activeManager);
+          mockExpenseRepo.findDirectReportEmployeeIds.mockResolvedValue([
+            employeeId,
+          ]);
+          await service.listManagerPendingExpenses(managerUserId, {
+            search: 'Alice',
+          });
+          expect(findBySearchMock).toHaveBeenLastCalledWith('Alice', [
+            employeeId,
+          ]);
+        } finally {
+          delete expenseRepoExt.findEmployeeIdsBySearch;
+        }
+      });
     });
   });
 });

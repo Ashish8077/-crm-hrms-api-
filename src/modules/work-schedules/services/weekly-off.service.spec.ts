@@ -902,4 +902,52 @@ describe('WeeklyOffService', () => {
       ).rejects.toMatchObject({ statusCode: HttpStatus.NOT_FOUND });
     });
   });
+
+  describe('evaluateWeeklyOffsForBranchDates', () => {
+    it('evaluates branch override, company default, and system default precedence across branches in one batched query', async () => {
+      const branchA = new Types.ObjectId(); // branch override: Tuesday off
+      const branchB = new Types.ObjectId(); // no branch override -> company default: Saturday off
+
+      weeklyOffRepo.findActiveEffectiveInRange.mockResolvedValue([
+        {
+          _id: new Types.ObjectId(),
+          name: 'Branch A Override',
+          branchId: branchA,
+          days: [
+            { dayOfWeek: DayOfWeek.TUESDAY, occurrences: [1, 2, 3, 4, 5] },
+          ],
+          effectiveFrom: '2026-01-01',
+          effectiveTo: null,
+        } as any,
+        {
+          _id: new Types.ObjectId(),
+          name: 'Company Default',
+          branchId: null,
+          days: [
+            { dayOfWeek: DayOfWeek.SATURDAY, occurrences: [1, 2, 3, 4, 5] },
+          ],
+          effectiveFrom: '2026-01-01',
+          effectiveTo: null,
+        } as any,
+      ]);
+
+      // 2026-12-01 is Tuesday; 2026-12-05 is Saturday
+      const map = await service.evaluateWeeklyOffsForBranchDates([
+        { key: 'a-tue', branchId: branchA, dateStr: '2026-12-01' },
+        { key: 'b-tue', branchId: branchB, dateStr: '2026-12-01' },
+        { key: 'a-sat', branchId: branchA, dateStr: '2026-12-05' },
+        { key: 'b-sat', branchId: branchB, dateStr: '2026-12-05' },
+      ]);
+
+      expect(weeklyOffRepo.findActiveEffectiveInRange).toHaveBeenCalledTimes(1);
+      expect(weeklyOffRepo.findActiveEffectiveInRange).toHaveBeenCalledWith(
+        '2026-12-01',
+        '2026-12-05',
+      );
+      expect(map.get('a-tue')).toBe(true); // Branch A Tuesday override wins
+      expect(map.get('b-tue')).toBe(false); // Branch B Tuesday working under company default
+      expect(map.get('a-sat')).toBe(false); // Branch A overrides company Saturday off
+      expect(map.get('b-sat')).toBe(true); // Branch B Saturday off under company default
+    });
+  });
 });

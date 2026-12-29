@@ -63,6 +63,7 @@ const getLastMockCallArg = <T>(mockFn: jest.Mock, argIndex: number): T =>
 
 describe('HRMS Real-Time Event Notifications (Attendance, Leave, Expense, Payroll)', () => {
   afterEach(() => {
+    jest.useRealTimers();
     jest.restoreAllMocks();
   });
 
@@ -164,6 +165,19 @@ describe('HRMS Real-Time Event Notifications (Attendance, Leave, Expense, Payrol
       breakDurationMinutes: 60,
       isDefault: true,
     };
+    // Pin wall clock inside the 7-day regularization window for the fixed 2026-12-18 fixture
+    jest.useFakeTimers({
+      now: new Date('2026-12-20T12:00:00.000Z'),
+      doNotFake: [
+        'nextTick',
+        'setImmediate',
+        'setTimeout',
+        'clearTimeout',
+        'setInterval',
+        'clearInterval',
+      ],
+    });
+
     const regDoc = {
       _id: regId,
       employeeId: empId,

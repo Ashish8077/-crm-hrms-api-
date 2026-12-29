@@ -351,6 +351,12 @@ export class PayrollRecord {
   employeeId!: Types.ObjectId;
 
   @Prop({
+    type: MongooseSchema.Types.ObjectId,
+    ref: 'Branch',
+  })
+  branchId?: Types.ObjectId | null;
+
+  @Prop({
     type: Types.ObjectId,
     ref: 'EmployeeSalary',
     required: true,

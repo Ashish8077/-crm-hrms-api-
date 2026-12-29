@@ -628,7 +628,12 @@ export class LeavesController {
     example: '6650b2f8a123456789abcdef',
   })
   @ApiOkResponse({ description: 'Leave request approved and balance debited.' })
-  @RequirePermissions(PermissionKeys.LEAVE_REQUESTS_APPROVE)
+  @RequireAnyPermission(
+    PermissionKeys.LEAVE_REQUESTS_APPROVE,
+    PermissionKeys.LEAVES_APPROVE,
+    PermissionKeys.LEAVE_REQUESTS_EDIT,
+    PermissionKeys.LEAVES_EDIT,
+  )
   async approveLeave(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Body() dto: ApproveLeaveDto,
@@ -656,7 +661,12 @@ export class LeavesController {
   @ApiOkResponse({
     description: 'Leave request rejected and balance reservation released.',
   })
-  @RequirePermissions(PermissionKeys.LEAVE_REQUESTS_REJECT)
+  @RequireAnyPermission(
+    PermissionKeys.LEAVE_REQUESTS_REJECT,
+    PermissionKeys.LEAVES_APPROVE,
+    PermissionKeys.LEAVE_REQUESTS_EDIT,
+    PermissionKeys.LEAVES_EDIT,
+  )
   async rejectLeave(
     @Param('id', ParseObjectIdPipe) id: Types.ObjectId,
     @Body() dto: RejectLeaveDto,

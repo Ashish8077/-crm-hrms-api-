@@ -503,6 +503,37 @@ describe('EmployeeDocumentsService', () => {
       expect(result.data[0].id).toBe(documentId.toString());
       expect(result.meta.total).toBe(1);
     });
+
+    it('should forward category filter so paginated data and meta totals match scoped category', async () => {
+      employeeRepo.findById.mockResolvedValue({
+        _id: employeeId,
+      } as unknown as EmployeeLean);
+      employeeDocumentRepo.findList.mockResolvedValue({
+        data: [],
+        meta: {
+          total: 3,
+          page: 1,
+          limit: 5,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+
+      const result = await service.listDocuments(employeeId, {
+        page: 1,
+        limit: 5,
+        category: EmployeeDocumentCategory.SALARY_SLIP,
+      });
+
+      expect(employeeDocumentRepo.findList).toHaveBeenCalledWith(employeeId, {
+        page: 1,
+        limit: 5,
+        category: EmployeeDocumentCategory.SALARY_SLIP,
+      });
+      expect(result.meta.total).toBe(3);
+      expect(result.meta.totalPages).toBe(1);
+    });
   });
 
   describe('getDocumentDownloadUrl', () => {

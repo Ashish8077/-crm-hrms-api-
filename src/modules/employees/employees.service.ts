@@ -1221,7 +1221,6 @@ export class EmployeesService {
         hasHrDirectoryAccess:
           isSuperAdmin ||
           evaluateHrDirectoryAccess({
-            roleKeys,
             permissions,
             hasCrmAccess: ctx.access.hasCrmAccess,
           }),
@@ -1288,7 +1287,6 @@ export class EmployeesService {
       roleKeys,
       roleIds: effectiveRoleIds,
       hasHrDirectoryAccess: evaluateHrDirectoryAccess({
-        roleKeys,
         permissions,
         hasCrmAccess,
       }),
@@ -2421,6 +2419,14 @@ export class EmployeesService {
 
     try {
       await session.withTransaction(async (txSession: ClientSession) => {
+        const branchChanged = !toBranchId.equals(employeeBefore.branchId);
+        if (branchChanged) {
+          await this.assertBranchTransferAllowedByPayroll(
+            employeeBefore,
+            txSession,
+          );
+        }
+
         if (uniqueNewRoleIds !== undefined && employeeBefore.userId) {
           const shouldBeActiveBh = Boolean(
             assignBusinessHeadRoleId && targetUserStatus === UserStatus.ACTIVE,

@@ -13,7 +13,38 @@ import { decimal128ToString } from '../../payroll-calculations/constants/payroll
 import {
   EXPENSE_CONSTANTS,
   ExpenseStatus,
+  type ExpenseSortField,
+  type ExpenseSortOrder,
 } from '../constants/expense.constant';
+
+const SEARCH_REGEX_ESCAPE_RE = /[.*+?^${}()|[\]\\]/g;
+const MAX_MATCHED_SEARCH_EMPLOYEES = 1000;
+
+export interface ExpenseSortOptions {
+  sortBy?: ExpenseSortField;
+  sortOrder?: ExpenseSortOrder;
+}
+
+export function resolveExpenseSortSpec(
+  options?: ExpenseSortOptions,
+): Record<string, 1 | -1> {
+  const dir: 1 | -1 = options?.sortOrder === 'asc' ? 1 : -1;
+  switch (options?.sortBy) {
+    case 'expenseDate':
+      return { expenseDate: dir, createdAt: -1, _id: -1 };
+    case 'amount':
+      return { amount: dir, createdAt: -1, _id: -1 };
+    case 'status':
+      return { status: dir, createdAt: -1, _id: -1 };
+    case 'title':
+      return { title: dir, _id: dir };
+    case 'category':
+      return { category: dir, createdAt: -1, _id: -1 };
+    case 'createdAt':
+    default:
+      return { createdAt: dir, _id: dir };
+  }
+}
 import {
   Expense,
   ExpenseDocument,
@@ -84,16 +115,18 @@ export class ExpenseRepository {
     filter: Record<string, unknown>,
     page: number,
     limit: number,
+    sortOptions?: ExpenseSortOptions,
   ): Promise<PaginatedResult<ExpenseLean>> {
     const safePage = Math.max(1, page);
     const safeLimit = Math.max(1, limit);
     const skip = (safePage - 1) * safeLimit;
     const cleanFilter = { ...filter, deletedAt: null };
+    const sortSpec = resolveExpenseSortSpec(sortOptions);
 
     const [data, total] = await Promise.all([
       this.expenseModel
         .find(cleanFilter)
-        .sort({ createdAt: -1, _id: -1 })
+        .sort(sortSpec)
         .skip(skip)
         .limit(safeLimit)
         .lean<ExpenseLean[]>()
@@ -105,6 +138,62 @@ export class ExpenseRepository {
       data,
       meta: buildPaginationMeta(total, safePage, safeLimit),
     };
+  }
+
+  /**
+   * Resolves matching employee ObjectIds for HR/Manager expense search
+   * across employee name (including multi-token "First Last") and employee code.
+   */
+  async findEmployeeIdsBySearch(
+    search: string,
+    candidateEmployeeIds?: ReadonlyArray<Types.ObjectId>,
+  ): Promise<Types.ObjectId[]> {
+    const trimmed = search.trim();
+    if (!trimmed) {
+      return [];
+    }
+    if (candidateEmployeeIds && candidateEmployeeIds.length === 0) {
+      return [];
+    }
+
+    const escaped = trimmed.replace(SEARCH_REGEX_ESCAPE_RE, '\\$&');
+    const regex = { $regex: escaped, $options: 'i' };
+    const orClauses: Record<string, unknown>[] = [
+      { firstName: regex },
+      { lastName: regex },
+      { employeeCode: regex },
+    ];
+
+    const tokens = trimmed.split(/\s+/).filter(Boolean);
+    if (tokens.length > 1) {
+      orClauses.push({
+        $and: tokens.slice(0, 4).map((token) => {
+          const tokenRegex = {
+            $regex: token.replace(SEARCH_REGEX_ESCAPE_RE, '\\$&'),
+            $options: 'i',
+          };
+          return {
+            $or: [{ firstName: tokenRegex }, { lastName: tokenRegex }],
+          };
+        }),
+      });
+    }
+
+    const empFilter: Record<string, unknown> = {
+      $or: orClauses,
+    };
+    if (candidateEmployeeIds && candidateEmployeeIds.length > 0) {
+      empFilter._id = { $in: candidateEmployeeIds };
+    }
+
+    const rows = await this.employeeModel
+      .find(empFilter)
+      .select('_id')
+      .limit(MAX_MATCHED_SEARCH_EMPLOYEES)
+      .lean<Array<{ _id: Types.ObjectId }>>()
+      .exec();
+
+    return rows.map((row) => row._id);
   }
 
   async findDirectReportEmployeeIds(
@@ -387,5 +476,71 @@ export class ExpenseRepository {
       currency: defaultCurrency,
       pendingReimbursementsByCurrency,
     };
+  }
+
+  /**
+   * Batched projection for HR/Manager expense directories and detail views.
+   * Avoids N+1 employee queries without denormalizing employee fields onto expenses.
+   */
+  async findEmployeeDisplayInfoByIds(
+    employeeIds: ReadonlyArray<Types.ObjectId>,
+  ): Promise<
+    Map<
+      string,
+      {
+        employeeCode: string | null;
+        employeeName: string | null;
+        branchId: string | null;
+      }
+    >
+  > {
+    const resultMap = new Map<
+      string,
+      {
+        employeeCode: string | null;
+        employeeName: string | null;
+        branchId: string | null;
+      }
+    >();
+    const seen = new Set<string>();
+    const uniqueIds: Types.ObjectId[] = [];
+    for (const id of employeeIds) {
+      const hex = id.toHexString();
+      if (!seen.has(hex)) {
+        seen.add(hex);
+        uniqueIds.push(id);
+      }
+    }
+    if (uniqueIds.length === 0) {
+      return resultMap;
+    }
+
+    const rows = await this.employeeModel
+      .find({ _id: { $in: uniqueIds } })
+      .select('_id employeeCode firstName lastName branchId')
+      .lean<
+        Array<{
+          _id: Types.ObjectId;
+          employeeCode?: string | null;
+          firstName?: string | null;
+          lastName?: string | null;
+          branchId?: Types.ObjectId | null;
+        }>
+      >()
+      .exec();
+
+    for (const row of rows) {
+      const fullName = [row.firstName, row.lastName]
+        .filter((part) => typeof part === 'string' && part.trim().length > 0)
+        .join(' ')
+        .trim();
+      resultMap.set(row._id.toHexString(), {
+        employeeCode: row.employeeCode ?? null,
+        employeeName: fullName || null,
+        branchId: row.branchId ? row.branchId.toHexString() : null,
+      });
+    }
+
+    return resultMap;
   }
 }

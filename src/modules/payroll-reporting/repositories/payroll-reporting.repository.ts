@@ -10,7 +10,10 @@ import {
   PayrollRecordDocument,
   PayrollRecordLean,
 } from '../../payroll-calculations/schemas/payroll-record.schema';
-import { PayrollRecordStatus } from '../../payroll-calculations/constants/payroll-calculation.constant';
+import {
+  PayrollRecordStatus,
+  RESOLVED_PAYROLL_RECORD_BRANCH_ID_EXPR,
+} from '../../payroll-calculations/constants/payroll-calculation.constant';
 import { PayrollPeriodStatus } from '../../payroll-periods/constants/payroll-period.constant';
 import {
   PayrollPeriod,
@@ -121,6 +124,25 @@ export interface EmployeeHistoryAggregateRow {
   roundingPrecision: number;
   payrollCalculationVersion: number;
   payslipAvailable: boolean;
+}
+
+function buildActiveLookupFieldExpr(
+  alias: string,
+  field: '_id' | 'name',
+  fallback: null | string,
+) {
+  return {
+    $cond: [
+      {
+        $and: [
+          { $ne: [{ $ifNull: [`$${alias}._id`, null] }, null] },
+          { $eq: [{ $ifNull: [`$${alias}.deletedAt`, null] }, null] },
+        ],
+      },
+      `$${alias}.${field}`,
+      fallback,
+    ],
+  };
 }
 
 @Injectable()
@@ -453,18 +475,35 @@ export class PayrollReportingRepository {
   ): Promise<MonthlySummaryAggregateRow[]> {
     if (periodIds.length === 0) return [];
 
+    const matchStage: Record<string, unknown> = {
+      payrollPeriodId: { $in: periodIds },
+      status: PayrollRecordStatus.APPROVED,
+      deletedAt: null,
+    };
+    if (filters?.branchId) {
+      matchStage.$or = [
+        { branchId: filters.branchId },
+        { branchId: { $exists: false } },
+      ];
+    }
+
     const pipeline: Record<string, unknown>[] = [
-      {
-        $match: {
-          payrollPeriodId: { $in: periodIds },
-          status: PayrollRecordStatus.APPROVED,
-          deletedAt: null,
-        },
-      },
+      { $match: matchStage },
+      ...(filters?.branchId && !filters?.departmentId
+        ? [
+            {
+              $addFields: {
+                effectiveBranchId: RESOLVED_PAYROLL_RECORD_BRANCH_ID_EXPR,
+              },
+            },
+          ]
+        : []),
     ];
 
     if (filters?.branchId || filters?.departmentId) {
+      pipeline.length = 0;
       pipeline.push(
+        { $match: matchStage },
         {
           $lookup: {
             from: 'employees',
@@ -477,8 +516,16 @@ export class PayrollReportingRepository {
         { $unwind: { path: '$emp', preserveNullAndEmptyArrays: true } },
       );
 
+      if (filters.branchId) {
+        pipeline.push({
+          $addFields: {
+            effectiveBranchId: RESOLVED_PAYROLL_RECORD_BRANCH_ID_EXPR,
+          },
+        });
+      }
+
       const empMatch: Record<string, unknown> = {};
-      if (filters.branchId) empMatch['emp.branchId'] = filters.branchId;
+      if (filters.branchId) empMatch['effectiveBranchId'] = filters.branchId;
       if (filters.departmentId)
         empMatch['emp.departmentId'] = filters.departmentId;
       pipeline.push({ $match: empMatch });
@@ -528,35 +575,103 @@ export class PayrollReportingRepository {
   ): Promise<DepartmentWiseAggregateRow[]> {
     if (periodIds.length === 0) return [];
 
-    const pipeline: Record<string, unknown>[] = [
-      {
-        $match: {
-          payrollPeriodId: { $in: periodIds },
-          status: PayrollRecordStatus.APPROVED,
-          deletedAt: null,
-        },
-      },
-      {
-        $lookup: {
-          from: 'employees',
-          localField: 'employeeId',
-          foreignField: '_id',
-          pipeline: [{ $project: { _id: 1, departmentId: 1, branchId: 1 } }],
-          as: 'emp',
-        },
-      },
-      { $unwind: { path: '$emp', preserveNullAndEmptyArrays: true } },
-    ];
+    const matchStage: Record<string, unknown> = {
+      payrollPeriodId: { $in: periodIds },
+      status: PayrollRecordStatus.APPROVED,
+      deletedAt: null,
+    };
+    if (branchId) {
+      matchStage.$or = [{ branchId }, { branchId: { $exists: false } }];
+    }
+
+    const pipeline: Record<string, unknown>[] = [{ $match: matchStage }];
 
     if (branchId) {
-      pipeline.push({ $match: { 'emp.branchId': branchId } });
+      // Branch filter evaluates record-level branch snapshot (with legacy emp.branchId fallback)
+      pipeline.push(
+        {
+          $lookup: {
+            from: 'employees',
+            localField: 'employeeId',
+            foreignField: '_id',
+            pipeline: [{ $project: { _id: 1, departmentId: 1, branchId: 1 } }],
+            as: 'emp',
+          },
+        },
+        { $unwind: { path: '$emp', preserveNullAndEmptyArrays: true } },
+        {
+          $addFields: {
+            effectiveBranchId: RESOLVED_PAYROLL_RECORD_BRANCH_ID_EXPR,
+          },
+        },
+        { $match: { effectiveBranchId: branchId } },
+        {
+          $group: {
+            _id: {
+              rawDepartmentId: '$emp.departmentId',
+              currency: '$calculationSnapshot.currency',
+            },
+            precision: { $max: '$calculationSnapshot.roundingPrecision' },
+            employeeIds: { $addToSet: '$employeeId' },
+            recordCount: { $sum: 1 },
+            grossEarnings: { $sum: '$grossEarnings' },
+            employeeDeductions: { $sum: '$totalDeductions' },
+            netSalary: { $sum: '$netSalary' },
+            employerContributions: { $sum: '$employerContributions' },
+          },
+        },
+      );
+    } else {
+      // Collapse multi-period records per employee before looking up employee departmentId,
+      // then lookup departments only once per unique department bucket.
+      pipeline.push(
+        {
+          $group: {
+            _id: {
+              employeeId: '$employeeId',
+              currency: '$calculationSnapshot.currency',
+            },
+            precision: { $max: '$calculationSnapshot.roundingPrecision' },
+            recordCount: { $sum: 1 },
+            grossEarnings: { $sum: '$grossEarnings' },
+            employeeDeductions: { $sum: '$totalDeductions' },
+            netSalary: { $sum: '$netSalary' },
+            employerContributions: { $sum: '$employerContributions' },
+          },
+        },
+        {
+          $lookup: {
+            from: 'employees',
+            localField: '_id.employeeId',
+            foreignField: '_id',
+            pipeline: [{ $project: { _id: 1, departmentId: 1 } }],
+            as: 'emp',
+          },
+        },
+        { $unwind: { path: '$emp', preserveNullAndEmptyArrays: true } },
+        {
+          $group: {
+            _id: {
+              rawDepartmentId: '$emp.departmentId',
+              currency: '$_id.currency',
+            },
+            precision: { $max: '$precision' },
+            employeeIds: { $addToSet: '$_id.employeeId' },
+            recordCount: { $sum: '$recordCount' },
+            grossEarnings: { $sum: '$grossEarnings' },
+            employeeDeductions: { $sum: '$employeeDeductions' },
+            netSalary: { $sum: '$netSalary' },
+            employerContributions: { $sum: '$employerContributions' },
+          },
+        },
+      );
     }
 
     pipeline.push(
       {
         $lookup: {
           from: 'departments',
-          localField: 'emp.departmentId',
+          localField: '_id.rawDepartmentId',
           foreignField: '_id',
           pipeline: [{ $project: { _id: 1, name: 1, deletedAt: 1 } }],
           as: 'dept',
@@ -565,30 +680,12 @@ export class PayrollReportingRepository {
       { $unwind: { path: '$dept', preserveNullAndEmptyArrays: true } },
       {
         $addFields: {
-          resolvedDepartmentId: {
-            $cond: [
-              {
-                $and: [
-                  { $ne: ['$dept', null] },
-                  { $eq: [{ $ifNull: ['$dept.deletedAt', null] }, null] },
-                ],
-              },
-              '$dept._id',
-              null,
-            ],
-          },
-          resolvedDepartmentName: {
-            $cond: [
-              {
-                $and: [
-                  { $ne: ['$dept', null] },
-                  { $eq: [{ $ifNull: ['$dept.deletedAt', null] }, null] },
-                ],
-              },
-              '$dept.name',
-              PAYROLL_REPORTING_CONSTANTS.UNASSIGNED_GROUP_LABEL,
-            ],
-          },
+          resolvedDepartmentId: buildActiveLookupFieldExpr('dept', '_id', null),
+          resolvedDepartmentName: buildActiveLookupFieldExpr(
+            'dept',
+            'name',
+            PAYROLL_REPORTING_CONSTANTS.UNASSIGNED_GROUP_LABEL,
+          ),
         },
       },
       {
@@ -596,13 +693,13 @@ export class PayrollReportingRepository {
           _id: {
             departmentId: '$resolvedDepartmentId',
             departmentName: '$resolvedDepartmentName',
-            currency: '$calculationSnapshot.currency',
+            currency: '$_id.currency',
           },
-          precision: { $max: '$calculationSnapshot.roundingPrecision' },
-          employeeIds: { $addToSet: '$employeeId' },
-          recordCount: { $sum: 1 },
+          precision: { $max: '$precision' },
+          employeeIdSets: { $push: '$employeeIds' },
+          recordCount: { $sum: '$recordCount' },
           grossEarnings: { $sum: '$grossEarnings' },
-          employeeDeductions: { $sum: '$totalDeductions' },
+          employeeDeductions: { $sum: '$employeeDeductions' },
           netSalary: { $sum: '$netSalary' },
           employerContributions: { $sum: '$employerContributions' },
         },
@@ -614,7 +711,15 @@ export class PayrollReportingRepository {
           departmentName: '$_id.departmentName',
           currency: '$_id.currency',
           precision: { $ifNull: ['$precision', 2] },
-          employeeCount: { $size: '$employeeIds' },
+          employeeCount: {
+            $size: {
+              $reduce: {
+                input: '$employeeIdSets',
+                initialValue: [],
+                in: { $setUnion: ['$$value', '$$this'] },
+              },
+            },
+          },
           recordCount: 1,
           grossEarnings: 1,
           employeeDeductions: 1,
@@ -635,6 +740,10 @@ export class PayrollReportingRepository {
   ): Promise<BranchWiseAggregateRow[]> {
     if (periodIds.length === 0) return [];
 
+    const hasOwnBranchIdExpr = { $ne: [{ $type: '$branchId' }, 'missing'] };
+
+    // Group on PayrollRecord.branchId snapshot first so all records with immutable
+    // branch snapshots collapse to one row per branch before any employee/branch lookup.
     const pipeline: Record<string, unknown>[] = [
       {
         $match: {
@@ -644,58 +753,13 @@ export class PayrollReportingRepository {
         },
       },
       {
-        $lookup: {
-          from: 'employees',
-          localField: 'employeeId',
-          foreignField: '_id',
-          pipeline: [{ $project: { _id: 1, branchId: 1 } }],
-          as: 'emp',
-        },
-      },
-      { $unwind: { path: '$emp', preserveNullAndEmptyArrays: true } },
-      {
-        $lookup: {
-          from: 'branches',
-          localField: 'emp.branchId',
-          foreignField: '_id',
-          pipeline: [{ $project: { _id: 1, name: 1, deletedAt: 1 } }],
-          as: 'branch',
-        },
-      },
-      { $unwind: { path: '$branch', preserveNullAndEmptyArrays: true } },
-      {
-        $addFields: {
-          resolvedBranchId: {
-            $cond: [
-              {
-                $and: [
-                  { $ne: ['$branch', null] },
-                  { $eq: [{ $ifNull: ['$branch.deletedAt', null] }, null] },
-                ],
-              },
-              '$branch._id',
-              null,
-            ],
-          },
-          resolvedBranchName: {
-            $cond: [
-              {
-                $and: [
-                  { $ne: ['$branch', null] },
-                  { $eq: [{ $ifNull: ['$branch.deletedAt', null] }, null] },
-                ],
-              },
-              '$branch.name',
-              PAYROLL_REPORTING_CONSTANTS.UNASSIGNED_GROUP_LABEL,
-            ],
-          },
-        },
-      },
-      {
         $group: {
           _id: {
-            branchId: '$resolvedBranchId',
-            branchName: '$resolvedBranchName',
+            hasOwnBranchId: hasOwnBranchIdExpr,
+            rawBranchId: '$branchId',
+            legacyEmployeeId: {
+              $cond: [hasOwnBranchIdExpr, null, '$employeeId'],
+            },
             currency: '$calculationSnapshot.currency',
           },
           precision: { $max: '$calculationSnapshot.roundingPrecision' },
@@ -708,13 +772,94 @@ export class PayrollReportingRepository {
         },
       },
       {
+        $lookup: {
+          from: 'employees',
+          let: { legacyEmpId: '$_id.legacyEmployeeId' },
+          pipeline: [
+            {
+              $match: {
+                $expr: {
+                  $and: [
+                    { $ne: ['$$legacyEmpId', null] },
+                    { $eq: ['$_id', '$$legacyEmpId'] },
+                  ],
+                },
+              },
+            },
+            { $project: { _id: 1, branchId: 1 } },
+          ],
+          as: 'emp',
+        },
+      },
+      { $unwind: { path: '$emp', preserveNullAndEmptyArrays: true } },
+      {
+        $addFields: {
+          effectiveBranchId: {
+            $ifNull: [
+              {
+                $cond: {
+                  if: '$_id.hasOwnBranchId',
+                  then: '$_id.rawBranchId',
+                  else: '$emp.branchId',
+                },
+              },
+              null,
+            ],
+          },
+        },
+      },
+      {
+        $lookup: {
+          from: 'branches',
+          localField: 'effectiveBranchId',
+          foreignField: '_id',
+          pipeline: [{ $project: { _id: 1, name: 1, deletedAt: 1 } }],
+          as: 'branch',
+        },
+      },
+      { $unwind: { path: '$branch', preserveNullAndEmptyArrays: true } },
+      {
+        $addFields: {
+          resolvedBranchId: buildActiveLookupFieldExpr('branch', '_id', null),
+          resolvedBranchName: buildActiveLookupFieldExpr(
+            'branch',
+            'name',
+            PAYROLL_REPORTING_CONSTANTS.UNASSIGNED_GROUP_LABEL,
+          ),
+        },
+      },
+      {
+        $group: {
+          _id: {
+            branchId: '$resolvedBranchId',
+            branchName: '$resolvedBranchName',
+            currency: '$_id.currency',
+          },
+          precision: { $max: '$precision' },
+          employeeIdSets: { $push: '$employeeIds' },
+          recordCount: { $sum: '$recordCount' },
+          grossEarnings: { $sum: '$grossEarnings' },
+          deductions: { $sum: '$deductions' },
+          netSalary: { $sum: '$netSalary' },
+          employerContributions: { $sum: '$employerContributions' },
+        },
+      },
+      {
         $project: {
           _id: 0,
           branchId: '$_id.branchId',
           branchName: '$_id.branchName',
           currency: '$_id.currency',
           precision: { $ifNull: ['$precision', 2] },
-          employeeCount: { $size: '$employeeIds' },
+          employeeCount: {
+            $size: {
+              $reduce: {
+                input: '$employeeIdSets',
+                initialValue: [],
+                in: { $setUnion: ['$$value', '$$this'] },
+              },
+            },
+          },
           recordCount: 1,
           grossEarnings: 1,
           deductions: 1,
@@ -730,74 +875,48 @@ export class PayrollReportingRepository {
       .exec();
   }
 
-  private buildEmployeeWisePipeline(
-    periodIds: Types.ObjectId[],
-    filters: {
-      departmentId?: Types.ObjectId;
-      branchId?: Types.ObjectId;
-      search?: string;
-    },
-  ): Record<string, unknown>[] {
-    const pipeline: Record<string, unknown>[] = [
-      {
-        $match: {
-          payrollPeriodId: { $in: periodIds },
-          status: PayrollRecordStatus.APPROVED,
-          deletedAt: null,
+  private buildEmployeeWisePostGroupEnrichment(options: {
+    lookupEmployee: boolean;
+  }): Record<string, unknown>[] {
+    const stages: Record<string, unknown>[] = [];
+
+    if (options.lookupEmployee) {
+      stages.push(
+        {
+          $lookup: {
+            from: 'employees',
+            localField: '_id.employeeId',
+            foreignField: '_id',
+            pipeline: [{ $project: { _id: 1, departmentId: 1, branchId: 1 } }],
+            as: 'emp',
+          },
         },
-      },
-      {
-        $lookup: {
-          from: 'employees',
-          localField: 'employeeId',
-          foreignField: '_id',
-          pipeline: [
-            {
-              $project: {
-                _id: 1,
-                employeeCode: 1,
-                firstName: 1,
-                lastName: 1,
-                departmentId: 1,
-                branchId: 1,
-              },
+        { $unwind: { path: '$emp', preserveNullAndEmptyArrays: true } },
+        {
+          $addFields: {
+            empDepartmentId: '$emp.departmentId',
+            effectiveBranchId: {
+              $ifNull: [
+                {
+                  $cond: {
+                    if: '$hasOwnBranchId',
+                    then: '$rawBranchId',
+                    else: '$emp.branchId',
+                  },
+                },
+                null,
+              ],
             },
-          ],
-          as: 'emp',
+          },
         },
-      },
-      { $unwind: { path: '$emp', preserveNullAndEmptyArrays: true } },
-    ];
-
-    const postMatch: Record<string, unknown> = {};
-    if (filters.departmentId) {
-      postMatch['emp.departmentId'] = filters.departmentId;
-    }
-    if (filters.branchId) {
-      postMatch['emp.branchId'] = filters.branchId;
-    }
-    if (filters.search && filters.search.trim().length > 0) {
-      const escaped = filters.search
-        .trim()
-        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const regex = { $regex: escaped, $options: 'i' };
-      postMatch.$or = [
-        { 'calculationSnapshot.employeeCode': regex },
-        { 'calculationSnapshot.employeeName': regex },
-        { 'emp.employeeCode': regex },
-        { 'emp.firstName': regex },
-        { 'emp.lastName': regex },
-      ];
-    }
-    if (Object.keys(postMatch).length > 0) {
-      pipeline.push({ $match: postMatch });
+      );
     }
 
-    pipeline.push(
+    stages.push(
       {
         $lookup: {
           from: 'departments',
-          localField: 'emp.departmentId',
+          localField: 'empDepartmentId',
           foreignField: '_id',
           pipeline: [{ $project: { _id: 1, name: 1, deletedAt: 1 } }],
           as: 'dept',
@@ -807,13 +926,128 @@ export class PayrollReportingRepository {
       {
         $lookup: {
           from: 'branches',
-          localField: 'emp.branchId',
+          localField: 'effectiveBranchId',
           foreignField: '_id',
           pipeline: [{ $project: { _id: 1, name: 1, deletedAt: 1 } }],
           as: 'branch',
         },
       },
       { $unwind: { path: '$branch', preserveNullAndEmptyArrays: true } },
+      {
+        $project: {
+          _id: 0,
+          employeeId: '$_id.employeeId',
+          currency: '$_id.currency',
+          employeeCode: 1,
+          employeeName: 1,
+          departmentId: buildActiveLookupFieldExpr('dept', '_id', null),
+          departmentName: buildActiveLookupFieldExpr(
+            'dept',
+            'name',
+            PAYROLL_REPORTING_CONSTANTS.UNASSIGNED_GROUP_LABEL,
+          ),
+          branchId: buildActiveLookupFieldExpr('branch', '_id', null),
+          branchName: buildActiveLookupFieldExpr(
+            'branch',
+            'name',
+            PAYROLL_REPORTING_CONSTANTS.UNASSIGNED_GROUP_LABEL,
+          ),
+          precision: { $ifNull: ['$precision', 2] },
+          periodCount: 1,
+          grossEarnings: 1,
+          deductions: 1,
+          netSalary: 1,
+          employerContributions: 1,
+          totalLOPDays: 1,
+        },
+      },
+    );
+
+    return stages;
+  }
+
+  private buildEmployeeWisePipeline(
+    periodIds: Types.ObjectId[],
+    filters: {
+      departmentId?: Types.ObjectId;
+      branchId?: Types.ObjectId;
+      search?: string;
+    },
+  ): {
+    stages: Record<string, unknown>[];
+    hasPreGroupFilter: boolean;
+  } {
+    const trimmedSearch = filters.search?.trim() ?? '';
+    const hasPreGroupFilter = Boolean(
+      filters.departmentId || filters.branchId || trimmedSearch.length > 0,
+    );
+
+    const initialMatch: Record<string, unknown> = {
+      payrollPeriodId: { $in: periodIds },
+      status: PayrollRecordStatus.APPROVED,
+      deletedAt: null,
+    };
+    if (filters.branchId) {
+      initialMatch.$or = [
+        { branchId: filters.branchId },
+        { branchId: { $exists: false } },
+      ];
+    }
+
+    const pipeline: Record<string, unknown>[] = [{ $match: initialMatch }];
+
+    if (hasPreGroupFilter) {
+      pipeline.push(
+        {
+          $lookup: {
+            from: 'employees',
+            localField: 'employeeId',
+            foreignField: '_id',
+            pipeline: [
+              {
+                $project: {
+                  _id: 1,
+                  employeeCode: 1,
+                  firstName: 1,
+                  lastName: 1,
+                  departmentId: 1,
+                  branchId: 1,
+                },
+              },
+            ],
+            as: 'emp',
+          },
+        },
+        { $unwind: { path: '$emp', preserveNullAndEmptyArrays: true } },
+        {
+          $addFields: {
+            effectiveBranchId: RESOLVED_PAYROLL_RECORD_BRANCH_ID_EXPR,
+          },
+        },
+      );
+
+      const postMatch: Record<string, unknown> = {};
+      if (filters.departmentId) {
+        postMatch['emp.departmentId'] = filters.departmentId;
+      }
+      if (filters.branchId) {
+        postMatch['effectiveBranchId'] = filters.branchId;
+      }
+      if (trimmedSearch.length > 0) {
+        const escaped = trimmedSearch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const regex = { $regex: escaped, $options: 'i' };
+        postMatch.$or = [
+          { 'calculationSnapshot.employeeCode': regex },
+          { 'calculationSnapshot.employeeName': regex },
+          { 'emp.employeeCode': regex },
+          { 'emp.firstName': regex },
+          { 'emp.lastName': regex },
+        ];
+      }
+      pipeline.push({ $match: postMatch });
+    }
+
+    pipeline.push(
       {
         $group: {
           _id: {
@@ -822,62 +1056,17 @@ export class PayrollReportingRepository {
           },
           employeeCode: { $last: '$calculationSnapshot.employeeCode' },
           employeeName: { $last: '$calculationSnapshot.employeeName' },
-          departmentId: {
-            $last: {
-              $cond: [
-                {
-                  $and: [
-                    { $ne: ['$dept', null] },
-                    { $eq: [{ $ifNull: ['$dept.deletedAt', null] }, null] },
-                  ],
+          ...(hasPreGroupFilter
+            ? {
+                empDepartmentId: { $last: '$emp.departmentId' },
+                effectiveBranchId: { $last: '$effectiveBranchId' },
+              }
+            : {
+                hasOwnBranchId: {
+                  $last: { $ne: [{ $type: '$branchId' }, 'missing'] },
                 },
-                '$dept._id',
-                null,
-              ],
-            },
-          },
-          departmentName: {
-            $last: {
-              $cond: [
-                {
-                  $and: [
-                    { $ne: ['$dept', null] },
-                    { $eq: [{ $ifNull: ['$dept.deletedAt', null] }, null] },
-                  ],
-                },
-                '$dept.name',
-                PAYROLL_REPORTING_CONSTANTS.UNASSIGNED_GROUP_LABEL,
-              ],
-            },
-          },
-          branchId: {
-            $last: {
-              $cond: [
-                {
-                  $and: [
-                    { $ne: ['$branch', null] },
-                    { $eq: [{ $ifNull: ['$branch.deletedAt', null] }, null] },
-                  ],
-                },
-                '$branch._id',
-                null,
-              ],
-            },
-          },
-          branchName: {
-            $last: {
-              $cond: [
-                {
-                  $and: [
-                    { $ne: ['$branch', null] },
-                    { $eq: [{ $ifNull: ['$branch.deletedAt', null] }, null] },
-                  ],
-                },
-                '$branch.name',
-                PAYROLL_REPORTING_CONSTANTS.UNASSIGNED_GROUP_LABEL,
-              ],
-            },
-          },
+                rawBranchId: { $last: '$branchId' },
+              }),
           precision: { $max: '$calculationSnapshot.roundingPrecision' },
           periodCount: { $sum: 1 },
           grossEarnings: { $sum: '$grossEarnings' },
@@ -889,30 +1078,10 @@ export class PayrollReportingRepository {
           },
         },
       },
-      {
-        $project: {
-          _id: 0,
-          employeeId: '$_id.employeeId',
-          currency: '$_id.currency',
-          employeeCode: 1,
-          employeeName: 1,
-          departmentId: 1,
-          departmentName: 1,
-          branchId: 1,
-          branchName: 1,
-          precision: { $ifNull: ['$precision', 2] },
-          periodCount: 1,
-          grossEarnings: 1,
-          deductions: 1,
-          netSalary: 1,
-          employerContributions: 1,
-          totalLOPDays: 1,
-        },
-      },
-      { $sort: { employeeCode: 1, currency: 1 } },
+      { $sort: { employeeCode: 1, '_id.currency': 1, '_id.employeeId': 1 } },
     );
 
-    return pipeline;
+    return { stages: pipeline, hasPreGroupFilter };
   }
 
   async aggregateEmployeeWise(
@@ -931,12 +1100,20 @@ export class PayrollReportingRepository {
     const safeLimit = Math.max(1, query.limit);
     const skip = (safePage - 1) * safeLimit;
 
+    const { stages, hasPreGroupFilter } = this.buildEmployeeWisePipeline(
+      periodIds,
+      query,
+    );
+    const enrichmentStages = this.buildEmployeeWisePostGroupEnrichment({
+      lookupEmployee: !hasPreGroupFilter,
+    });
+
     const pipeline = [
-      ...this.buildEmployeeWisePipeline(periodIds, query),
+      ...stages,
       {
         $facet: {
           total: [{ $count: 'count' }],
-          data: [{ $skip: skip }, { $limit: safeLimit }],
+          data: [{ $skip: skip }, { $limit: safeLimit }, ...enrichmentStages],
         },
       },
     ];
@@ -971,9 +1148,16 @@ export class PayrollReportingRepository {
       };
     }
 
+    const { stages, hasPreGroupFilter } = this.buildEmployeeWisePipeline(
+      periodIds,
+      filters,
+    );
     const pipeline = [
-      ...this.buildEmployeeWisePipeline(periodIds, filters),
+      ...stages,
       { $limit: maxRows },
+      ...this.buildEmployeeWisePostGroupEnrichment({
+        lookupEmployee: !hasPreGroupFilter,
+      }),
     ];
 
     return this.recordModel

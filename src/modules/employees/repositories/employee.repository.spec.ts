@@ -255,6 +255,31 @@ describe('EmployeeRepository - updateOnboardingStatusIfEligible', () => {
     });
   });
 
+  describe('findEligibleForTodaySummary', () => {
+    it('projects only fields needed for today org summary while filtering active non-deleted employees', async () => {
+      const mockQuery = {
+        select: jest.fn().mockReturnThis(),
+        lean: jest.fn().mockReturnThis(),
+        exec: jest.fn().mockResolvedValue([]),
+      };
+      (mockEmployeeModel.find as jest.Mock).mockReturnValue(mockQuery);
+
+      await repository.findEligibleForTodaySummary();
+
+      expect(mockEmployeeModel.find).toHaveBeenCalledWith({
+        deletedAt: null,
+        employmentStatus: {
+          $in: ActiveEmploymentStatuses,
+        },
+      });
+      expect(mockQuery.select).toHaveBeenCalledWith(
+        '_id branchId shiftId employmentStatus dateOfJoining lastWorkingDate terminationDate resignationDate',
+      );
+      expect(mockQuery.lean).toHaveBeenCalled();
+      expect(mockQuery.exec).toHaveBeenCalled();
+    });
+  });
+
   describe('getEmploymentStatusSummary', () => {
     it('aggregates employee counts grouped by employmentStatus and returns 0 for missing statuses', async () => {
       const mockAggRows = [
@@ -302,78 +327,60 @@ describe('EmployeeRepository - updateOnboardingStatusIfEligible', () => {
   });
 
   describe('getOnboardingOverviewSummary', () => {
-    it('returns grouped onboarding metrics using $lookup on active unexpired pending invitation tokens', async () => {
+    it('returns grouped onboarding metrics using two parallel indexed pipelines without scanning all employees via $lookup', async () => {
       const now = new Date('2026-12-01T12:00:00.000Z');
-      const mockAggRows = [
-        {
-          awaitingHrApproval: 4,
-          inProgress: 6,
-          completed: 15,
-          pendingInvite: 2,
-        },
-      ];
       (mockEmployeeModel as any).aggregate = jest
         .fn()
-        .mockResolvedValue(mockAggRows);
+        .mockResolvedValueOnce([
+          {
+            awaitingHrApproval: 4,
+            inProgress: 6,
+            completed: 15,
+          },
+        ])
+        .mockResolvedValueOnce([{ pendingInvite: 2 }]);
 
       const result = await repository.getOnboardingOverviewSummary(now);
 
-      expect(mockEmployeeModel.aggregate).toHaveBeenCalledTimes(1);
-      const pipeline = (mockEmployeeModel.aggregate as jest.Mock).mock
+      expect(mockEmployeeModel.aggregate).toHaveBeenCalledTimes(2);
+      const statusPipeline = (mockEmployeeModel.aggregate as jest.Mock).mock
         .calls[0][0] as Array<Record<string, any>>;
+      const pendingPipeline = (mockEmployeeModel.aggregate as jest.Mock).mock
+        .calls[1][0] as Array<Record<string, any>>;
 
-      // Stage 1: Exclude soft-deleted employees
-      expect(pipeline[0]).toEqual({ $match: { deletedAt: null } });
+      expect(statusPipeline[0]).toEqual({ $match: { deletedAt: null } });
+      expect(statusPipeline[1].$group.awaitingHrApproval).toBeDefined();
+      expect(statusPipeline[1].$group.inProgress).toBeDefined();
+      expect(statusPipeline[1].$group.completed).toBeDefined();
 
-      // Stage 2: Lookup active unexpired PENDING tokens from invitation_tokens with $limit: 1
-      expect(pipeline[1].$lookup).toBeDefined();
-      expect(pipeline[1].$lookup.from).toBe('invitation_tokens');
-      expect(pipeline[1].$lookup.as).toBe('activePendingTokens');
-      expect(pipeline[1].$lookup.pipeline).toEqual([
-        {
-          $match: {
-            status: InvitationTokenStatus.PENDING,
-            expiresAt: { $gt: now },
-            $expr: {
-              $and: [
-                {
-                  $in: [
-                    '$$empStatus',
-                    [OnboardingStatus.PENDING_INVITE, OnboardingStatus.INVITED],
-                  ],
-                },
-                { $eq: ['$employeeId', '$$empId'] },
-              ],
-            },
+      expect(pendingPipeline[0]).toEqual({
+        $match: {
+          deletedAt: null,
+          onboardingStatus: {
+            $in: [OnboardingStatus.PENDING_INVITE, OnboardingStatus.INVITED],
           },
         },
-        { $limit: 1 },
-        { $project: { _id: 1 } },
-      ]);
-
-      // Stage 3: Group metrics preserving awaitingHrApproval/inProgress/completed and requiring token match for pendingInvite
-      expect(pipeline[2].$group.pendingInvite).toEqual({
-        $sum: {
-          $cond: [
-            {
-              $and: [
-                {
-                  $in: [
-                    '$onboardingStatus',
-                    [OnboardingStatus.PENDING_INVITE, OnboardingStatus.INVITED],
-                  ],
-                },
-                { $gt: [{ $size: '$activePendingTokens' }, 0] },
-              ],
-            },
-            1,
-            0,
-          ],
-        },
       });
-      expect(pipeline[2].$group.awaitingHrApproval).toBeDefined();
-      expect(pipeline[2].$group.inProgress).toBeDefined();
-      expect(pipeline[2].$group.completed).toBeDefined();
+      expect(pendingPipeline[1].$lookup).toEqual({
+        from: 'invitation_tokens',
+        localField: '_id',
+        foreignField: 'employeeId',
+        pipeline: [
+          {
+            $match: {
+              status: InvitationTokenStatus.PENDING,
+              expiresAt: { $gt: now },
+            },
+          },
+          { $limit: 1 },
+          { $project: { _id: 1 } },
+        ],
+        as: 'activePendingTokens',
+      });
+      expect(pendingPipeline[2]).toEqual({
+        $match: { 'activePendingTokens.0': { $exists: true } },
+      });
+      expect(pendingPipeline[3]).toEqual({ $count: 'pendingInvite' });
 
       expect(result).toEqual({
         awaitingHrApproval: 4,
@@ -385,176 +392,152 @@ describe('EmployeeRepository - updateOnboardingStatusIfEligible', () => {
 
     it('verifies pipeline semantics across valid, expired, accepted, missing, duplicate-token, and soft-deleted employees', async () => {
       const now = new Date('2026-12-01T12:00:00.000Z');
+      const validEmpId = new Types.ObjectId();
+      const expiredDateEmpId = new Types.ObjectId();
+      const expiredStatusEmpId = new Types.ObjectId();
+      const acceptedEmpId = new Types.ObjectId();
+      const noTokenEmpId = new Types.ObjectId();
+      const dupTokensEmpId = new Types.ObjectId();
+      const deletedEmpId = new Types.ObjectId();
+      const awaitingApprovalEmpId = new Types.ObjectId();
+
+      const employees = [
+        {
+          _id: validEmpId,
+          onboardingStatus: OnboardingStatus.INVITED,
+          employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+          deletedAt: null,
+        },
+        {
+          _id: expiredDateEmpId,
+          onboardingStatus: OnboardingStatus.INVITED,
+          employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+          deletedAt: null,
+        },
+        {
+          _id: expiredStatusEmpId,
+          onboardingStatus: OnboardingStatus.INVITED,
+          employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+          deletedAt: null,
+        },
+        {
+          _id: acceptedEmpId,
+          onboardingStatus: OnboardingStatus.IN_PROGRESS,
+          employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+          deletedAt: null,
+        },
+        {
+          _id: noTokenEmpId,
+          onboardingStatus: OnboardingStatus.INVITED,
+          employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+          deletedAt: null,
+        },
+        {
+          _id: dupTokensEmpId,
+          onboardingStatus: OnboardingStatus.INVITED,
+          employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+          deletedAt: null,
+        },
+        {
+          _id: deletedEmpId,
+          onboardingStatus: OnboardingStatus.INVITED,
+          employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+          deletedAt: new Date('2026-11-20T00:00:00.000Z'),
+        },
+        {
+          _id: awaitingApprovalEmpId,
+          onboardingStatus: OnboardingStatus.COMPLETED,
+          employmentStatus: EmploymentStatus.PENDING_APPROVAL,
+          onboardingChecklist: { verifiedAt: null },
+          deletedAt: null,
+        },
+      ];
+
+      const tokens = [
+        {
+          employeeId: validEmpId,
+          status: InvitationTokenStatus.PENDING,
+          expiresAt: new Date('2026-12-08T12:00:00.000Z'),
+        },
+        {
+          employeeId: expiredDateEmpId,
+          status: InvitationTokenStatus.PENDING,
+          expiresAt: new Date('2026-11-30T12:00:00.000Z'),
+        },
+        {
+          employeeId: expiredStatusEmpId,
+          status: InvitationTokenStatus.EXPIRED,
+          expiresAt: new Date('2026-12-08T12:00:00.000Z'),
+        },
+        {
+          employeeId: acceptedEmpId,
+          status: InvitationTokenStatus.ACCEPTED,
+          expiresAt: new Date('2026-12-08T12:00:00.000Z'),
+        },
+        {
+          employeeId: dupTokensEmpId,
+          status: InvitationTokenStatus.PENDING,
+          expiresAt: new Date('2026-12-08T12:00:00.000Z'),
+        },
+        {
+          employeeId: dupTokensEmpId,
+          status: InvitationTokenStatus.PENDING,
+          expiresAt: new Date('2026-12-09T12:00:00.000Z'),
+        },
+        {
+          employeeId: deletedEmpId,
+          status: InvitationTokenStatus.PENDING,
+          expiresAt: new Date('2026-12-08T12:00:00.000Z'),
+        },
+      ];
+
       (mockEmployeeModel as any).aggregate = jest
         .fn()
         .mockImplementation(async (pipeline: Array<Record<string, any>>) => {
-          const validEmpId = new Types.ObjectId();
-          const expiredDateEmpId = new Types.ObjectId();
-          const expiredStatusEmpId = new Types.ObjectId();
-          const acceptedEmpId = new Types.ObjectId();
-          const noTokenEmpId = new Types.ObjectId();
-          const dupTokensEmpId = new Types.ObjectId();
-          const deletedEmpId = new Types.ObjectId();
-          const awaitingApprovalEmpId = new Types.ObjectId();
-
-          const employees = [
-            {
-              _id: validEmpId,
-              onboardingStatus: OnboardingStatus.INVITED,
-              employmentStatus: EmploymentStatus.PENDING_APPROVAL,
-              deletedAt: null,
-            },
-            {
-              _id: expiredDateEmpId,
-              onboardingStatus: OnboardingStatus.INVITED,
-              employmentStatus: EmploymentStatus.PENDING_APPROVAL,
-              deletedAt: null,
-            },
-            {
-              _id: expiredStatusEmpId,
-              onboardingStatus: OnboardingStatus.INVITED,
-              employmentStatus: EmploymentStatus.PENDING_APPROVAL,
-              deletedAt: null,
-            },
-            {
-              _id: acceptedEmpId,
-              onboardingStatus: OnboardingStatus.IN_PROGRESS,
-              employmentStatus: EmploymentStatus.PENDING_APPROVAL,
-              deletedAt: null,
-            },
-            {
-              _id: noTokenEmpId,
-              onboardingStatus: OnboardingStatus.INVITED,
-              employmentStatus: EmploymentStatus.PENDING_APPROVAL,
-              deletedAt: null,
-            },
-            {
-              _id: dupTokensEmpId,
-              onboardingStatus: OnboardingStatus.INVITED,
-              employmentStatus: EmploymentStatus.PENDING_APPROVAL,
-              deletedAt: null,
-            },
-            {
-              _id: deletedEmpId,
-              onboardingStatus: OnboardingStatus.INVITED,
-              employmentStatus: EmploymentStatus.PENDING_APPROVAL,
-              deletedAt: new Date('2026-11-20T00:00:00.000Z'),
-            },
-            {
-              _id: awaitingApprovalEmpId,
-              onboardingStatus: OnboardingStatus.COMPLETED,
-              employmentStatus: EmploymentStatus.PENDING_APPROVAL,
-              onboardingChecklist: { verifiedAt: null },
-              deletedAt: null,
-            },
-          ];
-
-          const tokens = [
-            // Valid unexpired PENDING token
-            {
-              employeeId: validEmpId,
-              status: InvitationTokenStatus.PENDING,
-              expiresAt: new Date('2026-12-08T12:00:00.000Z'),
-            },
-            // Expired by expiresAt <= now while still marked PENDING
-            {
-              employeeId: expiredDateEmpId,
-              status: InvitationTokenStatus.PENDING,
-              expiresAt: new Date('2026-11-30T12:00:00.000Z'),
-            },
-            // Explicitly marked EXPIRED
-            {
-              employeeId: expiredStatusEmpId,
-              status: InvitationTokenStatus.EXPIRED,
-              expiresAt: new Date('2026-12-08T12:00:00.000Z'),
-            },
-            // Accepted invitation
-            {
-              employeeId: acceptedEmpId,
-              status: InvitationTokenStatus.ACCEPTED,
-              expiresAt: new Date('2026-12-08T12:00:00.000Z'),
-            },
-            // Multiple valid pending tokens for same employee (must count once)
-            {
-              employeeId: dupTokensEmpId,
-              status: InvitationTokenStatus.PENDING,
-              expiresAt: new Date('2026-12-08T12:00:00.000Z'),
-            },
-            {
-              employeeId: dupTokensEmpId,
-              status: InvitationTokenStatus.PENDING,
-              expiresAt: new Date('2026-12-09T12:00:00.000Z'),
-            },
-            // Soft-deleted employee's valid token (must still be excluded)
-            {
-              employeeId: deletedEmpId,
-              status: InvitationTokenStatus.PENDING,
-              expiresAt: new Date('2026-12-08T12:00:00.000Z'),
-            },
-          ];
-
-          const lookupStage = pipeline[1] as {
-            $lookup: {
-              pipeline: Array<{
-                $match: {
-                  status: InvitationTokenStatus;
-                  expiresAt: { $gt: Date };
-                  $expr: {
-                    $and: [{ $in: [string, OnboardingStatus[]] }, unknown];
-                  };
-                };
-              }>;
-            };
-          };
-          const lookupMatch = lookupStage.$lookup.pipeline[0].$match;
-          const allowedStatuses = lookupMatch.$expr.$and[0].$in[1];
-          const requiredTokenStatus = lookupMatch.status;
-          const gtNow = lookupMatch.expiresAt.$gt;
-
+          const matchStage = pipeline[0].$match as Record<string, any>;
           const activeEmployees = employees.filter((e) => e.deletedAt === null);
 
-          let awaitingHrApproval = 0;
-          let inProgress = 0;
-          let completed = 0;
-          let pendingInvite = 0;
-
-          for (const emp of activeEmployees) {
-            if (
-              emp.onboardingStatus === OnboardingStatus.COMPLETED &&
-              emp.employmentStatus === EmploymentStatus.PENDING_APPROVAL &&
-              !emp.onboardingChecklist?.verifiedAt
-            ) {
-              awaitingHrApproval++;
+          if (!matchStage.onboardingStatus) {
+            let awaitingHrApproval = 0;
+            let inProgress = 0;
+            let completed = 0;
+            for (const emp of activeEmployees) {
+              if (
+                emp.onboardingStatus === OnboardingStatus.COMPLETED &&
+                emp.employmentStatus === EmploymentStatus.PENDING_APPROVAL &&
+                !emp.onboardingChecklist?.verifiedAt
+              ) {
+                awaitingHrApproval++;
+              }
+              if (emp.onboardingStatus === OnboardingStatus.IN_PROGRESS) {
+                inProgress++;
+              }
+              if (emp.onboardingStatus === OnboardingStatus.COMPLETED) {
+                completed++;
+              }
             }
-            if (emp.onboardingStatus === OnboardingStatus.IN_PROGRESS) {
-              inProgress++;
-            }
-            if (emp.onboardingStatus === OnboardingStatus.COMPLETED) {
-              completed++;
-            }
-            const matchingTokens = allowedStatuses.includes(
-              emp.onboardingStatus,
-            )
-              ? tokens
-                  .filter(
-                    (t) =>
-                      t.employeeId.equals(emp._id) &&
-                      t.status === requiredTokenStatus &&
-                      t.expiresAt.getTime() > gtNow.getTime(),
-                  )
-                  .slice(0, 1)
-              : [];
-            if (
-              allowedStatuses.includes(emp.onboardingStatus) &&
-              matchingTokens.length > 0
-            ) {
-              pendingInvite++;
-            }
+            return Promise.resolve([
+              { awaitingHrApproval, inProgress, completed },
+            ]);
           }
 
-          return Promise.resolve([
-            { awaitingHrApproval, inProgress, completed, pendingInvite },
-          ]);
+          const allowedStatuses = matchStage.onboardingStatus
+            .$in as OnboardingStatus[];
+          const lookupMatch = pipeline[1].$lookup.pipeline[0].$match as {
+            status: InvitationTokenStatus;
+            expiresAt: { $gt: Date };
+          };
+          const pendingInvite = activeEmployees.filter((emp) => {
+            if (!allowedStatuses.includes(emp.onboardingStatus)) return false;
+            return tokens.some(
+              (t) =>
+                t.employeeId.equals(emp._id) &&
+                t.status === lookupMatch.status &&
+                t.expiresAt.getTime() > lookupMatch.expiresAt.$gt.getTime(),
+            );
+          }).length;
+
+          return Promise.resolve(pendingInvite > 0 ? [{ pendingInvite }] : []);
         });
 
       const result = await repository.getOnboardingOverviewSummary(now);
@@ -563,7 +546,7 @@ describe('EmployeeRepository - updateOnboardingStatusIfEligible', () => {
         awaitingHrApproval: 1,
         inProgress: 1,
         completed: 1,
-        pendingInvite: 2, // Only validEmpId + dupTokensEmpId (counted once)
+        pendingInvite: 2,
       });
     });
 
