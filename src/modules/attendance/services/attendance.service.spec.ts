@@ -13161,6 +13161,7 @@ describe('AttendanceService', () => {
         undefined,
         undefined,
         undefined,
+        undefined,
         mockFinalizationService as unknown as AttendanceFinalizationService,
       );
 
