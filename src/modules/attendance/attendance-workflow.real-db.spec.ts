@@ -835,7 +835,7 @@ describe('AttendanceService Workflow (Real MongoDB + Controlled Clocks)', () => 
             name: 'HR Manager',
           },
         ],
-        permissions: ['attendance.edit'],
+        permissions: ['attendance.edit', 'attendance.resolve_all'],
         access: {
           hasCrmAccess: false,
           hasHrmsAccess: true,
@@ -987,7 +987,7 @@ describe('AttendanceService Workflow (Real MongoDB + Controlled Clocks)', () => 
             name: 'HR Manager',
           },
         ],
-        permissions: ['attendance.edit'],
+        permissions: ['attendance.edit', 'attendance.resolve_all'],
         access: {
           hasCrmAccess: false,
           hasHrmsAccess: true,

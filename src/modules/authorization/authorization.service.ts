@@ -26,27 +26,24 @@ export const HR_ADMIN_ROLE_KEYS: ReadonlySet<string> = new Set<string>([
 ]);
 
 /**
- * Organization-wide HR/admin roles permitted to resolve attendance across branches.
- * Custom/branch-level roles holding ATTENDANCE_EDIT remain restricted to their own branch.
+ * Evaluates whether the caller has explicit organization-wide authority to resolve
+ * attendance records across branches:
+ * - Exclusively the protected `super-admin` system role (holding wildcard `*`), OR
+ * - Explicit active `attendance.resolve_all` permission (Super Admin delegatable only).
+ * Role keys (`admin`, `hr`, `hr-manager`, `hr_manager`, etc.) are NEVER trusted for global scope.
  */
-export const GLOBAL_HR_ADMIN_ROLE_KEYS: ReadonlySet<string> = new Set<string>([
-  SystemRole.SUPER_ADMIN,
-  SystemRole.ADMIN,
-  SystemRole.HR,
-  SystemRole.HR_MANAGER,
-  'hr_manager',
-]);
-
-export function hasGlobalHrAdminAuthority(authCtx: {
-  roles: ReadonlyArray<{ key: string }>;
+export function hasGlobalAttendanceResolutionAuthority(authCtx: {
+  roles: ReadonlyArray<{ id?: string; key: string; name?: string }>;
   permissions: ReadonlyArray<string>;
 }): boolean {
-  if (authCtx.permissions.includes('*')) {
+  const isProtectedSuperAdmin =
+    authCtx.roles.some(
+      (role) => role.key === (SystemRole.SUPER_ADMIN as string),
+    ) && authCtx.permissions.includes('*');
+  if (isProtectedSuperAdmin) {
     return true;
   }
-  return authCtx.roles.some((role) =>
-    GLOBAL_HR_ADMIN_ROLE_KEYS.has(role.key.toLowerCase()),
-  );
+  return authCtx.permissions.includes(PermissionKeys.ATTENDANCE_RESOLVE_ALL);
 }
 
 export const HR_ADMIN_UNAMBIGUOUS_PERMISSIONS: ReadonlySet<string> =

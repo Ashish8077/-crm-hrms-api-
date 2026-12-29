@@ -1,21 +1,45 @@
-import { HttpStatus } from '@nestjs/common';
-import { ConfigModule } from '@nestjs/config';
+import {
+  HttpStatus,
+  INestApplication,
+  ValidationError,
+  ValidationPipe,
+  VersioningType,
+} from '@nestjs/common';
+import { ConfigModule, ConfigService } from '@nestjs/config';
+import { APP_GUARD } from '@nestjs/core';
+import { JwtService } from '@nestjs/jwt';
 import {
   getConnectionToken,
   getModelToken,
   MongooseModule,
 } from '@nestjs/mongoose';
 import { Test, TestingModule } from '@nestjs/testing';
+import cookieParser from 'cookie-parser';
 import { Connection, Model, Types } from 'mongoose';
+import request from 'supertest';
+import { App } from 'supertest/types';
 import configuration from '../../config/configuration';
+import { AppError } from '../../common/errors/app-error';
+import { ErrorCode } from '../../common/errors/error-codes';
+import { GlobalExceptionFilter } from '../../common/filters/global-exception.filter';
+import { mapValidationErrors } from '../../common/validation/validation-error.mapper';
 import { RedisModule } from '../../common/redis/redis.module';
 import { RedisService } from '../../common/redis/redis.service';
+import { AuthModule } from '../auth/auth.module';
+import { ACCESS_TOKEN_COOKIE } from '../auth/constants/auth.constants';
+import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { Session, SessionDocument } from '../auth/schemas/session.schema';
+import { runWithRequestAuthContext } from '../authorization/authorization-request-context';
+import { AuthorizationModule } from '../authorization/authorization.module';
 import { AuthorizationService } from '../authorization/authorization.service';
+import { PermissionsGuard } from '../authorization/guards/permissions.guard';
 import { PermissionAction } from '../permissions/constants/permission.constant';
+import { PermissionsModule } from '../permissions/permissions.module';
 import {
   Permission,
   PermissionDocument,
 } from '../permissions/schemas/permission.schema';
+import { RolesModule } from '../roles/roles.module';
 import { Role, RoleDocument } from '../roles/schemas/role.schema';
 import { UserStatus } from '../users/constants/user-status.constant';
 import { User, UserDocument } from '../users/schemas/user.schema';
@@ -131,7 +155,9 @@ describe('Attendance Off-Day, Overnight Anchor, HR Resolution & Payroll Blocker 
   jest.setTimeout(90000);
 
   let moduleRef: TestingModule | null = null;
+  let app: INestApplication<App> | null = null;
   let connection: Connection | null = null;
+  let jwtSecret = '';
   let attendanceService: AttendanceService;
   let finalizationService: AttendanceFinalizationService;
   let compOffService: CompOffService;
@@ -141,10 +167,12 @@ describe('Attendance Off-Day, Overnight Anchor, HR Resolution & Payroll Blocker 
   let userModel: Model<UserDocument>;
   let roleModel: Model<RoleDocument>;
   let permissionModel: Model<PermissionDocument>;
+  let sessionModel: Model<SessionDocument>;
   let workModeRequestModel: Model<WorkModeRequestDocument>;
   const createdUserIds: Types.ObjectId[] = [];
   const createdRoleIds: Types.ObjectId[] = [];
   const createdPermissionIds: Types.ObjectId[] = [];
+  const createdSessionIds: Types.ObjectId[] = [];
   let tracker: TestCleanupTracker;
   let factory: PayrollAttendanceRealDbFactory;
   let isConnected = false;
@@ -174,9 +202,17 @@ describe('Attendance Off-Day, Overnight Anchor, HR Resolution & Payroll Blocker 
         ]),
         RedisModule,
         StorageModule,
+        AuthModule,
+        AuthorizationModule,
+        RolesModule,
+        PermissionsModule,
         AttendanceModule,
         LeavesModule,
         PayrollPeriodsModule,
+      ],
+      providers: [
+        { provide: APP_GUARD, useExisting: JwtAuthGuard },
+        { provide: APP_GUARD, useExisting: PermissionsGuard },
       ],
     })
       .overrideProvider(RedisService)
@@ -196,6 +232,32 @@ describe('Attendance Off-Day, Overnight Anchor, HR Resolution & Payroll Blocker 
       })
       .compile();
 
+    app = moduleRef.createNestApplication();
+    app.use(cookieParser());
+    app.use((_req: unknown, _res: unknown, next: () => void) => {
+      runWithRequestAuthContext(() => next());
+    });
+    app.setGlobalPrefix('api');
+    app.enableVersioning({ type: VersioningType.URI });
+    app.useGlobalPipes(
+      new ValidationPipe({
+        whitelist: true,
+        forbidNonWhitelisted: true,
+        transform: true,
+        exceptionFactory: (errors: ValidationError[]) =>
+          new AppError(
+            ErrorCode.VALIDATION_ERROR,
+            'Request validation failed',
+            HttpStatus.BAD_REQUEST,
+            mapValidationErrors(errors),
+          ),
+      }),
+    );
+    app.useGlobalFilters(new GlobalExceptionFilter());
+    await app.init();
+
+    const configService = moduleRef.get(ConfigService);
+    jwtSecret = configService.getOrThrow<string>('jwt.secret');
     connection = moduleRef.get<Connection>(getConnectionToken());
     assertTestDatabaseConnection(connection);
 
@@ -212,6 +274,9 @@ describe('Attendance Off-Day, Overnight Anchor, HR Resolution & Payroll Blocker 
     roleModel = moduleRef.get<Model<RoleDocument>>(getModelToken(Role.name));
     permissionModel = moduleRef.get<Model<PermissionDocument>>(
       getModelToken(Permission.name),
+    );
+    sessionModel = moduleRef.get<Model<SessionDocument>>(
+      getModelToken(Session.name),
     );
 
     models = {
@@ -263,6 +328,9 @@ describe('Attendance Off-Day, Overnight Anchor, HR Resolution & Payroll Blocker 
       await connection
         ?.collection('audit_logs')
         .deleteMany({ 'details.reason': new RegExp(runTag) });
+      if (createdSessionIds.length > 0) {
+        await sessionModel.deleteMany({ _id: { $in: createdSessionIds } });
+      }
       if (createdUserIds.length > 0) {
         await userModel.deleteMany({ _id: { $in: createdUserIds } });
       }
@@ -276,7 +344,9 @@ describe('Attendance Off-Day, Overnight Anchor, HR Resolution & Payroll Blocker 
       }
       await tracker.cleanupAll(connection, models);
     }
-    if (moduleRef) {
+    if (app) {
+      await app.close();
+    } else if (moduleRef) {
       await moduleRef.close();
     }
   });
@@ -424,7 +494,7 @@ describe('Attendance Off-Day, Overnight Anchor, HR Resolution & Payroll Blocker 
             name: 'HR Manager',
           },
         ],
-        permissions: ['attendance.edit'],
+        permissions: ['attendance.edit', 'attendance.resolve_all'],
         access: {
           hasCrmAccess: false,
           hasHrmsAccess: true,
@@ -851,61 +921,147 @@ describe('Attendance Off-Day, Overnight Anchor, HR Resolution & Payroll Blocker 
     }
   });
 
-  it('enforces real-DB RBAC branch scope (including omitted/spoofed branchId), preserves global HR cross-branch access, and blocks self-resolution with 403', async () => {
+  it('enforces explicit attendance.resolve_all & Super Admin RBAC in real MongoDB, rejects hr_manager/hr/admin & multi-role elevation without it, and tests inactive/revoked roles + real HTTP guards', async () => {
     jest.useFakeTimers(FAKE_TIMERS_OPTIONS);
     try {
       jest.setSystemTime(new Date('2026-12-28T06:00:00.000Z'));
 
-      // Ensure active attendance.edit permission exists in test DB
-      let editPerm = await permissionModel
-        .findOne({ key: 'attendance.edit' })
-        .lean()
-        .exec();
-      if (!editPerm) {
-        const createdPerm = await permissionModel.create({
-          module: 'attendance',
-          action: PermissionAction.EDIT,
-          key: 'attendance.edit',
-          description: `${runTag} Edit attendance`,
+      const ensurePermission = async (
+        mod: string,
+        act: PermissionAction,
+        key: string,
+        desc: string,
+      ) => {
+        const existing = await permissionModel.findOne({ key }).lean().exec();
+        if (existing) return existing;
+        const created = await permissionModel.create({
+          module: mod,
+          action: act,
+          key,
+          description: `${runTag} ${desc}`,
           isActive: true,
         });
-        createdPermissionIds.push(createdPerm._id);
-        editPerm = createdPerm.toObject();
-      }
+        createdPermissionIds.push(created._id);
+        return created.toObject();
+      };
 
-      // 1. Custom branch-scoped role with attendance.edit vs global hr-manager role
-      const branchHrRoleKey = `branch-hr-${runTag.toLowerCase()}`;
-      const branchHrRole = await roleModel.create({
-        name: `${runTag} Branch HR`,
-        key: branchHrRoleKey,
-        permissionIds: [editPerm._id],
-        isSystemRole: false,
-        isActive: true,
-      });
-      createdRoleIds.push(branchHrRole._id);
+      const editPerm = await ensurePermission(
+        'attendance',
+        PermissionAction.EDIT,
+        'attendance.edit',
+        'Edit attendance',
+      );
+      const resolveAllPerm = await ensurePermission(
+        'attendance',
+        PermissionAction.RESOLVE_ALL,
+        'attendance.resolve_all',
+        'Resolve all branches',
+      );
+      const rolesViewPerm = await ensurePermission(
+        'roles',
+        PermissionAction.VIEW,
+        'roles.view',
+        'View roles',
+      );
+      const rolesCreatePerm = await ensurePermission(
+        'roles',
+        PermissionAction.CREATE,
+        'roles.create',
+        'Create roles',
+      );
+      const rolesEditPerm = await ensurePermission(
+        'roles',
+        PermissionAction.EDIT,
+        'roles.edit',
+        'Edit roles',
+      );
+      const attViewPerm = await ensurePermission(
+        'attendance',
+        PermissionAction.VIEW,
+        'attendance.view',
+        'View attendance',
+      );
 
-      let globalHrRole = await roleModel
-        .findOne({ key: 'hr-manager', isActive: true })
-        .lean()
-        .exec();
-      if (!globalHrRole) {
-        const createdGlobalRole = await roleModel.create({
-          name: 'HR Manager',
-          key: 'hr-manager',
-          permissionIds: [editPerm._id],
-          isSystemRole: true,
-          isActive: true,
+      const createRoleDoc = async (
+        key: string,
+        permIds: Types.ObjectId[],
+        opts?: { isSystemRole?: boolean; isActive?: boolean },
+      ) => {
+        const created = await roleModel.create({
+          name: `${runTag} ${key}`,
+          key,
+          permissionIds: permIds,
+          isSystemRole: opts?.isSystemRole ?? false,
+          isActive: opts?.isActive ?? true,
         });
-        createdRoleIds.push(createdGlobalRole._id);
-        globalHrRole = createdGlobalRole.toObject();
-      } else if (
-        !globalHrRole.permissionIds?.some(
-          (pid) => pid.toString() === editPerm._id.toString(),
+        createdRoleIds.push(created._id);
+        return created.toObject();
+      };
+
+      // Roles WITHOUT attendance.resolve_all
+      const branchHrRole = await createRoleDoc(
+        `branch-hr-${runTag.toLowerCase()}`,
+        [editPerm._id, attViewPerm._id],
+      );
+      const spoofHrManagerRole = await roleModel
+        .findOneAndUpdate(
+          { key: 'hr_manager' },
+          {
+            $setOnInsert: {
+              name: `${runTag} hr_manager`,
+              key: 'hr_manager',
+              permissionIds: [editPerm._id],
+              isSystemRole: false,
+              isActive: true,
+            },
+          },
+          { upsert: true, new: true },
         )
-      ) {
-        await roleModel.updateOne(
-          { _id: globalHrRole._id },
-          { $addToSet: { permissionIds: editPerm._id } },
+        .lean()
+        .exec();
+      if (spoofHrManagerRole && spoofHrManagerRole.name.includes(runTag)) {
+        createdRoleIds.push(spoofHrManagerRole._id);
+      }
+      const unprivHrRole = await createRoleDoc(
+        `hr-${runTag.toLowerCase()}-unpriv`,
+        [attViewPerm._id],
+      );
+      const roleAdminRole = await createRoleDoc(
+        `role-mgr-${runTag.toLowerCase()}`,
+        [
+          editPerm._id,
+          attViewPerm._id,
+          rolesViewPerm._id,
+          rolesCreatePerm._id,
+          rolesEditPerm._id,
+        ],
+      );
+      // Role WITH explicit attendance.resolve_all
+      const explicitGlobalHrRole = await createRoleDoc(
+        `global-hr-${runTag.toLowerCase()}`,
+        [editPerm._id, resolveAllPerm._id, attViewPerm._id],
+      );
+      // Inactive role holding attendance.resolve_all
+      const inactiveGlobalRole = await createRoleDoc(
+        `inactive-global-${runTag.toLowerCase()}`,
+        [editPerm._id, resolveAllPerm._id],
+        { isActive: false },
+      );
+
+      let superAdminRole = await roleModel
+        .findOne({ key: 'super-admin', isActive: true })
+        .lean()
+        .exec();
+      if (!superAdminRole) {
+        superAdminRole = await createRoleDoc(
+          'super-admin',
+          [
+            editPerm._id,
+            resolveAllPerm._id,
+            rolesCreatePerm._id,
+            rolesEditPerm._id,
+          ],
+          { isSystemRole: true },
         );
       }
 
@@ -921,34 +1077,82 @@ describe('Attendance Off-Day, Overnight Anchor, HR Resolution & Payroll Blocker 
         overtimeThresholdMinutes: 480,
       });
 
-      const branchHrUser = await userModel.create({
-        email: `branch.hr.${runTag.toLowerCase()}@test.local`,
-        passwordHash: 'hashed-test-password',
-        roleIds: [branchHrRole._id],
-        status: UserStatus.ACTIVE,
-        deletedAt: null,
-      });
-      createdUserIds.push(branchHrUser._id);
+      const jwtSigner = new JwtService({ secret: jwtSecret });
+      const createUserWithCookie = async (
+        emailPrefix: string,
+        roleIds: Types.ObjectId[],
+      ) => {
+        const u = await userModel.create({
+          email: `${emailPrefix}.${runTag.toLowerCase()}@test.local`,
+          passwordHash: 'hashed-test-password',
+          roleIds,
+          status: UserStatus.ACTIVE,
+          deletedAt: null,
+        });
+        createdUserIds.push(u._id);
+        const sess = await sessionModel.create({
+          userId: u._id,
+          refreshTokenHash: `rt-${u._id.toString()}-${Date.now()}`,
+          expiresAt: new Date(Date.now() + 3600_000),
+          revokedAt: null,
+        });
+        createdSessionIds.push(sess._id);
+        const token = await jwtSigner.signAsync({
+          sub: u._id.toString(),
+          sid: sess._id.toString(),
+          type: 'access',
+        });
+        return {
+          user: u.toObject(),
+          cookie: `${ACCESS_TOKEN_COOKIE}=${token}`,
+        };
+      };
 
-      const globalHrUser = await userModel.create({
-        email: `global.hr.${runTag.toLowerCase()}@test.local`,
-        passwordHash: 'hashed-test-password',
-        roleIds: [globalHrRole._id],
-        status: UserStatus.ACTIVE,
-        deletedAt: null,
-      });
-      createdUserIds.push(globalHrUser._id);
+      const branchHr = await createUserWithCookie('branchhr', [
+        branchHrRole._id,
+      ]);
+      const multiRoleUnprivHr = await createUserWithCookie('multirole', [
+        branchHrRole._id,
+        unprivHrRole._id,
+        ...(spoofHrManagerRole ? [spoofHrManagerRole._id] : []),
+      ]);
+      const inactiveGlobalUser = await createUserWithCookie('inactiveglob', [
+        branchHrRole._id,
+        inactiveGlobalRole._id,
+      ]);
+      const globalHr = await createUserWithCookie('globalhr', [
+        explicitGlobalHrRole._id,
+      ]);
+      const roleAdminActor = await createUserWithCookie('roleadmin', [
+        roleAdminRole._id,
+      ]);
+      const superAdmin = await createUserWithCookie('superadmin', [
+        superAdminRole._id,
+      ]);
+      const plainEmpUser = await createUserWithCookie('plainemp', []);
 
       const branchHrEmp = await factory.createEmployee({
         branchId: branchA._id,
         shiftId: shift._id,
-        userId: branchHrUser._id,
+        userId: branchHr.user._id,
+        dateOfJoining: new Date('2026-01-01T00:00:00.000Z'),
+      });
+      await factory.createEmployee({
+        branchId: branchA._id,
+        shiftId: shift._id,
+        userId: multiRoleUnprivHr.user._id,
+        dateOfJoining: new Date('2026-01-01T00:00:00.000Z'),
+      });
+      await factory.createEmployee({
+        branchId: branchA._id,
+        shiftId: shift._id,
+        userId: inactiveGlobalUser.user._id,
         dateOfJoining: new Date('2026-01-01T00:00:00.000Z'),
       });
       const globalHrEmp = await factory.createEmployee({
         branchId: branchA._id,
         shiftId: shift._id,
-        userId: globalHrUser._id,
+        userId: globalHr.user._id,
         dateOfJoining: new Date('2026-01-01T00:00:00.000Z'),
       });
       const targetEmpA = await factory.createEmployee({
@@ -956,7 +1160,12 @@ describe('Attendance Off-Day, Overnight Anchor, HR Resolution & Payroll Blocker 
         shiftId: shift._id,
         dateOfJoining: new Date('2026-01-01T00:00:00.000Z'),
       });
-      const targetEmpB = await factory.createEmployee({
+      const targetEmpB1 = await factory.createEmployee({
+        branchId: branchB._id,
+        shiftId: shift._id,
+        dateOfJoining: new Date('2026-01-01T00:00:00.000Z'),
+      });
+      const targetEmpB2 = await factory.createEmployee({
         branchId: branchB._id,
         shiftId: shift._id,
         dateOfJoining: new Date('2026-01-01T00:00:00.000Z'),
@@ -968,8 +1177,14 @@ describe('Attendance Off-Day, Overnight Anchor, HR Resolution & Payroll Blocker 
         shift,
         status: AttendanceStatus.ABSENT,
       });
-      const attEmpB = await factory.createAttendance({
-        employeeId: targetEmpB._id,
+      const attEmpB1 = await factory.createAttendance({
+        employeeId: targetEmpB1._id,
+        attendanceDate: '2026-12-10',
+        shift,
+        status: AttendanceStatus.ABSENT,
+      });
+      const attEmpB2 = await factory.createAttendance({
+        employeeId: targetEmpB2._id,
         attendanceDate: '2026-12-10',
         shift,
         status: AttendanceStatus.ABSENT,
@@ -987,89 +1202,132 @@ describe('Attendance Off-Day, Overnight Anchor, HR Resolution & Payroll Blocker 
         status: AttendanceStatus.ABSENT,
       });
 
-      // A. Branch-scoped HR resolves Branch A employee with omitted branchId -> succeeds
-      const resolvedA = await attendanceService.resolveAttendanceRecord(
-        attEmpA._id,
-        branchHrUser._id,
-        {
-          checkInTime: '2026-12-10T09:30:00+05:30',
-          checkOutTime: '2026-12-10T18:30:00+05:30',
-          reason: `${runTag} Branch HR resolves own branch employee`,
-        },
-        { ipAddress: '10.0.0.10', userAgent: 'JestRealDb/1.0' },
+      const validBody = {
+        checkInTime: '2026-12-10T09:30:00+05:30',
+        checkOutTime: '2026-12-10T18:30:00+05:30',
+        reason: `${runTag} HTTP RBAC verification resolution`,
+      };
+
+      // 1. HTTP Unauthenticated -> 401; Employee without ATTENDANCE_EDIT -> 403 PermissionsGuard
+      await request(app!.getHttpServer())
+        .patch(`/api/v1/attendance/${attEmpA._id.toString()}/resolve`)
+        .send(validBody)
+        .expect(HttpStatus.UNAUTHORIZED);
+
+      await request(app!.getHttpServer())
+        .patch(`/api/v1/attendance/${attEmpA._id.toString()}/resolve`)
+        .set('Cookie', plainEmpUser.cookie)
+        .send(validBody)
+        .expect(HttpStatus.FORBIDDEN);
+
+      // 2. HTTP Branch HR (only attendance.edit) resolves Branch A employee (omitted branchId) -> 200 OK
+      await request(app!.getHttpServer())
+        .patch(`/api/v1/attendance/${attEmpA._id.toString()}/resolve`)
+        .set('Cookie', branchHr.cookie)
+        .send(validBody)
+        .expect(HttpStatus.OK);
+
+      // 3. HTTP Branch HR cross-branch (omitted or spoofed branchId) & own record -> 403 Forbidden
+      await request(app!.getHttpServer())
+        .patch(`/api/v1/attendance/${attEmpB1._id.toString()}/resolve`)
+        .set('Cookie', branchHr.cookie)
+        .send(validBody)
+        .expect(HttpStatus.FORBIDDEN);
+
+      await request(app!.getHttpServer())
+        .patch(`/api/v1/attendance/${attEmpB1._id.toString()}/resolve`)
+        .set('Cookie', branchHr.cookie)
+        .send({ ...validBody, branchId: branchB._id.toString() })
+        .expect(HttpStatus.FORBIDDEN);
+
+      await request(app!.getHttpServer())
+        .patch(`/api/v1/attendance/${attBranchHrSelf._id.toString()}/resolve`)
+        .set('Cookie', branchHr.cookie)
+        .send(validBody)
+        .expect(HttpStatus.FORBIDDEN);
+
+      // 4. HTTP Multi-role user with hr_manager/hr key WITHOUT attendance.resolve_all -> 403 Forbidden cross-branch
+      await request(app!.getHttpServer())
+        .patch(`/api/v1/attendance/${attEmpB1._id.toString()}/resolve`)
+        .set('Cookie', multiRoleUnprivHr.cookie)
+        .send(validBody)
+        .expect(HttpStatus.FORBIDDEN);
+
+      // 5. HTTP Inactive role holding attendance.resolve_all -> 403 Forbidden cross-branch
+      await request(app!.getHttpServer())
+        .patch(`/api/v1/attendance/${attEmpB1._id.toString()}/resolve`)
+        .set('Cookie', inactiveGlobalUser.cookie)
+        .send(validBody)
+        .expect(HttpStatus.FORBIDDEN);
+
+      // 6. HTTP Global HR with explicit attendance.resolve_all resolves Branch B -> 200 OK; own record -> 403
+      await request(app!.getHttpServer())
+        .patch(`/api/v1/attendance/${attEmpB1._id.toString()}/resolve`)
+        .set('Cookie', globalHr.cookie)
+        .send(validBody)
+        .expect(HttpStatus.OK);
+
+      await request(app!.getHttpServer())
+        .patch(`/api/v1/attendance/${attGlobalHrSelf._id.toString()}/resolve`)
+        .set('Cookie', globalHr.cookie)
+        .send(validBody)
+        .expect(HttpStatus.FORBIDDEN);
+
+      // 7. Live revocation: remove attendance.resolve_all role from globalHr user -> next HTTP request fails 403
+      await userModel.updateOne(
+        { _id: globalHr.user._id },
+        { $set: { roleIds: [branchHrRole._id] } },
       );
-      expect(resolvedA.status).toBe(AttendanceStatus.PRESENT);
+      await request(app!.getHttpServer())
+        .patch(`/api/v1/attendance/${attEmpB2._id.toString()}/resolve`)
+        .set('Cookie', globalHr.cookie)
+        .send(validBody)
+        .expect(HttpStatus.FORBIDDEN);
 
-      // B. Branch-scoped HR CANNOT resolve Branch B employee when branchId is omitted -> 403
-      await expect(
-        attendanceService.resolveAttendanceRecord(
-          attEmpB._id,
-          branchHrUser._id,
-          {
-            checkInTime: '2026-12-10T09:30:00+05:30',
-            checkOutTime: '2026-12-10T18:30:00+05:30',
-            reason: `${runTag} Cross-branch without branchId`,
-          },
-          { ipAddress: '10.0.0.10', userAgent: 'JestRealDb/1.0' },
-        ),
-      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      // 8. HTTP Super Admin resolves Branch B -> 200 OK
+      await request(app!.getHttpServer())
+        .patch(`/api/v1/attendance/${attEmpB2._id.toString()}/resolve`)
+        .set('Cookie', superAdmin.cookie)
+        .send(validBody)
+        .expect(HttpStatus.OK);
 
-      // C. Branch-scoped HR CANNOT spoof dto.branchId = branchB -> 403
-      await expect(
-        attendanceService.resolveAttendanceRecord(
-          attEmpB._id,
-          branchHrUser._id,
-          {
-            checkInTime: '2026-12-10T09:30:00+05:30',
-            checkOutTime: '2026-12-10T18:30:00+05:30',
-            branchId: branchB._id.toString(),
-            reason: `${runTag} Cross-branch spoofed branchId`,
-          },
-          { ipAddress: '10.0.0.10', userAgent: 'JestRealDb/1.0' },
-        ),
-      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      // 9. HTTP RolesController blocks non-Super-Admin from creating or adding attendance.resolve_all -> 403
+      await request(app!.getHttpServer())
+        .post('/api/v1/roles')
+        .set('Cookie', roleAdminActor.cookie)
+        .send({
+          name: `${runTag} Escalated Role`,
+          key: `escalated-${runTag.toLowerCase()}`,
+          permissionIds: [
+            editPerm._id.toString(),
+            resolveAllPerm._id.toString(),
+          ],
+        })
+        .expect(HttpStatus.FORBIDDEN);
 
-      // D. Branch-scoped HR CANNOT resolve own attendance -> 403
-      await expect(
-        attendanceService.resolveAttendanceRecord(
-          attBranchHrSelf._id,
-          branchHrUser._id,
-          {
-            checkInTime: '2026-12-10T09:30:00+05:30',
-            checkOutTime: '2026-12-10T18:30:00+05:30',
-            reason: `${runTag} Branch HR self resolve attempt`,
-          },
-          { ipAddress: '10.0.0.10', userAgent: 'JestRealDb/1.0' },
-        ),
-      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      await request(app!.getHttpServer())
+        .patch(`/api/v1/roles/${branchHrRole._id.toString()}/permissions`)
+        .set('Cookie', roleAdminActor.cookie)
+        .send({ addPermissionIds: [resolveAllPerm._id.toString()] })
+        .expect(HttpStatus.FORBIDDEN);
 
-      // E. Global HR Manager CAN resolve Branch B employee with branchId omitted -> succeeds
-      const resolvedBByGlobalHr =
-        await attendanceService.resolveAttendanceRecord(
-          attEmpB._id,
-          globalHrUser._id,
-          {
-            checkInTime: '2026-12-10T09:30:00+05:30',
-            checkOutTime: '2026-12-10T18:30:00+05:30',
-            reason: `${runTag} Global HR cross-branch resolution`,
-          },
-          { ipAddress: '10.0.0.11', userAgent: 'JestRealDb/1.0' },
-        );
-      expect(resolvedBByGlobalHr.status).toBe(AttendanceStatus.PRESENT);
-
-      // F. Global HR Manager CANNOT resolve their own attendance record -> 403 & DB untouched
-      await expect(
-        attendanceService.resolveAttendanceRecord(
-          attGlobalHrSelf._id,
-          globalHrUser._id,
-          {
-            checkInTime: '2026-12-10T09:30:00+05:30',
-            checkOutTime: '2026-12-10T18:30:00+05:30',
-            reason: `${runTag} Global HR self resolve attempt`,
-          },
-          { ipAddress: '10.0.0.11', userAgent: 'JestRealDb/1.0' },
-        ),
-      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      // 10. HTTP Super Admin CAN create a role holding attendance.resolve_all -> 201 Created
+      const saCreatedRes = await request(app!.getHttpServer())
+        .post('/api/v1/roles')
+        .set('Cookie', superAdmin.cookie)
+        .send({
+          name: `${runTag} Authorized Global HR`,
+          key: `auth-global-${runTag.toLowerCase()}`,
+          permissionIds: [
+            editPerm._id.toString(),
+            resolveAllPerm._id.toString(),
+          ],
+        })
+        .expect(HttpStatus.CREATED);
+      const createdRoleBody = saCreatedRes.body as { id?: string } | undefined;
+      if (createdRoleBody?.id) {
+        createdRoleIds.push(new Types.ObjectId(createdRoleBody.id));
+      }
 
       const selfDocAfter = await models.attendanceModel
         .findById(attGlobalHrSelf._id)

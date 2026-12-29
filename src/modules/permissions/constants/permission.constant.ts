@@ -35,6 +35,8 @@ export enum PermissionAction {
   MANAGE = 'manage',
   /** Override guarded pricing limits (floor / maximum discount thresholds) */
   OVERRIDE = 'override',
+  /** Resolve attendance records across all branches (organization-wide HR authority) */
+  RESOLVE_ALL = 'resolve_all',
 }
 
 export enum PermissionModule {
@@ -291,6 +293,10 @@ export const PermissionKeys = {
   ATTENDANCE_EXPORT: PermissionKey.of(
     PermissionModule.ATTENDANCE,
     PermissionAction.EXPORT,
+  ),
+  ATTENDANCE_RESOLVE_ALL: PermissionKey.of(
+    PermissionModule.ATTENDANCE,
+    PermissionAction.RESOLVE_ALL,
   ),
 
   // Leaves (Legacy / Broad)
@@ -918,3 +924,11 @@ export const PermissionKeys = {
  * `hasCrmAccess` via explicit CRM modules (`leads`, `deals`, `sales.reports`, etc.).
  */
 export const CRM_PERMISSION_KEYS: ReadonlySet<string> = new Set<string>([]);
+
+/**
+ * Canonical catalog descriptions for security-sensitive permissions seeded into MongoDB.
+ */
+export const PERMISSION_DESCRIPTIONS: Readonly<Record<string, string>> = {
+  'attendance.resolve_all':
+    'Resolve eligible attendance records across all organization branches (protected: Super Admin delegation only)',
+};

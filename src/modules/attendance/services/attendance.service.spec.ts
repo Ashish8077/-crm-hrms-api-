@@ -8987,7 +8987,10 @@ describe('AttendanceService', () => {
               name: 'HR Manager',
             },
           ],
-          permissions: [PermissionKeys.ATTENDANCE_EDIT],
+          permissions: [
+            PermissionKeys.ATTENDANCE_EDIT,
+            PermissionKeys.ATTENDANCE_RESOLVE_ALL,
+          ],
           access: {
             hasCrmAccess: false,
             hasHrmsAccess: true,
@@ -9171,7 +9174,10 @@ describe('AttendanceService', () => {
               name: 'HR Manager',
             },
           ],
-          permissions: [PermissionKeys.ATTENDANCE_EDIT],
+          permissions: [
+            PermissionKeys.ATTENDANCE_EDIT,
+            PermissionKeys.ATTENDANCE_RESOLVE_ALL,
+          ],
           access: {
             hasCrmAccess: false,
             hasHrmsAccess: true,
@@ -13450,7 +13456,10 @@ describe('AttendanceService', () => {
           name: 'HR Manager',
         },
       ],
-      permissions: [PermissionKeys.ATTENDANCE_EDIT],
+      permissions: [
+        PermissionKeys.ATTENDANCE_EDIT,
+        PermissionKeys.ATTENDANCE_RESOLVE_ALL,
+      ],
       access: {
         hasCrmAccess: false,
         hasHrmsAccess: true,
@@ -14076,8 +14085,7 @@ describe('AttendanceService', () => {
           _id: new Types.ObjectId(),
           employeeId: branchHrEmployee._id,
         });
-
-        // 1. Branch-scoped HR with omitted branchId resolves employee in SAME branch (branchA)
+        // 1. Branch-scoped HR (branchA) with omitted branchId CAN resolve employee in branchA
         authorizationService.resolveUserAuthContextByUserId.mockResolvedValue(
           branchScopedHrAuthCtx,
         );
@@ -14153,11 +14161,11 @@ describe('AttendanceService', () => {
           ),
         ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
 
-        // 5. Global HR admin (hr-manager / super-admin / admin / hr) CAN resolve branchB with omitted branchId
+        // 5. Global HR with explicit attendance.resolve_all CAN resolve branchB with omitted branchId
         authorizationService.resolveUserAuthContextByUserId.mockResolvedValue(
           globalHrAuthCtx,
         );
-        employeeRepo.findByUserId.mockResolvedValue(branchHrEmployee); // assigned to branchA, but holds global HR role
+        employeeRepo.findByUserId.mockResolvedValue(branchHrEmployee); // assigned to branchA, but holds attendance.resolve_all
         attendanceRepo.findById.mockResolvedValueOnce(absentTargetB);
         employeeRepo.findById.mockResolvedValueOnce(branchBTargetEmployee);
         branchRepo.findById.mockResolvedValueOnce({
@@ -14183,7 +14191,123 @@ describe('AttendanceService', () => {
         );
         expect(globalCrossBranchRes.status).toBe(AttendanceStatus.PRESENT);
 
-        // 6. Global HR admin CANNOT resolve their OWN attendance record -> 403 Forbidden
+        // 6. Custom/legacy role keys (hr_manager, hr, admin) & multi-role WITHOUT attendance.resolve_all CANNOT resolve cross-branch -> 403
+        for (const unprivilegedGlobalKey of ['hr_manager', 'hr', 'admin']) {
+          authorizationService.resolveUserAuthContextByUserId.mockResolvedValueOnce(
+            {
+              roles: [
+                {
+                  id: new Types.ObjectId().toString(),
+                  key: 'branch-hr',
+                  name: 'Branch HR',
+                },
+                {
+                  id: new Types.ObjectId().toString(),
+                  key: unprivilegedGlobalKey,
+                  name: unprivilegedGlobalKey,
+                },
+              ],
+              permissions: [PermissionKeys.ATTENDANCE_EDIT],
+              access: {
+                hasCrmAccess: false,
+                hasHrmsAccess: true,
+                defaultRoute: '/hrms',
+              },
+            },
+          );
+          attendanceRepo.findById.mockResolvedValueOnce(absentTargetB);
+          employeeRepo.findById.mockResolvedValueOnce(branchBTargetEmployee);
+          await expect(
+            service.resolveAttendanceRecord(
+              absentTargetB._id,
+              branchHrUserId,
+              {
+                checkInTime: '2026-12-05T09:30:00+05:30',
+                checkOutTime: '2026-12-05T18:30:00+05:30',
+                reason: `Key ${unprivilegedGlobalKey} without attendance.resolve_all`,
+              },
+              clientMetadata,
+            ),
+          ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+        }
+
+        // 7. Spoofed wildcard '*' WITHOUT SystemRole.SUPER_ADMIN role key CANNOT resolve cross-branch -> 403
+        authorizationService.resolveUserAuthContextByUserId.mockResolvedValueOnce(
+          {
+            roles: [
+              {
+                id: new Types.ObjectId().toString(),
+                key: 'custom-role',
+                name: 'Custom Role',
+              },
+            ],
+            permissions: ['*'],
+            access: {
+              hasCrmAccess: false,
+              hasHrmsAccess: true,
+              defaultRoute: '/hrms',
+            },
+          },
+        );
+        attendanceRepo.findById.mockResolvedValueOnce(absentTargetB);
+        employeeRepo.findById.mockResolvedValueOnce(branchBTargetEmployee);
+        await expect(
+          service.resolveAttendanceRecord(
+            absentTargetB._id,
+            branchHrUserId,
+            {
+              checkInTime: '2026-12-05T09:30:00+05:30',
+              checkOutTime: '2026-12-05T18:30:00+05:30',
+              reason: 'Spoofed wildcard without super-admin role must fail',
+            },
+            clientMetadata,
+          ),
+        ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+        // 8. Protected Super Admin (SystemRole.SUPER_ADMIN + '*') CAN resolve branchB across branches
+        authorizationService.resolveUserAuthContextByUserId.mockResolvedValueOnce(
+          {
+            roles: [
+              {
+                id: new Types.ObjectId().toString(),
+                key: SystemRole.SUPER_ADMIN,
+                name: 'Super Admin',
+              },
+            ],
+            permissions: ['*'],
+            access: {
+              hasCrmAccess: true,
+              hasHrmsAccess: true,
+              defaultRoute: null,
+            },
+          },
+        );
+        attendanceRepo.findById.mockResolvedValueOnce(absentTargetB);
+        employeeRepo.findById.mockResolvedValueOnce(branchBTargetEmployee);
+        branchRepo.findById.mockResolvedValueOnce({
+          _id: branchB,
+          timezone: 'Asia/Kolkata',
+        } as never);
+        attendanceRepo.resolveRecordAtomically.mockImplementationOnce(
+          (_id, _allowed, data) =>
+            Promise.resolve({
+              ...absentTargetB,
+              ...(data as Partial<AttendanceLean>),
+            }),
+        );
+        const superAdminCrossRes = await service.resolveAttendanceRecord(
+          absentTargetB._id,
+          branchHrUserId,
+          {
+            checkInTime: '2026-12-05T09:30:00+05:30',
+            checkOutTime: '2026-12-05T18:30:00+05:30',
+            reason: 'Super Admin cross-branch resolution',
+          },
+          clientMetadata,
+        );
+        expect(superAdminCrossRes.status).toBe(AttendanceStatus.PRESENT);
+
+        // 9. Global HR / Super Admin CANNOT resolve their OWN attendance record -> 403 Forbidden
         attendanceRepo.findById.mockResolvedValueOnce(hrOwnAbsent);
         employeeRepo.findById.mockResolvedValueOnce(branchHrEmployee);
         await expect(
@@ -14369,7 +14493,10 @@ describe('AttendanceService', () => {
               name: 'HR Manager',
             },
           ],
-          permissions: [PermissionKeys.ATTENDANCE_EDIT],
+          permissions: [
+            PermissionKeys.ATTENDANCE_EDIT,
+            PermissionKeys.ATTENDANCE_RESOLVE_ALL,
+          ],
           access: {
             hasCrmAccess: false,
             hasHrmsAccess: true,

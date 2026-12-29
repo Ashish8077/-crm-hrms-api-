@@ -117,7 +117,7 @@ import { PaginatedResult } from '../../../common/pagination/types/pagination.typ
 import { buildPaginationMeta } from '../../../common/pagination/pagination.util';
 import {
   AuthorizationService,
-  hasGlobalHrAdminAuthority,
+  hasGlobalAttendanceResolutionAuthority,
 } from '../../authorization/authorization.service';
 import { PermissionKeys } from '../../permissions/constants/permission.constant';
 import { ManagerTeamAttendanceCategory } from '../../dashboard/dto/manager-team-attendance-query.dto';
@@ -5886,11 +5886,11 @@ export class AttendanceService {
             actorId,
           )
         : null;
-    const isGlobalHrAdmin = actorAuthContext
-      ? hasGlobalHrAdminAuthority(actorAuthContext)
+    const canResolveAllBranches = actorAuthContext
+      ? hasGlobalAttendanceResolutionAuthority(actorAuthContext)
       : false;
 
-    if (!isGlobalHrAdmin) {
+    if (!canResolveAllBranches) {
       const actorHasActiveBranch = Boolean(
         actorEmployee &&
         !actorEmployee.deletedAt &&
@@ -5900,7 +5900,7 @@ export class AttendanceService {
       if (!actorHasActiveBranch) {
         throw new AppError(
           ErrorCode.FORBIDDEN,
-          'Authorized branch assignment or global HR administrator access is required to resolve attendance records.',
+          'Authorized branch assignment or explicit global attendance resolution permission (attendance.resolve_all) is required to resolve attendance records.',
           HttpStatus.FORBIDDEN,
         );
       }
@@ -5930,7 +5930,7 @@ export class AttendanceService {
       }
 
       if (
-        !isGlobalHrAdmin &&
+        !canResolveAllBranches &&
         actorEmployee?.branchId?.toString() !== requestedBranchId.toString()
       ) {
         throw new AppError(

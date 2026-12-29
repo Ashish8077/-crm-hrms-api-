@@ -2,6 +2,7 @@ import { Logger } from '@nestjs/common';
 import { Model } from 'mongoose';
 import { Permission } from '../../../modules/permissions/schemas/permission.schema';
 import {
+  PERMISSION_DESCRIPTIONS,
   PermissionAction,
   PermissionModule,
 } from '../../../modules/permissions/constants/permission.constant';
@@ -35,6 +36,7 @@ const {
   IMPORT,
   MANAGE,
   OVERRIDE,
+  RESOLVE_ALL,
   MANAGER_APPROVE,
   HR_APPROVE,
   REIMBURSE,
@@ -95,7 +97,7 @@ export const PERMISSION_CATALOG: Record<PermissionModule, PermissionAction[]> =
 
     // ── HR ───────────────────────────────────────────────────────────
     [M.EMPLOYEES]: [VIEW, CREATE, EDIT, DELETE, EXPORT, ASSIGN, TRANSFER],
-    [M.ATTENDANCE]: [VIEW, CREATE, EDIT, DELETE, APPROVE, EXPORT],
+    [M.ATTENDANCE]: [VIEW, CREATE, EDIT, DELETE, APPROVE, EXPORT, RESOLVE_ALL],
     [M.LEAVES]: [VIEW, CREATE, EDIT, DELETE, APPROVE, EXPORT],
     [M.LEAVE_TYPES]: [VIEW, CREATE, EDIT, DELETE],
     [M.HOLIDAYS]: [VIEW, CREATE, EDIT, DELETE],
@@ -212,10 +214,13 @@ export class PermissionSeed {
 
     for (const [module, actions] of Object.entries(PERMISSION_CATALOG)) {
       for (const action of actions) {
+        const key = `${module}.${action}`;
+        const description = PERMISSION_DESCRIPTIONS[key];
         permissions.push({
           module,
           action,
-          key: `${module}.${action}`,
+          key,
+          ...(description ? { description } : {}),
           isActive: true,
         });
       }
