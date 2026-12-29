@@ -1557,6 +1557,33 @@ export class TasksService {
       userAgent: null,
     });
 
+    if (modifiedCount > 0 && this.taskAutomationService) {
+      let summaryTitle = `${modifiedCount} Tasks Bulk Assigned`;
+      if (
+        modifiedCount === 1 &&
+        typeof this.taskModel?.findById === 'function'
+      ) {
+        const singleTask = await this.taskModel
+          .findById(uniqueTaskIds[0])
+          .select('title')
+          .lean()
+          .exec()
+          .catch(() => null);
+        if (singleTask?.title) {
+          summaryTitle = singleTask.title;
+        }
+      }
+      await this.taskAutomationService
+        .notifyTaskAssigned({
+          taskId: uniqueTaskIds[0],
+          taskTitle: summaryTitle,
+          newAssigneeId: targetAssigneeId,
+          assignedById: user.userId,
+          reason: dto.reason,
+        })
+        .catch(() => undefined);
+    }
+
     await this.bumpAnalyticsEpoch();
     return { modifiedCount };
   }

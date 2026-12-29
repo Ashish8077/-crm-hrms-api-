@@ -1,4 +1,4 @@
-import { HttpStatus, Injectable, Logger } from '@nestjs/common';
+import { HttpStatus, Injectable, Logger, Optional } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { ClientSession, Connection, Types } from 'mongoose';
 import {
@@ -9,6 +9,9 @@ import {
   AuditAction,
   AuditTargetModel,
 } from '../../audit-logs/constants/audit-log.constant';
+import { CrmNotificationsService } from '../../dashboard/services/crm-notifications.service';
+import { NotificationCategory } from '../../tasks/schemas/activity-notification.schema';
+import { PermissionKeys } from '../../permissions/constants/permission.constant';
 import { PayrollSettingsRepository } from '../../payroll-configuration/repositories/payroll-settings.repository';
 import {
   PayrollPeriodStatus,
@@ -98,6 +101,8 @@ export class PayrollProcessingService {
     private readonly componentResolver: SalaryComponentResolver,
     private readonly calculationService: PayrollCalculationService,
     private readonly auditLogsService: AuditLogsService,
+    @Optional()
+    private readonly crmNotificationsService?: CrmNotificationsService,
   ) {}
 
   /**
@@ -923,6 +928,10 @@ export class PayrollProcessingService {
         }
       }
 
+      const statusHolder: { value: PayrollProcessingStatus } = {
+        value: PayrollProcessingStatus.COMPLETED,
+      };
+
       await this.runInTransaction(async (session) => {
         const lockHeld = await this.payrollPeriodRepository.touchActiveRunLock(
           { periodId, runId, now: new Date() },
@@ -1016,7 +1025,33 @@ export class PayrollProcessingService {
           },
           session,
         );
+
+        statusHolder.value = finalStatus;
       });
+
+      if (this.crmNotificationsService) {
+        const recipients =
+          await this.crmNotificationsService.resolveActiveUserIdsByPermissions([
+            PermissionKeys.PAYROLL_PERIODS_APPROVE,
+            PermissionKeys.PAYROLL_CALCULATIONS_VIEW,
+          ]);
+        const finalStatusLabel = statusHolder.value;
+        await this.crmNotificationsService.notifyManyUsersSafe(recipients, {
+          actorUserId: actorId,
+          category: NotificationCategory.PAYROLL_PERIOD_UPDATED,
+          title:
+            finalStatusLabel === PayrollProcessingStatus.COMPLETED
+              ? `Payroll Processing Completed (${lockedPeriod!.periodCode})`
+              : `Payroll Processing Finished (${lockedPeriod!.periodCode})`,
+          message:
+            finalStatusLabel === PayrollProcessingStatus.COMPLETED
+              ? `Payroll calculation for ${lockedPeriod!.periodCode} completed (${successfulEmployees}/${totalEligibleEmployees} processed) and is ready for approval.`
+              : `Payroll calculation for ${lockedPeriod!.periodCode} finished with status ${finalStatusLabel} (${successfulEmployees}/${totalEligibleEmployees} succeeded).`,
+          entityType: 'PayrollPeriod',
+          entityId: periodId,
+          idempotencyKey: `payroll:proc:${periodId.toString()}:${runId}:${finalStatusLabel}`,
+        });
+      }
 
       return this.getProcessingStatus(periodId);
     } catch (error: unknown) {
@@ -1069,6 +1104,23 @@ export class PayrollProcessingService {
           );
         }
       }).catch(() => undefined);
+
+      if (this.crmNotificationsService) {
+        const recipients =
+          await this.crmNotificationsService.resolveActiveUserIdsByPermissions([
+            PermissionKeys.PAYROLL_PERIODS_APPROVE,
+            PermissionKeys.PAYROLL_CALCULATIONS_VIEW,
+          ]);
+        await this.crmNotificationsService.notifyManyUsersSafe(recipients, {
+          actorUserId: actorId,
+          category: NotificationCategory.PAYROLL_PERIOD_UPDATED,
+          title: `Payroll Processing Failed (${lockedPeriod!.periodCode})`,
+          message: `Payroll processing run for period ${lockedPeriod!.periodCode} failed and requires attention.`,
+          entityType: 'PayrollPeriod',
+          entityId: periodId,
+          idempotencyKey: `payroll:proc:${periodId.toString()}:${runId}:FAILED`,
+        });
+      }
 
       throw error;
     }

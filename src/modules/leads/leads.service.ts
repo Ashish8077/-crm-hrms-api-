@@ -121,7 +121,7 @@ export class LeadsService {
     private readonly redisService?: RedisService,
     @Optional()
     private readonly crmNotificationsService?: CrmNotificationsService,
-  ) {}
+  ) { }
 
   private async bumpAnalyticsEpoch(): Promise<void> {
     try {
@@ -268,9 +268,9 @@ export class LeadsService {
     );
     const duplicate = hasDuplicateLookupKey
       ? await this.leadRepository.checkDuplicate(
-          dto.email ?? undefined,
-          dto.phone ?? undefined,
-        )
+        dto.email ?? undefined,
+        dto.phone ?? undefined,
+      )
       : null;
     if (duplicate) {
       const canSeeDuplicate = this.isRecordAccessibleInScope(
@@ -283,10 +283,10 @@ export class LeadsService {
         HttpStatus.CONFLICT,
         canSeeDuplicate
           ? {
-              duplicateId: duplicate._id.toString(),
-              email: duplicate.email,
-              phone: duplicate.phone,
-            }
+            duplicateId: duplicate._id.toString(),
+            email: duplicate.email,
+            phone: duplicate.phone,
+          }
           : undefined,
       );
     }
@@ -300,9 +300,9 @@ export class LeadsService {
     const normalizedDto: CreateLeadDto =
       resolvedOwnerId !== undefined
         ? {
-            ...dto,
-            ownerId: resolvedOwnerId ? resolvedOwnerId.toString() : undefined,
-          }
+          ...dto,
+          ownerId: resolvedOwnerId ? resolvedOwnerId.toString() : undefined,
+        }
         : dto;
 
     const session = await this.connection.startSession();
@@ -351,6 +351,21 @@ export class LeadsService {
     }
 
     await this.bumpAnalyticsEpoch();
+    if (result!.ownerId && !result!.ownerId.equals(actorId)) {
+      const leadLabel = this.formatLeadLabel(result!);
+      const contactDetail = result!.email || result!.phone;
+      await this.crmNotificationsService?.notifyUserSafe({
+        recipientUserId: result!.ownerId,
+        actorUserId: actorId,
+        category: NotificationCategory.LEAD_ASSIGNED,
+        title: `Lead Assigned: ${leadLabel}`,
+        message: contactDetail
+          ? `A lead (${contactDetail}) has been assigned to you.`
+          : 'A lead has been assigned to you.',
+        entityType: 'Lead',
+        entityId: result!._id,
+      });
+    }
     return LeadMapper.toResponse(result!);
   }
 
@@ -998,10 +1013,10 @@ export class LeadsService {
     const existingDuplicate =
       deletedLead.email || deletedLead.phone
         ? await this.leadRepository.checkDuplicate(
-            deletedLead.email ?? undefined,
-            deletedLead.phone ?? undefined,
-            id,
-          )
+          deletedLead.email ?? undefined,
+          deletedLead.phone ?? undefined,
+          id,
+        )
         : null;
     if (existingDuplicate) {
       throw new AppError(
@@ -1066,9 +1081,9 @@ export class LeadsService {
     );
     const duplicate = hasDuplicateLookupKey
       ? await this.leadRepository.checkDuplicate(
-          dto.email ?? undefined,
-          dto.phone ?? undefined,
-        )
+        dto.email ?? undefined,
+        dto.phone ?? undefined,
+      )
       : null;
     if (!duplicate) {
       return {
@@ -2299,9 +2314,9 @@ export class LeadsService {
       contact: txResult.contactSummary,
       deal: txResult.dealSummary
         ? {
-            ...txResult.dealSummary,
-            amount: scope.canViewFinancial ? txResult.dealSummary.amount : 0,
-          }
+          ...txResult.dealSummary,
+          amount: scope.canViewFinancial ? txResult.dealSummary.amount : 0,
+        }
         : null,
     };
   }

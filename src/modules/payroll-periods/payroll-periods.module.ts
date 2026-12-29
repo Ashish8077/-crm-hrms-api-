@@ -18,6 +18,7 @@ import { AttendanceModule } from '../attendance/attendance.module';
 import { LeavesModule } from '../leaves/leaves.module';
 import { WorkSchedulesModule } from '../work-schedules/work-schedules.module';
 import { PayrollCalculationsModule } from '../payroll-calculations/payroll-calculations.module';
+import { DashboardCoreModule } from '../dashboard/dashboard-core.module';
 
 @Module({
   imports: [
@@ -33,6 +34,7 @@ import { PayrollCalculationsModule } from '../payroll-calculations/payroll-calcu
     forwardRef(() => LeavesModule),
     forwardRef(() => WorkSchedulesModule),
     forwardRef(() => PayrollCalculationsModule),
+    DashboardCoreModule,
   ],
   controllers: [PayrollPeriodsController],
   providers: [

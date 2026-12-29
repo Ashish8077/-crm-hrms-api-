@@ -1,4 +1,4 @@
-import { HttpStatus, Injectable, Logger } from '@nestjs/common';
+import { HttpStatus, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
 import { createHash } from 'crypto';
@@ -57,6 +57,8 @@ import {
 import { PayslipRepository } from '../repositories/payslip.repository';
 import { PayslipLean } from '../schemas/payslip.schema';
 import { PayslipPdfRendererService } from './payslip-pdf-renderer.service';
+import { CrmNotificationsService } from '../../dashboard/services/crm-notifications.service';
+import { NotificationCategory } from '../../tasks/schemas/activity-notification.schema';
 
 @Injectable()
 export class PayslipsService {
@@ -78,6 +80,8 @@ export class PayslipsService {
     private readonly failedStorageModel: Model<FailedStorageOperationDocument>,
     private readonly pdfRendererService: PayslipPdfRendererService,
     private readonly configService: ConfigService,
+    @Optional()
+    private readonly crmNotificationsService?: CrmNotificationsService,
   ) {}
 
   async generatePayslip(
@@ -278,6 +282,26 @@ export class PayslipsService {
         previousFileKey,
         clientMetadata?.requestId,
       );
+    }
+
+    if (this.crmNotificationsService) {
+      const empUserMap =
+        await this.crmNotificationsService.resolveEmployeeUserIds([employeeId]);
+      const empUserId = empUserMap.get(employeeId.toString());
+      if (empUserId) {
+        await this.crmNotificationsService.notifyUserSafe({
+          recipientUserId: empUserId,
+          actorUserId: actorId,
+          category: NotificationCategory.PAYSLIP_PUBLISHED,
+          title: isRegeneration
+            ? `Payslip Updated (${period.periodCode})`
+            : `Payslip Published (${period.periodCode})`,
+          message: `Your payslip for period ${period.periodCode} is ready to view and download.`,
+          entityType: 'Payslip',
+          entityId: persistedPayslip._id,
+          idempotencyKey: `payslip:${isRegeneration ? 'regen' : 'pub'}:${persistedPayslip._id.toString()}:v${record.calculationVersion}`,
+        });
+      }
     }
 
     return PayslipMapper.toResponseDto(persistedPayslip, record);

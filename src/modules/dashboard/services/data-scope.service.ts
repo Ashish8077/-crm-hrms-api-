@@ -704,4 +704,121 @@ export class DataScopeService {
       })
       .sort((a, b) => a.name.localeCompare(b.name));
   }
+
+  /**
+   * Resolves reporting-chain approvers for an owner, preferring the nearest
+   * active upline managers whose roles match `preferredRoleKeys` (in priority
+   * order) and falling back to active org-level role holders when no upline match exists.
+   */
+  async resolveReportingApproverUserIds(
+    ownerId: Types.ObjectId,
+    preferredRoleKeys: readonly string[],
+  ): Promise<Types.ObjectId[]> {
+    if (preferredRoleKeys.length === 0) return [];
+
+    const roles = await this.roleModel
+      .find({
+        key: { $in: [...preferredRoleKeys] },
+        isActive: true,
+      })
+      .select('_id key')
+      .lean()
+      .exec();
+    if (roles.length === 0) return [];
+
+    const roleIdToKey = new Map<string, string>();
+    for (const r of roles) {
+      roleIdToKey.set(r._id.toString(), r.key);
+    }
+    const matchingRoleIds = roles.map((r) => r._id);
+
+    const uplineCandidateIds: Types.ObjectId[] = [];
+    const visitedEmpIds = new Set<string>();
+    const ownerEmp = await this.employeeModel
+      .findOne({
+        userId: ownerId,
+        employmentStatus: { $in: ActiveEmploymentStatuses },
+        deletedAt: null,
+      })
+      .select('_id reportingManagerId')
+      .lean()
+      .exec();
+
+    let nextMgrEmpId = ownerEmp?.reportingManagerId
+      ? ownerEmp.reportingManagerId.toString()
+      : null;
+
+    for (let depth = 0; depth < 8 && nextMgrEmpId; depth++) {
+      if (visitedEmpIds.has(nextMgrEmpId)) break;
+      visitedEmpIds.add(nextMgrEmpId);
+
+      const mgrEmp = await this.employeeModel
+        .findOne({
+          _id: new Types.ObjectId(nextMgrEmpId),
+          employmentStatus: { $in: ActiveEmploymentStatuses },
+          deletedAt: null,
+        })
+        .select('_id userId reportingManagerId')
+        .lean()
+        .exec();
+      if (!mgrEmp) break;
+
+      if (mgrEmp.userId && !new Types.ObjectId(mgrEmp.userId).equals(ownerId)) {
+        uplineCandidateIds.push(new Types.ObjectId(mgrEmp.userId));
+      }
+      nextMgrEmpId = mgrEmp.reportingManagerId
+        ? mgrEmp.reportingManagerId.toString()
+        : null;
+    }
+
+    if (uplineCandidateIds.length > 0) {
+      const uplineUsers = await this.userModel
+        .find({
+          _id: { $in: uplineCandidateIds },
+          roleIds: { $in: matchingRoleIds },
+          status: UserStatus.ACTIVE,
+          deletedAt: null,
+        })
+        .select('_id')
+        .lean()
+        .exec();
+      if (uplineUsers.length > 0) {
+        const activeUplineSet = new Set(
+          uplineUsers.map((u) => u._id.toString()),
+        );
+        const ordered = uplineCandidateIds.filter((id) =>
+          activeUplineSet.has(id.toString()),
+        );
+        if (ordered.length > 0) return ordered.slice(0, 5);
+      }
+    }
+
+    const fallbackUsers = await this.userModel
+      .find({
+        _id: { $ne: ownerId },
+        roleIds: { $in: matchingRoleIds },
+        status: UserStatus.ACTIVE,
+        deletedAt: null,
+      })
+      .select('_id roleIds')
+      .limit(10)
+      .lean()
+      .exec();
+
+    const byRolePriority = fallbackUsers.sort((a, b) => {
+      const rank = (u: { roleIds?: Types.ObjectId[] }) => {
+        let best = preferredRoleKeys.length;
+        for (const rid of u.roleIds ?? []) {
+          const key = roleIdToKey.get(rid.toString());
+          if (!key) continue;
+          const idx = preferredRoleKeys.indexOf(key);
+          if (idx !== -1 && idx < best) best = idx;
+        }
+        return best;
+      };
+      return rank(a) - rank(b);
+    });
+
+    return byRolePriority.slice(0, 5).map((u) => new Types.ObjectId(u._id));
+  }
 }
