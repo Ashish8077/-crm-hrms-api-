@@ -40,6 +40,9 @@ export class HrTodayAttendanceDto {
   @ApiProperty({ example: 45 })
   onBreak!: number;
 
+  @ApiProperty({ example: 25 })
+  late!: number;
+
   @ApiProperty({ example: 35 })
   onLeave!: number;
 
@@ -172,4 +175,7 @@ export class HrDashboardResponseDto {
 
   @ApiProperty({ type: HrExpenseOverviewDto })
   expenseOverview!: HrExpenseOverviewDto;
+
+  @ApiProperty({ example: 6 })
+  pendingRegularizations!: number;
 }

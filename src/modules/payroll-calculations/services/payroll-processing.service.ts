@@ -680,6 +680,7 @@ export class PayrollProcessingService {
                 previousInvalidationReason:
                   existingRecord.invalidationReason ?? null,
                 input: {
+                  branchId: inputs.employee.branchId ?? null,
                   salaryAssignmentId: inputs.salaryAssignment._id,
                   salaryStructureId: inputs.salaryStructure._id,
                   calculationSnapshot: calculated.snapshot,
@@ -702,6 +703,7 @@ export class PayrollProcessingService {
             toCreate.push({
               payrollPeriodId: periodId,
               employeeId: emp._id,
+              branchId: inputs.employee.branchId ?? null,
               salaryAssignmentId: inputs.salaryAssignment._id,
               salaryStructureId: inputs.salaryStructure._id,
               calculationSnapshot: calculated.snapshot,

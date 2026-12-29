@@ -21,6 +21,7 @@ describe('HrDashboardService', () => {
 
   const mockAttendanceService = {
     getTodayOrgAttendanceSummary: jest.fn(),
+    getPendingOrgRegularizationCount: jest.fn(),
   };
 
   const mockLeavesService = {
@@ -72,6 +73,7 @@ describe('HrDashboardService', () => {
         present: 70,
         currentlyCheckedIn: 60,
         onBreak: 5,
+        late: 4,
         onLeave: 8,
         absentFinalized: 2,
         notCheckedIn: 18,
@@ -123,6 +125,9 @@ describe('HrDashboardService', () => {
       mockAttendanceService.getTodayOrgAttendanceSummary.mockResolvedValue(
         mockTodayAttendance,
       );
+      mockAttendanceService.getPendingOrgRegularizationCount.mockResolvedValue(
+        3,
+      );
       mockLeavesService.getLeaveOverviewSummary.mockResolvedValue(
         mockLeaveOverview,
       );
@@ -144,6 +149,9 @@ describe('HrDashboardService', () => {
       ).toHaveBeenCalledTimes(1);
       expect(
         mockAttendanceService.getTodayOrgAttendanceSummary,
+      ).toHaveBeenCalledTimes(1);
+      expect(
+        mockAttendanceService.getPendingOrgRegularizationCount,
       ).toHaveBeenCalledTimes(1);
       expect(mockLeavesService.getLeaveOverviewSummary).toHaveBeenCalledTimes(
         1,
@@ -173,6 +181,7 @@ describe('HrDashboardService', () => {
           totalEligibleEmployees: 98,
         },
         expenseOverview: mockExpenseOverview,
+        pendingRegularizations: 3,
       });
     });
 
@@ -191,10 +200,14 @@ describe('HrDashboardService', () => {
         present: 0,
         currentlyCheckedIn: 0,
         onBreak: 0,
+        late: 0,
         onLeave: 0,
         absentFinalized: 0,
         notCheckedIn: 0,
       });
+      mockAttendanceService.getPendingOrgRegularizationCount.mockResolvedValue(
+        0,
+      );
       mockLeavesService.getLeaveOverviewSummary.mockResolvedValue({
         pendingApprovals: 0,
         approvedThisMonth: 0,
@@ -253,10 +266,14 @@ describe('HrDashboardService', () => {
         present: 5,
         currentlyCheckedIn: 5,
         onBreak: 0,
+        late: 0,
         onLeave: 0,
         absentFinalized: 0,
         notCheckedIn: 0,
       });
+      mockAttendanceService.getPendingOrgRegularizationCount.mockResolvedValue(
+        0,
+      );
       mockLeavesService.getLeaveOverviewSummary.mockResolvedValue({
         pendingApprovals: 0,
         approvedThisMonth: 0,

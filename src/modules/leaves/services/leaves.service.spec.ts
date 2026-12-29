@@ -9539,6 +9539,150 @@ describe('LeavesService', () => {
       ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
     });
 
+    it('3.1b: allows linked and unlinked Global HR with granular LEAVE_REQUESTS_APPROVE/REJECT + org scope (without legacy LEAVES_APPROVE/EDIT) to approve and reject non-direct-report leaves', async () => {
+      const globalHrUserId = new Types.ObjectId();
+      const globalHrPerms = new Set<string>([
+        PermissionKeys.LEAVE_REQUESTS_VIEW,
+        PermissionKeys.LEAVE_REQUESTS_APPROVE,
+        PermissionKeys.LEAVE_REQUESTS_REJECT,
+      ]);
+
+      leaveRequestRepo.findById.mockResolvedValue(pendingRequest);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+      // Unlinked Global HR
+      employeeRepo.findByUserId.mockResolvedValue(null);
+      authorizationService.hasPermission.mockImplementation((_uid, perm) =>
+        Promise.resolve(globalHrPerms.has(perm)),
+      );
+      leaveRequestRepo.updateStatus.mockResolvedValue({
+        ...pendingRequest,
+        status: LeaveRequestStatus.APPROVED,
+      });
+      leaveBalanceRepo.debitApprovedBalance.mockResolvedValue({
+        ...mockBalance,
+        pendingDays: 0,
+        usedDays: 2,
+      });
+
+      const approved = await service.approveLeave(globalHrUserId, requestId, {
+        remarks: 'Approved by unlinked Global HR',
+      });
+      expect(approved.status).toBe(LeaveRequestStatus.APPROVED);
+
+      // Linked active Global HR rejecting non-direct report
+      const linkedHrEmp: EmployeeLean = {
+        ...mockManager,
+        _id: new Types.ObjectId(),
+        userId: globalHrUserId,
+      };
+      employeeRepo.findByUserId.mockResolvedValue(linkedHrEmp);
+      leaveRequestRepo.updateStatus.mockResolvedValue({
+        ...pendingRequest,
+        status: LeaveRequestStatus.REJECTED,
+        rejectionReason: 'Rejected by Global HR',
+      });
+      leaveBalanceRepo.releaseReservation.mockResolvedValue(mockBalance);
+
+      const rejected = await service.rejectLeave(globalHrUserId, requestId, {
+        reason: 'Rejected by Global HR',
+      });
+      expect(rejected.status).toBe(LeaveRequestStatus.REJECTED);
+    });
+
+    it('3.1c: enforces action-level separation and manager team-scope isolation in approveLeave and rejectLeave', async () => {
+      const hrUserId = new Types.ObjectId();
+      const otherManagerUserId = new Types.ObjectId();
+      const otherManager: EmployeeLean = {
+        ...mockManager,
+        _id: new Types.ObjectId(),
+        userId: otherManagerUserId,
+      };
+
+      leaveRequestRepo.findById.mockResolvedValue(pendingRequest);
+      employeeRepo.findById.mockResolvedValue(mockEmployee);
+
+      // Approve-only Global HR cannot reject non-direct report
+      employeeRepo.findByUserId.mockResolvedValue(null);
+      authorizationService.hasPermission.mockImplementation((_uid, perm) =>
+        Promise.resolve(
+          perm === PermissionKeys.LEAVE_REQUESTS_VIEW ||
+            perm === PermissionKeys.LEAVE_REQUESTS_APPROVE,
+        ),
+      );
+      await expect(
+        service.rejectLeave(hrUserId, requestId, { reason: 'No reject perm' }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      // Reject-only Global HR cannot approve non-direct report
+      authorizationService.hasPermission.mockImplementation((_uid, perm) =>
+        Promise.resolve(
+          perm === PermissionKeys.LEAVES_VIEW ||
+            perm === PermissionKeys.LEAVE_REQUESTS_REJECT,
+        ),
+      );
+      await expect(
+        service.approveLeave(hrUserId, requestId, {
+          remarks: 'No approve perm',
+        }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      // Read-only HR cannot approve or reject
+      authorizationService.hasPermission.mockImplementation((_uid, perm) =>
+        Promise.resolve(
+          perm === PermissionKeys.LEAVE_REQUESTS_VIEW ||
+            perm === PermissionKeys.LEAVES_VIEW,
+        ),
+      );
+      await expect(
+        service.approveLeave(hrUserId, requestId, { remarks: 'Read-only HR' }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      await expect(
+        service.rejectLeave(hrUserId, requestId, { reason: 'Read-only HR' }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      // Manager with all team-scoped permissions CANNOT override non-direct report
+      employeeRepo.findByUserId.mockResolvedValue(otherManager);
+      const teamManagerPerms = new Set<string>([
+        PermissionKeys.LEAVE_REQUESTS_APPROVE,
+        PermissionKeys.LEAVE_REQUESTS_REJECT,
+        PermissionKeys.LEAVE_REQUESTS_VIEW_TEAM,
+        PermissionKeys.LEAVE_REQUESTS_VIEW_PENDING_APPROVALS,
+        PermissionKeys.LEAVE_BALANCES_VIEW_TEAM,
+        PermissionKeys.LEAVE_BALANCES_VIEW_TEAM_TRANSACTIONS,
+      ]);
+      authorizationService.hasPermission.mockImplementation((_uid, perm) =>
+        Promise.resolve(teamManagerPerms.has(perm)),
+      );
+      await expect(
+        service.approveLeave(otherManagerUserId, requestId, {
+          remarks: 'Team manager non-direct report approve',
+        }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+      await expect(
+        service.rejectLeave(otherManagerUserId, requestId, {
+          reason: 'Team manager non-direct report reject',
+        }),
+      ).rejects.toMatchObject({ statusCode: HttpStatus.FORBIDDEN });
+
+      // Direct manager WITH those exact team-scoped permissions CAN approve own direct report
+      employeeRepo.findByUserId.mockResolvedValue(mockManager);
+      leaveRequestRepo.updateStatus.mockResolvedValue({
+        ...pendingRequest,
+        status: LeaveRequestStatus.APPROVED,
+      });
+      leaveBalanceRepo.debitApprovedBalance.mockResolvedValue({
+        ...mockBalance,
+        pendingDays: 0,
+        usedDays: 2,
+      });
+      const directApproval = await service.approveLeave(
+        managerUserId,
+        requestId,
+        { remarks: 'Direct manager approval' },
+      );
+      expect(directApproval.status).toBe(LeaveRequestStatus.APPROVED);
+    });
+
     it('3.2: processYearEndCarryForward paginates >1,000 employees and >100 leave types and reads balance inside transaction', async () => {
       const ltPage1 = Array.from({ length: 100 }, (_, i) => ({
         ...mockLeaveType,
@@ -9893,6 +10037,71 @@ describe('LeavesService', () => {
         1,
         20,
       );
+    });
+
+    it('skips findIdsByFilter when neither branchId nor departmentId is set and filters soft-deleted orphaned employee leaves (Batch 4)', async () => {
+      (employeeRepo.findIdsByFilter as jest.Mock).mockClear();
+      const activeEmpId = new Types.ObjectId();
+      const deletedEmpId = new Types.ObjectId();
+      const mockLeaves = [
+        {
+          _id: new Types.ObjectId(),
+          employeeId: activeEmpId,
+          startDate: '2026-08-05',
+          endDate: '2026-08-05',
+        },
+        {
+          _id: new Types.ObjectId(),
+          employeeId: deletedEmpId,
+          startDate: '2026-08-06',
+          endDate: '2026-08-06',
+        },
+      ];
+      leaveRequestRepo.findList.mockResolvedValue({
+        data: mockLeaves as never,
+        meta: {
+          page: 1,
+          limit: 5000,
+          total: 2,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
+      const prevFindSummaries = (
+        employeeRepo as unknown as { findSummariesByIds?: jest.Mock }
+      ).findSummariesByIds;
+      (
+        employeeRepo as unknown as { findSummariesByIds?: jest.Mock }
+      ).findSummariesByIds = jest.fn().mockResolvedValueOnce(
+        new Map([
+          [
+            activeEmpId.toString(),
+            {
+              _id: activeEmpId.toString(),
+              employeeCode: 'EMP-1',
+              firstName: 'Active',
+              lastName: 'User',
+            },
+          ],
+        ]),
+      );
+      holidayRepo.findApplicableHolidays.mockResolvedValue([]);
+
+      try {
+        const res = await service.getOrganizationCalendar({
+          startDate: '2026-08-01',
+          endDate: '2026-08-31',
+        });
+
+        expect(employeeRepo.findIdsByFilter).not.toHaveBeenCalled();
+        expect(res.leaves).toHaveLength(1);
+        expect(res.leaves[0].employee?.employeeCode).toBe('EMP-1');
+      } finally {
+        (
+          employeeRepo as unknown as { findSummariesByIds?: jest.Mock }
+        ).findSummariesByIds = prevFindSummaries;
+      }
     });
 
     it('blocks createHoliday, updateHoliday, and deleteHoliday overlapping a locked payroll period with 409 Conflict (Batch 4)', async () => {

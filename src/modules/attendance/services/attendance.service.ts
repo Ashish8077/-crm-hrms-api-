@@ -142,6 +142,21 @@ export interface EvaluatedTeamEmployeeAttendance {
   rowCategory: ManagerTeamAttendanceRowCategory;
 }
 
+/**
+ * Per-request memoization cache for a single `(now, targetDate)` summary batch.
+ * Never reuse across requests because `now`, `targetDate`, or shift snapshots may differ.
+ */
+interface ShiftSummaryEvaluationCache {
+  shiftContextCache: Map<
+    string,
+    Map<
+      ShiftSnapshotSource | null,
+      { empDate: string; shiftGraceReached: boolean }
+    >
+  >;
+  dateStringCache: Map<string, Map<number, string>>;
+}
+
 @Injectable()
 export class AttendanceService {
   private readonly logger = new Logger(AttendanceService.name);
@@ -1373,21 +1388,13 @@ export class AttendanceService {
    * Resolves the authoritative effective employment end date for an employee
    * taking into account status-specific lifecycle fields without assuming a fixed precedence.
    */
-  private getAuthoritativeEffectiveEndDate(
-    employee:
-      | EmployeeLean
-      | (EmployeeLean & {
-          lastWorkingDate?: Date;
-          resignationDate?: Date;
-          terminationDate?: Date;
-        }),
-  ): Date | undefined {
-    const emp = employee as {
-      employmentStatus?: EmploymentStatus;
-      lastWorkingDate?: Date;
-      resignationDate?: Date;
-      terminationDate?: Date;
-    };
+  private getAuthoritativeEffectiveEndDate(employee: {
+    employmentStatus?: EmploymentStatus;
+    lastWorkingDate?: Date | null;
+    resignationDate?: Date | null;
+    terminationDate?: Date | null;
+  }): Date | undefined {
+    const emp = employee;
 
     if (emp.employmentStatus === EmploymentStatus.TERMINATED) {
       // In termination, both terminationDate and lastWorkingDate represent authoritative bounds.
@@ -1397,7 +1404,12 @@ export class AttendanceService {
           ? emp.lastWorkingDate
           : emp.terminationDate;
       }
-      return emp.terminationDate ?? emp.lastWorkingDate ?? emp.resignationDate;
+      return (
+        emp.terminationDate ??
+        emp.lastWorkingDate ??
+        emp.resignationDate ??
+        undefined
+      );
     }
 
     if (
@@ -1406,11 +1418,21 @@ export class AttendanceService {
     ) {
       // In resignation/notice period, lastWorkingDate defines the completion of the notice period.
       // If lastWorkingDate is not explicitly set, fallback to resignationDate, then terminationDate.
-      return emp.lastWorkingDate ?? emp.resignationDate ?? emp.terminationDate;
+      return (
+        emp.lastWorkingDate ??
+        emp.resignationDate ??
+        emp.terminationDate ??
+        undefined
+      );
     }
 
     // For any other status (ACTIVE, PROBATION, etc.)
-    return emp.lastWorkingDate ?? emp.terminationDate ?? emp.resignationDate;
+    return (
+      emp.lastWorkingDate ??
+      emp.terminationDate ??
+      emp.resignationDate ??
+      undefined
+    );
   }
 
   /**
@@ -3043,49 +3065,88 @@ export class AttendanceService {
   }
 
   /**
+   * Resolves and authorizes the target employeeId for calendar/summary reads.
+   * Supports unlinked HR/Super Admin callers with ATTENDANCE_VIEW when query.employeeId is specified.
+   */
+  private async resolveTargetEmployeeIdForRead(
+    actorId: Types.ObjectId,
+    requestedEmployeeId: string | undefined,
+    forbiddenMessage: string,
+  ): Promise<Types.ObjectId> {
+    const currentEmployee = await this.employeeRepository.findByUserId(actorId);
+
+    if (!requestedEmployeeId) {
+      if (!currentEmployee) {
+        throw new AppError(
+          ErrorCode.RESOURCE_NOT_FOUND,
+          'Employee profile not found for authenticated user',
+          HttpStatus.NOT_FOUND,
+        );
+      }
+      return currentEmployee._id;
+    }
+
+    if (
+      currentEmployee &&
+      requestedEmployeeId === currentEmployee._id.toString()
+    ) {
+      return currentEmployee._id;
+    }
+
+    const hasViewPermission = await this.authorizationService.hasPermission(
+      actorId,
+      PermissionKeys.ATTENDANCE_VIEW,
+    );
+
+    if (!currentEmployee && !hasViewPermission) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        forbiddenMessage,
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    const targetEmployeeId = new Types.ObjectId(requestedEmployeeId);
+    const targetEmployee =
+      await this.employeeRepository.findById(targetEmployeeId);
+    if (!targetEmployee) {
+      throw new AppError(
+        ErrorCode.RESOURCE_NOT_FOUND,
+        'Target employee not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    const isManager = Boolean(
+      currentEmployee &&
+      targetEmployee.reportingManagerId &&
+      targetEmployee.reportingManagerId.toString() ===
+        currentEmployee._id.toString(),
+    );
+
+    if (!isManager && !hasViewPermission) {
+      throw new AppError(
+        ErrorCode.FORBIDDEN,
+        forbiddenMessage,
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    return targetEmployeeId;
+  }
+
+  /**
    * Calendar query with reporting manager and permission authorization checks.
    */
   async getCalendar(
     actorId: Types.ObjectId,
     query: AttendanceCalendarQueryDto,
   ): Promise<AttendanceResponse[]> {
-    const currentEmployee = await this.getEmployeeForUser(actorId);
-    let targetEmployeeId = currentEmployee._id;
-
-    if (
-      query.employeeId &&
-      query.employeeId !== currentEmployee._id.toString()
-    ) {
-      targetEmployeeId = new Types.ObjectId(query.employeeId);
-      const targetEmployee =
-        await this.employeeRepository.findById(targetEmployeeId);
-      if (!targetEmployee) {
-        throw new AppError(
-          ErrorCode.RESOURCE_NOT_FOUND,
-          'Target employee not found',
-          HttpStatus.NOT_FOUND,
-        );
-      }
-
-      // Check manager or permission authorization
-      const isManager =
-        targetEmployee.reportingManagerId &&
-        targetEmployee.reportingManagerId.toString() ===
-          currentEmployee._id.toString();
-
-      const hasViewPermission = await this.authorizationService.hasPermission(
-        actorId,
-        PermissionKeys.ATTENDANCE_VIEW,
-      );
-
-      if (!isManager && !hasViewPermission) {
-        throw new AppError(
-          ErrorCode.FORBIDDEN,
-          'Insufficient permission to view employee attendance calendar',
-          HttpStatus.FORBIDDEN,
-        );
-      }
-    }
+    const targetEmployeeId = await this.resolveTargetEmployeeIdForRead(
+      actorId,
+      query.employeeId,
+      'Insufficient permission to view employee attendance calendar',
+    );
 
     const records = await this.attendanceRepository.findCalendar(
       targetEmployeeId,
@@ -3108,42 +3169,11 @@ export class AttendanceService {
     actorId: Types.ObjectId,
     query: AttendanceSummaryQueryDto,
   ): Promise<MonthlyAttendanceSummary> {
-    const currentEmployee = await this.getEmployeeForUser(actorId);
-    let targetEmployeeId = currentEmployee._id;
-
-    if (
-      query.employeeId &&
-      query.employeeId !== currentEmployee._id.toString()
-    ) {
-      targetEmployeeId = new Types.ObjectId(query.employeeId);
-      const targetEmployee =
-        await this.employeeRepository.findById(targetEmployeeId);
-      if (!targetEmployee) {
-        throw new AppError(
-          ErrorCode.RESOURCE_NOT_FOUND,
-          'Target employee not found',
-          HttpStatus.NOT_FOUND,
-        );
-      }
-
-      const isManager =
-        targetEmployee.reportingManagerId &&
-        targetEmployee.reportingManagerId.toString() ===
-          currentEmployee._id.toString();
-
-      const hasViewPermission = await this.authorizationService.hasPermission(
-        actorId,
-        PermissionKeys.ATTENDANCE_VIEW,
-      );
-
-      if (!isManager && !hasViewPermission) {
-        throw new AppError(
-          ErrorCode.FORBIDDEN,
-          'Insufficient permission to view employee attendance summary',
-          HttpStatus.FORBIDDEN,
-        );
-      }
-    }
+    const targetEmployeeId = await this.resolveTargetEmployeeIdForRead(
+      actorId,
+      query.employeeId,
+      'Insufficient permission to view employee attendance summary',
+    );
 
     const monthStr = String(query.month).padStart(2, '0');
     const startDate = `${query.year}-${monthStr}-01`;
@@ -4423,7 +4453,7 @@ export class AttendanceService {
    * Resolves timezone strings for all branches referenced by the given employees in minimal queries.
    */
   private async resolveBranchTimezonesForEmployees(
-    employees: EmployeeLean[],
+    employees: ReadonlyArray<{ branchId?: Types.ObjectId | null }>,
   ): Promise<Map<string, string>> {
     const timezoneMap = new Map<string, string>([
       ['default', ATTENDANCE_CONSTANTS.DEFAULT_TIMEZONE],
@@ -4479,7 +4509,7 @@ export class AttendanceService {
    * Resolves applicable shifts once per distinct employee shift assignment (including default shift fallback).
    */
   private async resolveShiftsForEmployees(
-    employees: EmployeeLean[],
+    employees: ReadonlyArray<{ shiftId?: Types.ObjectId | null }>,
   ): Promise<Map<string, ShiftSnapshotSource | null>> {
     const shiftCache = new Map<string, ShiftSnapshotSource | null>();
     const uniqueShiftAssignments = new Map<
@@ -4510,64 +4540,127 @@ export class AttendanceService {
     return shiftCache;
   }
 
+  private createShiftSummaryEvaluationCache(): ShiftSummaryEvaluationCache {
+    return {
+      shiftContextCache: new Map(),
+      dateStringCache: new Map(),
+    };
+  }
+
   /**
    * Evaluates an employee's applicable attendance date, tenure bounds, and whether
    * their local current time has reached shift start + configured grace period.
    */
   private evaluateEmployeeShiftSummaryContext(
-    emp: EmployeeLean,
+    emp: Pick<EmployeeLean, '_id' | 'employmentStatus' | 'dateOfJoining'> & {
+      lastWorkingDate?: Date | null;
+      terminationDate?: Date | null;
+      resignationDate?: Date | null;
+    },
     timezone: string,
     shift: ShiftSnapshotSource | null,
     now: Date,
     targetDate?: string,
+    evaluationCache?: ShiftSummaryEvaluationCache,
   ): {
     empDate: string;
     isWithinTenure: boolean;
     shiftGraceReached: boolean;
   } {
-    const localDate =
-      targetDate ??
-      AttendanceCalculationUtil.getAttendanceDateString(now, timezone);
-
-    let empDate = localDate;
-    let shiftGraceReached = false;
-
-    if (shift) {
-      const shiftParams: ShiftCalculationParams = {
-        startTime: shift.startTime,
-        endTime: shift.endTime,
-        isOvernight: shift.isOvernight,
-        gracePeriodMinutes: shift.gracePeriodMinutes,
-        minWorkMinutesForFullDay: shift.minWorkMinutesForFullDay,
-        minWorkMinutesForHalfDay: shift.minWorkMinutesForHalfDay,
-        overtimeThresholdMinutes: shift.overtimeThresholdMinutes,
-      };
-
-      if (targetDate !== undefined) {
-        empDate = targetDate;
-        const shiftWindow = AttendanceCalculationUtil.getShiftWindow(
-          empDate,
-          shiftParams,
+    const formatCachedDateString = (date: Date): string => {
+      const normalized = date instanceof Date ? date : new Date(date);
+      if (!evaluationCache) {
+        return AttendanceCalculationUtil.getAttendanceDateString(
+          normalized,
           timezone,
         );
-        shiftGraceReached =
-          now.getTime() >= shiftWindow.gracePeriodEnd.getTime();
-      } else if (shift.isOvernight) {
-        const prevDate =
-          AttendanceCalculationUtil.getPreviousDateString(localDate);
-        const prevWindow = AttendanceCalculationUtil.getShiftWindow(
-          prevDate,
-          shiftParams,
+      }
+      let byTimestamp = evaluationCache.dateStringCache.get(timezone);
+      if (!byTimestamp) {
+        byTimestamp = new Map<number, string>();
+        evaluationCache.dateStringCache.set(timezone, byTimestamp);
+      }
+      const ts = normalized.getTime();
+      let formatted = byTimestamp.get(ts);
+      if (formatted === undefined) {
+        formatted = AttendanceCalculationUtil.getAttendanceDateString(
+          normalized,
           timezone,
         );
+        byTimestamp.set(ts, formatted);
+      }
+      return formatted;
+    };
 
-        if (
-          now.getTime() >= prevWindow.shiftStart.getTime() &&
-          now.getTime() <= prevWindow.shiftEnd.getTime()
-        ) {
-          empDate = prevDate;
+    let cachedShiftEval:
+      { empDate: string; shiftGraceReached: boolean } | undefined;
+    let byShift:
+      | Map<
+          ShiftSnapshotSource | null,
+          { empDate: string; shiftGraceReached: boolean }
+        >
+      | undefined;
+    if (evaluationCache) {
+      byShift = evaluationCache.shiftContextCache.get(timezone);
+      if (!byShift) {
+        byShift = new Map();
+        evaluationCache.shiftContextCache.set(timezone, byShift);
+      }
+      cachedShiftEval = byShift.get(shift);
+    }
+
+    if (!cachedShiftEval) {
+      const localDate = targetDate ?? formatCachedDateString(now);
+
+      let empDate = localDate;
+      let shiftGraceReached = false;
+
+      if (shift) {
+        const shiftParams: ShiftCalculationParams = {
+          startTime: shift.startTime,
+          endTime: shift.endTime,
+          isOvernight: shift.isOvernight,
+          gracePeriodMinutes: shift.gracePeriodMinutes,
+          minWorkMinutesForFullDay: shift.minWorkMinutesForFullDay,
+          minWorkMinutesForHalfDay: shift.minWorkMinutesForHalfDay,
+          overtimeThresholdMinutes: shift.overtimeThresholdMinutes,
+        };
+
+        if (targetDate !== undefined) {
+          empDate = targetDate;
+          const shiftWindow = AttendanceCalculationUtil.getShiftWindow(
+            empDate,
+            shiftParams,
+            timezone,
+          );
           shiftGraceReached =
-            now.getTime() >= prevWindow.gracePeriodEnd.getTime();
+            now.getTime() >= shiftWindow.gracePeriodEnd.getTime();
+        } else if (shift.isOvernight) {
+          const prevDate =
+            AttendanceCalculationUtil.getPreviousDateString(localDate);
+          const prevWindow = AttendanceCalculationUtil.getShiftWindow(
+            prevDate,
+            shiftParams,
+            timezone,
+          );
+
+          if (
+            now.getTime() >= prevWindow.shiftStart.getTime() &&
+            now.getTime() <= prevWindow.shiftEnd.getTime()
+          ) {
+            empDate = prevDate;
+            shiftGraceReached =
+              now.getTime() >= prevWindow.gracePeriodEnd.getTime();
+          } else {
+            empDate = localDate;
+            const todayWindow = AttendanceCalculationUtil.getShiftWindow(
+              localDate,
+              shiftParams,
+              timezone,
+            );
+            shiftGraceReached =
+              now.getTime() >= todayWindow.gracePeriodEnd.getTime();
+          }
         } else {
           empDate = localDate;
           const todayWindow = AttendanceCalculationUtil.getShiftWindow(
@@ -4578,24 +4671,17 @@ export class AttendanceService {
           shiftGraceReached =
             now.getTime() >= todayWindow.gracePeriodEnd.getTime();
         }
-      } else {
-        empDate = localDate;
-        const todayWindow = AttendanceCalculationUtil.getShiftWindow(
-          localDate,
-          shiftParams,
-          timezone,
-        );
-        shiftGraceReached =
-          now.getTime() >= todayWindow.gracePeriodEnd.getTime();
       }
+
+      cachedShiftEval = { empDate, shiftGraceReached };
+      byShift?.set(shift, cachedShiftEval);
     }
+
+    const { empDate, shiftGraceReached } = cachedShiftEval;
 
     let isWithinTenure = true;
     if (emp.dateOfJoining) {
-      const joiningDateStr = AttendanceCalculationUtil.getAttendanceDateString(
-        emp.dateOfJoining,
-        timezone,
-      );
+      const joiningDateStr = formatCachedDateString(emp.dateOfJoining);
       if (empDate < joiningDateStr) {
         isWithinTenure = false;
       }
@@ -4604,10 +4690,7 @@ export class AttendanceService {
     if (isWithinTenure) {
       const effectiveEndDate = this.getAuthoritativeEffectiveEndDate(emp);
       if (effectiveEndDate) {
-        const endDateStr = AttendanceCalculationUtil.getAttendanceDateString(
-          effectiveEndDate,
-          timezone,
-        );
+        const endDateStr = formatCachedDateString(effectiveEndDate);
         if (empDate > endDateStr) {
           isWithinTenure = false;
         }
@@ -4622,6 +4705,16 @@ export class AttendanceService {
    * Resolves branch timezones, shift start + grace period (including overnight shifts),
    * weekly offs, branch holidays, and approved leaves without double counting.
    */
+  async getPendingOrgRegularizationCount(): Promise<number> {
+    if (
+      typeof this.regularizationRepository.countPendingOrgEligible !==
+      'function'
+    ) {
+      return 0;
+    }
+    return this.regularizationRepository.countPendingOrgEligible();
+  }
+
   async getTodayOrgAttendanceSummary(
     targetDate?: string,
     referenceNow?: Date,
@@ -4630,6 +4723,7 @@ export class AttendanceService {
     present: number;
     currentlyCheckedIn: number;
     onBreak: number;
+    late: number;
     onLeave: number;
     absentFinalized: number;
     notCheckedIn: number;
@@ -4643,13 +4737,16 @@ export class AttendanceService {
       );
 
     const activeEmployees =
-      await this.employeeRepository.findEligibleForFinalization();
+      typeof this.employeeRepository.findEligibleForTodaySummary === 'function'
+        ? await this.employeeRepository.findEligibleForTodaySummary()
+        : await this.employeeRepository.findEligibleForFinalization();
 
     const [branchTimezoneMap, shiftMap] = await Promise.all([
       this.resolveBranchTimezonesForEmployees(activeEmployees),
       this.resolveShiftsForEmployees(activeEmployees),
     ]);
 
+    const orgSummaryEvaluationCache = this.createShiftSummaryEvaluationCache();
     const evaluatedEmployees = activeEmployees.map((emp) => {
       const empIdStr = emp._id.toString();
       const bKey = emp.branchId ? emp.branchId.toString() : 'default';
@@ -4664,6 +4761,7 @@ export class AttendanceService {
         shift,
         now,
         targetDate,
+        orgSummaryEvaluationCache,
       );
 
       return {
@@ -4675,39 +4773,56 @@ export class AttendanceService {
 
     const uniqueDates = new Set<string>([attendanceDate]);
     const expectedDateByEmpId = new Map<string, string>();
+    const uniqueBranchDates = new Map<
+      string,
+      { branchId: Types.ObjectId | null | undefined; dateStr: string }
+    >();
     for (const item of evaluatedEmployees) {
       uniqueDates.add(item.empDate);
       expectedDateByEmpId.set(item.empIdStr, item.empDate);
+      const bKey = `${item.emp.branchId ? item.emp.branchId.toString() : 'default'}:${item.empDate}`;
+      if (!uniqueBranchDates.has(bKey)) {
+        uniqueBranchDates.set(bKey, {
+          branchId: item.emp.branchId,
+          dateStr: item.empDate,
+        });
+      }
     }
 
     let currentlyCheckedIn = 0;
     let onBreak = 0;
     let present = 0;
+    let late = 0;
     let absentFinalized = 0;
     let onLeave = 0;
 
     const countedEmployeeIds = new Set<string>();
     const punchedForEmpDate = new Set<string>();
     const leaveMapByDate = new Map<string, Set<string>>();
+    let branchNonWorkingCache: Map<string, boolean>;
 
     const hasBatchStatusMethod =
       typeof this.attendanceRepository.findDailyStatusesByDates === 'function';
 
     if (hasBatchStatusMethod) {
       const datesToQuery = Array.from(uniqueDates);
-      const [attendanceRecords, leaveEntries] = await Promise.all([
-        this.attendanceRepository.findDailyStatusesByDates(datesToQuery),
-        Promise.all(
-          datesToQuery.map(async (d) => {
-            const set = this.leaveRequestRepository
-              ? await this.leaveRequestRepository.findApprovedLeaveEmployeeIds(
-                  d,
-                )
-              : new Set<string>();
-            return [d, set] as const;
-          }),
-        ),
-      ]);
+      const [attendanceRecords, leaveEntries, resolvedNonWorkingMap] =
+        await Promise.all([
+          this.attendanceRepository.findDailyStatusesByDates(datesToQuery),
+          Promise.all(
+            datesToQuery.map(async (d) => {
+              const set = this.leaveRequestRepository
+                ? await this.leaveRequestRepository.findApprovedLeaveEmployeeIds(
+                    d,
+                  )
+                : new Set<string>();
+              return [d, set] as const;
+            }),
+          ),
+          this.resolveBranchNonWorkingMap(uniqueBranchDates),
+        ]);
+
+      branchNonWorkingCache = resolvedNonWorkingMap;
 
       for (const [d, set] of leaveEntries) {
         leaveMapByDate.set(d, set);
@@ -4716,12 +4831,7 @@ export class AttendanceService {
       for (const rec of attendanceRecords) {
         const eid = rec.employeeId.toString();
         const expectedDate = expectedDateByEmpId.get(eid);
-        const matchesApplicableDate =
-          expectedDate !== undefined
-            ? rec.attendanceDate === expectedDate
-            : rec.attendanceDate === attendanceDate;
-
-        if (!matchesApplicableDate) {
+        if (expectedDate === undefined || rec.attendanceDate !== expectedDate) {
           continue;
         }
 
@@ -4731,11 +4841,27 @@ export class AttendanceService {
           continue;
         }
 
+        const isLateRecord =
+          rec.status === AttendanceStatus.LATE ||
+          ((rec.status === AttendanceStatus.CHECKED_IN ||
+            rec.status === AttendanceStatus.ON_BREAK ||
+            rec.status === AttendanceStatus.PRESENT ||
+            rec.status === AttendanceStatus.HALF_DAY ||
+            rec.status === AttendanceStatus.REGULARIZED ||
+            rec.status === AttendanceStatus.INCOMPLETE) &&
+            rec.isLate === true);
+
         if (rec.status === AttendanceStatus.CHECKED_IN) {
           currentlyCheckedIn++;
+          if (isLateRecord) {
+            late++;
+          }
           countedEmployeeIds.add(eid);
         } else if (rec.status === AttendanceStatus.ON_BREAK) {
           onBreak++;
+          if (isLateRecord) {
+            late++;
+          }
           countedEmployeeIds.add(eid);
         } else if (
           rec.status === AttendanceStatus.PRESENT ||
@@ -4743,9 +4869,20 @@ export class AttendanceService {
           rec.status === AttendanceStatus.HALF_DAY
         ) {
           present++;
+          if (isLateRecord) {
+            late++;
+          }
           countedEmployeeIds.add(eid);
         } else if (rec.status === AttendanceStatus.ABSENT) {
           absentFinalized++;
+          countedEmployeeIds.add(eid);
+        } else if (
+          rec.status === AttendanceStatus.REGULARIZED ||
+          rec.status === AttendanceStatus.INCOMPLETE
+        ) {
+          if (isLateRecord) {
+            late++;
+          }
           countedEmployeeIds.add(eid);
         }
       }
@@ -4758,16 +4895,6 @@ export class AttendanceService {
         ) {
           onLeave++;
           countedEmployeeIds.add(item.empIdStr);
-        }
-      }
-
-      const orgLeaveSet = leaveMapByDate.get(attendanceDate);
-      if (orgLeaveSet) {
-        for (const eid of orgLeaveSet) {
-          if (!expectedDateByEmpId.has(eid) && !countedEmployeeIds.has(eid)) {
-            onLeave++;
-            countedEmployeeIds.add(eid);
-          }
         }
       }
     } else {
@@ -4784,6 +4911,7 @@ export class AttendanceService {
 
       currentlyCheckedIn = statusMap.get(AttendanceStatus.CHECKED_IN) || 0;
       onBreak = statusMap.get(AttendanceStatus.ON_BREAK) || 0;
+      late = statusMap.get(AttendanceStatus.LATE) || 0;
       present =
         (statusMap.get(AttendanceStatus.PRESENT) || 0) +
         (statusMap.get(AttendanceStatus.LATE) || 0) +
@@ -4798,10 +4926,9 @@ export class AttendanceService {
         countedEmployeeIds.add(id);
       }
       leaveMapByDate.set(attendanceDate, onLeaveEmployeeIds);
+      branchNonWorkingCache =
+        await this.resolveBranchNonWorkingMap(uniqueBranchDates);
     }
-
-    // Cache branch + date non-working evaluation (weekly off / holiday) to avoid repeated queries
-    const branchNonWorkingCache = new Map<string, boolean>();
 
     let notCheckedIn = 0;
     for (const item of evaluatedEmployees) {
@@ -4822,32 +4949,7 @@ export class AttendanceService {
       }
 
       const bKey = `${item.emp.branchId ? item.emp.branchId.toString() : 'default'}:${item.empDate}`;
-      let isNonWorking = branchNonWorkingCache.get(bKey);
-      if (isNonWorking === undefined) {
-        const isWeeklyOff = this.weeklyOffService
-          ? await this.weeklyOffService.isWeeklyOff(
-              item.empDate,
-              item.emp.branchId,
-            )
-          : AttendanceCalculationUtil.isWeeklyOff(item.empDate);
-
-        let isHoliday = false;
-        if (this.holidayRepository) {
-          const holidays = await this.holidayRepository.findApplicableHolidays(
-            item.empDate,
-            item.empDate,
-            item.emp.branchId,
-          );
-          isHoliday = holidays.some(
-            (h) => h.isActive && !h.deletedAt && isMandatoryHolidayType(h.type),
-          );
-        }
-
-        isNonWorking = isWeeklyOff || isHoliday;
-        branchNonWorkingCache.set(bKey, isNonWorking);
-      }
-
-      if (isNonWorking) {
+      if (branchNonWorkingCache.get(bKey)) {
         continue;
       }
 
@@ -4859,10 +4961,131 @@ export class AttendanceService {
       present,
       currentlyCheckedIn,
       onBreak,
+      late,
       onLeave,
       absentFinalized,
       notCheckedIn,
     };
+  }
+
+  /**
+   * Resolves non-working (weekly off or mandatory holiday) flags across distinct
+   * `(branchId, dateStr)` pairs in batched parallel queries, avoiding sequential
+   * per-branch MongoDB round-trips while falling back cleanly for partial unit-test mocks.
+   */
+  private async resolveBranchNonWorkingMap(
+    uniqueBranchDates: Map<
+      string,
+      { branchId: Types.ObjectId | null | undefined; dateStr: string }
+    >,
+  ): Promise<Map<string, boolean>> {
+    const result = new Map<string, boolean>();
+    if (uniqueBranchDates.size === 0) {
+      return result;
+    }
+
+    const entries = Array.from(uniqueBranchDates.entries()).map(
+      ([key, value]) => ({
+        key,
+        branchId: value.branchId,
+        dateStr: value.dateStr,
+      }),
+    );
+
+    const weeklyOffService = this.weeklyOffService;
+    const weeklyOffPromise: Promise<Map<string, boolean>> = !weeklyOffService
+      ? Promise.resolve(
+          new Map(
+            entries.map((entry) => [
+              entry.key,
+              AttendanceCalculationUtil.isWeeklyOff(entry.dateStr),
+            ]),
+          ),
+        )
+      : typeof weeklyOffService.evaluateWeeklyOffsForBranchDates === 'function'
+        ? weeklyOffService.evaluateWeeklyOffsForBranchDates(entries)
+        : Promise.all(
+            entries.map(
+              async (entry) =>
+                [
+                  entry.key,
+                  await weeklyOffService.isWeeklyOff(
+                    entry.dateStr,
+                    entry.branchId,
+                  ),
+                ] as const,
+            ),
+          ).then((pairs) => new Map(pairs));
+
+    const holidayRepo = this.holidayRepository;
+    const holidayPromise: Promise<Map<string, boolean>> = !holidayRepo
+      ? Promise.resolve(new Map<string, boolean>())
+      : typeof holidayRepo.findActiveHolidaysForDates === 'function'
+        ? (async () => {
+            const uniqueDates = Array.from(
+              new Set(entries.map((entry) => entry.dateStr)),
+            );
+            const holidays =
+              await holidayRepo.findActiveHolidaysForDates(uniqueDates);
+            const globalMandatoryDates = new Set<string>();
+            const branchMandatoryKeys = new Set<string>();
+            for (const h of holidays ?? []) {
+              if (
+                !h.isActive ||
+                h.deletedAt ||
+                !isMandatoryHolidayType(h.type)
+              ) {
+                continue;
+              }
+              if (!h.branchId) {
+                globalMandatoryDates.add(h.date);
+              } else {
+                branchMandatoryKeys.add(`${h.branchId.toString()}:${h.date}`);
+              }
+            }
+            const map = new Map<string, boolean>();
+            for (const entry of entries) {
+              const validBranchId =
+                entry.branchId &&
+                Types.ObjectId.isValid(entry.branchId.toString())
+                  ? entry.branchId.toString()
+                  : null;
+              const isHoliday =
+                globalMandatoryDates.has(entry.dateStr) ||
+                (validBranchId !== null &&
+                  branchMandatoryKeys.has(`${validBranchId}:${entry.dateStr}`));
+              map.set(entry.key, isHoliday);
+            }
+            return map;
+          })()
+        : Promise.all(
+            entries.map(async (entry) => {
+              const holidays = await holidayRepo.findApplicableHolidays(
+                entry.dateStr,
+                entry.dateStr,
+                entry.branchId,
+              );
+              const isHoliday = (holidays ?? []).some(
+                (h) =>
+                  h.isActive && !h.deletedAt && isMandatoryHolidayType(h.type),
+              );
+              return [entry.key, isHoliday] as const;
+            }),
+          ).then((pairs) => new Map(pairs));
+
+    const [weeklyOffMap, holidayMap] = await Promise.all([
+      weeklyOffPromise,
+      holidayPromise,
+    ]);
+
+    for (const entry of entries) {
+      result.set(
+        entry.key,
+        Boolean(weeklyOffMap.get(entry.key) || holidayMap.get(entry.key)),
+      );
+    }
+
+    return result;
   }
 
   private classifyTeamMemberDailyState(input: {
@@ -5066,6 +5289,8 @@ export class AttendanceService {
       this.resolveShiftsForEmployees(activeEmployees),
     ]);
 
+    const managerSummaryEvaluationCache =
+      this.createShiftSummaryEvaluationCache();
     const evaluatedEmployees = activeEmployees.map((emp) => {
       const empIdStr = emp._id.toString();
       const bKey = emp.branchId ? emp.branchId.toString() : 'default';
@@ -5080,6 +5305,7 @@ export class AttendanceService {
         shift,
         now,
         targetDate,
+        managerSummaryEvaluationCache,
       );
 
       return {
@@ -5151,7 +5377,7 @@ export class AttendanceService {
           )
         : Promise.resolve([]);
 
-    const [attendanceRecords, leaveEntries, nonWorkingEntries] =
+    const [attendanceRecords, leaveEntries, branchNonWorkingCache] =
       await Promise.all([
         attendanceQueryPromise,
         Promise.all(
@@ -5165,37 +5391,10 @@ export class AttendanceService {
             return [d, set] as const;
           }),
         ),
-        Promise.all(
-          Array.from(uniqueBranchDates.entries()).map(
-            async ([branchDateKey, { branchId, dateStr }]) => {
-              const isWeeklyOff = this.weeklyOffService
-                ? await this.weeklyOffService.isWeeklyOff(dateStr, branchId)
-                : AttendanceCalculationUtil.isWeeklyOff(dateStr);
-
-              let isHoliday = false;
-              if (this.holidayRepository) {
-                const holidays =
-                  await this.holidayRepository.findApplicableHolidays(
-                    dateStr,
-                    dateStr,
-                    branchId,
-                  );
-                isHoliday = holidays.some(
-                  (h) =>
-                    h.isActive &&
-                    !h.deletedAt &&
-                    isMandatoryHolidayType(h.type),
-                );
-              }
-
-              return [branchDateKey, isWeeklyOff || isHoliday] as const;
-            },
-          ),
-        ),
+        this.resolveBranchNonWorkingMap(uniqueBranchDates),
       ]);
 
     const leaveMapByDate = new Map<string, Set<string>>(leaveEntries);
-    const branchNonWorkingCache = new Map<string, boolean>(nonWorkingEntries);
 
     const recordByEmpId = new Map<string, AttendanceLean>();
     for (const rec of attendanceRecords) {

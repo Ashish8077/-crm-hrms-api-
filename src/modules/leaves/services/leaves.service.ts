@@ -2452,6 +2452,87 @@ export class LeavesService {
     };
   }
 
+  /**
+   * Authorizes pending leave approval/rejection without allowing team-scoped
+   * reporting managers to bypass direct-report isolation.
+   * Org-wide override requires legacy admin/edit override permissions OR the
+   * granular decision permission paired with an explicit org-wide leave HR scope permission.
+   */
+  private async resolveLeaveDecisionAuthorization(params: {
+    actorId: Types.ObjectId;
+    currentEmployee: EmployeeLean | null;
+    targetEmployee: EmployeeLean;
+    actionPermission: string;
+  }): Promise<{ isAuthorized: boolean; isReportingManager: boolean }> {
+    const { actorId, currentEmployee, targetEmployee, actionPermission } =
+      params;
+
+    const isActorActive =
+      !currentEmployee ||
+      (!currentEmployee.deletedAt &&
+        ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus));
+    if (!isActorActive) {
+      return { isAuthorized: false, isReportingManager: false };
+    }
+
+    const isTargetOperational = ActiveEmploymentStatuses.includes(
+      targetEmployee.employmentStatus,
+    );
+
+    const isReportingManager = Boolean(
+      currentEmployee &&
+      isTargetOperational &&
+      targetEmployee.reportingManagerId &&
+      targetEmployee.reportingManagerId.toString() ===
+        currentEmployee._id.toString(),
+    );
+
+    const hasLegacyOrgOverride =
+      (await this.authorizationService.hasPermission(
+        actorId,
+        PermissionKeys.LEAVES_APPROVE,
+      )) ||
+      (await this.authorizationService.hasPermission(
+        actorId,
+        PermissionKeys.LEAVE_REQUESTS_EDIT,
+      )) ||
+      (await this.authorizationService.hasPermission(
+        actorId,
+        PermissionKeys.LEAVES_EDIT,
+      ));
+
+    if (hasLegacyOrgOverride) {
+      return { isAuthorized: true, isReportingManager };
+    }
+
+    let hasGranularHrOverride = false;
+    const hasGranularAction = await this.authorizationService.hasPermission(
+      actorId,
+      actionPermission,
+    );
+    if (hasGranularAction) {
+      const orgLeaveHrScopePerms = [
+        PermissionKeys.LEAVE_REQUESTS_VIEW,
+        PermissionKeys.LEAVES_VIEW,
+        PermissionKeys.LEAVE_BALANCES_ALLOCATE,
+        PermissionKeys.LEAVE_BALANCES_ADJUST,
+        PermissionKeys.LEAVE_BALANCES_CARRY_FORWARD,
+        PermissionKeys.LEAVE_CALENDAR_VIEW_ORGANIZATION,
+      ];
+      for (const perm of orgLeaveHrScopePerms) {
+        if (await this.authorizationService.hasPermission(actorId, perm)) {
+          hasGranularHrOverride = true;
+          break;
+        }
+      }
+    }
+
+    return {
+      isAuthorized: isReportingManager || hasGranularHrOverride,
+      isReportingManager,
+    };
+  }
+
   async approveLeave(
     actorId: Types.ObjectId,
     requestId: Types.ObjectId,
@@ -2490,40 +2571,15 @@ export class LeavesService {
       );
     }
 
-    // Guard: Active Actor, Operational Target for Reporting Manager, or Org-Wide HR Override (LEAVES_APPROVE / EDIT)
-    const isActorActive =
-      !currentEmployee ||
-      (!currentEmployee.deletedAt &&
-        ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus));
-    const isTargetOperational = ActiveEmploymentStatuses.includes(
-      targetEmployee.employmentStatus,
-    );
-
-    const isReportingManager = Boolean(
-      currentEmployee &&
-      isActorActive &&
-      isTargetOperational &&
-      targetEmployee.reportingManagerId &&
-      targetEmployee.reportingManagerId.toString() ===
-        currentEmployee._id.toString(),
-    );
-
-    const hasOrgOverridePermission =
-      isActorActive &&
-      ((await this.authorizationService.hasPermission(
+    const { isAuthorized, isReportingManager } =
+      await this.resolveLeaveDecisionAuthorization({
         actorId,
-        PermissionKeys.LEAVES_APPROVE,
-      )) ||
-        (await this.authorizationService.hasPermission(
-          actorId,
-          PermissionKeys.LEAVE_REQUESTS_EDIT,
-        )) ||
-        (await this.authorizationService.hasPermission(
-          actorId,
-          PermissionKeys.LEAVES_EDIT,
-        )));
+        currentEmployee,
+        targetEmployee,
+        actionPermission: PermissionKeys.LEAVE_REQUESTS_APPROVE,
+      });
 
-    if (!isReportingManager && !hasOrgOverridePermission) {
+    if (!isAuthorized) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
         'Only the assigned reporting manager or authorized HR can approve leave requests',
@@ -2814,39 +2870,15 @@ export class LeavesService {
       );
     }
 
-    const isActorActive =
-      !currentEmployee ||
-      (!currentEmployee.deletedAt &&
-        ActiveEmploymentStatuses.includes(currentEmployee.employmentStatus));
-    const isTargetOperational = ActiveEmploymentStatuses.includes(
-      targetEmployee.employmentStatus,
-    );
-
-    const isReportingManager = Boolean(
-      currentEmployee &&
-      isActorActive &&
-      isTargetOperational &&
-      targetEmployee.reportingManagerId &&
-      targetEmployee.reportingManagerId.toString() ===
-        currentEmployee._id.toString(),
-    );
-
-    const hasOrgOverridePermission =
-      isActorActive &&
-      ((await this.authorizationService.hasPermission(
+    const { isAuthorized, isReportingManager } =
+      await this.resolveLeaveDecisionAuthorization({
         actorId,
-        PermissionKeys.LEAVES_APPROVE,
-      )) ||
-        (await this.authorizationService.hasPermission(
-          actorId,
-          PermissionKeys.LEAVE_REQUESTS_EDIT,
-        )) ||
-        (await this.authorizationService.hasPermission(
-          actorId,
-          PermissionKeys.LEAVES_EDIT,
-        )));
+        currentEmployee,
+        targetEmployee,
+        actionPermission: PermissionKeys.LEAVE_REQUESTS_REJECT,
+      });
 
-    if (!isReportingManager && !hasOrgOverridePermission) {
+    if (!isAuthorized) {
       throw new AppError(
         ErrorCode.FORBIDDEN,
         'Only the assigned reporting manager or authorized HR can reject leave requests',
@@ -4513,30 +4545,43 @@ export class LeavesService {
       );
     }
 
-    const matchedEmployeeIds = await this.employeeRepo.findIdsByFilter({
-      branchId: query.branchId,
-      departmentId: query.departmentId,
-    });
+    const hasScopeFilter = Boolean(query.branchId || query.departmentId);
+    const matchedEmployeeIds = hasScopeFilter
+      ? await this.employeeRepo.findIdsByFilter({
+          branchId: query.branchId,
+          departmentId: query.departmentId,
+        })
+      : null;
 
-    const [leavesResult, holidays] = await Promise.all([
-      matchedEmployeeIds.length > 0
-        ? this.leaveRequestRepo.findList(
-            {
-              employeeId: { $in: matchedEmployeeIds },
-              startDate: { $lte: query.endDate },
-              endDate: { $gte: query.startDate },
-              status: {
-                $in: [
-                  LeaveRequestStatus.PENDING,
-                  LeaveRequestStatus.APPROVED,
-                  LeaveRequestStatus.CANCELLATION_REQUESTED,
-                ],
-              },
-            },
-            1,
-            5000,
-          )
-        : Promise.resolve({ data: [] }),
+    const calendarFilter: Record<string, unknown> = {
+      ...(matchedEmployeeIds
+        ? { employeeId: { $in: matchedEmployeeIds } }
+        : {}),
+      startDate: { $lte: query.endDate },
+      endDate: { $gte: query.startDate },
+      status: {
+        $in: [
+          LeaveRequestStatus.PENDING,
+          LeaveRequestStatus.APPROVED,
+          LeaveRequestStatus.CANCELLATION_REQUESTED,
+        ],
+      },
+    };
+
+    const fetchLeaves = (): Promise<LeaveRequestLean[]> => {
+      if (matchedEmployeeIds && matchedEmployeeIds.length === 0) {
+        return Promise.resolve([]);
+      }
+      if (typeof this.leaveRequestRepo.findCalendarRequests === 'function') {
+        return this.leaveRequestRepo.findCalendarRequests(calendarFilter, 5000);
+      }
+      return this.leaveRequestRepo
+        .findList(calendarFilter, 1, 5000)
+        .then((res) => res.data);
+    };
+
+    const [rawLeaves, holidays] = await Promise.all([
+      fetchLeaves(),
       this.holidayRepo.findApplicableHolidays(
         query.startDate,
         query.endDate,
@@ -4544,13 +4589,21 @@ export class LeavesService {
       ),
     ]);
 
+    const leavesWithSummaries = await attachEmployeeSummaries(
+      rawLeaves,
+      this.employeeRepo,
+    );
+
+    const leaves =
+      !hasScopeFilter &&
+      typeof this.employeeRepo.findSummariesByIds === 'function'
+        ? leavesWithSummaries.filter((entry) => Boolean(entry.employee))
+        : leavesWithSummaries;
+
     return {
       startDate: query.startDate,
       endDate: query.endDate,
-      leaves: await attachEmployeeSummaries(
-        leavesResult.data,
-        this.employeeRepo,
-      ),
+      leaves,
       holidays,
     };
   }

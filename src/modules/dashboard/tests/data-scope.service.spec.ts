@@ -106,26 +106,50 @@ describe('DataScopeService', () => {
     expect(mockUserModel.find).toHaveBeenCalledTimes(1);
   });
 
-  it('should resolve ORGANIZATION scope with financialDataHidden for pure HR_MANAGER', async () => {
+  it('should NOT grant HR ORGANIZATION scope from bare HR_MANAGER role key without HR permissions, and should grant it via permissionModel fallback when explicit HR permissions exist', async () => {
     const callerId = new Types.ObjectId();
     const roleId = new Types.ObjectId();
+    const empCreatePermId = new Types.ObjectId();
 
-    mockRoleModel.find.mockReturnValue(
+    // 1. Bare role key without permissions -> SELF scope, canAccessHRData=false
+    mockRoleModel.find.mockReturnValueOnce(
       makeFindExec([{ _id: roleId, key: SystemRole.HR_MANAGER }]),
     );
-    mockUserModel.find.mockReturnValue(makeFindExec([{ _id: callerId }]));
+    mockUserModel.find.mockReturnValueOnce(makeFindExec([{ _id: callerId }]));
 
-    const caller: AuthenticatedUser = {
+    const bareScope = await service.resolveCallerDataScope({
       userId: callerId,
       roleIds: [roleId],
       sessionId: new Types.ObjectId(),
-    };
+    });
+    expect(bareScope.scopeLevel).toBe('SELF');
+    expect(bareScope.canViewFinancial).toBe(false);
+    expect(bareScope.canAccessHRData).toBe(false);
 
-    const scope = await service.resolveCallerDataScope(caller);
+    // 2. Explicit HR permission loaded via permissionModel (DashboardCoreModule path without AuthorizationService)
+    mockRoleModel.find.mockReturnValueOnce(
+      makeFindExec([
+        {
+          _id: roleId,
+          key: 'global-hr',
+          permissionIds: [empCreatePermId],
+        },
+      ]),
+    );
+    mockPermissionModel.find.mockReturnValueOnce(
+      makeFindExec([{ key: 'employees.create', module: 'employees' }]),
+    );
+    mockUserModel.find.mockReturnValueOnce(makeFindExec([{ _id: callerId }]));
 
-    expect(scope.scopeLevel).toBe('ORGANIZATION');
-    expect(scope.canViewFinancial).toBe(false);
-    expect(scope.canAccessHRData).toBe(true);
+    const explicitScope = await service.resolveCallerDataScope({
+      userId: callerId,
+      roleIds: [roleId],
+      sessionId: new Types.ObjectId(),
+    });
+
+    expect(explicitScope.scopeLevel).toBe('ORGANIZATION');
+    expect(explicitScope.canViewFinancial).toBe(false);
+    expect(explicitScope.canAccessHRData).toBe(true);
   });
 
   it('should resolve TEAM scope for SALES_MANAGER with subordinates via BFS', async () => {
@@ -281,7 +305,7 @@ describe('DataScopeService', () => {
     );
   });
 
-  it('P0-Strict: mixed HR + Sales Executive user never inherits HR ORGANIZATION ownerIds into CRM scope', async () => {
+  it('P0-Strict: mixed HR + Sales Executive user never inherits HR ORGANIZATION ownerIds into CRM scope and bare hr role key does not grant HR data access', async () => {
     const mixedUserId = new Types.ObjectId();
     const hrRoleId = new Types.ObjectId();
     const execRoleId = new Types.ObjectId();
@@ -307,7 +331,7 @@ describe('DataScopeService', () => {
       mixedUserId.toString(),
     ]);
     expect(mixedScope.canViewFinancial).toBe(true);
-    expect(mixedScope.canAccessHRData).toBe(true);
+    expect(mixedScope.canAccessHRData).toBe(false);
   });
 
   it('CRITICAL: empty ownerIds never results in unrestricted access unless isOrganizationUnrestricted is true', async () => {
@@ -440,25 +464,57 @@ describe('DataScopeService', () => {
     expect(superCombo.canAccessHRData).toBe(true);
   });
 
-  it('reuses AuthorizationService.resolveUserAuthContext when available without querying roleModel', async () => {
+  it('reuses AuthorizationService.resolveUserAuthContext when available without querying roleModel and grants HR ORGANIZATION scope only for explicit HR permissions', async () => {
     const callerId = new Types.ObjectId();
     const hrRoleId = new Types.ObjectId();
     const mockAuthService = {
-      resolveUserAuthContext: jest.fn().mockResolvedValue({
-        roles: [
-          {
-            id: hrRoleId.toString(),
-            key: SystemRole.HR,
-            name: 'HR',
+      resolveUserAuthContext: jest
+        .fn()
+        .mockResolvedValueOnce({
+          roles: [
+            {
+              id: hrRoleId.toString(),
+              key: SystemRole.HR,
+              name: 'HR',
+            },
+          ],
+          permissions: [],
+          access: {
+            hasCrmAccess: false,
+            hasHrmsAccess: true,
+            defaultRoute: '/hrms',
           },
-        ],
-        permissions: [],
-        access: {
-          hasCrmAccess: false,
-          hasHrmsAccess: true,
-          defaultRoute: '/hrms',
-        },
-      }),
+        })
+        .mockResolvedValueOnce({
+          roles: [
+            {
+              id: hrRoleId.toString(),
+              key: 'global-hr',
+              name: 'Global HR',
+            },
+          ],
+          permissions: ['employees.view'],
+          access: {
+            hasCrmAccess: false,
+            hasHrmsAccess: true,
+            defaultRoute: '/hrms',
+          },
+        })
+        .mockResolvedValueOnce({
+          roles: [
+            {
+              id: hrRoleId.toString(),
+              key: 'attendance-resolver',
+              name: 'Attendance Resolver',
+            },
+          ],
+          permissions: ['attendance.resolve_all'],
+          access: {
+            hasCrmAccess: false,
+            hasHrmsAccess: true,
+            defaultRoute: '/hrms',
+          },
+        }),
     };
 
     const moduleWithAuth: TestingModule = await Test.createTestingModule({
@@ -476,18 +532,36 @@ describe('DataScopeService', () => {
 
     const scopedService =
       moduleWithAuth.get<DataScopeService>(DataScopeService);
-    const scope = await scopedService.resolveCallerDataScope({
+
+    mockUserModel.find.mockReturnValue(makeFindExec([{ _id: callerId }]));
+
+    const bareHrScope = await scopedService.resolveCallerDataScope({
       userId: callerId,
       roleIds: [hrRoleId],
       sessionId: new Types.ObjectId(),
     });
-
     expect(mockAuthService.resolveUserAuthContext).toHaveBeenCalledWith([
       hrRoleId,
     ]);
     expect(mockRoleModel.find).not.toHaveBeenCalled();
-    expect(scope.scopeLevel).toBe('ORGANIZATION');
-    expect(scope.canViewFinancial).toBe(false);
-    expect(scope.canAccessHRData).toBe(true);
+    expect(bareHrScope.scopeLevel).toBe('SELF');
+    expect(bareHrScope.canAccessHRData).toBe(false);
+
+    const explicitHrScope = await scopedService.resolveCallerDataScope({
+      userId: callerId,
+      roleIds: [hrRoleId],
+      sessionId: new Types.ObjectId(),
+    });
+    expect(explicitHrScope.scopeLevel).toBe('ORGANIZATION');
+    expect(explicitHrScope.canViewFinancial).toBe(false);
+    expect(explicitHrScope.canAccessHRData).toBe(true);
+
+    const resolverOnlyScope = await scopedService.resolveCallerDataScope({
+      userId: callerId,
+      roleIds: [hrRoleId],
+      sessionId: new Types.ObjectId(),
+    });
+    expect(resolverOnlyScope.scopeLevel).toBe('SELF');
+    expect(resolverOnlyScope.canAccessHRData).toBe(false);
   });
 });

@@ -129,6 +129,22 @@ export class LeaveRequestRepository implements OnModuleInit {
     };
   }
 
+  /**
+   * Lightweight uncounted list query for Organization Calendar views where pagination metadata is not needed.
+   */
+  async findCalendarRequests(
+    filter: Record<string, unknown> = {},
+    limit: number = 5000,
+    sort: Record<string, 1 | -1> = { startDate: 1 },
+  ): Promise<LeaveRequestLean[]> {
+    return this.leaveRequestModel
+      .find({ ...filter, deletedAt: null })
+      .sort(sort)
+      .limit(limit)
+      .lean<LeaveRequestLean[]>()
+      .exec();
+  }
+
   async findPendingApprovalsByManager(
     managerEmployeeId: Types.ObjectId | string,
     page: number = 1,

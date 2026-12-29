@@ -280,3 +280,18 @@ EmployeeSchema.index(
   { deletedAt: 1, createdAt: -1, _id: -1 },
   { name: 'ix_employees_active_created_sort' },
 );
+
+EmployeeSchema.index(
+  { deletedAt: 1, employmentStatus: 1 },
+  { name: 'ix_employees_deleted_emp_status' },
+);
+
+EmployeeSchema.index(
+  {
+    deletedAt: 1,
+    onboardingStatus: 1,
+    employmentStatus: 1,
+    'onboardingChecklist.verifiedAt': 1,
+  },
+  { name: 'ix_employees_onboarding_summary_cover' },
+);

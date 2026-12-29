@@ -33,6 +33,7 @@ export class HrDashboardService {
       onboardingOverview,
       payrollPeriodResult,
       expenseOverview,
+      pendingRegularizations,
     ] = await Promise.all([
       this.employeesService.getEmploymentStatusSummary(),
       this.attendanceService.getTodayOrgAttendanceSummary(),
@@ -43,6 +44,7 @@ export class HrDashboardService {
         { page: 1, limit: 1, sortBy: 'startDate', sortOrder: 'desc' },
       ),
       this.expensesService.getOrgExpenseSummary(),
+      this.attendanceService.getPendingOrgRegularizationCount(),
     ]);
 
     let payrollOverview: HrPayrollOverviewDto | null = null;
@@ -69,6 +71,7 @@ export class HrDashboardService {
       onboardingOverview,
       payrollOverview,
       expenseOverview,
+      pendingRegularizations,
     };
   }
 }

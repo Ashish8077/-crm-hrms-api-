@@ -3,6 +3,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { Types } from 'mongoose';
 import {
   AuthorizationService,
+  evaluateHrDirectoryAccess,
   hasGlobalAttendanceResolutionAuthority,
 } from './authorization.service';
 import {
@@ -841,6 +842,40 @@ describe('AuthorizationService', () => {
         },
       });
     });
+
+    it('should NOT grant hasHrmsAccess from hr-manager role key alone when combined with CRM and only employees.view', async () => {
+      const roleId = new Types.ObjectId();
+      const crmPermId = new Types.ObjectId();
+      const empViewPermId = new Types.ObjectId();
+
+      roleRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: roleId,
+          key: 'hr-manager',
+          name: 'HR Manager',
+          permissionIds: [crmPermId, empViewPermId],
+        } as any,
+      ]);
+
+      permissionRepository.findActiveByIds.mockResolvedValue([
+        {
+          _id: crmPermId,
+          module: 'deals',
+          key: 'deals.view',
+          isActive: true,
+        } as any,
+        {
+          _id: empViewPermId,
+          module: 'employees',
+          key: 'employees.view',
+          isActive: true,
+        } as any,
+      ]);
+
+      const result = await service.resolveUserAuthContext([roleId]);
+      expect(result.access.hasCrmAccess).toBe(true);
+      expect(result.access.hasHrmsAccess).toBe(false);
+    });
   });
 
   describe('Per-request authorization caching and live revocation', () => {
@@ -1043,6 +1078,27 @@ describe('AuthorizationService', () => {
           permissions: ['attendance.edit', 'employees.view'],
         }),
       ).toBe(false);
+    });
+
+    it('keeps attendance.resolve_all strictly excluded from HR directory/cross-module access', () => {
+      expect(
+        evaluateHrDirectoryAccess({
+          permissions: new Set(['attendance.resolve_all']),
+          hasCrmAccess: false,
+        }),
+      ).toBe(false);
+      expect(
+        evaluateHrDirectoryAccess({
+          permissions: new Set(['attendance.resolve_all', 'employees.view']),
+          hasCrmAccess: true,
+        }),
+      ).toBe(false);
+      expect(
+        evaluateHrDirectoryAccess({
+          permissions: new Set(['onboarding.approve']),
+          hasCrmAccess: true,
+        }),
+      ).toBe(true);
     });
   });
 });

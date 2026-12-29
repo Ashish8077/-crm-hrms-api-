@@ -71,6 +71,7 @@ import {
 } from '../leaves/schemas/leave-type.schema';
 import { PayrollRecordStatus } from '../payroll-calculations/constants/payroll-calculation.constant';
 import { PayrollCalculationsModule } from '../payroll-calculations/payroll-calculations.module';
+import { PayrollRecordRepository } from '../payroll-calculations/repositories/payroll-record.repository';
 import {
   PayrollRecord,
   PayrollRecordDocument,
@@ -1448,5 +1449,380 @@ describe('Payroll Reporting & History — Real MongoDB Integration, Financial Ac
         PAYROLL_REPORTING_CONSTANTS as unknown as { MAX_EXPORT_ROWS: number }
       ).MAX_EXPORT_ROWS = origMaxRows;
     }
+  });
+
+  it('Batch 3: preserves snapshot branchId across employee transfers and period approval while falling back cleanly for legacy records missing branchId', async () => {
+    const httpServer = app!.getHttpServer();
+    const recordRepo = moduleRef!.get(PayrollRecordRepository);
+    const snapYear = await factory.findUnusedFutureYear(2050, 2079);
+
+    const snapFinalizedPeriod = await factory.createPayrollPeriod({
+      periodName: `${runTag} Snapshot Finalized`,
+      periodCode: `${runTag}-SNAP-FIN`,
+      startDate: new Date(`${snapYear}-07-01T00:00:00.000Z`),
+      endDate: new Date(`${snapYear}-07-31T00:00:00.000Z`),
+      paymentDate: new Date(`${snapYear}-08-01T00:00:00.000Z`),
+      month: 7,
+      year: snapYear,
+      status: PayrollPeriodStatus.FINALIZED,
+      approval: {
+        approvedBy: hrUserId,
+        approvedAt: new Date(),
+        approvedRecordsCount: 3,
+        alreadyApprovedRecordsCount: 0,
+        totalGrossEarnings: '100000.00',
+        totalDeductions: '6000.00',
+        totalEmployerContributions: '3000.00',
+        totalNetSalary: '94000.00',
+        totalEmployerCost: '103000.00',
+        reason: 'Snapshot branch test approval',
+        acknowledgeAnomalies: false,
+        acknowledgedAnomalyEmployees: 0,
+        acknowledgedWarningCodes: [],
+      },
+      updatedBy: hrUserId,
+    });
+    const snapApprovalPeriod = await factory.createPayrollPeriod({
+      periodName: `${runTag} Snapshot Open`,
+      periodCode: `${runTag}-SNAP-OPEN`,
+      startDate: new Date(`${snapYear}-08-01T00:00:00.000Z`),
+      endDate: new Date(`${snapYear}-08-31T00:00:00.000Z`),
+      paymentDate: new Date(`${snapYear}-09-01T00:00:00.000Z`),
+      month: 8,
+      year: snapYear,
+      status: PayrollPeriodStatus.COMPLETED,
+    });
+    createdRecordPeriodIds.push(
+      snapFinalizedPeriod._id,
+      snapApprovalPeriod._id,
+    );
+
+    const empSnapHq = await factory.createEmployee({
+      employeeCode: `${runTag}_SNAP_HQ`,
+      firstName: 'Snapshot',
+      lastName: 'Hq',
+      dateOfJoining: new Date(`${snapYear}-01-01T00:00:00.000Z`),
+      branchId: branchHQ._id,
+      departmentId: deptEng._id,
+      designationId: desigDev._id,
+    });
+    const empSnapUnassigned = await factory.createEmployee({
+      employeeCode: `${runTag}_SNAP_NONE`,
+      firstName: 'Snapshot',
+      lastName: 'Unassigned',
+      dateOfJoining: new Date(`${snapYear}-01-01T00:00:00.000Z`),
+      branchId: branchHQ._id,
+      departmentId: deptSales._id,
+      designationId: desigDev._id,
+    });
+    const empLegacyMissing = await factory.createEmployee({
+      employeeCode: `${runTag}_LEGACY`,
+      firstName: 'Legacy',
+      lastName: 'MissingBranch',
+      dateOfJoining: new Date(`${snapYear}-01-01T00:00:00.000Z`),
+      branchId: branchHQ._id,
+      departmentId: deptEng._id,
+      designationId: desigDev._id,
+    });
+
+    const buildSnapshotDoc = (opts: {
+      period: PayrollPeriodDocument;
+      emp: EmployeeDocument;
+      name: string;
+      gross: string;
+      ded: string;
+      er: string;
+      net: string;
+      status: PayrollRecordStatus;
+    }) => ({
+      payrollPeriodId: opts.period._id,
+      employeeId: opts.emp._id,
+      salaryAssignmentId: new Types.ObjectId(),
+      salaryStructureId: new Types.ObjectId(),
+      grossEarnings: Types.Decimal128.fromString(opts.gross),
+      totalDeductions: Types.Decimal128.fromString(opts.ded),
+      employerContributions: Types.Decimal128.fromString(opts.er),
+      netSalary: Types.Decimal128.fromString(opts.net),
+      status: opts.status,
+      calculatedAt: new Date(),
+      calculationVersion: 1,
+      approvedAt:
+        opts.status === PayrollRecordStatus.APPROVED ? new Date() : null,
+      approvedBy:
+        opts.status === PayrollRecordStatus.APPROVED ? hrUserId : null,
+      deletedAt: null,
+      createdBy: hrUserId,
+      updatedBy: hrUserId,
+      calculationSnapshot: {
+        engineVersion: '1.0.0',
+        calculatedAt: new Date(),
+        payrollPeriodId: opts.period._id.toHexString(),
+        periodCode: opts.period.periodCode,
+        periodName: opts.period.periodName,
+        payrollFrequency: PayrollFrequency.MONTHLY,
+        startDate: opts.period.startDate.toISOString().slice(0, 10),
+        endDate: opts.period.endDate.toISOString().slice(0, 10),
+        month: opts.period.month,
+        year: opts.period.year,
+        employeeId: opts.emp._id.toHexString(),
+        employeeCode: opts.emp.employeeCode,
+        employeeName: opts.name,
+        employmentStatus: EmploymentStatus.ACTIVE,
+        salaryAssignmentId: new Types.ObjectId().toHexString(),
+        salaryAssignmentVersion: 0,
+        salaryAssignmentEffectiveFrom: `${snapYear}-01-01`,
+        salaryAssignmentEffectiveTo: null,
+        salaryStructureId: new Types.ObjectId().toHexString(),
+        salaryStructureCode: 'STD',
+        salaryStructureName: 'Std',
+        salaryStructureVersion: 0,
+        salaryBasis: SalaryStructureBasis.GROSS,
+        salaryFrequency: SalaryStructureFrequency.MONTHLY,
+        payrollSettingsId: null,
+        payrollSettingsVersion: null,
+        payrollCalculationRuleId: null,
+        payrollCalculationRuleVersion: null,
+        currency: 'INR',
+        roundingMode: PayrollRoundingMode.HALF_UP,
+        roundingPrecision: 2,
+        prorationPolicy: PayrollProrationPolicy.CALENDAR_DAYS,
+        prorateFixedComponents: true,
+        prorateDeductions: true,
+        prorateEmployerContributions: true,
+        negativeNetPayPolicy: NegativeNetPayPolicy.CLAMP_TO_ZERO,
+        calendarDays: 31,
+        tenureCalendarDays: 31,
+        eligibleWorkingDays: 23,
+        weeklyOffDays: 8,
+        holidayDays: 0,
+        presentDays: 23,
+        halfDays: 0,
+        paidLeaveDays: 0,
+        unpaidLeaveDays: 0,
+        unpaidLeaveLopDays: 0,
+        attendanceAbsenceDays: 0,
+        attendanceAbsenceLopDays: 0,
+        halfDayDeductions: 0,
+        totalLopDays: 0,
+        pendingCancellationLeaveDays: 0,
+        attendanceLeaveWarnings: [],
+        leaveAttendanceMismatchDates: [],
+        prorationDenominatorDays: 31,
+        payableDays: 31,
+        prorationApplied: false,
+        prorationFactor: '1',
+        executionOrder: [liveBasicComp.code],
+        earnings: [
+          {
+            componentId: liveBasicComp._id.toHexString(),
+            componentCode: liveBasicComp.code,
+            componentName: liveBasicComp.name,
+            classification: SalaryComponentType.EARNING,
+            calculationMethod: StructureComponentCalculationType.FIXED,
+            percentage: null,
+            percentageOf: null,
+            monthlyBaseAmount: Types.Decimal128.fromString(opts.gross),
+            monthlyCalculatedAmount: Types.Decimal128.fromString(opts.gross),
+            prorationApplied: false,
+            payableDays: 31,
+            calendarDays: 31,
+            finalAmount: Types.Decimal128.fromString(opts.gross),
+          },
+        ],
+        deductions: [],
+        employerContributions: [],
+        grossEarnings: Types.Decimal128.fromString(opts.gross),
+        totalDeductions: Types.Decimal128.fromString(opts.ded),
+        employerContributionsTotal: Types.Decimal128.fromString(opts.er),
+        netSalary: Types.Decimal128.fromString(opts.net),
+        netPayClamped: false,
+      },
+    });
+
+    // 1) Snapshot records via repository (with branchHQ and explicit null)
+    await recordRepo.create({
+      ...buildSnapshotDoc({
+        period: snapFinalizedPeriod,
+        emp: empSnapHq,
+        name: 'Snapshot Hq',
+        gross: '50000.00',
+        ded: '2000.00',
+        er: '1000.00',
+        net: '48000.00',
+        status: PayrollRecordStatus.APPROVED,
+      }),
+      branchId: branchHQ._id,
+    });
+    await recordRepo.create({
+      ...buildSnapshotDoc({
+        period: snapFinalizedPeriod,
+        emp: empSnapUnassigned,
+        name: 'Snapshot Unassigned',
+        gross: '30000.00',
+        ded: '2000.00',
+        er: '1000.00',
+        net: '28000.00',
+        status: PayrollRecordStatus.APPROVED,
+      }),
+      branchId: null,
+    });
+    // 2) Legacy record directly in MongoDB WITHOUT branchId field at all
+    await recordModel.collection.insertOne({
+      ...buildSnapshotDoc({
+        period: snapFinalizedPeriod,
+        emp: empLegacyMissing,
+        name: 'Legacy MissingBranch',
+        gross: '20000.00',
+        ded: '2000.00',
+        er: '1000.00',
+        net: '18000.00',
+        status: PayrollRecordStatus.APPROVED,
+      }),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      __v: 0,
+    });
+
+    // 3) Calculated record for approval-immutability check
+    const calcBeforeApproval = await recordRepo.create({
+      ...buildSnapshotDoc({
+        period: snapApprovalPeriod,
+        emp: empSnapHq,
+        name: 'Snapshot Hq',
+        gross: '50000.00',
+        ded: '2000.00',
+        er: '1000.00',
+        net: '48000.00',
+        status: PayrollRecordStatus.CALCULATED,
+      }),
+      branchId: branchHQ._id,
+    });
+
+    // Transfer ALL three employees to branchWest AFTER payroll records exist!
+    await models.employeeModel.updateMany(
+      {
+        _id: {
+          $in: [empSnapHq._id, empSnapUnassigned._id, empLegacyMissing._id],
+        },
+      },
+      { $set: { branchId: branchWest._id } },
+    );
+
+    // Approving open calculated record must NEVER overwrite its snapshot branchId with transferred branchWest
+    await recordRepo.approveCalculatedRecordsByIds({
+      payrollPeriodId: snapApprovalPeriod._id,
+      recordIds: [calcBeforeApproval._id],
+      actorId: hrUserId,
+      approvedAt: new Date(),
+    });
+    const approvedRec = await recordModel
+      .findById(calcBeforeApproval._id)
+      .lean()
+      .exec();
+    expect(approvedRec?.branchId?.toString()).toBe(branchHQ._id.toString());
+
+    // Branch-wise report in snapYear: HQ keeps empSnapHq (50000), Unassigned keeps empSnapUnassigned (30000), West gets ONLY legacy fallback (20000)
+    const snapBranchRes = await request(httpServer)
+      .get(`/api/v1/payroll/reports/branch-wise?year=${snapYear}`)
+      .set('Cookie', fullActorCookie)
+      .expect(HttpStatus.OK);
+    const snapBranchRows = (
+      snapBranchRes.body as {
+        data: Array<{
+          branchId: string | null;
+          branchName: string;
+          grossEarnings: string;
+          employeeCount: number;
+        }>;
+      }
+    ).data;
+    expect(
+      snapBranchRows.find((r) => r.branchId === branchHQ._id.toHexString())
+        ?.grossEarnings,
+    ).toBe('50000.00');
+    expect(
+      snapBranchRows.find(
+        (r) =>
+          r.branchName === PAYROLL_REPORTING_CONSTANTS.UNASSIGNED_GROUP_LABEL,
+      )?.grossEarnings,
+    ).toBe('30000.00');
+    expect(
+      snapBranchRows.find((r) => r.branchId === branchWest._id.toHexString())
+        ?.grossEarnings,
+    ).toBe('20000.00');
+
+    // Monthly-summary & Department-wise filtered by historical branchHQ return empSnapHq (50000) despite transfer to West
+    const snapSummaryHqRes = await request(httpServer)
+      .get(
+        `/api/v1/payroll/reports/monthly-summary?year=${snapYear}&branchId=${branchHQ._id.toHexString()}`,
+      )
+      .set('Cookie', fullActorCookie)
+      .expect(HttpStatus.OK);
+    expect(
+      (
+        snapSummaryHqRes.body as {
+          data: { summaries: Array<{ totalGrossEarnings: string }> };
+        }
+      ).data.summaries[0]?.totalGrossEarnings,
+    ).toBe('50000.00');
+
+    const snapDeptHqRes = await request(httpServer)
+      .get(
+        `/api/v1/payroll/reports/department-wise?year=${snapYear}&branchId=${branchHQ._id.toHexString()}`,
+      )
+      .set('Cookie', fullActorCookie)
+      .expect(HttpStatus.OK);
+    expect(
+      (snapDeptHqRes.body as { data: Array<{ grossEarnings: string }> }).data[0]
+        ?.grossEarnings,
+    ).toBe('50000.00');
+
+    // Employee-wise filtered by branchHQ returns ONLY empSnapHq with historical branchName = HQ
+    const snapEmpHqRes = await request(httpServer)
+      .get(
+        `/api/v1/payroll/reports/employee-wise?year=${snapYear}&branchId=${branchHQ._id.toHexString()}`,
+      )
+      .set('Cookie', fullActorCookie)
+      .expect(HttpStatus.OK);
+    const snapEmpHqRows = (
+      snapEmpHqRes.body as {
+        data: Array<{
+          employeeCode: string;
+          branch: { id: string | null; name: string };
+        }>;
+      }
+    ).data;
+    expect(snapEmpHqRows).toHaveLength(1);
+    expect(snapEmpHqRows[0].employeeCode).toBe(empSnapHq.employeeCode);
+    expect(snapEmpHqRows[0].branch.id).toBe(branchHQ._id.toHexString());
+    expect(snapEmpHqRows[0].branch.name).toBe(`${runTag}_HQ`);
+
+    // Review query findPaginatedForReview respects snapshot branchId & null & legacy fallback
+    const reviewHq = await recordRepo.findPaginatedForReview(
+      snapFinalizedPeriod._id,
+      { page: 1, limit: 10, branchId: branchHQ._id },
+    );
+    expect(reviewHq.data.map((r) => r.employeeCode)).toEqual([
+      empSnapHq.employeeCode,
+    ]);
+    expect(reviewHq.data[0].branchId?.toString()).toBe(branchHQ._id.toString());
+
+    const reviewWest = await recordRepo.findPaginatedForReview(
+      snapFinalizedPeriod._id,
+      { page: 1, limit: 10, branchId: branchWest._id },
+    );
+    // Only legacy missing-field record falls back to transferred branchWest; snapshot HQ & snapshot null do not leak
+    expect(reviewWest.data.map((r) => r.employeeCode)).toEqual([
+      empLegacyMissing.employeeCode,
+    ]);
+
+    const reviewAll = await recordRepo.findPaginatedForReview(
+      snapFinalizedPeriod._id,
+      { page: 1, limit: 10 },
+    );
+    const unassignedReviewRow = reviewAll.data.find(
+      (r) => r.employeeCode === empSnapUnassigned.employeeCode,
+    );
+    expect(unassignedReviewRow?.branchId).toBeNull();
   });
 });

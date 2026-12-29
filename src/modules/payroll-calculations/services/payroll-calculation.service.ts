@@ -152,6 +152,7 @@ export class PayrollCalculationService {
           existingRecord._id,
           existingRecord.__v,
           {
+            branchId: inputs.employee.branchId ?? null,
             salaryAssignmentId: inputs.salaryAssignment._id,
             salaryStructureId: inputs.salaryStructure._id,
             calculationSnapshot: snapshot,
@@ -257,6 +258,7 @@ export class PayrollCalculationService {
           {
             payrollPeriodId,
             employeeId,
+            branchId: inputs.employee.branchId ?? null,
             salaryAssignmentId: inputs.salaryAssignment._id,
             salaryStructureId: inputs.salaryStructure._id,
             calculationSnapshot: snapshot,

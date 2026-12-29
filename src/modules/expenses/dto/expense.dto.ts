@@ -19,9 +19,13 @@ import {
 import { IsValidCalendarDate } from '../../../common/validation/decorators/is-valid-calendar-date.decorator';
 import {
   EXPENSE_CONSTANTS,
+  EXPENSE_SORT_FIELDS,
+  EXPENSE_SORT_ORDERS,
   ExpenseApprovalDecision,
   ExpenseCategory,
   ExpenseStatus,
+  type ExpenseSortField,
+  type ExpenseSortOrder,
 } from '../constants/expense.constant';
 
 const trimString = ({ value }: { value: unknown }): unknown =>
@@ -249,7 +253,8 @@ export class BaseExpenseListQueryDto {
   endDate?: string;
 
   @ApiPropertyOptional({
-    description: 'Search by title or description',
+    description:
+      'Search by claim title, description, employee name, or employee code',
     maxLength: 100,
   })
   @IsOptional()
@@ -257,6 +262,24 @@ export class BaseExpenseListQueryDto {
   @IsString()
   @MaxLength(100)
   search?: string;
+
+  @ApiPropertyOptional({
+    enum: EXPENSE_SORT_FIELDS,
+    description: 'Server-side sort field (defaults to createdAt)',
+    example: 'createdAt',
+  })
+  @IsOptional()
+  @IsIn(EXPENSE_SORT_FIELDS)
+  sortBy?: ExpenseSortField;
+
+  @ApiPropertyOptional({
+    enum: EXPENSE_SORT_ORDERS,
+    description: 'Server-side sort direction (defaults to desc)',
+    example: 'desc',
+  })
+  @IsOptional()
+  @IsIn(EXPENSE_SORT_ORDERS)
+  sortOrder?: ExpenseSortOrder;
 }
 
 export class ListMyExpensesQueryDto extends BaseExpenseListQueryDto {
@@ -357,6 +380,18 @@ export class ExpenseResponseDto {
 
   @ApiProperty()
   employeeId!: string;
+
+  @ApiPropertyOptional({ nullable: true })
+  employeeCode?: string | null;
+
+  @ApiPropertyOptional({ nullable: true })
+  employeeName?: string | null;
+
+  @ApiPropertyOptional({ nullable: true })
+  branchId?: string | null;
+
+  @ApiPropertyOptional({ nullable: true })
+  branchName?: string | null;
 
   @ApiProperty({ nullable: true })
   reportingManagerId!: string | null;

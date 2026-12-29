@@ -103,6 +103,27 @@ export class HolidayRepository implements OnModuleInit {
     return query.lean<HolidayLean[]>().exec();
   }
 
+  /**
+   * Batch query returning all active holidays across the specified dates for every
+   * branch (including organization-wide holidays where `branchId` is null).
+   */
+  async findActiveHolidaysForDates(
+    dates: string[],
+    session?: ClientSession,
+  ): Promise<HolidayLean[]> {
+    if (dates.length === 0) return [];
+    const query = this.holidayModel
+      .find({
+        date: { $in: dates },
+        isActive: true,
+        deletedAt: null,
+      })
+      .sort({ date: 1 });
+
+    if (session) query.session(session);
+    return query.lean<HolidayLean[]>().exec();
+  }
+
   async findList(
     filter: Record<string, unknown> = {},
     page: number = 1,

@@ -64,6 +64,17 @@ export interface ManagerTeamProfileProjection extends ManagerTeamRosterProjectio
   isRemoteAllowed?: boolean;
 }
 
+export interface TodayAttendanceEligibleEmployeeProjection {
+  _id: Types.ObjectId;
+  branchId?: Types.ObjectId | null;
+  shiftId?: Types.ObjectId | null;
+  employmentStatus: EmploymentStatus;
+  dateOfJoining: Date;
+  lastWorkingDate?: Date | null;
+  terminationDate?: Date | null;
+  resignationDate?: Date | null;
+}
+
 @Injectable()
 export class EmployeeRepository {
   constructor(
@@ -1070,6 +1081,25 @@ export class EmployeeRepository {
   }
 
   /**
+   * Lightweight projected query for org-wide Today's Attendance Summary.
+   * Fetches only fields needed for shift, timezone, and tenure evaluation.
+   */
+  async findEligibleForTodaySummary(): Promise<
+    TodayAttendanceEligibleEmployeeProjection[]
+  > {
+    return this.employeeModel
+      .find({
+        deletedAt: null,
+        employmentStatus: { $in: ActiveEmploymentStatuses },
+      })
+      .select(
+        '_id branchId shiftId employmentStatus dateOfJoining lastWorkingDate terminationDate resignationDate',
+      )
+      .lean<TodayAttendanceEligibleEmployeeProjection[]>()
+      .exec();
+  }
+
+  /**
    * Batch read-only projection of employees potentially overlapping a payroll period.
    * Deliberately excludes `resignationDate` fallback so only explicit exit dates
    * (`lastWorkingDate` / `terminationDate`) qualify separated employees.
@@ -1352,130 +1382,101 @@ export class EmployeeRepository {
     completed: number;
     pendingInvite: number;
   }> {
-    const rows = await this.employeeModel.aggregate<{
-      awaitingHrApproval: number;
-      inProgress: number;
-      completed: number;
-      pendingInvite: number;
-    }>([
-      { $match: { deletedAt: null } },
-      {
-        $lookup: {
-          from: 'invitation_tokens',
-          let: { empId: '$_id', empStatus: '$onboardingStatus' },
-          pipeline: [
-            {
-              $match: {
-                status: InvitationTokenStatus.PENDING,
-                expiresAt: { $gt: now },
-                $expr: {
-                  $and: [
-                    {
-                      $in: [
-                        '$$empStatus',
-                        [
-                          OnboardingStatus.PENDING_INVITE,
-                          OnboardingStatus.INVITED,
+    const [statusRows, pendingInviteRows] = await Promise.all([
+      this.employeeModel.aggregate<{
+        awaitingHrApproval: number;
+        inProgress: number;
+        completed: number;
+      }>([
+        { $match: { deletedAt: null } },
+        {
+          $group: {
+            _id: null,
+            awaitingHrApproval: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      {
+                        $eq: ['$onboardingStatus', OnboardingStatus.COMPLETED],
+                      },
+                      {
+                        $eq: [
+                          '$employmentStatus',
+                          EmploymentStatus.PENDING_APPROVAL,
                         ],
-                      ],
-                    },
-                    { $eq: ['$employeeId', '$$empId'] },
-                  ],
-                },
+                      },
+                      {
+                        $or: [
+                          { $eq: ['$onboardingChecklist.verifiedAt', null] },
+                          { $not: ['$onboardingChecklist.verifiedAt'] },
+                        ],
+                      },
+                    ],
+                  },
+                  1,
+                  0,
+                ],
               },
             },
-            { $limit: 1 },
-            { $project: { _id: 1 } },
-          ],
-          as: 'activePendingTokens',
-        },
-      },
-      {
-        $group: {
-          _id: null,
-          awaitingHrApproval: {
-            $sum: {
-              $cond: [
-                {
-                  $and: [
-                    { $eq: ['$onboardingStatus', OnboardingStatus.COMPLETED] },
-                    {
-                      $eq: [
-                        '$employmentStatus',
-                        EmploymentStatus.PENDING_APPROVAL,
-                      ],
-                    },
-                    {
-                      $or: [
-                        { $eq: ['$onboardingChecklist.verifiedAt', null] },
-                        { $not: ['$onboardingChecklist.verifiedAt'] },
-                      ],
-                    },
-                  ],
-                },
-                1,
-                0,
-              ],
+            inProgress: {
+              $sum: {
+                $cond: [
+                  { $eq: ['$onboardingStatus', OnboardingStatus.IN_PROGRESS] },
+                  1,
+                  0,
+                ],
+              },
             },
-          },
-          inProgress: {
-            $sum: {
-              $cond: [
-                { $eq: ['$onboardingStatus', OnboardingStatus.IN_PROGRESS] },
-                1,
-                0,
-              ],
-            },
-          },
-          completed: {
-            $sum: {
-              $cond: [
-                { $eq: ['$onboardingStatus', OnboardingStatus.COMPLETED] },
-                1,
-                0,
-              ],
-            },
-          },
-          pendingInvite: {
-            $sum: {
-              $cond: [
-                {
-                  $and: [
-                    {
-                      $in: [
-                        '$onboardingStatus',
-                        [
-                          OnboardingStatus.PENDING_INVITE,
-                          OnboardingStatus.INVITED,
-                        ],
-                      ],
-                    },
-                    { $gt: [{ $size: '$activePendingTokens' }, 0] },
-                  ],
-                },
-                1,
-                0,
-              ],
+            completed: {
+              $sum: {
+                $cond: [
+                  { $eq: ['$onboardingStatus', OnboardingStatus.COMPLETED] },
+                  1,
+                  0,
+                ],
+              },
             },
           },
         },
-      },
+      ]),
+      this.employeeModel.aggregate<{ pendingInvite: number }>([
+        {
+          $match: {
+            deletedAt: null,
+            onboardingStatus: {
+              $in: [OnboardingStatus.PENDING_INVITE, OnboardingStatus.INVITED],
+            },
+          },
+        },
+        {
+          $lookup: {
+            from: 'invitation_tokens',
+            localField: '_id',
+            foreignField: 'employeeId',
+            pipeline: [
+              {
+                $match: {
+                  status: InvitationTokenStatus.PENDING,
+                  expiresAt: { $gt: now },
+                },
+              },
+              { $limit: 1 },
+              { $project: { _id: 1 } },
+            ],
+            as: 'activePendingTokens',
+          },
+        },
+        { $match: { 'activePendingTokens.0': { $exists: true } } },
+        { $count: 'pendingInvite' },
+      ]),
     ]);
 
-    if (!rows || rows.length === 0) {
-      return {
-        awaitingHrApproval: 0,
-        inProgress: 0,
-        completed: 0,
-        pendingInvite: 0,
-      };
-    }
-
     return {
-      awaitingHrApproval: rows[0].awaitingHrApproval || 0,
-      inProgress: rows[0].inProgress || 0,
-      completed: rows[0].completed || 0,
-      pendingInvite: rows[0].pendingInvite || 0,
+      awaitingHrApproval: statusRows[0]?.awaitingHrApproval || 0,
+      inProgress: statusRows[0]?.inProgress || 0,
+      completed: statusRows[0]?.completed || 0,
+      pendingInvite: pendingInviteRows[0]?.pendingInvite || 0,
     };
   }
 }

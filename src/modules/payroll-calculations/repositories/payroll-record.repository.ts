@@ -7,11 +7,15 @@ import {
   PayrollRecordDocument,
   PayrollRecordLean,
 } from '../schemas/payroll-record.schema';
-import { PayrollRecordStatus } from '../constants/payroll-calculation.constant';
+import {
+  PayrollRecordStatus,
+  RESOLVED_PAYROLL_RECORD_BRANCH_ID_EXPR,
+} from '../constants/payroll-calculation.constant';
 
 export interface CreatePayrollRecordInput {
   payrollPeriodId: Types.ObjectId;
   employeeId: Types.ObjectId;
+  branchId?: Types.ObjectId | null;
   salaryAssignmentId: Types.ObjectId;
   salaryStructureId: Types.ObjectId;
   calculationSnapshot: PayrollCalculationSnapshot;
@@ -27,6 +31,7 @@ export interface CreatePayrollRecordInput {
 }
 
 export interface RecalculatePayrollRecordInput {
+  branchId?: Types.ObjectId | null;
   salaryAssignmentId: Types.ObjectId;
   salaryStructureId: Types.ObjectId;
   calculationSnapshot: PayrollCalculationSnapshot;
@@ -123,6 +128,25 @@ export class PayrollRecordRepository {
     input: RecalculatePayrollRecordInput,
     session?: ClientSession,
   ): Promise<PayrollRecordLean | null> {
+    const setFields: Record<string, unknown> = {
+      salaryAssignmentId: input.salaryAssignmentId,
+      salaryStructureId: input.salaryStructureId,
+      calculationSnapshot: input.calculationSnapshot,
+      grossEarnings: input.grossEarnings,
+      totalDeductions: input.totalDeductions,
+      employerContributions: input.employerContributions,
+      netSalary: input.netSalary,
+      status: PayrollRecordStatus.CALCULATED,
+      invalidatedAt: null,
+      invalidatedBy: null,
+      invalidationReason: null,
+      calculatedAt: input.calculatedAt,
+      updatedBy: input.updatedBy,
+    };
+    if (input.branchId !== undefined) {
+      setFields.branchId = input.branchId;
+    }
+
     const query = this.payrollRecordModel.findOneAndUpdate(
       {
         _id: id,
@@ -136,21 +160,7 @@ export class PayrollRecordRepository {
         __v: expectedVersion,
       },
       {
-        $set: {
-          salaryAssignmentId: input.salaryAssignmentId,
-          salaryStructureId: input.salaryStructureId,
-          calculationSnapshot: input.calculationSnapshot,
-          grossEarnings: input.grossEarnings,
-          totalDeductions: input.totalDeductions,
-          employerContributions: input.employerContributions,
-          netSalary: input.netSalary,
-          status: PayrollRecordStatus.CALCULATED,
-          invalidatedAt: null,
-          invalidatedBy: null,
-          invalidationReason: null,
-          calculatedAt: input.calculatedAt,
-          updatedBy: input.updatedBy,
-        },
+        $set: setFields,
         $inc: {
           calculationVersion: 1,
           __v: 1,
@@ -586,6 +596,11 @@ export class PayrollRecordRepository {
           preserveNullAndEmptyArrays: true,
         },
       },
+      {
+        $addFields: {
+          resolvedBranchId: RESOLVED_PAYROLL_RECORD_BRANCH_ID_EXPR,
+        },
+      },
     ];
 
     const postLookupMatch: Record<string, unknown> = {};
@@ -593,7 +608,7 @@ export class PayrollRecordRepository {
       postLookupMatch['emp.departmentId'] = query.departmentId;
     }
     if (query.branchId) {
-      postLookupMatch['emp.branchId'] = query.branchId;
+      postLookupMatch['resolvedBranchId'] = query.branchId;
     }
     if (query.search && query.search.trim().length > 0) {
       const escaped = query.search
@@ -659,7 +674,7 @@ export class PayrollRecordRepository {
                   ],
                 },
                 departmentId: { $ifNull: ['$emp.departmentId', null] },
-                branchId: { $ifNull: ['$emp.branchId', null] },
+                branchId: { $ifNull: ['$resolvedBranchId', null] },
                 status: '$status',
                 grossEarnings: '$grossEarnings',
                 totalDeductions: '$totalDeductions',
